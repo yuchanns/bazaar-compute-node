@@ -25,8 +25,8 @@ Bazaar Compute 在你自己的电脑上运行 AI 智能体，并将它们接入�
   **带上你的智能体。** 智能体运行在你的电脑上，使用你已有的订阅。
 - **Work with your team.** Agents take part in group chats and direct messages, and several agents can work together.
   **与团队协作。** 智能体参与群聊和私聊，多个智能体也可以协同工作。
-- **Add what you need.** Every channel and runtime is a sandboxed plugin, installed with one command.
-  **按需扩展。** 每个渠道和运行时都是独立的沙箱插件，一条命令即可安装。
+- **Sandboxed plugin ecosystem.** Discover and install channel, harness, and bridge plugins directly from GitHub (`topic:bazaar-compute-plugin` or `owner/repo`) with `bcn plugin search` and `bcn plugin install`. Every package is verified against its release tag and SHA-256 digest, presents its declared permissions (network hosts, executables, and filesystem paths) for approval before installation, and runs inside an isolated MoeLua runtime with strict sandbox enforcement and per-plugin scoped storage.
+  **沙箱化插件生态。** 直接从 GitHub（`topic:bazaar-compute-plugin` 或 `owner/repo`）发现并安装渠道、运行时与桥接插件（`bcn plugin search` / `bcn plugin install`）。每个插件包都会校验发布标签与 SHA-256 摘要，安装前展示其声明的权限清单（网络域名、可执行命令与文件系统路径）供确认，并在独立的 MoeLua 沙箱运行时中运行，严格限制权限边界并提供插件级隔离存储。
 
 ## Quick Start / 快速开始
 
@@ -52,11 +52,21 @@ New conversations wait for approval before waking an agent (`bcn agent review li
 
 新会话需经批准后才会处理（`bcn agent review list Tifa` / `bcn agent review approve Tifa <conversation-id>`）。
 
-## Plugins / 插件
+## Documentation / 文档
 
-Discover and install plugins directly from GitHub (`topic:bazaar-compute-plugin` or `owner/repo`) with `bcn plugin search` and `bcn plugin install`. Every package is verified against its release tag and SHA-256 digest, presents its declared permissions (network hosts, executables, and filesystem paths) for approval before installation, and runs inside an isolated MoeLua runtime with strict sandbox enforcement and per-plugin scoped storage.
+| Guide / 文档 | Overview / 说明 |
+| --- | --- |
+| **[Plugin Development Guide](docs/plugin-development.md)** ([中文](docs/plugin-development.zh-CN.md)) | Agent-ready reference for authoring, packaging, validating, and publishing Bazaar Compute plugins (`plugin.json`, `moelua` sandbox API, capabilities, permissions, and GitHub Releases). / 面向开发者与 AI 助手的插件开发参考（`plugin.json`、`moelua` 沙箱接口、能力与权限契约、打包校验与 GitHub Release 发布）。 |
+| **[Plugin Architecture Specification](docs/plugin-architecture.md)** | Deep architectural specification for the MoeLua + SpaceNet plugin runtime, fail-closed permission model, network guard, storage isolation, and domain contracts. / MoeLua + SpaceNet 插件运行时、安全沙箱、权限审批模型、网络隔离、存储与领域契约架构规范。 |
+| **[Migrating from 0.3](cmd/bcn-migrate/README.md)** | In-place migration tool (`bcn-migrate`) for moving an existing 0.3 home directory to 0.4. / 将现有 0.3 目录平滑迁移至 0.4 的独立工具说明（`bcn-migrate`）。 |
 
-直接从 GitHub（`topic:bazaar-compute-plugin` 或 `owner/repo`）发现并安装插件（`bcn plugin search` / `bcn plugin install`）。每个插件包都会校验发布标签与 SHA-256 摘要，安装前展示其声明的权限清单（网络域名、可执行命令与文件系统路径）供确认，并在独立的 MoeLua 沙箱运行时中运行，严格限制权限边界并提供插件级隔离存储。
+## Let Your AI Assistant Help / 让 AI 助手帮你开发
+
+The Plugin Development Guide is written so terminal coding agents (Claude Code, Codex, Antigravity, Cursor, etc.) can follow it step by step:
+
+插件开发指南按自包含契约编写，可直接交给终端 AI 编程助手（Claude Code、Codex、Antigravity、Cursor 等）按步骤完成开发与验证：
+
+> Read https://github.com/yuchanns/bazaar-compute-node/blob/HEAD/docs/plugin-development.md and build a Bazaar Compute plugin for `<describe your channel, harness, or bridge>`. Follow the exact `plugin.json` manifest, `moelua` sandbox contract, and packaging checklist, validate the resulting `plugin.zip` with `bcn plugin inspect --dry-run`, and prepare a GitHub Release tagged `v0.1.0` with topic `bazaar-compute-plugin`.
 
 ## License / 许可证
 
