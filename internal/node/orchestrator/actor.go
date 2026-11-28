@@ -20,7 +20,6 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/node/harness"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/ipc"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/templates"
-	"github.com/yuchanns/bazaar-compute-node/internal/timerwheel"
 )
 
 func (o *Orchestrator) now() time.Time {
@@ -72,22 +71,13 @@ func (o *Orchestrator) openRetryBaseDelay() time.Duration {
 	return time.Second
 }
 
-// selectHarness implements strict 0.3 AgentLoop.select parity (loop.py:274-300):
+// selectHarnessSlot implements strict 0.3 AgentLoop.select parity (loop.py:274-300):
 //  1. Keep actor's currently bound running, non-excluded, non-banned harness.
 //  2. Otherwise pick the lowest-priority (earliest configured) running, non-excluded, non-banned harness.
 //  3. If ALL running non-excluded harnesses are banned, pick the one with the earliest bannedUntil
 //     (NEVER lock out an agent for 1 hour when every harness is banned!).
-func (ar *agentRuntime) selectHarness(actor *actorSession, exclude map[*harnessSlot]bool) *harnessSlot {
+func (ar *agentRuntime) selectHarnessSlot(boundSlot *harnessSlot, exclude map[*harnessSlot]bool) *harnessSlot {
 	now := ar.orch.now()
-
-	var boundSlot *harnessSlot
-	if actor != nil {
-		actor.mu.Lock()
-		if actor.binding != nil {
-			boundSlot = actor.binding.slot
-		}
-		actor.mu.Unlock()
-	}
 
 	ar.mu.Lock()
 	defer ar.mu.Unlock()
@@ -144,36 +134,11 @@ func (ar *agentRuntime) actorKeyForConversation(convID string) (actorID, scopeID
 	return convID, convID
 }
 
-func (ar *agentRuntime) getOrStartActor(convID string) *actorSession {
-	actorID, scopeID := ar.actorKeyForConversation(convID)
-
-	ar.mu.Lock()
-	if existing, ok := ar.actors[actorID]; ok {
-		ar.mu.Unlock()
-		return existing
-	}
-	idleDur := time.Duration(ar.cfg.IdleTimeoutSeconds) * time.Second
-	actor := &actorSession{
-		ar:            ar,
-		actorID:       actorID,
-		scopeID:       scopeID,
-		wakeNotify:    make(chan struct{}, 1),
-		idleRemaining: idleDur,
-		doneCh:        make(chan struct{}),
-	}
-	ar.actors[actorID] = actor
-	ar.wg.Go(func() {
-		actor.run()
-	})
-	ar.mu.Unlock()
-	return actor
-}
-
 func (ar *agentRuntime) wakeMessage(ctx context.Context, conv conversation.Conversation, msg conversation.Message, channelID, wakeID string) bool {
 	if ar.ctx.Err() != nil {
 		return false
 	}
-	if ar.selectHarness(nil, nil) == nil {
+	if ar.selectHarnessSlot(nil, nil) == nil {
 		return false
 	}
 
@@ -211,8 +176,8 @@ func (ar *agentRuntime) wakeMessage(ctx context.Context, conv conversation.Conve
 	}
 	ar.mu.Unlock()
 
-	actor := ar.getOrStartActor(conv.ID)
-	return actor.enqueue(wakeupItem{
+	actorID, scopeID := ar.actorKeyForConversation(conv.ID)
+	return ar.orch.wakeActor(ar.ctx, ar.id, actorID, scopeID, wakeupItem{
 		conversation: conv,
 		message:      msg,
 		anchor:       anchor,
@@ -222,228 +187,22 @@ func (ar *agentRuntime) wakeMessage(ctx context.Context, conv conversation.Conve
 	})
 }
 
-func (a *actorSession) enqueue(item wakeupItem) bool {
-	a.mu.Lock()
-	if a.stopped {
-		a.mu.Unlock()
-		return false
-	}
-	a.pending = append(a.pending, item)
-	a.mu.Unlock()
-	select {
-	case a.wakeNotify <- struct{}{}:
-	default:
-	}
-	return true
-}
-
-func (a *actorSession) drainPending() []wakeupItem {
-	a.mu.Lock()
-	if len(a.pending) == 0 {
-		a.mu.Unlock()
-		return nil
-	}
-	items := a.pending
-	a.pending = nil
-	a.mu.Unlock()
-	return items
-}
-
-func (a *actorSession) prependPending(items []wakeupItem) {
-	if len(items) == 0 {
-		return
-	}
-	a.mu.Lock()
-	if !a.stopped {
-		combined := make([]wakeupItem, 0, len(items)+len(a.pending))
-		combined = append(combined, items...)
-		combined = append(combined, a.pending...)
-		a.pending = combined
-	}
-	a.mu.Unlock()
-}
-
-func (a *actorSession) hasPending() bool {
-	a.mu.Lock()
-	n := len(a.pending)
-	a.mu.Unlock()
-	return n > 0
-}
-
-func (a *actorSession) idleTimeout() time.Duration {
-	a.ar.mu.Lock()
-	sec := a.ar.cfg.IdleTimeoutSeconds
-	a.ar.mu.Unlock()
-	if sec <= 0 {
-		return 0
-	}
-	return time.Duration(sec) * time.Second
-}
-
-// run is the 0.3-faithful per-actor loop (loop.py:991-1132):
-// idle-timeout reaping with background check, 3s quiet steer debounce with rejection fallback,
-// and stopping-harness teardown once drained.
-func (a *actorSession) run() {
-	defer func() {
-		a.mu.Lock()
-		a.stopped = true
-		a.pending = nil
-		a.mu.Unlock()
-		a.closeSession(context.Background())
-		close(a.doneCh)
-	}()
-
-	for {
-		batch := a.drainPending()
-		if len(batch) == 0 {
-			if a.ar.ctx.Err() != nil {
-				return
-			}
-			a.mu.Lock()
-			hasBinding := a.binding != nil
-			remaining := a.idleRemaining
-			a.mu.Unlock()
-			idleCap := a.idleTimeout()
-			if hasBinding && idleCap > 0 {
-				if remaining <= 0 {
-					remaining = idleCap
-				}
-				tm, err := a.ar.orch.wheel.Create(remaining)
-				if err != nil {
-					return
-				}
-				select {
-				case <-a.ar.ctx.Done():
-					tm.Cancel()
-					return
-				case <-a.wakeNotify:
-					tm.Cancel()
-					continue
-				case <-tm.Done():
-					if a.hasPending() {
-						continue
-					}
-					if a.hasBackgroundJob(a.ar.ctx) {
-						a.mu.Lock()
-						a.idleRemaining = idleCap
-						a.mu.Unlock()
-						continue
-					}
-					a.closeSession(a.ar.ctx)
-					continue
-				}
-			}
-
-			select {
-			case <-a.ar.ctx.Done():
-				return
-			case <-a.wakeNotify:
-				continue
-			}
-		}
-
-		// Launch the turn and concurrently debounce incoming mid-turn messages for steering.
-		workLabel := strings.TrimSpace(batch[0].conversation.DisplayName)
-		if workLabel == "" {
-			workLabel = batch[0].conversation.Target
-		}
-		a.mu.Lock()
-		a.workingSinceMs = a.ar.orch.now().UnixMilli()
-		a.workingOn = workLabel
-		a.mu.Unlock()
-
-		turnDone := make(chan struct{})
-		go func() {
-			defer close(turnDone)
-			a.executeTurn(batch)
-		}()
-
-		var (
-			midPending    []wakeupItem
-			debounceTimer *timerwheel.Timer
-			debounceDone  <-chan struct{}
-		)
-		cancelDebounce := func() {
-			if debounceTimer != nil {
-				debounceTimer.Cancel()
-				debounceTimer = nil
-				debounceDone = nil
-			}
-		}
-
-	turnWait:
-		for {
-			select {
-			case <-turnDone:
-				cancelDebounce()
-				break turnWait
-			case <-a.ar.ctx.Done():
-				cancelDebounce()
-				<-turnDone
-				return
-			case <-a.wakeNotify:
-				if arrived := a.drainPending(); len(arrived) > 0 {
-					midPending = append(midPending, arrived...)
-					cancelDebounce()
-					if tm, err := a.ar.orch.wheel.Create(a.ar.orch.steerDebounce()); err == nil {
-						debounceTimer = tm
-						debounceDone = tm.Done()
-					}
-				}
-			case <-debounceDone:
-				debounceTimer = nil
-				debounceDone = nil
-				if len(midPending) > 0 {
-					if a.steerActiveTurn(midPending) {
-						midPending = nil
-					}
-				}
-			}
-		}
-
-		if len(midPending) > 0 {
-			a.prependPending(midPending)
-		}
-
-		// Read idle timeout BEFORE acquiring a.mu to preserve global lock order (ar.mu -> a.mu)
-		// and prevent deadlock with SnapshotActivity / drainHarnessSlot.
-		idleTimeout := a.idleTimeout()
-		a.mu.Lock()
-		a.workingSinceMs = 0
-		a.workingOn = ""
-		a.idleRemaining = idleTimeout
-		shouldCloseStopping := a.binding != nil && a.binding.slot != nil && a.binding.slot.stopping.Load() && len(a.pending) == 0
-		a.mu.Unlock()
-
-		if shouldCloseStopping {
-			a.closeSession(a.ar.ctx)
-		}
-	}
-}
-
-func (a *actorSession) nextUpgradeNotice() (available string, installed string) {
-	orch := a.ar.orch
+func (ar *agentRuntime) nextUpgradeNotice(prevAnnounced string) (available, installed, nextAnnounced string) {
+	orch := ar.orch
 	if orch.versionWatcher == nil {
-		return "", ""
+		return "", "", prevAnnounced
 	}
 	avail := strings.TrimSpace(orch.versionWatcher.AvailableVersion())
 	if avail == "" {
-		a.mu.Lock()
-		a.upgradeAnnounced = ""
-		a.mu.Unlock()
-		return "", ""
+		return "", "", ""
 	}
-	a.mu.Lock()
-	if a.upgradeAnnounced == avail {
-		a.mu.Unlock()
-		return "", ""
+	if prevAnnounced == avail {
+		return "", "", prevAnnounced
 	}
-	a.upgradeAnnounced = avail
-	a.mu.Unlock()
-	return avail, orch.hostVersion()
+	return avail, orch.hostVersion(), avail
 }
 
-func (a *actorSession) buildInboxNoticeMessages(ctx context.Context, msgs []conversation.Message) []templates.InboxNoticeMessage {
+func (ar *agentRuntime) buildInboxNoticeMessages(ctx context.Context, msgs []conversation.Message) []templates.InboxNoticeMessage {
 	convCache := make(map[string]conversation.Conversation)
 	targetCache := make(map[string]string)
 
@@ -451,7 +210,7 @@ func (a *actorSession) buildInboxNoticeMessages(ctx context.Context, msgs []conv
 	for _, m := range msgs {
 		conv, ok := convCache[m.ConversationID]
 		if !ok {
-			if loaded, err := a.ar.orch.convStore.GetConversation(ctx, a.ar.id, m.ConversationID); err == nil && loaded != nil {
+			if loaded, err := ar.orch.convStore.GetConversation(ctx, ar.id, m.ConversationID); err == nil && loaded != nil {
 				conv = *loaded
 			} else {
 				conv = conversation.Conversation{ID: m.ConversationID, Target: m.Target, Kind: conversation.KindGroup}
@@ -460,7 +219,7 @@ func (a *actorSession) buildInboxNoticeMessages(ctx context.Context, msgs []conv
 		}
 		disp, ok := targetCache[m.ConversationID]
 		if !ok {
-			if proj, err := a.ar.orch.convStore.DisplayTargetFor(ctx, conv); err == nil && proj != "" {
+			if proj, err := ar.orch.convStore.DisplayTargetFor(ctx, conv); err == nil && proj != "" {
 				disp = proj
 			} else {
 				disp = conv.Target
@@ -475,16 +234,16 @@ func (a *actorSession) buildInboxNoticeMessages(ctx context.Context, msgs []conv
 	return out
 }
 
-func (a *actorSession) buildTurnNotice(ctx context.Context) (string, []conversation.Message, error) {
-	summary, err := a.ar.orch.convStore.UnreadSummary(ctx, a.ar.id, a.scopeID, 100)
+func (ar *agentRuntime) buildTurnNotice(ctx context.Context, scopeID, prevUpgrade string) (string, []conversation.Message, string, error) {
+	summary, err := ar.orch.convStore.UnreadSummary(ctx, ar.id, scopeID, 100)
 	if err != nil {
-		return "", nil, err
+		return "", nil, prevUpgrade, err
 	}
 	if summary == nil || len(summary.Messages) == 0 {
-		return "", nil, nil
+		return "", nil, prevUpgrade, nil
 	}
-	items := a.buildInboxNoticeMessages(ctx, summary.Messages)
-	avail, installed := a.nextUpgradeNotice()
+	items := ar.buildInboxNoticeMessages(ctx, summary.Messages)
+	avail, installed, nextUpgrade := ar.nextUpgradeNotice(prevUpgrade)
 	text, err := templates.RenderInboxNotice(templates.InboxNoticeInput{
 		Messages:                items,
 		TotalUnreadCount:        summary.Total,
@@ -494,36 +253,71 @@ func (a *actorSession) buildTurnNotice(ctx context.Context) (string, []conversat
 		InstalledVersion:        installed,
 	})
 	if err != nil {
-		return "", nil, err
+		return "", nil, nextUpgrade, err
 	}
-	return text, summary.Messages, nil
+	return text, summary.Messages, nextUpgrade, nil
 }
 
-// steerActiveTurn implements 0.3 AgentLoop.steer (loop.py:932-990) & P0 #5 fix:
-// checks whether pending items are still unread, builds a content-free inbox notice,
-// preserves Lua steerTurn's boolean acceptance result, merges newly steered participants
-// into active.participants on accept, and retains pending on decline/error.
-func (a *actorSession) steerActiveTurn(pending []wakeupItem) bool {
-	a.mu.Lock()
-	active := a.active
-	a.mu.Unlock()
-	if active == nil || !active.isRunning() || active.slot == nil || active.slot.adapter == nil {
-		return false
+func (ar *agentRuntime) collectReadyAttachments(unreadMsgs []conversation.Message) ([]string, []harness.TurnAttachment) {
+	var attPaths []string
+	var attDetails []harness.TurnAttachment
+	seenAtt := make(map[string]struct{})
+	for _, m := range unreadMsgs {
+		for _, att := range m.Attachments {
+			if att.Status != "ready" || strings.TrimSpace(att.LocalPath) == "" {
+				continue
+			}
+			absPath := att.LocalPath
+			if !filepath.IsAbs(absPath) {
+				absPath = filepath.Join(ar.workspaceDir, absPath)
+			}
+			if _, dup := seenAtt[absPath]; dup {
+				continue
+			}
+			seenAtt[absPath] = struct{}{}
+			attPaths = append(attPaths, absPath)
+			attDetails = append(attDetails, harness.TurnAttachment{
+				Path:      absPath,
+				MediaType: att.ContentType,
+				Filename:  att.Filename,
+			})
+		}
+	}
+	return attPaths, attDetails
+}
+
+// steerActiveHarnessTurn checks whether pending items are still unread, builds a content-free
+// inbox notice, and invokes the harness plugin's steerTurn export preserving its boolean outcome.
+func (ar *agentRuntime) steerActiveHarnessTurn(
+	ctx context.Context,
+	scopeID string,
+	slot *harnessSlot,
+	sessionID, turnID string,
+	items []wakeupItem,
+	itemIDs []uint64,
+	prevUpgrade string,
+) (accepted bool, freshIDs []uint64, nextUpgrade string) {
+	nextUpgrade = prevUpgrade
+	if slot == nil || slot.adapter == nil {
+		return false, nil, nextUpgrade
 	}
 
-	ctx := active.ctx
-	fresh := make([]wakeupItem, 0, len(pending))
-	for _, it := range pending {
-		conv, err := a.ar.orch.convStore.GetConversation(ctx, a.ar.id, it.conversation.ID)
+	fresh := make([]wakeupItem, 0, len(items))
+	freshIDs = make([]uint64, 0, len(items))
+	for i, it := range items {
+		conv, err := ar.orch.convStore.GetConversation(ctx, ar.id, it.conversation.ID)
 		if err != nil || conv == nil || it.message.Seq > conv.DeliveredSeq {
 			fresh = append(fresh, it)
+			if i < len(itemIDs) {
+				freshIDs = append(freshIDs, itemIDs[i])
+			}
 		}
 	}
 	if len(fresh) == 0 {
-		return true
+		return true, nil, nextUpgrade
 	}
 
-	summary, _ := a.ar.orch.convStore.UnreadSummary(ctx, a.ar.id, a.scopeID, 0)
+	summary, _ := ar.orch.convStore.UnreadSummary(ctx, ar.id, scopeID, 0)
 	total := len(fresh)
 	if summary != nil && summary.Total > total {
 		total = summary.Total
@@ -532,9 +326,10 @@ func (a *actorSession) steerActiveTurn(pending []wakeupItem) bool {
 	for i, it := range fresh {
 		msgs[i] = it.message
 	}
-	avail, installed := a.nextUpgradeNotice()
+	avail, installed, nextUp := ar.nextUpgradeNotice(prevUpgrade)
+	nextUpgrade = nextUp
 	text, err := templates.RenderInboxNotice(templates.InboxNoticeInput{
-		Messages:                a.buildInboxNoticeMessages(ctx, msgs),
+		Messages:                ar.buildInboxNoticeMessages(ctx, msgs),
 		TotalUnreadCount:        total,
 		ClosingBracketOnOwnLine: false,
 		Distribution:            "bazaar-compute",
@@ -542,112 +337,46 @@ func (a *actorSession) steerActiveTurn(pending []wakeupItem) bool {
 		InstalledVersion:        installed,
 	})
 	if err != nil {
-		return false
+		return false, freshIDs, nextUpgrade
 	}
 
 	steerCtx, cancel := context.WithTimeout(ctx, defaultOpenSessionTimeout)
-	accepted, steerErr := active.slot.adapter.SteerTurn(steerCtx, active.sessionID, active.turnID, text)
+	ok, steerErr := slot.adapter.SteerTurn(steerCtx, sessionID, turnID, text)
 	cancel()
 	if steerErr != nil {
-		accepted = false
+		ok = false
 	}
-
-	a.mu.Lock()
-	stillSame := a.active == active && active.isRunning()
-	a.mu.Unlock()
-	if accepted && !stillSame {
-		accepted = false
-	}
-
-	if accepted {
-		for _, it := range fresh {
-			active.addParticipant(it)
-		}
-		_, _ = a.ar.orch.events.Publish(context.Background(), "harness.turn.steer.accepted", a.ar.id, a.actorID, active.slot.cfg.PluginID, map[string]any{
-			"sessionId": active.sessionID,
-			"turnId":    active.turnID,
-			"count":     len(fresh),
-		})
-	} else {
-		_, _ = a.ar.orch.events.Publish(context.Background(), "harness.turn.steer.not_accepted", a.ar.id, a.actorID, active.slot.cfg.PluginID, map[string]any{
-			"sessionId": active.sessionID,
-			"turnId":    active.turnID,
-			"count":     len(fresh),
-		})
-	}
-	return accepted
+	return ok, freshIDs, nextUpgrade
 }
 
-func (a *actorSession) hasBackgroundJob(ctx context.Context) bool {
-	a.mu.Lock()
-	b := a.binding
-	a.mu.Unlock()
-	if b == nil || b.slot == nil || b.slot.adapter == nil {
-		return false
-	}
-	chkCtx, cancel := context.WithTimeout(ctx, defaultBackgroundCheckTimeout)
-	defer cancel()
-	has, err := b.slot.adapter.HasBackgroundJob(chkCtx, b.sessionID)
-	if err != nil {
-		// 0.3 parity (loop.py:778-780): fail safe by assuming background work is active.
-		return true
-	}
-	return has
+func providerThreadSettingKey(actorID, harnessID string) string {
+	return "provider_thread:" + actorID + ":" + harnessID
 }
 
-func (a *actorSession) closeSession(ctx context.Context) {
-	a.mu.Lock()
-	b := a.binding
-	a.binding = nil
-	a.mu.Unlock()
-	if b == nil {
-		return
-	}
-	if b.sessionToken != "" && a.ar.orch.ipcServer != nil {
-		a.ar.orch.ipcServer.RevokeToken(b.sessionToken)
-	}
-	if a.ar.orch.activity != nil {
-		a.ar.orch.activity.MarkSessionClosed(b.sessionID)
-	}
-	if b.slot != nil && b.slot.adapter != nil {
-		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		_ = b.slot.adapter.CloseSession(closeCtx, b.sessionID)
-		cancel()
-		_, _ = a.ar.orch.events.Publish(context.Background(), "harness.session.stopped", a.ar.id, a.actorID, b.slot.cfg.PluginID, map[string]any{
-			"sessionId": b.sessionID,
-			"harnessId": b.slot.cfg.ID,
-		})
-	}
-}
-
-func (a *actorSession) providerThreadSettingKey(harnessID string) string {
-	return "provider_thread:" + a.actorID + ":" + harnessID
-}
-
-func (a *actorSession) loadProviderThreadID(ctx context.Context, harnessID string) string {
-	if a.ar.orch.convStore == nil {
+func (ar *agentRuntime) loadProviderThreadID(ctx context.Context, actorID, harnessID string) string {
+	if ar.orch.convStore == nil {
 		return ""
 	}
-	val, ok, err := a.ar.orch.convStore.GetSetting(ctx, a.ar.id, a.providerThreadSettingKey(harnessID))
+	val, ok, err := ar.orch.convStore.GetSetting(ctx, ar.id, providerThreadSettingKey(actorID, harnessID))
 	if err != nil || !ok {
 		return ""
 	}
 	return strings.TrimSpace(val)
 }
 
-func (a *actorSession) saveProviderThreadID(ctx context.Context, harnessID, threadID string) {
-	if a.ar.orch.convStore == nil || harnessID == "" {
+func (ar *agentRuntime) saveProviderThreadID(ctx context.Context, actorID, harnessID, threadID string) {
+	if ar.orch.convStore == nil || harnessID == "" {
 		return
 	}
-	_ = a.ar.orch.convStore.SetSetting(ctx, a.ar.id, a.providerThreadSettingKey(harnessID), strings.TrimSpace(threadID))
+	_ = ar.orch.convStore.SetSetting(ctx, ar.id, providerThreadSettingKey(actorID, harnessID), strings.TrimSpace(threadID))
 }
 
-func (a *actorSession) collectBotNames() []string {
-	a.ar.mu.Lock()
-	defer a.ar.mu.Unlock()
-	names := make([]string, 0, len(a.ar.cfg.Channels))
-	for _, ccfg := range a.ar.cfg.Channels {
-		cs := a.ar.channels[ccfg.ID]
+func (ar *agentRuntime) collectBotNames() []string {
+	ar.mu.Lock()
+	defer ar.mu.Unlock()
+	names := make([]string, 0, len(ar.cfg.Channels))
+	for _, ccfg := range ar.cfg.Channels {
+		cs := ar.channels[ccfg.ID]
 		if cs == nil || cs.identity == nil {
 			continue
 		}
@@ -665,67 +394,55 @@ func (a *actorSession) collectBotNames() []string {
 	return names
 }
 
-// establishSession ensures actor has an active session on slot without calling inspectSlot on the hot path.
-// Retries up to defaultOpenSessionRetries with jittered backoff (0.3 loop.py:859-897).
-func (a *actorSession) establishSession(ctx context.Context, slot *harnessSlot) (*sessionBinding, error) {
-	a.mu.Lock()
-	cur := a.binding
-	a.mu.Unlock()
-
-	if cur != nil {
-		reuse := cur.slot == slot && !cur.slot.stopping.Load() && cur.slot.adapter != nil
-		if reuse && cur.expired {
-			if !a.hasBackgroundJob(ctx) {
-				reuse = false
-			}
-		}
-		if reuse {
-			return cur, nil
-		}
-		a.closeSession(ctx)
-	}
-
-	retries := a.ar.orch.openSessionRetries()
-	baseDelay := a.ar.orch.openRetryBaseDelay()
+// openHarnessSession opens a fresh harness session on slot without calling inspectSlot on the hot path.
+// Retries up to defaultOpenSessionRetries with TimerWheel jittered backoff (0.3 loop.py:859-897).
+func (ar *agentRuntime) openHarnessSession(
+	ctx context.Context,
+	actorID, scopeID string,
+	actorHandle uint32,
+	slot *harnessSlot,
+) (openedSession, error) {
+	retries := ar.orch.openSessionRetries()
+	baseDelay := ar.orch.openRetryBaseDelay()
 	var lastErr error
 
-	a.ar.mu.Lock()
-	agentCfg := a.ar.cfg
-	workspaceDir := a.ar.workspaceDir
-	a.ar.mu.Unlock()
+	ar.mu.Lock()
+	agentCfg := ar.cfg
+	workspaceDir := ar.workspaceDir
+	ar.mu.Unlock()
 
 	instructions, err := templates.RenderDeveloperInstructions(templates.DeveloperInstructionContext{
 		AgentName: agentCfg.Name,
-		BotNames:  a.collectBotNames(),
-		AgentID:   a.ar.id,
+		BotNames:  ar.collectBotNames(),
+		AgentID:   ar.id,
 		Workspace: workspaceDir,
 		Mode:      agentCfg.Mode,
 	})
 	if err != nil {
-		return nil, err
+		return openedSession{}, err
 	}
 
-	resumeID := a.loadProviderThreadID(ctx, slot.cfg.ID)
+	resumeID := ar.loadProviderThreadID(ctx, actorID, slot.cfg.ID)
 
 	for attempt := 0; attempt <= retries; attempt++ {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return openedSession{}, ctx.Err()
 		}
 		sessionID := uuid.NewV7().String()
-		token := a.ar.orch.ipcServer.IssueToken(ipc.SessionClaims{
-			AgentID:        a.ar.id,
-			ActorID:        a.actorID,
-			ConversationID: a.scopeID,
+		token := ar.orch.ipcServer.IssueToken(ipc.SessionClaims{
+			AgentID:        ar.id,
+			ActorID:        actorID,
+			ConversationID: scopeID,
 			WorkspaceDir:   workspaceDir,
 			Mode:           agentCfg.Mode,
 		})
 
 		pathEnv := os.Getenv("PATH")
-		if a.ar.orch.bccShimDir != "" {
+		if ar.orch.bccShimDir != "" {
 			if pathEnv != "" {
-				pathEnv = a.ar.orch.bccShimDir + string(os.PathListSeparator) + pathEnv
+				pathEnv = ar.orch.bccShimDir + string(os.PathListSeparator) + pathEnv
 			} else {
-				pathEnv = a.ar.orch.bccShimDir
+				pathEnv = ar.orch.bccShimDir
 			}
 		}
 
@@ -737,11 +454,11 @@ func (a *actorSession) establishSession(ctx context.Context, slot *harnessSlot) 
 
 		env := map[string]string{
 			"PATH":                   pathEnv,
-			"BCN_AGENT_ID":           a.ar.id,
+			"BCN_AGENT_ID":           ar.id,
 			"BCN_AGENT_MODE":         agentCfg.Mode,
-			"BCN_ACTOR_ID":           a.actorID,
+			"BCN_ACTOR_ID":           actorID,
 			"BCN_RUNTIME_SESSION_ID": sessionID,
-			"BCN_IPC_ENDPOINT":       a.ar.orch.ipcServer.Endpoint(),
+			"BCN_IPC_ENDPOINT":       ar.orch.ipcServer.Endpoint(),
 			"BCN_SESSION_TOKEN":      token,
 		}
 
@@ -755,7 +472,7 @@ func (a *actorSession) establishSession(ctx context.Context, slot *harnessSlot) 
 			Env:             env,
 			RedactSecrets:   []string{token},
 		}, func(ev harness.Event) {
-			a.handleHarnessEvent(slot, ev)
+			ar.handleHarnessEvent(actorID, actorHandle, slot, ev)
 		})
 		cancel()
 
@@ -768,30 +485,25 @@ func (a *actorSession) establishSession(ctx context.Context, slot *harnessSlot) 
 			if provThread == "" {
 				provThread = slot.adapter.ProviderThreadID(finalSID)
 			}
-			b := &sessionBinding{
-				sessionID:        finalSID,
-				providerThreadID: provThread,
-				sessionToken:     token,
-				slot:             slot,
-			}
-			a.mu.Lock()
-			a.binding = b
-			a.mu.Unlock()
 			if provThread != "" {
-				a.saveProviderThreadID(ctx, slot.cfg.ID, provThread)
+				ar.saveProviderThreadID(ctx, actorID, slot.cfg.ID, provThread)
 			}
-			_, _ = a.ar.orch.events.Publish(context.Background(), "harness.session.started", a.ar.id, a.actorID, slot.cfg.PluginID, map[string]any{
+			_, _ = ar.orch.events.Publish(context.Background(), "harness.session.started", ar.id, actorID, slot.cfg.PluginID, map[string]any{
 				"sessionId":        finalSID,
 				"harnessId":        slot.cfg.ID,
 				"providerThreadId": provThread,
 			})
-			return b, nil
+			return openedSession{
+				sessionID:        finalSID,
+				providerThreadID: provThread,
+				sessionToken:     token,
+			}, nil
 		}
 
-		a.ar.orch.ipcServer.RevokeToken(token)
+		ar.orch.ipcServer.RevokeToken(token)
 		lastErr = openErr
 		if openResume != "" {
-			a.saveProviderThreadID(ctx, slot.cfg.ID, "")
+			ar.saveProviderThreadID(ctx, actorID, slot.cfg.ID, "")
 		}
 		if attempt == retries {
 			break
@@ -806,8 +518,8 @@ func (a *actorSession) establishSession(ctx context.Context, slot *harnessSlot) 
 			}
 		}
 		if jitterMs > 0 {
-			if err := a.ar.orch.wheel.Sleep(ctx, time.Duration(jitterMs)*time.Millisecond); err != nil {
-				return nil, err
+			if err := ar.orch.wheel.Sleep(ctx, time.Duration(jitterMs)*time.Millisecond); err != nil {
+				return openedSession{}, err
 			}
 		}
 	}
@@ -815,11 +527,11 @@ func (a *actorSession) establishSession(ctx context.Context, slot *harnessSlot) 
 	if lastErr == nil {
 		lastErr = errors.New("harness session failed to open")
 	}
-	return nil, lastErr
+	return openedSession{}, lastErr
 }
 
-func (a *actorSession) hasRuntimeAttempt(ctx context.Context, turnID string) (bool, error) {
-	db, err := a.ar.orch.dbSrc.DB(ctx)
+func (ar *agentRuntime) hasRuntimeAttempt(ctx context.Context, turnID string) (bool, error) {
+	db, err := ar.orch.dbSrc.DB(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -834,382 +546,84 @@ func (a *actorSession) hasRuntimeAttempt(ctx context.Context, turnID string) (bo
 	return true, nil
 }
 
-func (a *actorSession) recordRuntimeAttempt(ctx context.Context, turnID, sessionID, clientMsgID string) error {
-	db, err := a.ar.orch.dbSrc.DB(ctx)
+func (ar *agentRuntime) recordRuntimeAttempt(ctx context.Context, turnID, sessionID, clientMsgID string) error {
+	db, err := ar.orch.dbSrc.DB(ctx)
 	if err != nil {
 		return err
 	}
 	_, err = db.ExecContext(ctx,
 		`INSERT INTO runtime_attempts (turn_id, agent_id, session_id, client_message_id, started_at)
 		 VALUES (?, ?, ?, ?, ?)`,
-		turnID, a.ar.id, sessionID, clientMsgID, a.ar.orch.now().UnixMilli(),
+		turnID, ar.id, sessionID, clientMsgID, ar.orch.now().UnixMilli(),
 	)
 	return err
 }
 
-func (a *actorSession) executeTurn(batch []wakeupItem) {
-	ctx := a.ar.ctx
-	text, unreadMsgs, err := a.buildTurnNotice(ctx)
-	if err != nil || text == "" {
-		return
-	}
-
-	primary := batch[0]
-	clientMsgID := primary.wakeID
-	if clientMsgID == "" {
-		clientMsgID = primary.message.ID
-	}
-	turnID := "turn-" + clientMsgID
-
-	if exists, err := a.hasRuntimeAttempt(ctx, turnID); err == nil && exists {
-		return
-	}
-
-	participants := make(map[string]wakeupItem, len(batch))
-	for _, it := range batch {
-		if _, ok := participants[it.conversation.ID]; !ok {
-			participants[it.conversation.ID] = it
-		}
-	}
-
-	// Collect ready workspace attachment paths from unread messages so harnesses with multimodal input can reference them.
-	var attPaths []string
-	var attDetails []harness.TurnAttachment
-	seenAtt := make(map[string]struct{})
-	for _, m := range unreadMsgs {
-		for _, att := range m.Attachments {
-			if att.Status != "ready" || strings.TrimSpace(att.LocalPath) == "" {
-				continue
-			}
-			absPath := att.LocalPath
-			if !filepath.IsAbs(absPath) {
-				absPath = filepath.Join(a.ar.workspaceDir, absPath)
-			}
-			if _, dup := seenAtt[absPath]; dup {
-				continue
-			}
-			seenAtt[absPath] = struct{}{}
-			attPaths = append(attPaths, absPath)
-			attDetails = append(attDetails, harness.TurnAttachment{
-				Path:      absPath,
-				MediaType: att.ContentType,
-				Filename:  att.Filename,
-			})
-		}
-	}
-
-	slot := a.ar.selectHarness(a, nil)
-	if slot == nil {
-		return
-	}
-	attempted := make(map[*harnessSlot]bool)
-	recorded := false
-
-	for slot != nil {
-		attempted[slot] = true
-
-		binding, estErr := a.establishSession(ctx, slot)
-		sessionID := ""
-		sessionToken := ""
-		if binding != nil {
-			sessionID = binding.sessionID
-			sessionToken = binding.sessionToken
-		} else {
-			sessionID = uuid.NewV7().String()
-		}
-
-		if !recorded {
-			_ = a.recordRuntimeAttempt(ctx, turnID, sessionID, clientMsgID)
-			recorded = true
-		}
-
-		turnCtx, turnCancel := context.WithTimeout(ctx, a.ar.orch.turnTimeout())
-		active := &activeTurn{
-			turnID:       turnID,
-			sessionID:    sessionID,
-			sessionToken: sessionToken,
-			slot:         slot,
-			ctx:          turnCtx,
-			cancel:       turnCancel,
-			participants: make(map[string]wakeupItem, len(participants)),
-			primaryConv:  primary.conversation.ID,
-			doneCh:       make(chan struct{}),
-		}
-		for k, v := range participants {
-			active.participants[k] = v
-		}
-
-		a.mu.Lock()
-		a.active = active
-		a.mu.Unlock()
-
-		var (
-			terminal      harness.Event
-			startDone     chan error
-			startReturned bool
-		)
-		if estErr != nil {
-			terminal = harness.Event{
-				Type:          "turn_failed",
-				SessionID:     sessionID,
-				TurnID:        turnID,
-				Error:         scrubToken(estErr.Error(), sessionToken),
-				FailureReason: "unavailable",
-			}
-			active.setTerminal(terminal)
-		} else {
-			a.setTypingBestEffort(primary, true)
-			_, _ = a.ar.orch.events.Publish(context.Background(), "harness.turn.requested", a.ar.id, a.actorID, slot.cfg.PluginID, map[string]any{
-				"sessionId": sessionID,
-				"turnId":    turnID,
-				"harnessId": slot.cfg.ID,
-			})
-
-			startDone = make(chan error, 1)
-			go func() {
-				_, serr := slot.adapter.StartTurn(turnCtx, sessionID, harness.TurnInput{
-					TurnID:            turnID,
-					InputText:         text,
-					Attachments:       attPaths,
-					AttachmentDetails: attDetails,
-				})
-				startDone <- serr
-			}()
-
-			var startErr error
-			select {
-			case <-active.doneCh:
-				// Terminal event already delivered; wait briefly for StartTurn call to unwind cleanly.
-				select {
-				case startErr = <-startDone:
-					startReturned = true
-				case <-turnCtx.Done():
-				}
-			case startErr = <-startDone:
-				startReturned = true
-				if startErr != nil {
-					if active.getTerminal() == nil {
-						reconcile := slot.adapter.ConsumeReconcile(sessionID)
-						reason := "execution"
-						if errors.Is(startErr, context.Canceled) {
-							reason = "interrupted"
-						} else if errors.Is(startErr, context.DeadlineExceeded) {
-							reason = "timeout"
-						}
-						active.setTerminal(harness.Event{
-							Type:          "turn_failed",
-							SessionID:     sessionID,
-							TurnID:        turnID,
-							Error:         scrubToken(startErr.Error(), sessionToken),
-							FailureReason: reason,
-							Reconcile:     reconcile,
-						})
-					}
-				} else if active.getTerminal() == nil {
-					// Wait for asynchronous terminal event delivered via openSession FIFO dispatcher.
-					select {
-					case <-active.doneCh:
-					case <-turnCtx.Done():
-						if ctx.Err() != nil {
-							active.setTerminal(harness.Event{
-								Type:      "turn_cancelled",
-								SessionID: sessionID,
-								TurnID:    turnID,
-							})
-						} else {
-							active.setTerminal(harness.Event{
-								Type:          "turn_failed",
-								SessionID:     sessionID,
-								TurnID:        turnID,
-								Error:         "turn timed out waiting for terminal event",
-								FailureReason: "timeout",
-								Reconcile:     true,
-							})
-						}
-					}
-				}
-			case <-turnCtx.Done():
-				cancelCtx, cancelEnd := context.WithTimeout(context.Background(), 5*time.Second)
-				_ = slot.adapter.CancelTurn(cancelCtx, sessionID, turnID)
-				cancelEnd()
-				if active.getTerminal() == nil {
-					if ctx.Err() != nil {
-						active.setTerminal(harness.Event{
-							Type:      "turn_cancelled",
-							SessionID: sessionID,
-							TurnID:    turnID,
-						})
-					} else {
-						active.setTerminal(harness.Event{
-							Type:          "turn_failed",
-							SessionID:     sessionID,
-							TurnID:        turnID,
-							Error:         "turn execution timed out",
-							FailureReason: "timeout",
-							Reconcile:     true,
-						})
-					}
-				}
-			}
-			_ = startReturned
-			_ = startErr
-			if ev := active.getTerminal(); ev != nil {
-				terminal = *ev
-			}
-			a.setTypingBestEffort(primary, false)
-		}
-
-		// Cancel turnCtx BEFORE leaving this attempt so all turn-scoped pending approvals
-		// invoke CancelInteraction and clean up immediately (fixes P1 #4).
-		turnCancel()
-		if estErr == nil && !startReturned {
-			// Wait briefly for the canceled StartTurn call to unwind before reusing/closing session.
-			unwind := time.NewTimer(300 * time.Millisecond)
-			select {
-			case <-startDone:
-			case <-unwind.C:
-			}
-			unwind.Stop()
-		}
-		a.mu.Lock()
-		if a.active == active {
-			a.active = nil
-		}
-		a.mu.Unlock()
-
-		// Propagate any newly steered participants across fallback attempts.
-		for _, p := range active.snapshotParticipants() {
-			if _, exists := participants[p.conversation.ID]; !exists {
-				participants[p.conversation.ID] = p
-			}
-		}
-
-		// Strict 0.3 terminal classification (loop.py:1530-1581):
-		//   1. turn_cancelled OR turn_failed(reason=="interrupted"): NEVER ban harness, NEVER report error!
-		//   2. turn_completed: clear any ban on this slot and finish cleanly.
-		//   3. turn_failed (real error): ban for 1h, close broken session, try fallback harness, else report error to all participants.
-		if terminal.Type == "turn_cancelled" ||
-			(terminal.Type == "turn_failed" && strings.EqualFold(strings.TrimSpace(terminal.FailureReason), "interrupted")) {
-			return
-		}
-
-		if terminal.Type == "turn_completed" {
-			a.ar.mu.Lock()
-			wasBanned := !slot.bannedUntil.IsZero()
-			slot.bannedUntil = time.Time{}
-			a.ar.mu.Unlock()
-			if wasBanned {
-				_, _ = a.ar.orch.events.Publish(context.Background(), "harness.pool.released", a.ar.id, a.actorID, slot.cfg.PluginID, map[string]any{
-					"harnessId": slot.cfg.ID,
-				})
-			}
-			return
-		}
-
-		// Real failure path.
-		errMsg := scrubToken(terminal.Error, sessionToken)
-		if errMsg == "" {
-			errMsg = terminal.FailureReason
-		}
-		needsReconcile := terminal.Reconcile || (binding != nil && slot.adapter.ConsumeReconcile(binding.sessionID))
-		if needsReconcile || estErr != nil {
-			a.closeSession(ctx)
-		}
-
-		banUntil := a.ar.orch.now().Add(a.ar.orch.harnessBanDuration())
-		a.ar.mu.Lock()
-		slot.bannedUntil = banUntil
-		a.ar.mu.Unlock()
-
-		alt := a.ar.selectHarness(a, attempted)
-		altID := ""
-		if alt != nil {
-			altID = alt.cfg.ID
-		}
-		_, _ = a.ar.orch.events.Publish(context.Background(), "harness.pool.banned", a.ar.id, a.actorID, slot.cfg.PluginID, map[string]any{
-			"harnessId":     slot.cfg.ID,
-			"banUntilMs":    banUntil.UnixMilli(),
-			"failureReason": terminal.FailureReason,
-			"fallback":      altID,
-		})
-
-		if alt != nil {
-			a.closeSession(ctx)
-			slot = alt
-			continue
-		}
-
-		// Exhausted all harnesses: report failure to every participant conversation (0.3 loop.py:1209-1252).
-		a.reportTurnError(active.snapshotParticipants(), errMsg, needsReconcile)
-		return
-	}
-}
-
-func (a *actorSession) handleHarnessEvent(slot *harnessSlot, ev harness.Event) {
-	orch := a.ar.orch
-	orch.activity.ObserveEvent(a.ar.id, "harness."+ev.Type)
+func (ar *agentRuntime) handleHarnessEvent(actorID string, actorHandle uint32, slot *harnessSlot, ev harness.Event) {
+	orch := ar.orch
+	orch.activity.ObserveEvent(ar.id, "harness."+ev.Type)
 
 	switch ev.Type {
 	case "session_started":
-		if pt := ev.ResolvedProviderThreadID(); pt != "" {
-			a.mu.Lock()
-			if a.binding != nil && (ev.SessionID == "" || a.binding.sessionID == ev.SessionID) {
-				a.binding.providerThreadID = pt
-			}
-			a.mu.Unlock()
-			a.saveProviderThreadID(context.Background(), slot.cfg.ID, pt)
+		pt := ev.ResolvedProviderThreadID()
+		if pt != "" {
+			ar.saveProviderThreadID(context.Background(), actorID, slot.cfg.ID, pt)
+			orch.sendActorHarnessEvent(actorHandle, map[string]any{
+				"type":             "session_started",
+				"sessionId":        ev.SessionID,
+				"providerThreadId": pt,
+			})
 		}
-		_, _ = orch.events.Publish(context.Background(), "harness.session_started", a.ar.id, a.actorID, slot.cfg.PluginID, map[string]any{
+		_, _ = orch.events.Publish(context.Background(), "harness.session_started", ar.id, actorID, slot.cfg.PluginID, map[string]any{
 			"sessionId":        ev.SessionID,
-			"providerThreadId": ev.ResolvedProviderThreadID(),
+			"providerThreadId": pt,
 			"model":            ev.Model,
 		})
 
 	case "usage_updated":
-		orch.activity.ObserveUsage(a.ar.id, ev.SessionID, ev.Usage)
-		_, _ = orch.events.Publish(context.Background(), "harness.usage_updated", a.ar.id, a.actorID, slot.cfg.PluginID, map[string]any{
+		orch.activity.ObserveUsage(ar.id, ev.SessionID, ev.Usage)
+		_, _ = orch.events.Publish(context.Background(), "harness.usage_updated", ar.id, actorID, slot.cfg.PluginID, map[string]any{
 			"sessionId": ev.SessionID,
 			"turnId":    ev.TurnID,
 			"usage":     ev.Usage,
 		})
 
 	case "session_expired":
-		// 0.3 parity (loop.py:782-800): mark ALL sibling sessions bound to this runtime slot expired
-		// when the reported session belongs to a live binding on slot.
-		a.ar.markSlotSessionsExpired(slot, ev.SessionID)
-		_, _ = orch.events.Publish(context.Background(), "harness.session_expired", a.ar.id, a.actorID, slot.cfg.PluginID, map[string]any{
+		// 0.3 parity (loop.py:782-800): broadcast via .bcn_supervisor to mark ALL sibling
+		// sessions bound to this runtime slot expired when sessionID matches a live binding.
+		orch.notifySessionExpired(ar.id, slot.gen, ev.SessionID)
+		_, _ = orch.events.Publish(context.Background(), "harness.session_expired", ar.id, actorID, slot.cfg.PluginID, map[string]any{
 			"sessionId": ev.SessionID,
 			"harnessId": slot.cfg.ID,
 		})
 
 	case "turn_started":
-		a.mu.Lock()
-		active := a.active
-		a.mu.Unlock()
-		if active != nil && matchesActiveTurn(active, ev) {
-			active.markRunning()
-		}
-		_, _ = orch.events.Publish(context.Background(), "harness.turn_started", a.ar.id, a.actorID, slot.cfg.PluginID, map[string]any{
+		orch.sendActorHarnessEvent(actorHandle, map[string]any{
+			"type":      "turn_started",
+			"sessionId": ev.SessionID,
+			"turnId":    ev.TurnID,
+		})
+		_, _ = orch.events.Publish(context.Background(), "harness.turn_started", ar.id, actorID, slot.cfg.PluginID, map[string]any{
 			"sessionId": ev.SessionID,
 			"turnId":    ev.TurnID,
 		})
 
 	case "approval_requested":
-		a.mu.Lock()
-		active := a.active
-		a.mu.Unlock()
-		a.ar.wg.Go(func() {
-			a.handleApprovalRequest(slot, active, ev)
+		ta := orch.kernel.getActiveAttempt(ar.id, actorID)
+		ar.wg.Go(func() {
+			ar.handleApprovalRequest(actorID, slot, ta, ev)
 		})
 
 	case "turn_completed", "turn_failed", "turn_cancelled":
-		a.mu.Lock()
-		active := a.active
-		a.mu.Unlock()
-		if active != nil && matchesActiveTurn(active, ev) {
-			active.setTerminal(ev)
-		}
-		_, _ = orch.events.Publish(context.Background(), "harness."+ev.Type, a.ar.id, a.actorID, slot.cfg.PluginID, map[string]any{
+		orch.sendActorHarnessEvent(actorHandle, map[string]any{
+			"type":          ev.Type,
+			"sessionId":     ev.SessionID,
+			"turnId":        ev.TurnID,
+			"error":         ev.Error,
+			"failureReason": ev.FailureReason,
+			"reconcile":     ev.Reconcile,
+		})
+		_, _ = orch.events.Publish(context.Background(), "harness."+ev.Type, ar.id, actorID, slot.cfg.PluginID, map[string]any{
 			"sessionId":     ev.SessionID,
 			"turnId":        ev.TurnID,
 			"error":         ev.Error,
@@ -1217,7 +631,7 @@ func (a *actorSession) handleHarnessEvent(slot *harnessSlot, ev harness.Event) {
 		})
 
 	default:
-		_, _ = orch.events.Publish(context.Background(), "harness."+ev.Type, a.ar.id, a.actorID, slot.cfg.PluginID, map[string]any{
+		_, _ = orch.events.Publish(context.Background(), "harness."+ev.Type, ar.id, actorID, slot.cfg.PluginID, map[string]any{
 			"sessionId":  ev.SessionID,
 			"turnId":     ev.TurnID,
 			"model":      ev.Model,
@@ -1229,71 +643,33 @@ func (a *actorSession) handleHarnessEvent(slot *harnessSlot, ev harness.Event) {
 	}
 }
 
-func matchesActiveTurn(active *activeTurn, ev harness.Event) bool {
-	if active == nil {
+func matchesTurnAttempt(ta *turnAttempt, ev harness.Event) bool {
+	if ta == nil {
 		return false
 	}
-	if ev.SessionID != "" && active.sessionID != "" && ev.SessionID != active.sessionID {
+	if ev.SessionID != "" && ta.sessionID != "" && ev.SessionID != ta.sessionID {
 		return false
 	}
-	if ev.TurnID != "" && active.turnID != "" && ev.TurnID != active.turnID {
+	if ev.TurnID != "" && ta.turnID != "" && ev.TurnID != ta.turnID {
 		return false
 	}
 	return true
 }
 
-func (ar *agentRuntime) markSlotSessionsExpired(slot *harnessSlot, sessionID string) {
-	ar.mu.Lock()
-	actors := make([]*actorSession, 0, len(ar.actors))
-	for _, actor := range ar.actors {
-		actors = append(actors, actor)
-	}
-	ar.mu.Unlock()
-
-	if sessionID != "" {
-		matched := false
-		for _, actor := range actors {
-			actor.mu.Lock()
-			if actor.binding != nil && actor.binding.slot == slot && actor.binding.sessionID == sessionID {
-				matched = true
-			}
-			actor.mu.Unlock()
-			if matched {
-				break
-			}
-		}
-		if !matched {
-			return
-		}
-	}
-
-	for _, actor := range actors {
-		actor.mu.Lock()
-		expiredHere := actor.binding != nil && actor.binding.slot == slot
-		if expiredHere {
-			actor.binding.expired = true
-		}
-		actor.mu.Unlock()
-		if expiredHere {
-			actor.saveProviderThreadID(context.Background(), slot.cfg.ID, "")
-		}
-	}
-}
-
 // handleApprovalRequest implements strict 0.3 ApprovalRoute parity (events.py:49-160):
-//   - Validates (sessionId, turnId) against activeTurn.
+//   - Validates (sessionId, turnId) against active turnAttempt.
 //   - danger-full-access auto-approves using the first allowed scope (e.g. "approve:once", never bare "approve").
 //   - Non-human or empty sender is denied with templates.ApprovalNoPersonReason.
-//   - Turn-scoped lifecycle: when active.ctx ends (turn finished/failed/canceled or agent stopped),
+//   - Turn-scoped lifecycle: when ta.ctx ends (turn finished/failed/canceled or agent stopped),
 //     pending approval is removed and channel.CancelInteraction is called.
 //   - 600s default timeout via shared TimerWheel.
-func (a *actorSession) handleApprovalRequest(slot *harnessSlot, active *activeTurn, ev harness.Event) {
-	orch := a.ar.orch
+func (ar *agentRuntime) handleApprovalRequest(actorID string, slot *harnessSlot, ta *turnAttempt, ev harness.Event) {
+	orch := ar.orch
 	respond := func(decision, reason string) {
 		rctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		_ = slot.adapter.RespondApproval(rctx, ev.SessionID, ev.RequestID, decision)
 		cancel()
-		_, _ = orch.events.Publish(context.Background(), "approval.decided", a.ar.id, a.actorID, slot.cfg.PluginID, map[string]any{
+		_, _ = orch.events.Publish(context.Background(), "approval.decided", ar.id, actorID, slot.cfg.PluginID, map[string]any{
 			"requestId": ev.RequestID,
 			"sessionId": ev.SessionID,
 			"turnId":    ev.TurnID,
@@ -1302,7 +678,7 @@ func (a *actorSession) handleApprovalRequest(slot *harnessSlot, active *activeTu
 		})
 	}
 
-	_, _ = orch.events.Publish(context.Background(), "approval.requested", a.ar.id, a.actorID, slot.cfg.PluginID, map[string]any{
+	_, _ = orch.events.Publish(context.Background(), "approval.requested", ar.id, actorID, slot.cfg.PluginID, map[string]any{
 		"requestId":     ev.RequestID,
 		"sessionId":     ev.SessionID,
 		"turnId":        ev.TurnID,
@@ -1311,23 +687,23 @@ func (a *actorSession) handleApprovalRequest(slot *harnessSlot, active *activeTu
 		"allowedScopes": ev.AllowedScopes,
 	})
 
-	if active == nil || !matchesActiveTurn(active, ev) {
+	if ta == nil || !matchesTurnAttempt(ta, ev) {
 		respond("deny", "The approval request for this operation is invalid.")
 		return
 	}
 
 	scopes := normalizeAllowedScopes(ev.AllowedScopes)
 
-	a.ar.mu.Lock()
-	sandbox := a.ar.cfg.Sandbox
-	a.ar.mu.Unlock()
+	ar.mu.Lock()
+	sandbox := ar.cfg.Sandbox
+	ar.mu.Unlock()
 
 	if sandbox == config.SandboxDangerFullAccess {
 		respond("approve:"+scopes[0], "Full-access execution allows tool use without asking.")
 		return
 	}
 
-	primary, ok := active.primaryParticipant()
+	primary, ok := ta.primaryParticipant()
 	if !ok {
 		respond("deny", templates.ApprovalNoPersonReason)
 		return
@@ -1337,13 +713,13 @@ func (a *actorSession) handleApprovalRequest(slot *harnessSlot, active *activeTu
 		return
 	}
 
-	a.ar.mu.Lock()
-	chSlot := a.ar.channels[primary.channelID]
+	ar.mu.Lock()
+	chSlot := ar.channels[primary.channelID]
 	var chAdapter *channel.Adapter
 	if chSlot != nil && !chSlot.stopping.Load() {
 		chAdapter = chSlot.adapter
 	}
-	a.ar.mu.Unlock()
+	ar.mu.Unlock()
 
 	if chAdapter == nil || !chAdapter.HasCapability("interactive_prompt") {
 		respond("deny", "Channel does not support interactive tool approval.")
@@ -1354,11 +730,11 @@ func (a *actorSession) handleApprovalRequest(slot *harnessSlot, active *activeTu
 	pa := &pendingApproval{
 		requestID:      ev.RequestID,
 		promptID:       promptID,
-		agentID:        a.ar.id,
+		agentID:        ar.id,
 		channelID:      primary.channelID,
 		conversationID: primary.conversation.ID,
-		sessionID:      active.sessionID,
-		turnID:         active.turnID,
+		sessionID:      ta.sessionID,
+		turnID:         ta.turnID,
 		allowedActorID: strings.TrimSpace(primary.anchor.SenderID),
 		allowedScopes:  scopes,
 		decisionCh:     make(chan approvalDecision, 1),
@@ -1410,7 +786,7 @@ func (a *actorSession) handleApprovalRequest(slot *harnessSlot, active *activeTu
 	}
 
 	timeout := orch.approvalTimeout()
-	if err := chAdapter.PromptInteraction(active.ctx, channel.InteractionPrompt{
+	if err := chAdapter.PromptInteraction(ta.ctx, channel.InteractionPrompt{
 		PromptID:       promptID,
 		Target:         primary.conversation.DeliveryTarget(),
 		ReplyToID:      primary.anchor.ProviderMsgID,
@@ -1420,7 +796,7 @@ func (a *actorSession) handleApprovalRequest(slot *harnessSlot, active *activeTu
 		Actions:        actions,
 		TimeoutMs:      timeout.Milliseconds(),
 	}); err != nil {
-		if active.ctx.Err() != nil {
+		if ta.ctx.Err() != nil {
 			cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			_ = chAdapter.CancelInteraction(cctx, promptID, "turn_ended")
 			cancel()
@@ -1453,7 +829,7 @@ func (a *actorSession) handleApprovalRequest(slot *harnessSlot, active *activeTu
 		_ = chAdapter.CancelInteraction(cctx, promptID, "timeout")
 		cancel()
 		respond("deny", "Approval request timed out.")
-	case <-active.ctx.Done():
+	case <-ta.ctx.Done():
 		cleanupApproval()
 		cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = chAdapter.CancelInteraction(cctx, promptID, "turn_ended")
@@ -1479,14 +855,14 @@ func normalizeAllowedScopes(in []string) []string {
 	return out
 }
 
-func (a *actorSession) setTypingBestEffort(item wakeupItem, active bool) {
-	a.ar.mu.Lock()
-	chSlot := a.ar.channels[item.channelID]
+func (ar *agentRuntime) setTypingBestEffort(item wakeupItem, active bool) {
+	ar.mu.Lock()
+	chSlot := ar.channels[item.channelID]
 	var ad *channel.Adapter
 	if chSlot != nil && !chSlot.stopping.Load() {
 		ad = chSlot.adapter
 	}
-	a.ar.mu.Unlock()
+	ar.mu.Unlock()
 	if ad == nil || !ad.HasCapability("typing") {
 		return
 	}
@@ -1503,16 +879,16 @@ func (a *actorSession) setTypingBestEffort(item wakeupItem, active bool) {
 	}
 }
 
-func (a *actorSession) reportTurnError(participants []wakeupItem, errText string, unknown bool) {
+func (ar *agentRuntime) reportTurnError(actorID string, participants []wakeupItem, errText string, unknown bool) {
 	body := templates.RenderRuntimeFailed(errText, unknown)
 	for _, it := range participants {
-		a.ar.mu.Lock()
-		chSlot := a.ar.channels[it.channelID]
+		ar.mu.Lock()
+		chSlot := ar.channels[it.channelID]
 		var ad *channel.Adapter
 		if chSlot != nil && !chSlot.stopping.Load() {
 			ad = chSlot.adapter
 		}
-		a.ar.mu.Unlock()
+		ar.mu.Unlock()
 		if ad == nil {
 			continue
 		}
@@ -1529,7 +905,7 @@ func (a *actorSession) reportTurnError(participants []wakeupItem, errText string
 			evName = "harness.error_feedback.failed"
 			payload["error"] = err.Error()
 		}
-		_, _ = a.ar.orch.events.Publish(context.Background(), evName, a.ar.id, a.actorID, "", payload)
+		_, _ = ar.orch.events.Publish(context.Background(), evName, ar.id, actorID, "", payload)
 	}
 }
 

@@ -48,9 +48,10 @@ type Options struct {
 	PoolManager   *storage.PoolManager
 	DBSource      storage.DBSource
 	ConfigSource  bootstrap.ConfigSource
-	Wheel         *timerwheel.Wheel
-	SpaceNet      *spacenet.Node
-	WebhookAddr   string
+	Wheel           *timerwheel.Wheel
+	SpaceNet        *spacenet.Node
+	SpaceNetOptions []spacenet.Option
+	WebhookAddr     string
 
 	// Optional overrides for deterministic tests & tuning.
 	HarnessBanDuration   time.Duration
@@ -75,6 +76,7 @@ type Orchestrator struct {
 	ownWheel       bool
 	spaceNet       *spacenet.Node
 	ownSpaceNet    bool
+	kernel         *kernelState
 	dbSrc          storage.DBSource
 	convStore      *conversation.Store
 	remStore       *reminder.Store
@@ -123,6 +125,7 @@ type bridgeSlot struct {
 }
 
 type channelSlot struct {
+	gen      uint64
 	cfg      config.PluginConfig
 	adapter  *channel.Adapter
 	identity *channel.Identity
@@ -131,6 +134,7 @@ type channelSlot struct {
 }
 
 type harnessSlot struct {
+	gen           uint64
 	cfg           config.PluginConfig
 	adapter       *harness.Adapter
 	priority      int
@@ -140,12 +144,10 @@ type harnessSlot struct {
 	stopping      atomic.Bool
 }
 
-type sessionBinding struct {
+type openedSession struct {
 	sessionID        string
 	providerThreadID string
 	sessionToken     string
-	slot             *harnessSlot
-	expired          bool
 }
 
 type wakeupItem struct {
@@ -155,85 +157,6 @@ type wakeupItem struct {
 	channelID    string
 	channelSlot  *channelSlot
 	wakeID       string
-}
-
-type activeTurn struct {
-	turnID       string
-	sessionID    string
-	sessionToken string
-	slot         *harnessSlot
-	ctx          context.Context
-	cancel       context.CancelFunc
-	mu           sync.Mutex
-	participants map[string]wakeupItem // conversationID -> wakeupItem
-	running      bool
-	finished     bool
-	primaryConv  string
-	doneCh       chan struct{}
-	terminalEv   *harness.Event
-}
-
-func (t *activeTurn) setTerminal(ev harness.Event) {
-	t.mu.Lock()
-	if t.terminalEv == nil {
-		cp := ev
-		t.terminalEv = &cp
-		t.finished = true
-		close(t.doneCh)
-	}
-	t.mu.Unlock()
-}
-
-func (t *activeTurn) getTerminal() *harness.Event {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.terminalEv == nil {
-		return nil
-	}
-	cp := *t.terminalEv
-	return &cp
-}
-
-func (t *activeTurn) isRunning() bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.running && !t.finished
-}
-
-func (t *activeTurn) markRunning() {
-	t.mu.Lock()
-	if !t.finished {
-		t.running = true
-	}
-	t.mu.Unlock()
-}
-
-func (t *activeTurn) addParticipant(item wakeupItem) {
-	t.mu.Lock()
-	if t.participants == nil {
-		t.participants = make(map[string]wakeupItem)
-	}
-	if _, exists := t.participants[item.conversation.ID]; !exists {
-		t.participants[item.conversation.ID] = item
-	}
-	t.mu.Unlock()
-}
-
-func (t *activeTurn) snapshotParticipants() []wakeupItem {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	out := make([]wakeupItem, 0, len(t.participants))
-	for _, it := range t.participants {
-		out = append(out, it)
-	}
-	return out
-}
-
-func (t *activeTurn) primaryParticipant() (wakeupItem, bool) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	it, ok := t.participants[t.primaryConv]
-	return it, ok
 }
 
 type pendingApproval struct {
@@ -266,24 +189,6 @@ func (p *pendingApproval) resolve(d approvalDecision) bool {
 	return resolved
 }
 
-type actorSession struct {
-	ar      *agentRuntime
-	actorID string // agentID in dangerous_individual, conversationID in session
-	scopeID string // "" in dangerous_individual, conversationID in session
-
-	mu               sync.Mutex
-	binding          *sessionBinding
-	active           *activeTurn
-	pending          []wakeupItem
-	wakeNotify       chan struct{}
-	upgradeAnnounced string
-	workingSinceMs   int64
-	workingOn        string
-	idleRemaining    time.Duration
-	stopped          bool
-	doneCh           chan struct{}
-}
-
 type agentRuntime struct {
 	orch         *Orchestrator
 	id           string
@@ -298,7 +203,7 @@ type agentRuntime struct {
 	cfg       config.AgentConfig
 	channels  map[string]*channelSlot
 	harnesses []*harnessSlot
-	actors    map[string]*actorSession
 	notified  map[string]int64 // conversationID -> highest seq queued to actor
 	recovered bool
+	published atomic.Bool
 }
