@@ -3,9 +3,11 @@ package conversation_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -805,5 +807,288 @@ func TestSearchMessagesFiltersRelevancePaginationAndUnicodeSnippets(t *testing.T
 	}
 	if len(scoped.Hits) != 2 {
 		t.Fatalf("expected 2 alice hits, got %d", len(scoped.Hits))
+	}
+}
+
+func TestProviderTargetPreservedSeparatelyFromConversationKey(t *testing.T) {
+	ctx := context.Background()
+	st, _ := newTestStore(t)
+
+	// 1. Inbound event with distinct Target vs ConversationKey delivers replies to Target.
+	r1, err := st.RecordInbound(ctx, "ag-1", "lark-1", "bot-lark", channel.InboundEvent{
+		Target:          "chat:oc_delivery_dest",
+		ConversationKey: "lark:bot:ou_bot:chat:oc_canonical_key",
+		Kind:            conversation.KindDM,
+		ProviderMsgID:   "lm-1",
+		SenderID:        "ou_alice",
+		SenderHandle:    "alice_lark",
+		SenderName:      "Alice Lark",
+		Body:            "hello lark",
+	}, conversation.ReviewApproved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r1.Conversation.ProviderTarget != "chat:oc_delivery_dest" {
+		t.Fatalf("expected persisted ProviderTarget, got %q", r1.Conversation.ProviderTarget)
+	}
+	if _, err := st.CheckMessages(ctx, "ag-1", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	var sentTargets []string
+	tr := &fakeTransport{
+		sendFn: func(_ context.Context, _ string, req channel.SendRequest) (channel.SendResult, error) {
+			sentTargets = append(sentTargets, req.Target)
+			return channel.SendResult{Status: "sent", IDs: []string{fmt.Sprintf("out-%d", len(sentTargets))}}, nil
+		},
+		resolveDMFn: func(_ context.Context, _, _ string, c channel.DMResolveContact) (string, string, error) {
+			return "open_id:" + c.SenderID, "lark:bot:ou_bot:dm:" + c.SenderID, nil
+		},
+	}
+	if _, err := st.SendMessage(ctx, conversation.SendInput{
+		AgentID:   "ag-1",
+		AgentName: "bot",
+		RawTarget: r1.Conversation.Target,
+		Body:      "reply 1",
+	}, tr); err != nil {
+		t.Fatalf("send 1 failed: %v", err)
+	}
+	if len(sentTargets) != 1 || sentTargets[0] != "chat:oc_delivery_dest" {
+		t.Fatalf("expected send to use ev.Target, got %v", sentTargets)
+	}
+
+	// 2. tryOpenDM with distinct resolvedTarget vs convKey uses resolvedTarget on BOTH initial and subsequent sends.
+	if _, err := st.RecordInbound(ctx, "ag-1", "lark-1", "bot-lark", channel.InboundEvent{
+		Target:          "chat:oc_group_dest",
+		ConversationKey: "lark:bot:ou_bot:chat:oc_group_key",
+		Kind:            conversation.KindGroup,
+		DisplayName:     "Team",
+		ProviderMsgID:   "lg-1",
+		SenderID:        "ou_bob",
+		SenderHandle:    "bob_lark",
+		SenderName:      "Bob Lark",
+		Body:            "@bot hi",
+		MentionsAgent:   true,
+	}, conversation.ReviewApproved); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.SendMessage(ctx, conversation.SendInput{
+		AgentID:   "ag-1",
+		AgentName: "bot",
+		RawTarget: "dm:@bob_lark",
+		Body:      "opening DM",
+	}, tr); err != nil {
+		t.Fatalf("open DM failed: %v", err)
+	}
+	if _, err := st.SendMessage(ctx, conversation.SendInput{
+		AgentID:   "ag-1",
+		AgentName: "bot",
+		RawTarget: "dm:@bob_lark",
+		Body:      "second DM",
+	}, tr); err != nil {
+		t.Fatalf("second DM send failed: %v", err)
+	}
+	if len(sentTargets) != 3 || sentTargets[1] != "open_id:ou_bob" || sentTargets[2] != "open_id:ou_bob" {
+		t.Fatalf("expected both initial and subsequent DM sends to use resolvedTarget open_id:ou_bob, got %v", sentTargets)
+	}
+}
+
+func TestMultiBotFanOutFreshnessOnlyAdvancesPresentedHold(t *testing.T) {
+	ctx := context.Background()
+	st, _ := newTestStore(t)
+
+	// Two approved DMs on different bots sharing the same handle @shared_alice, both with unreviewed inbound messages.
+	rA, err := st.RecordInbound(ctx, "ag-1", "tg-1", "bot-tg", channel.InboundEvent{
+		ConversationKey: "telegram:1:9001",
+		Kind:            conversation.KindDM,
+		ProviderMsgID:   "tg-in-1",
+		SenderID:        "9001",
+		SenderHandle:    "shared_alice",
+		SenderName:      "Alice",
+		Body:            "message on telegram",
+	}, conversation.ReviewApproved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rB, err := st.RecordInbound(ctx, "ag-1", "lark-1", "bot-lark", channel.InboundEvent{
+		ConversationKey: "lark:1:ou_9001",
+		Kind:            conversation.KindDM,
+		ProviderMsgID:   "lark-in-1",
+		SenderID:        "ou_9001",
+		SenderHandle:    "shared_alice",
+		SenderName:      "Alice",
+		Body:            "message on lark",
+	}, conversation.ReviewApproved)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var sentTo []string
+	tr := &fakeTransport{
+		sendFn: func(_ context.Context, chID string, req channel.SendRequest) (channel.SendResult, error) {
+			sentTo = append(sentTo, chID+":"+req.Target)
+			return channel.SendResult{Status: "sent", IDs: []string{"out-" + chID}}, nil
+		},
+	}
+
+	// 1st send: must hold showing the first conversation ONLY (and NOT advance the second conversation's freshness).
+	out1, err := st.SendMessage(ctx, conversation.SendInput{
+		AgentID:   "ag-1",
+		AgentName: "bot",
+		RawTarget: "dm:@shared_alice",
+		Body:      "fanout reply",
+	}, tr)
+	if err != nil {
+		t.Fatalf("fanout send 1: %v", err)
+	}
+	if out1.Status != "freshness_hold" || out1.FreshnessHold == nil || len(sentTo) != 0 {
+		t.Fatalf("expected 1st freshness hold without sending, got %+v sentTo=%v", out1, sentTo)
+	}
+	firstHeldID := out1.FreshnessHold.ConversationID
+
+	// 2nd send (--send-draft): MUST hold again to present the OTHER conversation's unreviewed message!
+	out2, err := st.SendMessage(ctx, conversation.SendInput{
+		AgentID:   "ag-1",
+		AgentName: "bot",
+		RawTarget: "dm:@shared_alice",
+		SendDraft: true,
+	}, tr)
+	if err != nil {
+		t.Fatalf("fanout send 2: %v", err)
+	}
+	if out2.Status != "freshness_hold" || out2.FreshnessHold == nil || len(sentTo) != 0 {
+		t.Fatalf("expected 2nd freshness hold for second unreviewed conversation, got %+v sentTo=%v", out2, sentTo)
+	}
+	secondHeldID := out2.FreshnessHold.ConversationID
+	if secondHeldID == firstHeldID {
+		t.Fatalf("expected second hold for the other conversation, got same id %s", secondHeldID)
+	}
+	if (firstHeldID != rA.Conversation.ID && firstHeldID != rB.Conversation.ID) ||
+		(secondHeldID != rA.Conversation.ID && secondHeldID != rB.Conversation.ID) {
+		t.Fatalf("unexpected held IDs %s, %s", firstHeldID, secondHeldID)
+	}
+
+	// 3rd send (--send-draft): now both conversations have been presented, so delivery succeeds to BOTH!
+	out3, err := st.SendMessage(ctx, conversation.SendInput{
+		AgentID:   "ag-1",
+		AgentName: "bot",
+		RawTarget: "dm:@shared_alice",
+		SendDraft: true,
+	}, tr)
+	if err != nil {
+		t.Fatalf("fanout send 3: %v", err)
+	}
+	if out3.Status != conversation.DeliverySent || len(sentTo) != 2 {
+		t.Fatalf("expected delivery to both bots after reviewing both holds, got out=%+v sentTo=%v", out3, sentTo)
+	}
+}
+
+func TestConcurrentInboundCheckAndSendSerialization(t *testing.T) {
+	ctx := context.Background()
+	st, _ := newTestStore(t)
+
+	seed, err := st.RecordInbound(ctx, "ag-1", "tg-1", "bot1", channel.InboundEvent{
+		ConversationKey: "telegram:1:7777",
+		Kind:            conversation.KindDM,
+		ProviderMsgID:   "seed",
+		SenderID:        "7777",
+		SenderHandle:    "conc_user",
+		Body:            "seed",
+	}, conversation.ReviewApproved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	convID := seed.Conversation.ID
+	target := seed.Conversation.Target
+
+	tr := &fakeTransport{
+		sendFn: func(_ context.Context, _ string, _ channel.SendRequest) (channel.SendResult, error) {
+			return channel.SendResult{Status: "sent", IDs: []string{"prov-conc"}}, nil
+		},
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 64)
+	var maxDelivered atomic.Int64
+
+	// Concurrent inbound writers
+	for i := range 12 {
+		wg.Go(func() {
+			if _, err := st.RecordInbound(ctx, "ag-1", "tg-1", "bot1", channel.InboundEvent{
+				ConversationKey: "telegram:1:7777",
+				Kind:            conversation.KindDM,
+				ProviderMsgID:   fmt.Sprintf("in-%d", i),
+				SenderID:        "7777",
+				SenderHandle:    "conc_user",
+				Body:            fmt.Sprintf("msg-%d", i),
+			}, conversation.ReviewApproved); err != nil {
+				errCh <- fmt.Errorf("inbound %d: %w", i, err)
+			}
+		})
+	}
+	// Concurrent system message writers
+	for i := range 4 {
+		wg.Go(func() {
+			if _, err := st.RecordSystemMessage(ctx, "ag-1", convID, fmt.Sprintf("sys-%d", i), nil); err != nil {
+				errCh <- fmt.Errorf("sys %d: %w", i, err)
+			}
+		})
+	}
+	// Concurrent CheckMessages readers + cursor monotonicity check
+	for range 6 {
+		wg.Go(func() {
+			if _, err := st.CheckMessages(ctx, "ag-1", convID); err != nil {
+				errCh <- fmt.Errorf("check: %w", err)
+				return
+			}
+			c, err := st.GetConversation(ctx, "ag-1", convID)
+			if err != nil || c == nil {
+				errCh <- fmt.Errorf("get conv: %v", err)
+				return
+			}
+			for {
+				prev := maxDelivered.Load()
+				if c.DeliveredSeq <= prev || maxDelivered.CompareAndSwap(prev, c.DeliveredSeq) {
+					break
+				}
+			}
+		})
+	}
+	// Concurrent outbound sends (may hold or send, must never error)
+	for i := range 4 {
+		wg.Go(func() {
+			if _, err := st.SendMessage(ctx, conversation.SendInput{
+				AgentID:   "ag-1",
+				AgentName: "bot",
+				RawTarget: target,
+				Body:      fmt.Sprintf("out-%d", i),
+			}, tr); err != nil {
+				errCh <- fmt.Errorf("send %d: %w", i, err)
+			}
+		})
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	// Verify delivered_seq never regressed below highest observed value and all seqs are strictly unique & contiguous.
+	convAfter, err := st.GetConversation(ctx, "ag-1", convID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if convAfter.DeliveredSeq < maxDelivered.Load() {
+		t.Fatalf("delivered_seq regressed: current=%d < previously observed %d", convAfter.DeliveredSeq, maxDelivered.Load())
+	}
+	hist, err := st.ReadHistory(ctx, "ag-1", convID, target, "", 100, conversation.ReviewApproved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for idx, m := range hist.Messages {
+		wantSeq := int64(idx + 1)
+		if m.Seq != wantSeq {
+			t.Fatalf("non-contiguous or duplicate seq at index %d: got %d, want %d", idx, m.Seq, wantSeq)
+		}
 	}
 }

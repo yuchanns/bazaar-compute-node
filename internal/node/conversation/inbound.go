@@ -35,11 +35,16 @@ func (s *Store) RecordInbound(
 		return nil, errors.New("conversation: channelID is required")
 	}
 	convKey := strings.TrimSpace(ev.ConversationKey)
+	rawTarget := strings.TrimSpace(ev.Target)
 	if convKey == "" {
-		convKey = strings.TrimSpace(ev.Target)
+		convKey = rawTarget
 	}
 	if convKey == "" {
 		return nil, errors.New("conversation: inbound event missing conversationKey and target")
+	}
+	providerTarget := rawTarget
+	if providerTarget == "" {
+		providerTarget = convKey
 	}
 
 	openingReview := ReviewPending
@@ -59,9 +64,16 @@ func (s *Store) RecordInbound(
 		msgTime = nowMs
 	}
 
-	// Serialize concurrent inbound events targeting the same agent + channel + conversation key (and parent if any).
+	parentKey := strings.TrimSpace(ev.ParentConversationKey)
+	if parentKey == convKey {
+		parentKey = ""
+	}
+
+	// Lock hierarchy:
+	//   Level 1: inbound:<agent>:<channel>:<key> (serializes conversation creation & key lookup)
+	//   Level 2: conv:<id> (shared with SendMessage, CheckMessages, RecordSystemMessage, SetReviewStatus, UnfollowThread)
 	lockTargets := []string{"inbound:" + agentID + ":" + channelID + ":" + convKey}
-	if parentKey := strings.TrimSpace(ev.ParentConversationKey); parentKey != "" && parentKey != convKey {
+	if parentKey != "" {
 		lockTargets = append(lockTargets, "inbound:"+agentID+":"+channelID+":"+parentKey)
 	}
 	unlock := s.lockKeys(lockTargets)
@@ -71,6 +83,27 @@ func (s *Store) RecordInbound(
 	if err != nil {
 		return nil, err
 	}
+
+	// Look up any existing conversation rows while holding Level 1 locks so we can acquire
+	// shared Level 2 conv:<id> locks BEFORE opening the mutation transaction.
+	var convLockKeys []string
+	if parentKey != "" {
+		if existingParent, perr := s.getConversationByKeyQ(ctx, db, db.SQL, agentID, channelID, parentKey); perr != nil {
+			return nil, perr
+		} else if existingParent != nil {
+			convLockKeys = append(convLockKeys, "conv:"+existingParent.ID)
+		}
+	}
+	if existingConv, cerr := s.getConversationByKeyQ(ctx, db, db.SQL, agentID, channelID, convKey); cerr != nil {
+		return nil, cerr
+	} else if existingConv != nil {
+		convLockKeys = append(convLockKeys, "conv:"+existingConv.ID)
+	}
+	if len(convLockKeys) > 0 {
+		unlockConvs := s.lockKeys(convLockKeys)
+		defer unlockConvs()
+	}
+
 	tx, err := db.SQL.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("conversation: begin inbound tx: %w", err)
@@ -79,7 +112,7 @@ func (s *Store) RecordInbound(
 
 	// 1. Optional parent group auto-creation for topics/threads.
 	var parentConv *Conversation
-	if parentKey := strings.TrimSpace(ev.ParentConversationKey); parentKey != "" && parentKey != convKey {
+	if parentKey != "" {
 		parentConv, err = s.getConversationByKeyQ(ctx, db, tx, agentID, channelID, parentKey)
 		if err != nil {
 			return nil, err
@@ -94,6 +127,7 @@ func (s *Store) RecordInbound(
 				ChannelID:       channelID,
 				Target:          pTarget,
 				ConversationKey: parentKey,
+				ProviderTarget:  parentKey,
 				Kind:            KindGroup,
 				DisplayName:     pDisplay,
 				ChannelIdentity: strings.TrimSpace(channelIdentity),
@@ -106,11 +140,14 @@ func (s *Store) RecordInbound(
 				return nil, err
 			}
 			parentConv = &pCreated
-		} else if strings.TrimSpace(ev.ParentDisplayName) != "" && parentConv.DisplayName != strings.TrimSpace(ev.ParentDisplayName) {
-			parentConv.DisplayName = strings.TrimSpace(ev.ParentDisplayName)
+		} else if pDisplay := strings.TrimSpace(ev.ParentDisplayName); pDisplay != "" && parentConv.DisplayName != pDisplay {
+			parentConv.DisplayName = pDisplay
 			parentConv.Target = DisplayTarget(KindGroup, parentConv.ID, parentConv.DisplayName, "", true)
 			parentConv.UpdatedAt = nowMs
-			if err := s.updateConversationTx(ctx, db, tx, *parentConv); err != nil {
+			if _, err := execSQL(ctx, db, tx,
+				`UPDATE conversations SET display_name = ?, target = ?, updated_at = ? WHERE id = ?`,
+				parentConv.DisplayName, parentConv.Target, parentConv.UpdatedAt, parentConv.ID,
+			); err != nil {
 				return nil, err
 			}
 		}
@@ -146,6 +183,7 @@ func (s *Store) RecordInbound(
 			AgentID:              agentID,
 			ChannelID:            channelID,
 			ConversationKey:      convKey,
+			ProviderTarget:       providerTarget,
 			ParentConversationID: parentID,
 			Kind:                 kind,
 			DisplayName:          displayName,
@@ -165,7 +203,7 @@ func (s *Store) RecordInbound(
 		if c.Kind == KindDM && c.TargetHandleKey != "" {
 			if proj, derr := s.displayTargetQ(ctx, db, tx, c); derr == nil && proj != c.Target {
 				c.Target = proj
-				if err := s.updateConversationTx(ctx, db, tx, c); err != nil {
+				if _, err := execSQL(ctx, db, tx, `UPDATE conversations SET target = ? WHERE id = ?`, c.Target, c.ID); err != nil {
 					return nil, err
 				}
 			}
@@ -222,6 +260,13 @@ func (s *Store) RecordInbound(
 	// 5. Update existing conversation state for this genuinely new inbound message.
 	convDirty := false
 	if !convCreated {
+		if rawTarget != "" && conv.ProviderTarget != rawTarget {
+			conv.ProviderTarget = rawTarget
+			convDirty = true
+		} else if conv.ProviderTarget == "" && providerTarget != "" {
+			conv.ProviderTarget = providerTarget
+			convDirty = true
+		}
 		if parentConv != nil && conv.ParentConversationID == "" {
 			conv.ParentConversationID = parentConv.ID
 			convDirty = true
@@ -366,7 +411,7 @@ func (s *Store) RecordInbound(
 	}
 	conv.UpdatedAt = nowMs
 	if convDirty || !convCreated || conv.LatestSeq != 0 {
-		if err := s.updateConversationTx(ctx, db, tx, *conv); err != nil {
+		if err := s.updateConversationInboundTx(ctx, db, tx, *conv); err != nil {
 			return nil, err
 		}
 	}
@@ -443,7 +488,10 @@ func (s *Store) RecordSystemMessage(
 	conv.LatestSeq = seq
 	conv.LastInboundAt = nowMs
 	conv.UpdatedAt = nowMs
-	if err := s.updateConversationTx(ctx, db, tx, *conv); err != nil {
+	if _, err := execSQL(ctx, db, tx,
+		`UPDATE conversations SET latest_seq = ?, last_inbound_at = ?, updated_at = ? WHERE id = ?`,
+		conv.LatestSeq, conv.LastInboundAt, conv.UpdatedAt, conv.ID,
+	); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -489,7 +537,10 @@ func (s *Store) SetReviewStatus(ctx context.Context, agentID, convID, decision s
 		conv.UpdatedAt = nowMs
 	}
 	conv.ReviewStatus = norm
-	if err := s.updateConversationTx(ctx, db, tx, *conv); err != nil {
+	if _, err := execSQL(ctx, db, tx,
+		`UPDATE conversations SET review_status = ?, updated_at = ? WHERE id = ?`,
+		conv.ReviewStatus, conv.UpdatedAt, conv.ID,
+	); err != nil {
 		return nil, false, 0, err
 	}
 
@@ -548,12 +599,12 @@ func (s *Store) activatePendingInboundTx(ctx context.Context, db *storage.DB, tx
 func (s *Store) insertConversationTx(ctx context.Context, db *storage.DB, tx *sql.Tx, c Conversation) error {
 	_, err := execSQL(ctx, db, tx,
 		`INSERT INTO conversations (
-			id, agent_id, channel_id, target, conversation_key, parent_conversation_id,
+			id, agent_id, channel_id, target, conversation_key, provider_target, parent_conversation_id,
 			kind, display_name, target_handle, target_handle_key, channel_identity,
 			review_status, following, delivered_seq, latest_seq, last_inbound_at, last_outbound_at,
 			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		c.ID, c.AgentID, c.ChannelID, c.Target, c.ConversationKey, c.ParentConversationID,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		c.ID, c.AgentID, c.ChannelID, c.Target, c.ConversationKey, c.ProviderTarget, c.ParentConversationID,
 		c.Kind, c.DisplayName, c.TargetHandle, c.TargetHandleKey, c.ChannelIdentity,
 		c.ReviewStatus, boolToInt(c.Following), c.DeliveredSeq, c.LatestSeq, c.LastInboundAt, c.LastOutboundAt,
 		c.CreatedAt, c.UpdatedAt,
@@ -561,18 +612,20 @@ func (s *Store) insertConversationTx(ctx context.Context, db *storage.DB, tx *sq
 	return err
 }
 
-func (s *Store) updateConversationTx(ctx context.Context, db *storage.DB, tx *sql.Tx, c Conversation) error {
+// updateConversationInboundTx updates only inbound-owned conversation columns so concurrent
+// delivery cursors (delivered_seq) and outbound timestamps are never overwritten.
+func (s *Store) updateConversationInboundTx(ctx context.Context, db *storage.DB, tx *sql.Tx, c Conversation) error {
 	_, err := execSQL(ctx, db, tx,
 		`UPDATE conversations SET
-			target = ?, parent_conversation_id = ?, display_name = ?,
+			target = ?, provider_target = ?, parent_conversation_id = ?, display_name = ?,
 			target_handle = ?, target_handle_key = ?, channel_identity = ?,
-			review_status = ?, following = ?, delivered_seq = ?, latest_seq = ?,
-			last_inbound_at = ?, last_outbound_at = ?, updated_at = ?
+			review_status = ?, following = ?, latest_seq = ?,
+			last_inbound_at = ?, updated_at = ?
 		 WHERE id = ?`,
-		c.Target, c.ParentConversationID, c.DisplayName,
+		c.Target, c.ProviderTarget, c.ParentConversationID, c.DisplayName,
 		c.TargetHandle, c.TargetHandleKey, c.ChannelIdentity,
-		c.ReviewStatus, boolToInt(c.Following), c.DeliveredSeq, c.LatestSeq,
-		c.LastInboundAt, c.LastOutboundAt, c.UpdatedAt,
+		c.ReviewStatus, boolToInt(c.Following), c.LatestSeq,
+		c.LastInboundAt, c.UpdatedAt,
 		c.ID,
 	)
 	return err

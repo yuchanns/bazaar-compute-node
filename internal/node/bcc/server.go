@@ -6,7 +6,6 @@ import (
 	"errors"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/node/config"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/conversation"
@@ -21,8 +20,8 @@ type Dispatcher struct {
 	agentName func(agentID string) string
 	onSend    func(agentID string, outcome *conversation.SendOutcome)
 
-	accepting atomic.Bool
 	mu        sync.Mutex
+	accepting bool
 	inFlight  int
 	drainedCh chan struct{}
 }
@@ -35,30 +34,33 @@ type DispatcherOptions struct {
 
 // NewDispatcher creates a Dispatcher (call StartAccepting before serving live requests).
 func NewDispatcher(store *conversation.Store, transport conversation.ChannelTransport, opts DispatcherOptions) *Dispatcher {
-	d := &Dispatcher{
+	return &Dispatcher{
 		store:     store,
 		transport: transport,
 		agentName: opts.AgentName,
 		onSend:    opts.OnSend,
+		accepting: true,
 	}
-	d.accepting.Store(true)
-	return d
 }
 
 // StartAccepting enables handling of incoming IPC commands.
 func (d *Dispatcher) StartAccepting() {
-	d.accepting.Store(true)
+	d.mu.Lock()
+	d.accepting = true
+	d.mu.Unlock()
 }
 
 // StopAccepting rejects new IPC commands with SERVICE_NOT_READY.
 func (d *Dispatcher) StopAccepting() {
-	d.accepting.Store(false)
+	d.mu.Lock()
+	d.accepting = false
+	d.mu.Unlock()
 }
 
 // Drain stops accepting new commands and waits until all in-flight commands finish or ctx expires.
 func (d *Dispatcher) Drain(ctx context.Context) error {
-	d.accepting.Store(false)
 	d.mu.Lock()
+	d.accepting = false
 	if d.inFlight == 0 {
 		d.mu.Unlock()
 		return nil
@@ -89,19 +91,21 @@ func (d *Dispatcher) Register(srv *ipc.Server) {
 
 func (d *Dispatcher) wrap(fn ipc.Handler) ipc.Handler {
 	return func(ctx context.Context, claims ipc.SessionClaims, params json.RawMessage) (any, error) {
-		if !d.accepting.Load() {
+		d.mu.Lock()
+		if !d.accepting {
+			d.mu.Unlock()
 			return nil, &ipc.RPCError{
 				Code:    "SERVICE_NOT_READY",
 				Message: "command service is not accepting requests",
 			}
 		}
 		if strings.TrimSpace(claims.AgentID) == "" {
+			d.mu.Unlock()
 			return nil, &ipc.RPCError{
 				Code:    "SESSION_REQUIRED",
 				Message: "authenticated agent session is required",
 			}
 		}
-		d.mu.Lock()
 		d.inFlight++
 		d.mu.Unlock()
 		defer func() {

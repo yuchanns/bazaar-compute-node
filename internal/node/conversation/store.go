@@ -121,7 +121,7 @@ func queryRowSQL(ctx context.Context, db *storage.DB, q queryRunner, query strin
 	return q.QueryRowContext(ctx, db.Rebind(query), args...)
 }
 
-const conversationSelectCols = `id, agent_id, channel_id, target, conversation_key, parent_conversation_id,
+const conversationSelectCols = `id, agent_id, channel_id, target, conversation_key, provider_target, parent_conversation_id,
 	kind, display_name, target_handle, target_handle_key, channel_identity,
 	review_status, following, delivered_seq, latest_seq, last_inbound_at, last_outbound_at, created_at, updated_at`
 
@@ -129,7 +129,7 @@ func scanConversation(scanner interface{ Scan(...any) error }) (Conversation, er
 	var c Conversation
 	var following int
 	err := scanner.Scan(
-		&c.ID, &c.AgentID, &c.ChannelID, &c.Target, &c.ConversationKey, &c.ParentConversationID,
+		&c.ID, &c.AgentID, &c.ChannelID, &c.Target, &c.ConversationKey, &c.ProviderTarget, &c.ParentConversationID,
 		&c.Kind, &c.DisplayName, &c.TargetHandle, &c.TargetHandleKey, &c.ChannelIdentity,
 		&c.ReviewStatus, &following, &c.DeliveredSeq, &c.LatestSeq, &c.LastInboundAt, &c.LastOutboundAt,
 		&c.CreatedAt, &c.UpdatedAt,
@@ -634,6 +634,16 @@ func requireApproved(c Conversation, rawTarget string) error {
 }
 
 func (s *Store) nextSeqTx(ctx context.Context, db *storage.DB, tx *sql.Tx, convID string) (int64, error) {
+	if db.Dialect != storage.DialectSQLite {
+		// Serialize sequence allocation across pooled PostgreSQL/MySQL connections by row-locking the parent conversation.
+		var ignored int64
+		if err := queryRowSQL(ctx, db, tx,
+			`SELECT latest_seq FROM conversations WHERE id = ? FOR UPDATE`,
+			convID,
+		).Scan(&ignored); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, err
+		}
+	}
 	var next int64
 	err := queryRowSQL(ctx, db, tx,
 		`SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE conversation_id = ?`,

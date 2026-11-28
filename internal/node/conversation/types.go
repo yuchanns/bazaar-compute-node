@@ -57,6 +57,7 @@ type Conversation struct {
 	ChannelID            string `json:"channelId"`
 	Target               string `json:"target"`
 	ConversationKey      string `json:"conversationKey"`
+	ProviderTarget       string `json:"providerTarget,omitempty"`
 	ParentConversationID string `json:"parentConversationId,omitempty"`
 	Kind                 string `json:"kind"` // dm | group | thread
 	DisplayName          string `json:"displayName,omitempty"`
@@ -71,6 +72,14 @@ type Conversation struct {
 	LastOutboundAt       int64  `json:"lastOutboundAt,omitempty"`
 	CreatedAt            int64  `json:"createdAt"`
 	UpdatedAt            int64  `json:"updatedAt"`
+}
+
+// DeliveryTarget returns the channel provider delivery target, falling back to ConversationKey.
+func (c Conversation) DeliveryTarget() string {
+	if t := strings.TrimSpace(c.ProviderTarget); t != "" {
+		return t
+	}
+	return strings.TrimSpace(c.ConversationKey)
 }
 
 // CanonicalTarget returns the stable ID-based canonical target (`dm:<id>` or `group:<id>`).

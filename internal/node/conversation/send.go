@@ -210,7 +210,6 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 		conv           Conversation
 		displayTarget  string
 		draft          Draft
-		expectedSeq    int64
 		replyToLocalID string
 		replyToProvID  string
 	}
@@ -218,12 +217,30 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 	var prepared []preparedSend
 	var hold *FreshnessHold
 
-	// Phase 1 & Phase 2 under per-conversation lock: load/save draft and check freshness.
+	// Hold all target conversation locks continuously across draft persistence, freshness verification,
+	// outbound transmission, and outbound persistence so concurrent RecordInbound/CheckMessages/
+	// SetReviewStatus calls cannot interleave with delivery.
 	unlock := s.lockKeys(convKeys)
+	defer unlock()
+
 	for _, c := range targets {
+		freshConv, gerr := s.getConversationQ(ctx, db, db.SQL, in.AgentID, c.ID)
+		if gerr != nil {
+			return nil, gerr
+		}
+		if freshConv == nil {
+			return nil, &CommandError{
+				Code:    "TARGET_NOT_FOUND",
+				Message: fmt.Sprintf("inbox target does not resolve to an owned session: %s", in.RawTarget),
+			}
+		}
+		if err := requireApproved(*freshConv, in.RawTarget); err != nil {
+			return nil, err
+		}
+		c = *freshConv
+
 		displayTarget, derr := s.displayTargetQ(ctx, db, db.SQL, c)
 		if derr != nil {
-			unlock()
 			return nil, derr
 		}
 		var draft Draft
@@ -231,11 +248,9 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 		if in.SendDraft {
 			existing, gerr := s.getDraftQ(ctx, db, db.SQL, in.AgentID, c.ID)
 			if gerr != nil {
-				unlock()
 				return nil, gerr
 			}
 			if existing == nil {
-				unlock()
 				return nil, &CommandError{
 					Code:    "NO_DRAFT",
 					Message: fmt.Sprintf("no active draft for target: %s", in.RawTarget),
@@ -257,19 +272,18 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 				UpdatedAt:      s.nowMs(),
 			}
 			if serr := s.saveDraftQ(ctx, db, db.SQL, draft); serr != nil {
-				unlock()
 				return nil, serr
 			}
 		}
 
 		// Freshness check strictly on notifying inbound messages (0.3 operations.py:218-285).
-		h, currentSeq, ferr := s.checkFreshnessQ(ctx, db, db.SQL, c, displayTarget, draftReplaced)
+		h, _, ferr := s.checkFreshnessQ(ctx, db, db.SQL, c, displayTarget, draftReplaced)
 		if ferr != nil {
-			unlock()
 			return nil, ferr
 		}
 		if h != nil {
-			s.ObserveFreshness(c.ID, h.CurrentInboundSeq)
+			// Retain only the first hold to present to the caller; do NOT advance freshness
+			// for other held targets whose context is not returned in this response.
 			if hold == nil {
 				hold = h
 			}
@@ -278,21 +292,18 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 
 		replyLocal, replyProv, rerr := s.resolveOutboundReplyQ(ctx, db, db.SQL, c.ID, draft.ReplyToID)
 		if rerr != nil {
-			unlock()
 			return nil, rerr
 		}
 		prepared = append(prepared, preparedSend{
 			conv:           c,
 			displayTarget:  displayTarget,
 			draft:          draft,
-			expectedSeq:    currentSeq,
 			replyToLocalID: replyLocal,
 			replyToProvID:  replyProv,
 		})
 	}
-	unlock()
-
 	if hold != nil {
+		s.ObserveFreshness(hold.ConversationID, hold.CurrentInboundSeq)
 		if len(targets) > 1 {
 			hold.Target = in.RawTarget
 		}
@@ -302,30 +313,6 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 			FreshnessHold: hold,
 			DraftSaved:    true,
 		}, nil
-	}
-
-	// Phase 2: lock all prepared conversations together and re-verify freshness BEFORE
-	// transmitting to any target so a late inbound message in target 2 holds the entire send.
-	unlockPhase2 := s.lockKeys(convKeys)
-	for _, p := range prepared {
-		recheckHold, _, rerr := s.checkFreshnessAgainstSeqQ(ctx, db, db.SQL, p.conv, p.displayTarget, p.expectedSeq, false)
-		if rerr != nil {
-			unlockPhase2()
-			return nil, rerr
-		}
-		if recheckHold != nil {
-			s.ObserveFreshness(p.conv.ID, recheckHold.CurrentInboundSeq)
-			unlockPhase2()
-			if len(targets) > 1 {
-				recheckHold.Target = in.RawTarget
-			}
-			return &SendOutcome{
-				Status:        "freshness_hold",
-				Target:        recheckHold.Target,
-				FreshnessHold: recheckHold,
-				DraftSaved:    true,
-			}, nil
-		}
 	}
 
 	var (
@@ -339,7 +326,7 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 			attPaths = append(attPaths, a.AbsPath)
 		}
 		sendRes, sendErr := transport.Send(ctx, p.conv.ChannelID, channel.SendRequest{
-			Target:          p.conv.ConversationKey,
+			Target:          p.conv.DeliveryTarget(),
 			Body:            p.draft.Body,
 			ReplyToID:       p.replyToProvID,
 			AttachmentPaths: attPaths,
@@ -352,7 +339,6 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 			reached = append(reached, p.displayTarget)
 			msg, perr := s.persistOutbound(ctx, db, p.conv, p.displayTarget, in.AgentName, p.draft, p.replyToLocalID, state, sendRes, in.CreatedAtMs)
 			if perr != nil {
-				unlockPhase2()
 				return nil, perr
 			}
 			persisted = msg
@@ -377,7 +363,6 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 			firstOutcome = out
 		}
 	}
-	unlockPhase2()
 
 	if firstFailure != nil {
 		if len(reached) > 0 && len(targets) > 1 {
@@ -444,6 +429,16 @@ func (s *Store) tryOpenDM(ctx context.Context, in SendInput, attSpecs []Attachme
 		return nil, err
 	}
 	if existing != nil {
+		if existing.ProviderTarget == "" && resolvedTarget != "" {
+			if db, dbErr := s.db(ctx); dbErr == nil {
+				unlockConv := s.lockKey("conv:" + existing.ID)
+				_, _ = execSQL(ctx, db, db.SQL,
+					`UPDATE conversations SET provider_target = ?, updated_at = ? WHERE id = ?`,
+					resolvedTarget, s.nowMs(), existing.ID,
+				)
+				unlockConv()
+			}
+		}
 		releaseOpen()
 		rewritten := in
 		rewritten.RawTarget = existing.CanonicalTarget()
@@ -467,7 +462,7 @@ func (s *Store) tryOpenDM(ctx context.Context, in SendInput, attSpecs []Attachme
 		return &SendOutcome{Status: state, Target: raw}, nil
 	}
 
-	// Delivery reached the peer — now persist the auto-approved DM conversation and outbound message.
+	// Delivery reached the peer — now persist the auto-approved DM conversation and outbound message atomically.
 	db, err := s.db(ctx)
 	if err != nil {
 		return nil, err
@@ -483,6 +478,7 @@ func (s *Store) tryOpenDM(ctx context.Context, in SendInput, attSpecs []Attachme
 		AgentID:         in.AgentID,
 		ChannelID:       known.ChannelID,
 		ConversationKey: convKey,
+		ProviderTarget:  resolvedTarget,
 		Kind:            KindDM,
 		DisplayName:     known.SenderName,
 		TargetHandle:    handle,
@@ -509,12 +505,9 @@ func (s *Store) tryOpenDM(ctx context.Context, in SendInput, attSpecs []Attachme
 	}
 	if displayTarget != conv.Target {
 		conv.Target = displayTarget
-		if err := s.updateConversationTx(ctx, db, tx, conv); err != nil {
+		if _, err := execSQL(ctx, db, tx, `UPDATE conversations SET target = ? WHERE id = ?`, conv.Target, conv.ID); err != nil {
 			return nil, err
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
 	}
 
 	draft := Draft{
@@ -525,8 +518,11 @@ func (s *Store) tryOpenDM(ctx context.Context, in SendInput, attSpecs []Attachme
 		Attachments:    attSpecs,
 		UpdatedAt:      nowMs,
 	}
-	msg, err := s.persistOutbound(ctx, db, conv, displayTarget, in.AgentName, draft, "", state, sendRes, in.CreatedAtMs)
+	msg, err := s.persistOutboundTx(ctx, db, tx, conv, displayTarget, in.AgentName, draft, "", state, sendRes, in.CreatedAtMs)
 	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	if cmdErr != nil {
@@ -557,6 +553,27 @@ func (s *Store) persistOutbound(
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	msg, err := s.persistOutboundTx(ctx, db, tx, conv, displayTarget, agentName, draft, replyToLocalID, deliveryState, sendRes, createdAtMs)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return msg, nil
+}
+
+func (s *Store) persistOutboundTx(
+	ctx context.Context,
+	db *storage.DB,
+	tx *sql.Tx,
+	conv Conversation,
+	displayTarget, agentName string,
+	draft Draft,
+	replyToLocalID, deliveryState string,
+	sendRes channel.SendResult,
+	createdAtMs int64,
+) (*Message, error) {
 	seq, err := s.nextSeqTx(ctx, db, tx, conv.ID)
 	if err != nil {
 		return nil, err
@@ -611,9 +628,6 @@ func (s *Store) persistOutbound(
 		`UPDATE conversations SET latest_seq = ?, last_outbound_at = ?, updated_at = ? WHERE id = ?`,
 		seq, nowMs, nowMs, conv.ID,
 	); err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return &msg, nil

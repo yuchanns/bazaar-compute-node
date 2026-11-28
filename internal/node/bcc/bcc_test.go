@@ -18,11 +18,15 @@ import (
 )
 
 type stubTransport struct {
-	sent []channel.SendRequest
+	sent   []channel.SendRequest
+	sendFn func(ctx context.Context, channelID string, req channel.SendRequest) (channel.SendResult, error)
 }
 
-func (s *stubTransport) Send(_ context.Context, _ string, req channel.SendRequest) (channel.SendResult, error) {
+func (s *stubTransport) Send(ctx context.Context, chID string, req channel.SendRequest) (channel.SendResult, error) {
 	s.sent = append(s.sent, req)
+	if s.sendFn != nil {
+		return s.sendFn(ctx, chID, req)
+	}
 	return channel.SendResult{Status: "sent", IDs: []string{"p-out-1"}}, nil
 }
 
@@ -181,5 +185,110 @@ func TestBCCEndToEndCLIAndIPCParity(t *testing.T) {
 	code, _, errOut = run("", "message", "check")
 	if code != 1 || !strings.Contains(errOut, "Code: SERVICE_NOT_READY") {
 		t.Fatalf("expected SERVICE_NOT_READY after Drain, got code=%d err=%q", code, errOut)
+	}
+}
+
+func TestDispatcherDrainWaitsForInFlightHandler(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	ws := t.TempDir()
+
+	db, err := storage.Open(ctx, storage.Target{
+		Driver: storage.DialectSQLite,
+		DSN:    filepath.Join(home, "node.sqlite3"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	st := conversation.NewStore(db)
+	r1, err := st.RecordInbound(ctx, "ag-1", "tg-1", "bot1", channel.InboundEvent{
+		ConversationKey: "telegram:1:1001",
+		Kind:            conversation.KindDM,
+		ProviderMsgID:   "m1",
+		SenderID:        "1001",
+		SenderHandle:    "alice",
+		Body:            "hi",
+	}, conversation.ReviewApproved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CheckMessages(ctx, "ag-1", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	tr := &stubTransport{
+		sendFn: func(context.Context, string, channel.SendRequest) (channel.SendResult, error) {
+			close(started)
+			<-release
+			return channel.SendResult{Status: "sent", IDs: []string{"out-slow"}}, nil
+		},
+	}
+
+	disp := bcc.NewDispatcher(st, tr, bcc.DispatcherOptions{})
+	srv, err := ipc.NewServer(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disp.Register(srv)
+	srv.Start(ctx)
+	defer srv.Close()
+
+	tok := srv.IssueToken(ipc.SessionClaims{
+		AgentID:      "ag-1",
+		ActorID:      "ag-1",
+		WorkspaceDir: ws,
+		Mode:         config.ModeDangerousIndividual,
+	})
+	client := &bcc.Client{Endpoint: srv.Endpoint(), Token: tok}
+
+	sendDone := make(chan int, 1)
+	go func() {
+		var out, errBuf bytes.Buffer
+		sendDone <- bcc.RunCLI(ctx, client, []string{"message", "send", "--target", r1.Conversation.Target}, strings.NewReader("slow reply"), &out, &errBuf, bcc.CLIOptions{})
+	}()
+
+	<-started
+
+	drainDone := make(chan error, 1)
+	go func() {
+		drainDone <- disp.Drain(ctx)
+	}()
+
+	// Poll briefly until Drain flips accepting=false; a new request must be rejected while Drain is waiting.
+	deadline := time.Now().Add(2 * time.Second)
+	rejected := false
+	for time.Now().Before(deadline) {
+		var out, errBuf bytes.Buffer
+		code := bcc.RunCLI(ctx, client, []string{"message", "check"}, strings.NewReader(""), &out, &errBuf, bcc.CLIOptions{})
+		if code == 1 && strings.Contains(errBuf.String(), "Code: SERVICE_NOT_READY") {
+			rejected = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !rejected {
+		close(release)
+		t.Fatal("expected Drain to reject new requests with SERVICE_NOT_READY while waiting on in-flight handler")
+	}
+
+	// Drain must NOT have returned yet because the in-flight send is still blocked.
+	select {
+	case err := <-drainDone:
+		close(release)
+		t.Fatalf("Drain returned prematurely while handler was still in flight: %v", err)
+	default:
+	}
+
+	close(release)
+
+	if code := <-sendDone; code != 0 {
+		t.Fatalf("in-flight send failed with exit code %d", code)
+	}
+	if err := <-drainDone; err != nil {
+		t.Fatalf("Drain failed: %v", err)
 	}
 }
