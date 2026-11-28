@@ -34,6 +34,7 @@ const (
 	DefaultGitHubAPI   = "https://api.github.com"
 	maxArchiveBytes    = 256 << 20 // 256 MiB safety cap
 	maxBinaryBytes     = 256 << 20
+	maxReleasePages    = 20
 )
 
 var (
@@ -537,51 +538,72 @@ func resolveReleaseViaGitHubAPI(ctx context.Context, opts Options) (ReleaseInfo,
 		endpoint = fmt.Sprintf("%s/repos/%s/releases?per_page=100", base, opts.Repo)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return ReleaseInfo{}, err
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "bazaar-compute-node")
-
-	resp, err := opts.httpClient().Do(req)
-	if err != nil {
-		return ReleaseInfo{}, fmt.Errorf("upgrade: query release %s: %w", endpoint, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return ReleaseInfo{}, fmt.Errorf("upgrade: release query returned HTTP %d", resp.StatusCode)
-	}
-
 	var rel githubReleaseResp
 	var relVer string
 	if listMode {
-		var list []githubReleaseResp
-		if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&list); err != nil {
-			return ReleaseInfo{}, fmt.Errorf("upgrade: decode release list: %w", err)
-		}
 		found := false
-		for _, item := range list {
-			if item.Draft {
-				continue
+		nextURL := endpoint
+		for page := 0; page < maxReleasePages && nextURL != ""; page++ {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, nextURL, nil)
+			if err != nil {
+				return ReleaseInfo{}, err
 			}
-			ver, ok := parseGitTagVersion(opts.TagPrefix, item.TagName)
-			if !ok {
-				continue
+			req.Header.Set("Accept", "application/vnd.github+json")
+			req.Header.Set("User-Agent", "bazaar-compute-node")
+
+			resp, err := opts.httpClient().Do(req)
+			if err != nil {
+				return ReleaseInfo{}, fmt.Errorf("upgrade: query release %s: %w", nextURL, err)
 			}
-			if !opts.IncludePrerelease && (item.Prerelease || parseSemver(ver).pre != "") {
-				continue
+			if resp.StatusCode != http.StatusOK {
+				_ = resp.Body.Close()
+				return ReleaseInfo{}, fmt.Errorf("upgrade: release query returned HTTP %d", resp.StatusCode)
 			}
-			if !found || CompareVersions(ver, relVer) > 0 {
-				rel = item
-				relVer = ver
-				found = true
+			var list []githubReleaseResp
+			decErr := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&list)
+			linkHeader := resp.Header.Get("Link")
+			_ = resp.Body.Close()
+			if decErr != nil {
+				return ReleaseInfo{}, fmt.Errorf("upgrade: decode release list: %w", decErr)
 			}
+			for _, item := range list {
+				if item.Draft {
+					continue
+				}
+				ver, ok := parseGitTagVersion(opts.TagPrefix, item.TagName)
+				if !ok {
+					continue
+				}
+				if !opts.IncludePrerelease && (item.Prerelease || parseSemver(ver).pre != "") {
+					continue
+				}
+				if !found || CompareVersions(ver, relVer) > 0 {
+					rel = item
+					relVer = ver
+					found = true
+				}
+			}
+			nextURL = parseNextLink(nextURL, linkHeader)
 		}
 		if !found {
 			return ReleaseInfo{}, fmt.Errorf("%w: no eligible releases returned by %s", ErrAssetNotFound, endpoint)
 		}
 	} else {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return ReleaseInfo{}, err
+		}
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("User-Agent", "bazaar-compute-node")
+
+		resp, err := opts.httpClient().Do(req)
+		if err != nil {
+			return ReleaseInfo{}, fmt.Errorf("upgrade: query release %s: %w", endpoint, err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return ReleaseInfo{}, fmt.Errorf("upgrade: release query returned HTTP %d", resp.StatusCode)
+		}
 		if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&rel); err != nil {
 			return ReleaseInfo{}, fmt.Errorf("upgrade: decode release metadata: %w", err)
 		}
@@ -632,6 +654,43 @@ func resolveReleaseViaGitHubAPI(ctx context.Context, opts Options) (ReleaseInfo,
 		DownloadURL: downloadURL,
 		SHA256:      shaDigest,
 	}, nil
+}
+
+func parseNextLink(currentURL, linkHeader string) string {
+	if strings.TrimSpace(linkHeader) == "" {
+		return ""
+	}
+	baseURL, err := url.Parse(currentURL)
+	if err != nil {
+		return ""
+	}
+	for part := range strings.SplitSeq(linkHeader, ",") {
+		sections := strings.Split(strings.TrimSpace(part), ";")
+		if len(sections) < 2 {
+			continue
+		}
+		rawLink := strings.TrimSpace(sections[0])
+		if !strings.HasPrefix(rawLink, "<") || !strings.HasSuffix(rawLink, ">") {
+			continue
+		}
+		isNext := false
+		for _, param := range sections[1:] {
+			k, v, ok := strings.Cut(strings.TrimSpace(param), "=")
+			if ok && strings.EqualFold(strings.TrimSpace(k), "rel") && strings.EqualFold(strings.Trim(strings.TrimSpace(v), `"`), "next") {
+				isNext = true
+				break
+			}
+		}
+		if !isNext {
+			continue
+		}
+		nextParsed, err := baseURL.Parse(strings.TrimSpace(rawLink[1 : len(rawLink)-1]))
+		if err != nil || !strings.EqualFold(nextParsed.Scheme, baseURL.Scheme) || !strings.EqualFold(nextParsed.Host, baseURL.Host) {
+			return ""
+		}
+		return nextParsed.String()
+	}
+	return ""
 }
 
 func fetchChecksum(ctx context.Context, hc *http.Client, sumsURL, assetName string, allowBareHash bool) (string, error) {

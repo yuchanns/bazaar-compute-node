@@ -467,6 +467,65 @@ func TestSubmoduleGoProxyAndExplicitTargetTagDiscovery(t *testing.T) {
 	}
 }
 
+func TestUpgradeGitHubAPIDiscoveryPaginatesAcrossSiblingCommandReleases(t *testing.T) {
+	ctx := context.Background()
+	goos := runtime.GOOS
+	goarch := runtime.GOARCH
+	assetName := upgrade.ExpectedAssetName(goos, goarch)
+	goodSHA := strings.Repeat("c", 64)
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/yuchanns/bazaar-compute-node/releases" {
+			http.NotFound(w, r)
+			return
+		}
+		switch r.URL.Query().Get("page") {
+		case "", "1":
+			w.Header().Set("Link", fmt.Sprintf(`<%s/repos/yuchanns/bazaar-compute-node/releases?per_page=100&page=2>; rel="next"`, srv.URL))
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"tag_name":   "cmd/bcn-migrate/v0.5.0",
+					"draft":      false,
+					"prerelease": false,
+					"assets":     []map[string]any{{"name": assetName, "browser_download_url": srv.URL + "/migrate", "digest": "sha256:" + goodSHA}},
+				},
+				{
+					"tag_name":   "cmd/bcn/v0.4.3-rc.1",
+					"draft":      false,
+					"prerelease": true,
+					"assets":     []map[string]any{{"name": assetName, "browser_download_url": srv.URL + "/rc1", "digest": "sha256:" + goodSHA}},
+				},
+			})
+		case "2":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"tag_name":   "cmd/bcn/v0.4.2",
+					"draft":      false,
+					"prerelease": false,
+					"assets":     []map[string]any{{"name": assetName, "browser_download_url": srv.URL + "/stable", "digest": "sha256:" + goodSHA}},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	chk, err := upgrade.Check(ctx, upgrade.Options{
+		CurrentVersion: "0.4.0",
+		GitHubAPIBase:  srv.URL,
+		GOOS:           goos,
+		GOARCH:         goarch,
+	})
+	if err != nil {
+		t.Fatalf("paginated GitHub API Check failed: %v", err)
+	}
+	if chk.UpToDate || chk.LatestVersion != "0.4.2" || chk.Release.TagName != "cmd/bcn/v0.4.2" {
+		t.Fatalf("expected paginated stable release 0.4.2 (cmd/bcn/v0.4.2), got %+v", chk)
+	}
+}
+
 func TestIsReleaseTagRejectsAllGoPseudoVersionForms(t *testing.T) {
 	valid := []string{"v0.4.0", "v0.4.0-rc.1", "v1.2.3-beta.2", "0.4.1"}
 	for _, v := range valid {
