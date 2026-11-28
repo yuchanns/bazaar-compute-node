@@ -1,81 +1,38 @@
 name: CI
 
 on:
+  push:
+    branches:
+      - "0.4"
   pull_request:
+    branches:
+      - "0.4"
 
 permissions:
   contents: read
 
 concurrency:
-  group: pull-request-${{ github.event.pull_request.number }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-defaults:
-  run:
-    shell: bash
-
 jobs:
-  plan:
-    name: Plan
-    runs-on: ubuntu-latest
-    outputs:
-      matrix: ${{ steps.plan.outputs.matrix }}
-      has_packages: ${{ steps.plan.outputs.has_packages }}
-      has_tests: ${{ steps.plan.outputs.has_tests }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-
-      - name: Setup workspace
-        uses: ./.github/actions/setup
-
-      - name: Generate package matrix
-        id: plan
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
-        run: uv run --no-sync scripts/ci.py plan --base "$BASE" --head "$HEAD" --github-output "$GITHUB_OUTPUT"
-
-  checks:
-    name: Checks
-    needs: plan
-    if: needs.plan.outputs.has_packages == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Setup workspace
-        uses: ./.github/actions/setup
-
-      - name: Run static checks
-        uses: ./.github/actions/checks
-        with:
-          packages: ${{ join(fromJson(needs.plan.outputs.matrix).package, ' ') }}
-
-  tests:
-    name: ${{ matrix.component }} / ${{ matrix.os }}
-    needs: [plan, checks]
-    if: needs.plan.outputs.has_tests == 'true'
-    runs-on: ${{ matrix.os }}
+  test:
+    name: Test (${{ matrix.os }})
     strategy:
       fail-fast: false
-      max-parallel: 3
-      matrix: ${{ fromJson(needs.plan.outputs.matrix).tests }}
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
-      - name: Enable Git symbolic links on Windows
-        if: runner.os == 'Windows'
-        run: git config --global core.symlinks true
+      - uses: actions/checkout@v4
 
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Setup workspace
-        uses: ./.github/actions/setup
-
-      - name: Verify package
-        uses: ./.github/actions/test
+      - uses: actions/setup-go@v5
         with:
-          package: ${{ matrix.package }}
+          go-version-file: go.mod
+          cache: true
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -race -count=1 ./...

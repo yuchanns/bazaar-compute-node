@@ -1,0 +1,15 @@
+# {{.ManagedMarker}}
+[Unit]
+Description=Bazaar Compute Node Supervisor
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory={{.HomeDirRaw}}
+Environment={{.HomeEnv}}
+ExecStart={{.BinaryPath}} service supervise --home {{.HomeDir}}{{if .EnvFile}} --env-file {{.EnvFile}}{{end}}{{if .Bootstrap}} --bootstrap {{.Bootstrap}}{{end}}
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

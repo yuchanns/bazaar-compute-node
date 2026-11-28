@@ -1,0 +1,328 @@
+package upgrade_test
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/yuchanns/bazaar-compute-node/internal/upgrade"
+)
+
+func makeArchive(t *testing.T, goos string, binBytes []byte) []byte {
+	t.Helper()
+	binName := "bcn"
+	if goos == "windows" {
+		binName = "bcn.exe"
+	}
+	var buf bytes.Buffer
+	if goos == "windows" {
+		zw := zip.NewWriter(&buf)
+		w, err := zw.Create(binName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(binBytes); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	if err := tw.WriteHeader(&tar.Header{
+		Name: binName,
+		Mode: 0o755,
+		Size: int64(len(binBytes)),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(binBytes); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestCompareVersions(t *testing.T) {
+	if upgrade.CompareVersions("0.4.0", "0.4.1") >= 0 {
+		t.Fatal("expected 0.4.0 < 0.4.1")
+	}
+	if upgrade.CompareVersions("v0.4.1", "0.4.1") != 0 {
+		t.Fatal("expected v0.4.1 == 0.4.1")
+	}
+	if upgrade.CompareVersions("0.4.0", "0.4.0-rc.1") <= 0 {
+		t.Fatal("expected release 0.4.0 > prerelease 0.4.0-rc.1")
+	}
+	if upgrade.CompareVersions("0.4.0-rc.10", "0.4.0-rc.2") <= 0 {
+		t.Fatal("expected 0.4.0-rc.10 > 0.4.0-rc.2 (numeric SemVer prerelease comparison)")
+	}
+	if upgrade.CompareVersions("1.0.0", "0.9.9") <= 0 {
+		t.Fatal("expected 1.0.0 > 0.9.9")
+	}
+}
+
+func TestUpgradeCheckApplyChecksumAndSupervisorProtection(t *testing.T) {
+	ctx := context.Background()
+	goos := runtime.GOOS
+	goarch := runtime.GOARCH
+	assetName := upgrade.ExpectedAssetName(goos, goarch)
+
+	newBinContent := []byte("#!/bin/sh\necho bcn 0.4.2\n")
+	if goos == "windows" {
+		newBinContent = []byte("fake-windows-binary-0.4.2")
+	}
+	archiveBytes := makeArchive(t, goos, newBinContent)
+	sum := sha256.Sum256(archiveBytes)
+	goodSHA := hex.EncodeToString(sum[:])
+
+	serveBadChecksum := false
+	omitChecksum := false
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/yuchanns/bazaar-compute-node/releases/latest":
+			assets := []map[string]any{{
+				"name":                 assetName,
+				"browser_download_url": srv.URL + "/dl/" + assetName + "?token=presigned",
+			}}
+			if !omitChecksum {
+				assets = append(assets, map[string]any{
+					"name":                 "SHA256SUMS",
+					"browser_download_url": srv.URL + "/dl/SHA256SUMS",
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "v0.4.2",
+				"assets":   assets,
+			})
+		case "/dl/" + assetName:
+			_, _ = w.Write(archiveBytes)
+		case "/dl/SHA256SUMS":
+			hash := goodSHA
+			if serveBadChecksum {
+				hash = strings.Repeat("0", 64)
+			}
+			_, _ = fmt.Fprintf(w, "%s  %s\n", hash, assetName)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Check detects 0.4.0 -> 0.4.2.
+	chk, err := upgrade.Check(ctx, upgrade.Options{
+		CurrentVersion: "0.4.0",
+		GitHubAPIBase:  srv.URL,
+		GOOS:           goos,
+		GOARCH:         goarch,
+	})
+	if err != nil {
+		t.Fatalf("Check failed: %v", err)
+	}
+	if chk.UpToDate || chk.LatestVersion != "0.4.2" || chk.Release.SHA256 != goodSHA {
+		t.Fatalf("unexpected Check result: %+v", chk)
+	}
+
+	targetDir := t.TempDir()
+	targetBin := filepath.Join(targetDir, "bcn")
+	if goos == "windows" {
+		targetBin = filepath.Join(targetDir, "bcn.exe")
+	}
+	if err := os.WriteFile(targetBin, []byte("old-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Fail-closed when SHA256SUMS is missing.
+	omitChecksum = true
+	_, err = upgrade.Apply(ctx, upgrade.Options{
+		CurrentVersion: "0.4.0",
+		GitHubAPIBase:  srv.URL,
+		TargetPath:     targetBin,
+		SkipVerify:     true,
+	})
+	if !errors.Is(err, upgrade.ErrChecksumMissing) {
+		t.Fatalf("expected ErrChecksumMissing, got %v", err)
+	}
+	omitChecksum = false
+
+	// 3. Fail-closed when SHA256SUMS mismatches.
+	serveBadChecksum = true
+	_, err = upgrade.Apply(ctx, upgrade.Options{
+		CurrentVersion: "0.4.0",
+		GitHubAPIBase:  srv.URL,
+		TargetPath:     targetBin,
+		SkipVerify:     true,
+	})
+	if !errors.Is(err, upgrade.ErrChecksumMismatch) {
+		t.Fatalf("expected ErrChecksumMismatch, got %v", err)
+	}
+	serveBadChecksum = false
+
+	// 4. Refuse overwriting ephemeral supervisor copy bcn.running.
+	runningCopy := filepath.Join(targetDir, "bcn.running")
+	if _, err := upgrade.Apply(ctx, upgrade.Options{
+		CurrentVersion: "0.4.0",
+		GitHubAPIBase:  srv.URL,
+		TargetPath:     runningCopy,
+		SkipVerify:     true,
+	}); err == nil || !strings.Contains(err.Error(), "bcn.running") {
+		t.Fatalf("expected bcn.running protection error, got %v", err)
+	}
+
+	// 5. Happy path: downloads archive with query string, verifies SHA-256, extracts, and atomically replaces binary!
+	res, err := upgrade.Apply(ctx, upgrade.Options{
+		CurrentVersion: "0.4.0",
+		GitHubAPIBase:  srv.URL,
+		TargetPath:     targetBin,
+		SkipVerify:     goos == "windows", // on Unix, #!/bin/sh mock actually passes real `bcn version` smoke test!
+	})
+	if err != nil {
+		t.Fatalf("Apply failed: %v", err)
+	}
+	if !res.Applied || res.LatestVersion != "0.4.2" {
+		t.Fatalf("unexpected Apply result: %+v", res)
+	}
+	gotBytes, err := os.ReadFile(targetBin)
+	if err != nil || !bytes.Equal(gotBytes, newBinContent) {
+		t.Fatalf("target binary was not replaced cleanly: got=%q err=%v", string(gotBytes), err)
+	}
+}
+
+func TestGoProxyDiscoveryDirectDownloadAndPrereleaseSelection(t *testing.T) {
+	ctx := context.Background()
+	goos := runtime.GOOS
+	goarch := runtime.GOARCH
+	assetName := upgrade.ExpectedAssetName(goos, goarch)
+
+	newBinContent := []byte("#!/bin/sh\necho bcn 0.4.5\n")
+	if goos == "windows" {
+		newBinContent = []byte("fake-windows-binary-0.4.5")
+	}
+	archiveBytes := makeArchive(t, goos, newBinContent)
+	sum := sha256.Sum256(archiveBytes)
+	goodSHA := hex.EncodeToString(sum[:])
+
+	// First proxy intentionally fails (503) to exercise multi-proxy fallback.
+	failingProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "mirror unavailable", http.StatusServiceUnavailable)
+	}))
+	defer failingProxy.Close()
+
+	// Second proxy implements GOPROXY protocol including uppercase module escaping (MyOrg -> !my!org).
+	goodProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/github.com/!my!org/bazaar-compute/@latest":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Version": "v0.4.5",
+				"Time":    "2026-11-24T12:00:00Z",
+			})
+		case "/github.com/!my!org/bazaar-compute/@v/list":
+			_, _ = w.Write([]byte("v0.4.0\nv0.4.5\nv0.4.6-rc.2\nv0.4.6-rc.10\nv0.0.0-20261124010203-abcdef123456\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer goodProxy.Close()
+
+	// Direct GitHub Release server (ZERO api.github.com calls!).
+	var apiHits int
+	releaseSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/repos/") {
+			apiHits++
+			http.Error(w, "api.github.com must not be called", http.StatusForbidden)
+			return
+		}
+		switch r.URL.Path {
+		case "/MyOrg/bazaar-compute/releases/download/v0.4.5/SHA256SUMS",
+			"/MyOrg/bazaar-compute/releases/download/v0.4.6-rc.10/SHA256SUMS":
+			_, _ = fmt.Fprintf(w, "%s  %s\n", goodSHA, assetName)
+		case "/MyOrg/bazaar-compute/releases/download/v0.4.5/" + assetName:
+			_, _ = w.Write(archiveBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer releaseSrv.Close()
+
+	proxyChain := failingProxy.URL + "," + goodProxy.URL + ",direct"
+
+	// 1. Stable check uses @latest + direct SHA256SUMS with multi-proxy fallback and uppercase escaping.
+	chk, err := upgrade.Check(ctx, upgrade.Options{
+		CurrentVersion:      "0.4.0",
+		Repo:                "MyOrg/bazaar-compute",
+		GoProxy:             proxyChain,
+		ReleaseDownloadBase: releaseSrv.URL,
+		GOOS:                goos,
+		GOARCH:              goarch,
+	})
+	if err != nil {
+		t.Fatalf("GOPROXY Check failed: %v", err)
+	}
+	if chk.UpToDate || chk.LatestVersion != "0.4.5" || chk.Release.SHA256 != goodSHA {
+		t.Fatalf("unexpected GOPROXY Check result: %+v", chk)
+	}
+
+	// 2. Prerelease current version auto-enables @v/list and selects v0.4.6-rc.10 over rc.2 while ignoring pseudo-versions.
+	preChk, err := upgrade.Check(ctx, upgrade.Options{
+		CurrentVersion:      "0.4.6-rc.1",
+		Repo:                "MyOrg/bazaar-compute",
+		GoProxy:             proxyChain,
+		ReleaseDownloadBase: releaseSrv.URL,
+		GOOS:                goos,
+		GOARCH:              goarch,
+	})
+	if err != nil {
+		t.Fatalf("prerelease GOPROXY Check failed: %v", err)
+	}
+	if preChk.UpToDate || preChk.LatestVersion != "0.4.6-rc.10" {
+		t.Fatalf("expected prerelease latest 0.4.6-rc.10, got %+v", preChk)
+	}
+
+	// 3. Direct Apply downloads via ReleaseDownloadBase, verifies SHA-256, and swaps binary cleanly with zero GitHub API calls.
+	targetBin := filepath.Join(t.TempDir(), "bcn")
+	if goos == "windows" {
+		targetBin += ".exe"
+	}
+	if err := os.WriteFile(targetBin, []byte("old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	res, err := upgrade.Apply(ctx, upgrade.Options{
+		CurrentVersion:      "0.4.0",
+		Repo:                "MyOrg/bazaar-compute",
+		GoProxy:             proxyChain,
+		ReleaseDownloadBase: releaseSrv.URL,
+		TargetPath:          targetBin,
+		SkipVerify:          goos == "windows",
+	})
+	if err != nil {
+		t.Fatalf("direct Apply failed: %v", err)
+	}
+	if !res.Applied || res.LatestVersion != "0.4.5" {
+		t.Fatalf("unexpected Apply result: %+v", res)
+	}
+	if apiHits != 0 {
+		t.Fatalf("expected zero GitHub API calls, got %d", apiHits)
+	}
+}
