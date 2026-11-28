@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"uuid"
 
@@ -102,8 +103,7 @@ type Store struct {
 	convStore *conversation.Store
 	clock     func() int64
 
-	pokeMu sync.RWMutex
-	pokeFn func()
+	pokeFn atomic.Pointer[func()]
 
 	locksMu sync.Mutex
 	locks   map[string]*convLockEntry
@@ -128,17 +128,16 @@ func (s *Store) SetClock(fn func() int64) {
 
 // SetPoke registers a callback invoked after reminder mutations to wake the frontier scheduler.
 func (s *Store) SetPoke(fn func()) {
-	s.pokeMu.Lock()
-	s.pokeFn = fn
-	s.pokeMu.Unlock()
+	if fn == nil {
+		s.pokeFn.Store(nil)
+		return
+	}
+	s.pokeFn.Store(&fn)
 }
 
 func (s *Store) poke() {
-	s.pokeMu.RLock()
-	fn := s.pokeFn
-	s.pokeMu.RUnlock()
-	if fn != nil {
-		fn()
+	if fn := s.pokeFn.Load(); fn != nil && *fn != nil {
+		(*fn)()
 	}
 }
 
@@ -166,12 +165,6 @@ func (s *Store) lockConv(convID string) func() {
 		}
 		s.locksMu.Unlock()
 	}
-}
-
-func (s *Store) activeLockCount() int {
-	s.locksMu.Lock()
-	defer s.locksMu.Unlock()
-	return len(s.locks)
 }
 
 func (s *Store) db(ctx context.Context) (*storage.DB, error) {

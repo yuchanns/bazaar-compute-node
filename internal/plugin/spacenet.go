@@ -258,7 +258,7 @@ func (s *pluginActorService) Init(actor *spnrt.Actor, launchToken string) error 
 	}
 	s.inst = inst
 
-	loop, err := luatask.NewActor(actor, state, luatask.Options{
+	loop, err := luatask.New(actor, state, luatask.Options{
 		Context: spec.instCtx,
 		OnError: func(e error) {
 			if inst.onError != nil {

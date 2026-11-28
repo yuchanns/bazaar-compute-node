@@ -56,10 +56,11 @@ type turnAttempt struct {
 	cancel       context.CancelFunc
 	startDone    chan struct{}
 
+	primary wakeupItem
+	started atomic.Bool
+
 	mu           sync.Mutex
-	primary      wakeupItem
 	participants map[string]wakeupItem
-	started      bool
 }
 
 func (ta *turnAttempt) addParticipants(items []wakeupItem) {
@@ -76,8 +77,6 @@ func (ta *turnAttempt) addParticipants(items []wakeupItem) {
 }
 
 func (ta *turnAttempt) primaryParticipant() (wakeupItem, bool) {
-	ta.mu.Lock()
-	defer ta.mu.Unlock()
 	if ta.primary.conversation.ID == "" {
 		return wakeupItem{}, false
 	}
@@ -627,9 +626,7 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 			return []any{false, "turn attempt closed", "interrupted", false}
 		}
 		ta := raw.(*turnAttempt)
-		ta.mu.Lock()
-		ta.started = true
-		ta.mu.Unlock()
+		ta.started.Store(true)
 		defer close(ta.startDone)
 
 		if ta.slot == nil || ta.slot.adapter == nil {
@@ -673,18 +670,13 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 			// Cancel turnCtx BEFORE unwinding so turn-scoped pending approvals invoke
 			// CancelInteraction and clean up immediately.
 			ta.cancel()
-			if waitUnwind {
-				ta.mu.Lock()
-				started := ta.started
-				ta.mu.Unlock()
-				if started {
-					unwind := time.NewTimer(300 * time.Millisecond)
-					select {
-					case <-ta.startDone:
-					case <-unwind.C:
-					}
-					unwind.Stop()
+			if waitUnwind && ta.started.Load() {
+				unwind := time.NewTimer(300 * time.Millisecond)
+				select {
+				case <-ta.startDone:
+				case <-unwind.C:
 				}
+				unwind.Stop()
 			}
 			h.kernel.clearActiveAttempt(ta.agentID, ta.actorID, ta)
 		}

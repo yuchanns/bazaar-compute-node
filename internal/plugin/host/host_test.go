@@ -42,11 +42,27 @@ func startInlinePlugin(
 	if err != nil {
 		t.Fatalf("pack inline plugin: %v", err)
 	}
-	arc, err := plugin.InspectArchiveBytes(zipData, plugin.HostNode, "0.4.0", plugin.DefaultArchiveLimits())
+	zipPath := filepath.Join(t.TempDir(), "plugin.zip")
+	if err := os.WriteFile(zipPath, zipData, 0o600); err != nil {
+		t.Fatalf("write inline plugin archive: %v", err)
+	}
+	store := plugin.NewPackageStore(t.TempDir(), plugin.HostNode, "0.4.0")
+	ctx := context.Background()
+	insp, err := store.InspectArchive(ctx, zipPath, "")
 	if err != nil {
 		t.Fatalf("inspect inline plugin: %v", err)
 	}
-	inst, err := plugin.StartArchiveInstance(context.Background(), arc, arc.Manifest.Permissions, overrides, cfg)
+	if _, err := store.Install(ctx, plugin.InstallOptions{
+		ArchivePath: zipPath,
+		Source:      "local:" + zipPath,
+		ApproveHash: insp.ApprovalHash,
+	}); err != nil {
+		t.Fatalf("install inline plugin: %v", err)
+	}
+	if err := store.SetOverrides(insp.Archive.Manifest.ID, overrides); err != nil {
+		t.Fatalf("set inline plugin overrides: %v", err)
+	}
+	inst, err := plugin.StartInstance(ctx, store, insp.Archive.Manifest.ID, cfg)
 	if err != nil {
 		t.Fatalf("start inline plugin: %v", err)
 	}

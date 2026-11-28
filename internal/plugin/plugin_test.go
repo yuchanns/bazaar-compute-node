@@ -808,11 +808,8 @@ main = "index.lua"
 		if err != nil {
 			t.Fatal(err)
 		}
-		arc, err := plugin.InspectArchiveBytes(zipData, plugin.HostNode, "0.4.0", plugin.DefaultArchiveLimits())
-		if err != nil {
-			t.Fatal(err)
-		}
-		inst, err := plugin.StartArchiveInstance(ctx, arc, arc.Manifest.Permissions, plugin.PermissionOverrides{}, plugin.InstanceConfig{})
+		store, id := installPackedPlugin(t, zipData)
+		inst, err := plugin.StartInstance(ctx, store, id, plugin.InstanceConfig{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -867,10 +864,10 @@ main = "index.lua"
 `),
 			"index.lua":   []byte(`return { connect = function() return "alive" end, send = function() end, disconnect = function() end }`),
 		})
-		leakyArc, _ := plugin.InspectArchiveBytes(leakyZip, plugin.HostNode, "0.4.0", plugin.DefaultArchiveLimits())
-		healthyArc, _ := plugin.InspectArchiveBytes(healthyZip, plugin.HostNode, "0.4.0", plugin.DefaultArchiveLimits())
+		leakyStore, leakyID := installPackedPlugin(t, leakyZip)
+		healthyStore, healthyID := installPackedPlugin(t, healthyZip)
 
-		leakyInst, err := plugin.StartArchiveInstance(ctx, leakyArc, leakyArc.Manifest.Permissions, plugin.PermissionOverrides{}, plugin.InstanceConfig{
+		leakyInst, err := plugin.StartInstance(ctx, leakyStore, leakyID, plugin.InstanceConfig{
 			MemoryLimit: 1 << 20,
 		})
 		if err != nil {
@@ -878,7 +875,7 @@ main = "index.lua"
 		}
 		defer leakyInst.Stop()
 
-		healthyInst, err := plugin.StartArchiveInstance(ctx, healthyArc, healthyArc.Manifest.Permissions, plugin.PermissionOverrides{}, plugin.InstanceConfig{
+		healthyInst, err := plugin.StartInstance(ctx, healthyStore, healthyID, plugin.InstanceConfig{
 			MemoryLimit: 4 << 20,
 		})
 		if err != nil {
@@ -926,11 +923,11 @@ main = "index.lua"
 				return M
 			`),
 		})
-		arc, _ := plugin.InspectArchiveBytes(pollZip, plugin.HostNode, "0.4.0", plugin.DefaultArchiveLimits())
+		store, id := installPackedPlugin(t, pollZip)
 
 		var idleCount atomic.Int32
 		idleReached := make(chan struct{}, 1)
-		inst, err := plugin.StartArchiveInstance(ctx, arc, arc.Manifest.Permissions, plugin.PermissionOverrides{}, plugin.InstanceConfig{
+		inst, err := plugin.StartInstance(ctx, store, id, plugin.InstanceConfig{
 			OnIdle: func() {
 				if idleCount.Add(1) == 1 {
 					select {
@@ -1021,11 +1018,8 @@ main = "index.lua"
 				return M
 			`),
 		})
-		cleanArc, err := plugin.InspectArchiveBytes(cleanZip, plugin.HostNode, "0.4.0", plugin.DefaultArchiveLimits())
-		if err != nil {
-			t.Fatal(err)
-		}
-		inst, err := plugin.StartArchiveInstance(ctx, cleanArc, cleanArc.Manifest.Permissions, plugin.PermissionOverrides{}, plugin.InstanceConfig{})
+		store, id := installPackedPlugin(t, cleanZip)
+		inst, err := plugin.StartInstance(ctx, store, id, plugin.InstanceConfig{})
 		if err != nil {
 			t.Fatalf("start clean plugin: %v", err)
 		}
@@ -1060,19 +1054,16 @@ main = "index.lua"
 `),
 			"index.lua":   []byte(`while true do end return { connect = function() end, send = function() end, disconnect = function() end }`),
 		})
-		arc, err := plugin.InspectArchiveBytes(spinZip, plugin.HostNode, "0.4.0", plugin.DefaultArchiveLimits())
-		if err != nil {
-			t.Fatal(err)
-		}
+		store, id := installPackedPlugin(t, spinZip)
 		startCtx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
 		defer cancel()
 		start := time.Now()
-		_, err = plugin.StartArchiveInstance(startCtx, arc, arc.Manifest.Permissions, plugin.PermissionOverrides{}, plugin.InstanceConfig{})
+		_, err := plugin.StartInstance(startCtx, store, id, plugin.InstanceConfig{})
 		if err == nil {
 			t.Fatal("expected infinite loop top-level load to fail when context expires")
 		}
 		if elapsed := time.Since(start); elapsed > 2*time.Second {
-			t.Fatalf("StartArchiveInstance blocked for %v after context expired", elapsed)
+			t.Fatalf("StartInstance blocked for %v after context expired", elapsed)
 		}
 	})
 
@@ -1106,11 +1097,8 @@ main = "index.lua"
 				return M
 			`),
 		})
-		arc, err := plugin.InspectArchiveBytes(qZip, plugin.HostNode, "0.4.0", plugin.DefaultArchiveLimits())
-		if err != nil {
-			t.Fatal(err)
-		}
-		inst, err := plugin.StartArchiveInstance(ctx, arc, arc.Manifest.Permissions, plugin.PermissionOverrides{}, plugin.InstanceConfig{})
+		store, id := installPackedPlugin(t, qZip)
+		inst, err := plugin.StartInstance(ctx, store, id, plugin.InstanceConfig{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1690,10 +1678,32 @@ main = "index.lua"
 	})
 }
 
+func installPackedPlugin(t *testing.T, zipData []byte) (*plugin.PackageStore, string) {
+	t.Helper()
+	zipPath := filepath.Join(t.TempDir(), "plugin.zip")
+	if err := os.WriteFile(zipPath, zipData, 0o600); err != nil {
+		t.Fatalf("write plugin archive: %v", err)
+	}
+	store := plugin.NewPackageStore(t.TempDir(), plugin.HostNode, "0.4.0")
+	ctx := context.Background()
+	insp, err := store.InspectArchive(ctx, zipPath, "")
+	if err != nil {
+		t.Fatalf("inspect plugin archive: %v", err)
+	}
+	if _, err := store.Install(ctx, plugin.InstallOptions{
+		ArchivePath: zipPath,
+		Source:      "local:" + zipPath,
+		ApproveHash: insp.ApprovalHash,
+	}); err != nil {
+		t.Fatalf("install plugin archive: %v", err)
+	}
+	return store, insp.Archive.Manifest.ID
+}
+
 func TestSpaceNetPluginActorRuntime(t *testing.T) {
 	ctx := context.Background()
 
-	mkArc := func(id string) *plugin.Archive {
+	mkPlugin := func(id string) (*plugin.PackageStore, string) {
 		t.Helper()
 		raw, err := plugin.PackArchive(map[string][]byte{
 			"plugin.toml": []byte(fmt.Sprintf("id = %q\nname = %q\nkind = \"channel\"\nversion = \"0.4.0\"\napi_version = 1\nmin_host_version = \"0.4.0\"\nmain = \"index.lua\"\n", id, id)),
@@ -1712,11 +1722,7 @@ func TestSpaceNetPluginActorRuntime(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		arc, err := plugin.InspectArchiveBytes(raw, plugin.HostNode, "0.4.0", plugin.DefaultArchiveLimits())
-		if err != nil {
-			t.Fatal(err)
-		}
-		return arc
+		return installPackedPlugin(t, raw)
 	}
 
 	t.Run("requires SpaceNetContrib on custom nodes", func(t *testing.T) {
@@ -1726,8 +1732,8 @@ func TestSpaceNetPluginActorRuntime(t *testing.T) {
 		}
 		defer bare.Close()
 
-		arc := mkArc("ch-bare")
-		_, err = plugin.StartArchiveInstance(ctx, arc, arc.Manifest.Permissions, plugin.PermissionOverrides{}, plugin.InstanceConfig{
+		store, id := mkPlugin("ch-bare")
+		_, err = plugin.StartInstance(ctx, store, id, plugin.InstanceConfig{
 			SpaceNet: bare,
 		})
 		if err == nil || !strings.Contains(err.Error(), "SpaceNetContrib") {
@@ -1742,10 +1748,10 @@ func TestSpaceNetPluginActorRuntime(t *testing.T) {
 		}
 		defer snNode.Close()
 
-		arc1 := mkArc("ch-sn-1")
-		arc2 := mkArc("ch-sn-2")
+		store1, id1 := mkPlugin("ch-sn-1")
+		store2, id2 := mkPlugin("ch-sn-2")
 
-		inst1, err := plugin.StartArchiveInstance(ctx, arc1, arc1.Manifest.Permissions, plugin.PermissionOverrides{}, plugin.InstanceConfig{
+		inst1, err := plugin.StartInstance(ctx, store1, id1, plugin.InstanceConfig{
 			InstanceID: "sn-1",
 			SpaceNet:   snNode,
 		})
@@ -1754,7 +1760,7 @@ func TestSpaceNetPluginActorRuntime(t *testing.T) {
 		}
 		defer inst1.Stop()
 
-		inst2, err := plugin.StartArchiveInstance(ctx, arc2, arc2.Manifest.Permissions, plugin.PermissionOverrides{}, plugin.InstanceConfig{
+		inst2, err := plugin.StartInstance(ctx, store2, id2, plugin.InstanceConfig{
 			InstanceID: "sn-2",
 			SpaceNet:   snNode,
 		})

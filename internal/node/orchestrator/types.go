@@ -103,8 +103,7 @@ type Orchestrator struct {
 	cancel      context.CancelFunc
 
 	saveMu    sync.Mutex
-	upgradeMu sync.Mutex
-	upgrading bool
+	upgrading atomic.Bool
 	reloadMu  sync.Mutex
 	attMatMu  sync.Mutex
 
@@ -203,6 +202,5 @@ type agentRuntime struct {
 	channels  map[string]*channelSlot
 	harnesses []*harnessSlot
 	notified  map[string]int64 // conversationID -> highest seq queued to actor
-	recovered bool
 	published atomic.Bool
 }
