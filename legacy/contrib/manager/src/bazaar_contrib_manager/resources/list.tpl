@@ -1,1 +1,0 @@
-{{ rows | table(("Package", "Version")) }}
