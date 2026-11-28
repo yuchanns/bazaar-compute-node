@@ -54,9 +54,9 @@ New conversations wait for approval before waking an agent (`bcn agent review li
 
 ## Plugins / 插件
 
-Channels, harnesses, and bridges are distributed as standalone plugins under [`open-bazaar`](https://github.com/open-bazaar). Use `bcn plugin search` to discover available plugins.
+Channels, harnesses, and bridges are standalone sandboxed plugins discovered directly from GitHub (`topic:bazaar-compute-plugin`) or installed via `owner/repo`, URL, or a local archive. Anyone can publish a plugin by adding the `bazaar-compute-plugin` topic to their repository and publishing a GitHub Release; run `bcn plugin search` to browse discoverable plugins.
 
-渠道、运行时与桥接均以独立插件的形式发布在 [`open-bazaar`](https://github.com/open-bazaar)，可使用 `bcn plugin search` 查看可用插件。
+渠道、运行时与桥接均为独立的沙箱插件，支持直接通过 GitHub Topic（`topic:bazaar-compute-plugin`）发现，或通过 `owner/repo`、URL 与本地压缩包安装。任何开发者都可以为仓库添加 `bazaar-compute-plugin` topic 并发布 GitHub Release 来分发插件；运行 `bcn plugin search` 即可浏览可发现的插件。
 
 ## License / 许可证
 
