@@ -35,6 +35,11 @@ type TimerManager struct {
 type luaTimerHandle struct {
 	mgr *TimerManager
 	tm  *timerwheel.Timer
+
+	waitMu     sync.Mutex
+	waitActive bool
+	waitCtx    context.Context
+	waitDone   chan struct{}
 }
 
 // NewTimerManager constructs a TimerManager bound to loop and shared wheel.
@@ -141,9 +146,45 @@ func (m *TimerManager) registerMetatable(s *moelua.State) error {
 		if err != nil {
 			return 0, err
 		}
+		callCtx := h.mgr.loop.CurrentCallContext()
+		if callCtx == nil {
+			callCtx = h.mgr.base
+		}
+		if callCtx.Err() != nil {
+			return 0, callCtx.Err()
+		}
+		h.waitMu.Lock()
+		for h.waitActive {
+			if h.waitCtx != nil && h.waitCtx.Err() != nil {
+				done := h.waitDone
+				h.waitMu.Unlock()
+				<-done
+				h.waitMu.Lock()
+				continue
+			}
+			h.waitMu.Unlock()
+			return 0, timerwheel.ErrTimerAlreadyWaited
+		}
+		doneCh := make(chan struct{})
+		h.waitActive = true
+		h.waitCtx = callCtx
+		h.waitDone = doneCh
+		h.waitMu.Unlock()
+
 		opID, resolve := h.mgr.loop.NewAsyncOp()
 		go func() {
-			waitErr := h.tm.Wait(h.mgr.base)
+			waitCtx, cancelWait := context.WithCancel(callCtx)
+			stopBase := context.AfterFunc(h.mgr.base, cancelWait)
+			waitErr := h.tm.Wait(waitCtx)
+			stopBase()
+			cancelWait()
+
+			h.waitMu.Lock()
+			h.waitActive = false
+			h.waitCtx = nil
+			close(doneCh)
+			h.waitMu.Unlock()
+
 			if !errors.Is(waitErr, timerwheel.ErrTimerAlreadyWaited) {
 				h.mgr.untrack(h.tm.ID())
 			}

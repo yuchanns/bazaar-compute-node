@@ -605,3 +605,93 @@ func TestPluginConfigSourceWatchBurstDoesNotDeadlockOnCallbackLoad(t *testing.T)
 		t.Fatalf("timed out waiting for 32 burst watch deliveries (got %d)", received.Load())
 	}
 }
+
+func TestPluginConfigSourceAdvancesRevisionWhenCacheWriteFails(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	zips := t.TempDir()
+	store := plugin.NewPackageStore(home, plugin.HostNode, "0.4.0")
+
+	installInfraPlugin(t, store, zips, "cfg-failcache.zip", `{
+		"id": "mock-config-failcache",
+		"name": "Fail Cache Config Source",
+		"kind": "config-source",
+		"version": "0.4.0",
+		"apiVersion": 1,
+		"minHostVersion": "0.4.0",
+		"main": "index.lua",
+		"permissions": { "cache": true }
+	}`, `
+		local task = require("bazaar.task")
+		local timers = require("bazaar.timers")
+		local emitWatch = nil
+		local M = {}
+		function M.load()
+			return {
+				revision = 1,
+				document = 'version = 1\nrevision = 1\ndiscovery_topic = "topic-v1"\n'
+			}
+		end
+		function M.save(_ctx, _opts, req)
+			local nextRev = (req.expectedRevision or 0) + 1
+			if emitWatch then
+				task.fork(function()
+					timers.sleep(15)
+					emitWatch({
+						revision = 1,
+						document = 'version = 1\nrevision = 1\ndiscovery_topic = "reverted-v1"\n'
+					})
+				end)
+			end
+			return {
+				revision = nextRev,
+				document = req.document
+			}
+		end
+		function M.watch(_ctx, _opts, emit)
+			emitWatch = emit
+		end
+		return M
+	`)
+
+	cache, err := bootstrap.NewEncryptedCache(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Block config-source.enc with a non-empty directory so EncryptedCache.Write reliably fails on all OSes.
+	blockerDir := filepath.Join(home, "cache", "config-source.enc")
+	if err := os.MkdirAll(filepath.Join(blockerDir, "keep"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	src, err := bootstrap.NewPluginConfigSource(ctx, store, "mock-config-failcache", map[string]any{}, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+
+	cfg1, err := src.Load(ctx)
+	if err != nil || cfg1.Revision != 1 {
+		t.Fatalf("Load rev 1 failed: cfg=%+v err=%v", cfg1, err)
+	}
+
+	var reverted atomic.Bool
+	if err := src.Watch(ctx, func(updated config.Config) {
+		if updated.Revision < 2 {
+			reverted.Store(true)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg1.DiscoveryTopic = "saved-v2"
+	saved, err := src.Save(ctx, cfg1, cfg1.Revision)
+	if err != nil || saved.Revision != 2 {
+		t.Fatalf("Save rev 2 failed: saved=%+v err=%v", saved, err)
+	}
+
+	time.Sleep(120 * time.Millisecond)
+	if reverted.Load() {
+		t.Fatal("delayed revision-1 watch event bypassed revision guard when cache write failed")
+	}
+}

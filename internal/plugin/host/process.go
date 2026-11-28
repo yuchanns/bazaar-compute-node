@@ -1,7 +1,6 @@
 package host
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -48,22 +47,61 @@ type ProcessManager struct {
 	closed bool
 }
 
+const maxBufferedPipeBytes = 256 << 10 // 256 KiB default backpressure ceiling unless a reader needs more
+
 type utf8PipeStream struct {
-	mu      sync.Mutex
-	file    *os.File
-	br      *bufio.Reader
-	carry   []byte
-	closed  bool
-	reading atomic.Bool
+	mu        sync.Mutex
+	dataCond  *sync.Cond
+	spaceCond *sync.Cond
+	file      *os.File
+	buf       []byte
+	wantMore  int
+	eof       bool
+	closed    bool
+
+	readMu     sync.Mutex
+	readActive bool
+	readCtx    context.Context
+	readDone   chan struct{}
 }
 
 func newUTF8PipeStream(f *os.File) *utf8PipeStream {
 	if f == nil {
 		return nil
 	}
-	return &utf8PipeStream{
-		file: f,
-		br:   bufio.NewReaderSize(f, 16<<10),
+	s := &utf8PipeStream{file: f}
+	s.dataCond = sync.NewCond(&s.mu)
+	s.spaceCond = sync.NewCond(&s.mu)
+	go s.pump(f)
+	return s
+}
+
+func (s *utf8PipeStream) pump(f *os.File) {
+	tmp := make([]byte, 16<<10)
+	for {
+		s.mu.Lock()
+		for !s.closed && len(s.buf) >= maxBufferedPipeBytes && s.wantMore == 0 {
+			s.spaceCond.Wait()
+		}
+		if s.closed {
+			s.mu.Unlock()
+			return
+		}
+		s.mu.Unlock()
+
+		n, err := f.Read(tmp)
+		s.mu.Lock()
+		if n > 0 {
+			s.buf = append(s.buf, tmp[:n]...)
+			s.dataCond.Broadcast()
+		}
+		if err != nil {
+			s.eof = true
+			s.dataCond.Broadcast()
+			s.mu.Unlock()
+			return
+		}
+		s.mu.Unlock()
 	}
 }
 
@@ -75,100 +113,179 @@ func (s *utf8PipeStream) Close() {
 	f := s.file
 	s.file = nil
 	s.closed = true
+	s.dataCond.Broadcast()
+	s.spaceCond.Broadcast()
 	s.mu.Unlock()
 	if f != nil {
 		_ = f.Close()
 	}
 }
 
+func (s *utf8PipeStream) compactLocked(consumed int) {
+	if consumed <= 0 {
+		return
+	}
+	rem := len(s.buf) - consumed
+	if rem <= 0 {
+		if cap(s.buf) > 64<<10 {
+			s.buf = nil
+		} else {
+			s.buf = s.buf[:0]
+		}
+		return
+	}
+	copy(s.buf, s.buf[consumed:])
+	s.buf = s.buf[:rem]
+	if rem == 0 && cap(s.buf) > 64<<10 {
+		s.buf = nil
+	}
+}
+
+// acquireRead acquires exclusive read ownership on s, waiting briefly for a previously
+// canceled reader to unwind so the reusable stream does not spuriously reject the next call.
+func (s *utf8PipeStream) acquireRead(callCtx context.Context, field string) (chan struct{}, error) {
+	if callCtx != nil && callCtx.Err() != nil {
+		return nil, callCtx.Err()
+	}
+	s.readMu.Lock()
+	for s.readActive {
+		if s.readCtx != nil && s.readCtx.Err() != nil {
+			done := s.readDone
+			s.readMu.Unlock()
+			<-done
+			s.readMu.Lock()
+			continue
+		}
+		s.readMu.Unlock()
+		return nil, fmt.Errorf("host.process.%s: concurrent read on same stream", field)
+	}
+	doneCh := make(chan struct{})
+	s.readActive = true
+	s.readCtx = callCtx
+	s.readDone = doneCh
+	s.readMu.Unlock()
+	return doneCh, nil
+}
+
+func (s *utf8PipeStream) releaseRead(doneCh chan struct{}) {
+	s.readMu.Lock()
+	s.readActive = false
+	s.readCtx = nil
+	close(doneCh)
+	s.readMu.Unlock()
+}
+
 // readChunk reads the next non-empty UTF-8-boundary-safe chunk from the pipe,
-// returning ("", false, nil) on EOF.
-func (s *utf8PipeStream) readChunk() (string, bool, error) {
+// returning ("", false, nil) on EOF or ("", false, ctx.Err()) without consuming bytes on cancellation.
+func (s *utf8PipeStream) readChunk(ctx context.Context) (string, bool, error) {
 	if s == nil {
 		return "", false, nil
 	}
-	buf := make([]byte, 16<<10)
+	if ctx != nil && ctx.Err() != nil {
+		return "", false, ctx.Err()
+	}
+	var stopWake func() bool
+	if ctx != nil {
+		stopWake = context.AfterFunc(ctx, func() {
+			s.mu.Lock()
+			s.dataCond.Broadcast()
+			s.mu.Unlock()
+		})
+		defer stopWake()
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for {
-		n, err := s.br.Read(buf)
-		if n > 0 {
-			data := buf[:n]
-			if len(s.carry) > 0 {
-				merged := make([]byte, len(s.carry)+n)
-				copy(merged, s.carry)
-				copy(merged[len(s.carry):], data)
-				data = merged
-				s.carry = nil
-			}
-			complete, rem := splitCompleteUTF8(data)
-			if len(rem) > 0 {
-				s.carry = append([]byte(nil), rem...)
-			}
-			if len(complete) > 0 {
-				return string(complete), true, nil
-			}
-			// Only incomplete trailing UTF-8 bytes were read; continue until more arrive or EOF.
-			if err == nil {
-				continue
-			}
+		if ctx != nil && ctx.Err() != nil {
+			return "", false, ctx.Err()
 		}
-		if err != nil {
-			if len(s.carry) > 0 {
-				out := string(s.carry)
-				s.carry = nil
+		if len(s.buf) > 0 {
+			complete, rem := splitCompleteUTF8(s.buf)
+			if len(complete) > 0 {
+				out := string(complete)
+				s.compactLocked(len(s.buf) - len(rem))
+				s.spaceCond.Signal()
 				return out, true, nil
 			}
-			s.Close()
-			if errors.Is(err, io.EOF) || errors.Is(err, os.ErrClosed) {
-				return "", false, nil
+			// Only incomplete trailing UTF-8 bytes are buffered.
+			if s.eof || s.closed {
+				out := string(s.buf)
+				s.buf = nil
+				return out, true, nil
 			}
+			s.wantMore++
+			s.spaceCond.Signal()
+			s.dataCond.Wait()
+			s.wantMore--
+			continue
+		}
+		if s.eof || s.closed {
 			return "", false, nil
 		}
+		s.dataCond.Wait()
 	}
 }
 
 // readLine reads the next line (stripping trailing \r?\n) bounded by maxBytes,
-// returning ("", false, nil) on clean EOF.
-func (s *utf8PipeStream) readLine(maxBytes int) (string, bool, error) {
+// returning ("", false, nil) on clean EOF or ("", false, ctx.Err()) without consuming bytes on cancellation.
+func (s *utf8PipeStream) readLine(ctx context.Context, maxBytes int) (string, bool, error) {
 	if s == nil {
 		return "", false, nil
 	}
 	if maxBytes <= 0 {
 		maxBytes = defaultMaxProcessLineBytes
 	}
-	var line []byte
-	if len(s.carry) > 0 {
-		line = append(line, s.carry...)
-		s.carry = nil
-		if idx := bytes.IndexByte(line, '\n'); idx >= 0 {
-			rest := append([]byte(nil), line[idx+1:]...)
-			s.carry = rest
-			return stripTrailingCR(line[:idx]), true, nil
-		}
+	if ctx != nil && ctx.Err() != nil {
+		return "", false, ctx.Err()
 	}
+	var stopWake func() bool
+	if ctx != nil {
+		stopWake = context.AfterFunc(ctx, func() {
+			s.mu.Lock()
+			s.dataCond.Broadcast()
+			s.mu.Unlock()
+		})
+		defer stopWake()
+	}
+
+	s.mu.Lock()
 	for {
-		frag, err := s.br.ReadSlice('\n')
-		if len(frag) > 0 {
-			if len(line)+len(frag) > maxBytes {
+		if ctx != nil && ctx.Err() != nil {
+			s.mu.Unlock()
+			return "", false, ctx.Err()
+		}
+		if idx := bytes.IndexByte(s.buf, '\n'); idx >= 0 {
+			if idx+1 > maxBytes {
+				s.mu.Unlock()
 				s.Close()
 				return "", false, fmt.Errorf("line exceeds %d byte limit", maxBytes)
 			}
-			line = append(line, frag...)
+			line := stripTrailingCR(s.buf[:idx])
+			s.compactLocked(idx + 1)
+			s.spaceCond.Signal()
+			s.mu.Unlock()
+			return line, true, nil
 		}
-		if err == nil {
-			// Ended with '\n'.
-			if len(line) > 0 && line[len(line)-1] == '\n' {
-				line = line[:len(line)-1]
+		if len(s.buf) > maxBytes {
+			s.mu.Unlock()
+			s.Close()
+			return "", false, fmt.Errorf("line exceeds %d byte limit", maxBytes)
+		}
+		if s.eof || s.closed {
+			if len(s.buf) > 0 {
+				line := stripTrailingCR(s.buf)
+				s.buf = nil
+				s.mu.Unlock()
+				return line, true, nil
 			}
-			return stripTrailingCR(line), true, nil
+			s.mu.Unlock()
+			return "", false, nil
 		}
-		if errors.Is(err, bufio.ErrBufferFull) {
-			continue
-		}
-		s.Close()
-		if len(line) > 0 {
-			return stripTrailingCR(line), true, nil
-		}
-		return "", false, nil
+		s.wantMore++
+		s.spaceCond.Signal()
+		s.dataCond.Wait()
+		s.wantMore--
 	}
 }
 
@@ -324,8 +441,10 @@ func (m *ProcessManager) registerMetatable(s *moelua.State) error {
 			if stream == nil {
 				return 0, nil, nil
 			}
-			if !stream.reading.CompareAndSwap(false, true) {
-				return 0, nil, fmt.Errorf("host.process.%s: concurrent read on same stream", field)
+			callCtx := p.mgr.loop.CurrentCallContext()
+			doneCh, err := stream.acquireRead(callCtx, field)
+			if err != nil {
+				return 0, nil, err
 			}
 			opID, resolve := p.mgr.loop.NewAsyncOp()
 			go func() {
@@ -333,15 +452,15 @@ func (m *ProcessManager) registerMetatable(s *moelua.State) error {
 				releaseGuard := func() {
 					if !released {
 						released = true
-						stream.reading.Store(false)
+						stream.releaseRead(doneCh)
 					}
 				}
 				defer releaseGuard()
 
-				stopCancel := context.AfterFunc(p.mgr.base, p.closeStreams)
-				defer stopCancel()
+				stopBase := context.AfterFunc(p.mgr.base, p.closeStreams)
+				defer stopBase()
 
-				chunk, ok, rerr := stream.readChunk()
+				chunk, ok, rerr := stream.readChunk(callCtx)
 				releaseGuard()
 				if rerr != nil {
 					luatask.ResolveErr(resolve, rerr)
@@ -377,8 +496,10 @@ func (m *ProcessManager) registerMetatable(s *moelua.State) error {
 			if stream == nil {
 				return 0, nil, nil
 			}
-			if !stream.reading.CompareAndSwap(false, true) {
-				return 0, nil, fmt.Errorf("host.process.%s: concurrent read on same stream", field)
+			callCtx := p.mgr.loop.CurrentCallContext()
+			doneCh, err := stream.acquireRead(callCtx, field)
+			if err != nil {
+				return 0, nil, err
 			}
 			opID, resolve := p.mgr.loop.NewAsyncOp()
 			go func() {
@@ -386,15 +507,15 @@ func (m *ProcessManager) registerMetatable(s *moelua.State) error {
 				releaseGuard := func() {
 					if !released {
 						released = true
-						stream.reading.Store(false)
+						stream.releaseRead(doneCh)
 					}
 				}
 				defer releaseGuard()
 
-				stopCancel := context.AfterFunc(p.mgr.base, p.closeStreams)
-				defer stopCancel()
+				stopBase := context.AfterFunc(p.mgr.base, p.closeStreams)
+				defer stopBase()
 
-				line, ok, rerr := stream.readLine(maxBytes)
+				line, ok, rerr := stream.readLine(callCtx, maxBytes)
 				releaseGuard()
 				if rerr != nil {
 					luatask.ResolveErr(resolve, rerr)
@@ -469,15 +590,29 @@ func (m *ProcessManager) registerMetatable(s *moelua.State) error {
 			return 0, []moelua.Value{v}, convErr
 		default:
 		}
+		callCtx := p.mgr.loop.CurrentCallContext()
+		if callCtx != nil && callCtx.Err() != nil {
+			return 0, nil, callCtx.Err()
+		}
+		var callDone <-chan struct{}
+		if callCtx != nil {
+			callDone = callCtx.Done()
+		}
 		opID, resolve := p.mgr.loop.NewAsyncOp()
 		go func() {
-			<-p.done
-			p.mu.Lock()
-			info := p.exit
-			p.mu.Unlock()
-			luatask.ResolveValue(resolve, func(s *moelua.State) (moelua.Value, error) {
-				return luatask.FromGo(s, info)
-			})
+			select {
+			case <-p.done:
+				p.mu.Lock()
+				info := p.exit
+				p.mu.Unlock()
+				luatask.ResolveValue(resolve, func(s *moelua.State) (moelua.Value, error) {
+					return luatask.FromGo(s, info)
+				})
+			case <-callDone:
+				luatask.ResolveErr(resolve, callCtx.Err())
+			case <-p.mgr.base.Done():
+				luatask.ResolveErr(resolve, p.mgr.base.Err())
+			}
 		}()
 		return opID, nil, nil
 	}); err != nil {
@@ -936,7 +1071,7 @@ func (m *ProcessManager) luaExecStart(s *moelua.State, args []moelua.Value) (int
 				return
 			}
 			for {
-				chunk, ok, rerr := st.readChunk()
+				chunk, ok, rerr := st.readChunk(callCtx)
 				if rerr != nil || !ok {
 					return
 				}

@@ -349,18 +349,40 @@ func (a *Adapter) ConversationKey(ctx context.Context, target string) string {
 	return target
 }
 
-// HandleWebhook forwards a host-received HTTP webhook into the channel plugin.
+// HandleWebhook forwards a host-received HTTP webhook into the channel plugin, passing req
+// directly via WebhookRequest.MarshalLua and decoding the response map directly so raw
+// non-UTF-8 / compressed bodies are preserved verbatim in both directions.
 func (a *Adapter) HandleWebhook(ctx context.Context, req host.WebhookRequest) (host.WebhookResponse, error) {
 	if !a.HasCapability("webhook") {
 		return host.WebhookResponse{Status: 404}, errors.New("channel: webhook capability not supported")
 	}
-	raw, err := a.inst.Call(ctx, "handleWebhook", structToMap(req))
+	raw, err := a.inst.Call(ctx, "handleWebhook", req)
 	if err != nil {
 		return host.WebhookResponse{Status: 500}, err
 	}
-	var res host.WebhookResponse
-	if err := decodeAny(raw, &res); err != nil {
+	m, ok := raw.(map[string]any)
+	if !ok {
 		return host.WebhookResponse{Status: 200}, nil
+	}
+	res := host.WebhookResponse{Status: 200}
+	switch v := m["status"].(type) {
+	case int64:
+		res.Status = int(v)
+	case int:
+		res.Status = v
+	case float64:
+		res.Status = int(v)
+	}
+	if body, ok := m["body"].(string); ok {
+		res.Body = body
+	}
+	if hdrs, ok := m["headers"].(map[string]any); ok && len(hdrs) > 0 {
+		res.Headers = make(map[string]string, len(hdrs))
+		for k, hv := range hdrs {
+			if s, ok := hv.(string); ok {
+				res.Headers[k] = s
+			}
+		}
 	}
 	return res, nil
 }

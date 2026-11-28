@@ -2,6 +2,7 @@ package host_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -155,5 +156,64 @@ func TestHostTimersNamespaceLifecycleResetCancelAndStopCleanup(t *testing.T) {
 	}
 	if err := wheel.Sleep(ctx, 20*time.Millisecond); err != nil {
 		t.Fatalf("shared wheel should remain open after plugin Stop: %v", err)
+	}
+}
+
+func TestHostTimerWaitCancellationReleasesWaiter(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	wheel := timerwheel.StartNew()
+	defer wheel.Close()
+
+	inst := startInlinePlugin(
+		t,
+		`{
+			"id": "br-timer-cancel",
+			"name": "Timers Cancel Bridge",
+			"kind": "bridge",
+			"version": "0.4.0",
+			"apiVersion": 1,
+			"minHostVersion": "0.4.0",
+			"main": "index.lua"
+		}`,
+		`
+			local timers = require("bazaar.timers")
+			local retained = nil
+			local M = {}
+			function M.arm()
+				retained = timers.create(60000)
+				return retained:active()
+			end
+			function M.waitRetained()
+				retained:wait()
+				return "expired"
+			end
+			function M.start() end
+			function M.stop() end
+			return M
+		`,
+		plugin.PermissionOverrides{},
+		plugin.InstanceConfig{TimerWheel: wheel},
+	)
+
+	if active, err := inst.Call(ctx, "arm"); err != nil || active != true {
+		t.Fatalf("arm failed: active=%v err=%v", active, err)
+	}
+
+	// Cancel the first wait via per-call context.
+	callCtx, callCancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer callCancel()
+	if _, err := inst.Call(callCtx, "waitRetained"); err == nil {
+		t.Fatal("expected canceled waitRetained to return error")
+	}
+
+	// Subsequent wait on the same handle must NOT fail with "timer already has a waiter".
+	_, err := inst.Call(ctx, "waitRetained")
+	if err == nil {
+		t.Fatal("expected canceled retained timer to fail with timer canceled")
+	}
+	if strings.Contains(err.Error(), "already has a waiter") {
+		t.Fatalf("canceled wait leaked exclusive waiter ownership: %v", err)
 	}
 }

@@ -236,19 +236,18 @@ func NewPluginConfigSourceWithWheel(ctx context.Context, store *plugin.PackageSt
 }
 
 // acceptAndCache updates the revision high-water mark and fallback cache atomically under cacheMu.
-// Returns false if rev is strictly older than an already-cached revision.
+// Returns false if rev is strictly older than an already-accepted revision.
 func (p *PluginConfigSource) acceptAndCache(rev int64, raw []byte) bool {
 	p.cacheMu.Lock()
 	defer p.cacheMu.Unlock()
 	if rev > 0 && p.cachedRevision > 0 && rev < p.cachedRevision {
 		return false
 	}
-	if p.cache != nil && len(raw) > 0 {
-		if err := p.cache.Write("config-source", raw); err == nil && rev > p.cachedRevision {
-			p.cachedRevision = rev
-		}
-	} else if rev > p.cachedRevision {
+	if rev > p.cachedRevision {
 		p.cachedRevision = rev
+	}
+	if p.cache != nil && len(raw) > 0 {
+		_ = p.cache.Write("config-source", raw)
 	}
 	return true
 }
