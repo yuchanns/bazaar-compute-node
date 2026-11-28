@@ -17,15 +17,15 @@ func TestHostTimersNamespaceLifecycleResetCancelAndStopCleanup(t *testing.T) {
 	wheel := timerwheel.StartNew()
 	defer wheel.Close()
 
-	manifest := `{
-		"id": "br-timers",
-		"name": "Timers Bridge",
-		"kind": "bridge",
-		"version": "0.4.0",
-		"apiVersion": 1,
-		"minHostVersion": "0.4.0",
-		"main": "index.lua"
-	}`
+	manifest := `
+id = "br-timers"
+name = "Timers Bridge"
+kind = "bridge"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+`
 	code := `
 		local timers = require("bazaar.timers")
 		local task = require("bazaar.task")
@@ -168,15 +168,15 @@ func TestHostTimerWaitCancellationReleasesWaiter(t *testing.T) {
 
 	inst := startInlinePlugin(
 		t,
-		`{
-			"id": "br-timer-cancel",
-			"name": "Timers Cancel Bridge",
-			"kind": "bridge",
-			"version": "0.4.0",
-			"apiVersion": 1,
-			"minHostVersion": "0.4.0",
-			"main": "index.lua"
-		}`,
+		`
+id = "br-timer-cancel"
+name = "Timers Cancel Bridge"
+kind = "bridge"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+`,
 		`
 			local timers = require("bazaar.timers")
 			local retained = nil

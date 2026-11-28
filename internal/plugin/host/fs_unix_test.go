@@ -20,15 +20,15 @@ func TestFSBridgeReadFileRejectsFIFOWithoutBlocking(t *testing.T) {
 		t.Fatalf("mkfifo: %v", err)
 	}
 
-	inst := startInlinePlugin(t, `{
-		"id": "fifo-harness",
-		"name": "FIFO Harness",
-		"kind": "harness",
-		"version": "0.4.0",
-		"apiVersion": 1,
-		"minHostVersion": "0.4.0",
-		"main": "index.lua"
-	}`, `
+	inst := startInlinePlugin(t, `
+id = "fifo-harness"
+name = "FIFO Harness"
+kind = "harness"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+`, `
 		local fs = require("bazaar.fs")
 		local M = {}
 		function M.openSession()

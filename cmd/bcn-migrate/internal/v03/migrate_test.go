@@ -10,7 +10,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
-	"github.com/yuchanns/bazaar-compute-node/internal/migrate/v03"
+	"github.com/yuchanns/bazaar-compute-node/cmd/bcn-migrate/internal/v03"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/config"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/conversation"
 	"github.com/yuchanns/bazaar-compute-node/internal/storage"

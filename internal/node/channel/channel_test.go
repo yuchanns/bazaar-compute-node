@@ -20,17 +20,19 @@ func TestAdapterHandleWebhookPreservesBinaryGzipBody(t *testing.T) {
 	store := plugin.NewPackageStore(home, plugin.HostNode, "0.4.0")
 
 	data, err := plugin.PackArchive(map[string][]byte{
-		"plugin.json": []byte(`{
-			"id": "mock-binary-webhook",
-			"name": "Binary Webhook Channel",
-			"kind": "channel",
-			"version": "0.4.0",
-			"apiVersion": 1,
-			"minHostVersion": "0.4.0",
-			"main": "index.lua",
-			"capabilities": ["webhook"],
-			"permissions": { "webhook": true }
-		}`),
+		"plugin.toml": []byte(`
+id = "mock-binary-webhook"
+name = "Binary Webhook Channel"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+capabilities = ["webhook"]
+
+[permissions]
+webhook = true
+`),
 		"index.lua": []byte(`
 			local compress = require("bazaar.compress")
 			local M = {}

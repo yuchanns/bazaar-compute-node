@@ -28,13 +28,13 @@ func runEmbeddedBCC(args []string) int {
 }
 
 func main() {
-	// Multi-call binary support: invoking via a symlink/copy named "bcc", or `bcn bcc` / `bcn __bcc`,
+	// Multi-call binary support: invoking via a symlink/copy named "bcc", or `bcn bcc`,
 	// executes the embedded bcc CLI directly over the local node IPC socket.
 	base := strings.ToLower(strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe"))
 	if base == "bcc" {
 		os.Exit(runEmbeddedBCC(os.Args[1:]))
 	}
-	if len(os.Args) >= 2 && (os.Args[1] == "bcc" || os.Args[1] == "__bcc") {
+	if len(os.Args) >= 2 && os.Args[1] == "bcc" {
 		os.Exit(runEmbeddedBCC(os.Args[2:]))
 	}
 

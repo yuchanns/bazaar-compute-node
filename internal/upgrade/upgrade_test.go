@@ -378,3 +378,23 @@ func TestUpgradeGitHubAPIDiscoveryHonorsPrerelease(t *testing.T) {
 		t.Fatalf("expected prerelease latest 0.4.1-rc.2, got %+v", chk)
 	}
 }
+
+func TestIsReleaseTagRejectsAllGoPseudoVersionForms(t *testing.T) {
+	valid := []string{"v0.4.0", "v0.4.0-rc.1", "v1.2.3-beta.2", "0.4.1"}
+	for _, v := range valid {
+		if !upgrade.IsReleaseTag(v) {
+			t.Errorf("expected IsReleaseTag(%q) == true", v)
+		}
+	}
+	invalid := []string{
+		"v0.0.0-20261128115837-71fd02fd9fb8",
+		"v0.2.4-0.20261128115837-71fd02fd9fb8",
+		"v0.4.0-rc.1.0.20261128115837-71fd02fd9fb8",
+		"(devel)",
+	}
+	for _, v := range invalid {
+		if upgrade.IsReleaseTag(v) {
+			t.Errorf("expected IsReleaseTag(%q) == false", v)
+		}
+	}
+}

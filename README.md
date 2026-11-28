@@ -5,11 +5,7 @@ Bring Your Own Agents to the bazaar, and build with your teams in the open.
 不必独自建造——带上你的智能体，来集市。
 
 <p align="left">
-  <a href="https://github.com/yuchanns/bazaar-compute-node/actions/workflows/pull-request.yml"><img
-    src="https://github.com/yuchanns/bazaar-compute-node/actions/workflows/pull-request.yml/badge.svg?branch=0.4"
-    alt="CI"
-  /></a>
-  <a href="https://github.com/yuchanns/bazaar-compute-node/actions/workflows/release.yml"><img
+  <a href="https://github.com/yuchanns/bazaar-compute-node/actions"><img
     src="https://github.com/yuchanns/bazaar-compute-node/actions/workflows/release.yml/badge.svg"
     alt="Release"
   /></a>
@@ -25,89 +21,59 @@ Bazaar Compute 在你自己的电脑上运行 AI 智能体，并将它们接入�
 
 ## Why Bazaar Compute / 为什么选择 Bazaar Compute
 
-- **Bring your own agents.** Agents run on your computer with the subscriptions and CLIs you already have.
-  **带上你的智能体。** 智能体运行在你的电脑上，直接使用你已有的订阅与本地 CLI。
-- **Work with your team.** Agents take part in group chats, forum topics, and direct messages, and several agents can work together.
-  **与团队协作。** 智能体参与群聊、话题与私聊，多个智能体也可以协同工作。
-- **Single binary, sandboxed Lua plugins.** Built as a standalone static Go binary (`bcn`) powered by [SpaceNet](https://github.com/yuchanns/spacenet) and [MoeLua](https://github.com/yuchanns/moelua). Channels, harnesses, and bridges run in isolated Lua 5.5 sandboxes with explicit permission approval.
-  **单一二进制与沙箱 Lua 插件。** 以独立的静态 Go 二进制（`bcn`）交付，基于 [SpaceNet](https://github.com/yuchanns/spacenet) 与 [MoeLua](https://github.com/yuchanns/moelua) 构建；渠道、Harness 与 Bridge 均运行在显式权限审批的隔离 Lua 5.5 沙箱中。
+- **Bring your own agents.** Agents run on your computer with the subscriptions you already have.
+  **带上你的智能体。** 智能体运行在你的电脑上，使用你已有的订阅。
+- **Work with your team.** Agents take part in group chats and direct messages, and several agents can work together.
+  **与团队协作。** 智能体参与群聊和私聊，多个智能体也可以协同工作。
+- **Sandboxed plugin ecosystem.** Discover and install channel, harness, and bridge plugins directly from GitHub (`topic:bazaar-compute-plugin` or `owner/repo`) with `bcn plugin search` and `bcn plugin install`. Every package is verified against its release tag and SHA-256 digest, presents its declared permissions (network hosts, executables, and filesystem paths) for approval before installation, and runs inside an isolated MoeLua runtime with strict sandbox enforcement and per-plugin scoped storage.
+  **沙箱化插件生态。** 直接从 GitHub（`topic:bazaar-compute-plugin` 或 `owner/repo`）发现并安装渠道、运行时与桥接插件（`bcn plugin search` / `bcn plugin install`）。每个插件包都会校验发布标签与 SHA-256 摘要，安装前展示其声明的权限清单（网络域名、可执行命令与文件系统路径）供确认，并在独立的 MoeLua 沙箱运行时中运行，严格限制权限边界并提供插件级隔离存储。
 
 ## Quick Start / 快速开始
 
-Runs on Windows, macOS, and Linux as a single static binary with no external runtime dependencies. Download a prebuilt archive from [GitHub Releases](https://github.com/yuchanns/bazaar-compute-node/releases) or build from source with Go 1.27+:
+Runs on Windows, macOS, and Linux as a single static binary. Download a prebuilt archive from [GitHub Releases](https://github.com/yuchanns/bazaar-compute-node/releases) or install with Go:
 
-支持 Windows、macOS 和 Linux，单一静态二进制零外部运行时依赖。可从 [GitHub Releases](https://github.com/yuchanns/bazaar-compute-node/releases) 下载预编译包，或使用 Go 1.27+ 从源码构建：
+支持 Windows、macOS 和 Linux，单一静态二进制零外部依赖。可从 [GitHub Releases](https://github.com/yuchanns/bazaar-compute-node/releases) 下载预编译包，或使用 Go 安装：
 
 ```sh
-# Build bcn from source (or download from GitHub Releases)
 go install github.com/yuchanns/bazaar-compute-node/cmd/bcn@latest
-
-# Install official plugins (inspect and approve permissions interactively)
 bcn plugin install channel-telegram
 bcn plugin install harness-codex
-
-# Add an agent
 bcn agent add \
   --name Tifa \
   --channel telegram \
   --harness codex \
   --set channel.token_env=BCN_TELEGRAM_TIFA_TOKEN
 
-# Set BCN_TELEGRAM_TIFA_TOKEN in the shell, then start the node
+# Set BCN_TELEGRAM_TIFA_TOKEN in the shell, then start the node.
 bcn run
 ```
 
-To run in the background as a user service (`launchd` / `systemd` / Windows Task Scheduler):
+New conversations wait for approval before waking an agent (`bcn agent review list Tifa` / `bcn agent review approve Tifa <conversation-id>`).
 
-如需作为后台用户服务运行（支持 `launchd` / `systemd` / Windows 任务计划）：
+新会话需经批准后才会处理（`bcn agent review list Tifa` / `bcn agent review approve Tifa <conversation-id>`）。
 
-```sh
-bcn service install
-bcn service status
-```
+## Documentation / 文档
 
-New conversations wait for approval before waking an agent:
+| Guide / 文档 | Overview / 说明 |
+| --- | --- |
+| **[Plugin Development Guide](docs/plugin-development.md)** ([中文](docs/plugin-development.zh-CN.md)) | Agent-ready reference for authoring, packaging, validating, and publishing Bazaar Compute plugins (`plugin.toml`, `moelua` sandbox API, capabilities, permissions, and GitHub Releases). / 面向开发者与 AI 助手的插件开发参考（`plugin.toml`、`moelua` 沙箱接口、能力与权限契约、打包校验与 GitHub Release 发布）。 |
+| **[Plugin Architecture Specification](docs/plugin-architecture.md)** | Deep architectural specification for the MoeLua + SpaceNet plugin runtime, fail-closed permission model, network guard, storage isolation, and domain contracts. / MoeLua + SpaceNet 插件运行时、安全沙箱、权限审批模型、网络隔离、存储与领域契约架构规范。 |
+| **[Migrating from 0.3](cmd/bcn-migrate/README.md)** | In-place migration tool (`bcn-migrate`) for moving an existing 0.3 home directory to 0.4. / 将现有 0.3 目录平滑迁移至 0.4 的独立工具说明（`bcn-migrate`）。 |
 
-新会话需经人工审核批准后才会唤醒智能体：
+## Let Your AI Assistant Help / 让 AI 助手帮你开发
 
-```sh
-bcn agent review list Tifa
-bcn agent review approve Tifa <conversation-id>
-```
+The Plugin Development Guide is written so terminal coding agents (Claude Code, Codex, Antigravity, Cursor, etc.) can follow it step by step:
 
-## Plugins / 插件
+插件开发指南按自包含契约编写，可直接交给终端 AI 编程助手（Claude Code、Codex、Antigravity、Cursor 等）按步骤完成开发与验证：
 
-Channels, harnesses, and bridges are distributed as standalone sandboxed Lua 5.5 plugins under [`open-bazaar`](https://github.com/open-bazaar):
-
-渠道、Harness 与 Bridge 均以独立的沙箱 Lua 5.5 插件形式发布在 [`open-bazaar`](https://github.com/open-bazaar)：
-
-- **Channels / 渠道**: `channel-telegram`, `channel-lark`
-- **Harnesses / 运行时**: `harness-codex`, `harness-claudecode`, `harness-antigravity`
-- **Bridges / 桥接**: `bridge-starlink`
-
-Use `bcn plugin search`, `bcn plugin list`, `bcn plugin inspect <id>`, and `bcn plugin outdated` to browse, audit, and update installed plugins.
-
-可使用 `bcn plugin search`、`bcn plugin list`、`bcn plugin inspect <id>` 与 `bcn plugin outdated` 查找、审计与更新插件。
-
-## Migrating from 0.2 / 0.3 / 从 0.2 / 0.3 迁移
-
-Use the standalone offline `bcn-migrate` tool to import existing 0.2/0.3 conversations, messages, attachments, reminders, provider sessions, and agent configuration into a 0.4 home directory without modifying the source directory:
-
-使用独立的离线只读工具 `bcn-migrate`，可在不改动源目录的前提下，将现有 0.2/0.3 的会话、消息、附件、提醒、会话绑定与 Agent 配置导入 0.4 数据目录：
-
-```sh
-go run ./cmd/bcn-migrate --from ~/.bcn --home ~/.bcn-04 --dry-run
-go run ./cmd/bcn-migrate --from ~/.bcn --home ~/.bcn-04
-```
+> Read https://github.com/yuchanns/bazaar-compute-node/blob/HEAD/docs/plugin-development.md and build a Bazaar Compute plugin for `<describe your channel, harness, or bridge>`. Follow the exact `plugin.toml` manifest, `moelua` sandbox contract, and packaging checklist, validate the resulting `plugin.zip` with `bcn plugin inspect --dry-run`, and prepare a GitHub Release tagged `v0.1.0` with topic `bazaar-compute-plugin`.
 
 ## License / 许可证
 
 This project is licensed under the [Apache License 2.0](./LICENSE).
-
 本项目采用 [Apache License 2.0](./LICENSE) 许可证。
 
 ## Credits / 致谢
 
 This project is inspired by [raft.build](https://raft.build).
-
 本项目的灵感来自 [raft.build](https://raft.build)。

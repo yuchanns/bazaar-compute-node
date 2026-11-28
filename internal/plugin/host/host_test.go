@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -35,7 +36,7 @@ func startInlinePlugin(
 ) *plugin.Instance {
 	t.Helper()
 	zipData, err := plugin.PackArchive(map[string][]byte{
-		"plugin.json": []byte(manifestJSON),
+		"plugin.toml": []byte(manifestJSON),
 		"index.lua":   []byte(code),
 	})
 	if err != nil {
@@ -117,16 +118,17 @@ func TestNetworkAllowlistSSRFWebSocketWebhookAndAttachments(t *testing.T) {
 		t.Setenv("HTTP_PROXY", "http://198.51.100.1:8080")
 		t.Setenv("HTTPS_PROXY", "http://198.51.100.1:8080")
 
-		manifest := `{
-			"id": "ch-ssrf",
-			"name": "SSRF Test",
-			"kind": "channel",
-			"version": "0.4.0",
-			"apiVersion": 1,
-			"minHostVersion": "0.4.0",
-			"main": "index.lua",
-			"permissions": { "network": ["127.0.0.1"] }
-		}`
+		manifest := `
+id = "ch-ssrf"
+name = "SSRF Test"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+network = ["127.0.0.1"]
+`
 		code := `
 			local http = require("bazaar.http")
 			local M = {}
@@ -153,21 +155,20 @@ func TestNetworkAllowlistSSRFWebSocketWebhookAndAttachments(t *testing.T) {
 	})
 
 	t.Run("allowed http, redirect guard, ws, webhook, and streaming attachments", func(t *testing.T) {
-		manifest := `{
-			"id": "ch-net",
-			"name": "Net Test",
-			"kind": "channel",
-			"version": "0.4.0",
-			"apiVersion": 1,
-			"minHostVersion": "0.4.0",
-			"main": "index.lua",
-			"capabilities": ["webhook"],
-			"permissions": {
-				"network": ["127.0.0.1"],
-				"webhook": true,
-				"attachments": true
-			}
-		}`
+		manifest := `
+id = "ch-net"
+name = "Net Test"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+capabilities = ["webhook"]
+[permissions]
+network = ["127.0.0.1"]
+webhook = true
+attachments = true
+`
 		code := `
 			local http = require("bazaar.http")
 			local json = require("bazaar.json")
@@ -288,16 +289,17 @@ func TestNetworkAllowlistSSRFWebSocketWebhookAndAttachments(t *testing.T) {
 		keepAliveSrv.Start()
 		defer keepAliveSrv.Close()
 
-		manifest := `{
-			"id": "ch-keepalive",
-			"name": "KeepAlive Test",
-			"kind": "channel",
-			"version": "0.4.0",
-			"apiVersion": 1,
-			"minHostVersion": "0.4.0",
-			"main": "index.lua",
-			"permissions": { "network": ["127.0.0.1"] }
-		}`
+		manifest := `
+id = "ch-keepalive"
+name = "KeepAlive Test"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+network = ["127.0.0.1"]
+`
 		code := `
 			local http = require("bazaar.http")
 			local M = {}
@@ -350,18 +352,18 @@ func TestFSGuardSymlinkEscape(t *testing.T) {
 		}
 	}
 
-	manifest := `{
-		"id": "h-fs",
-		"name": "FS Harness",
-		"kind": "harness",
-		"version": "0.4.0",
-		"apiVersion": 1,
-		"minHostVersion": "0.4.0",
-		"main": "index.lua",
-		"permissions": {
-			"fsRead": [` + strconv.Quote(filepath.ToSlash(stateDir)) + `]
-		}
-	}`
+	manifest := `
+id = "h-fs"
+name = "FS Harness"
+kind = "harness"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+
+[permissions]
+fs_read = [` + strconv.Quote(filepath.ToSlash(stateDir)) + `]
+`
 	code := `
 		local fs = require("bazaar.fs")
 		local M = {}
@@ -408,26 +410,20 @@ func TestCryptoCompressSecretsRedactionKVCollectionsAndHostAPI(t *testing.T) {
 	var logs []host.LogEntry
 	var logMu sync.Mutex
 
-	manifest := `{
-		"id": "br-stdlib",
-		"name": "Stdlib Bridge",
-		"kind": "bridge",
-		"version": "0.4.0",
-		"apiVersion": 1,
-		"minHostVersion": "0.4.0",
-		"main": "index.lua",
-		"permissions": {
-			"hostApi": ["agents.*"]
-		},
-		"collections": {
-			"events": {
-				"indexes": {
-					"kind": "string",
-					"seq": "number"
-				}
-			}
-		}
-	}`
+	manifest := `
+id = "br-stdlib"
+name = "Stdlib Bridge"
+kind = "bridge"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+host_api = ["agents.*"]
+[collections.events.indexes]
+kind = "string"
+seq = "number"
+`
 	code := `
 		local secrets = require("bazaar.secrets")
 		local log = require("bazaar.log")
@@ -654,19 +650,18 @@ func TestHTTPBinaryBodyAndJSONNullRoundTrip(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	inst := startInlinePlugin(t, `{
-		"id": "br-bin-json",
-		"name": "Binary & JSON Null Bridge",
-		"kind": "bridge",
-		"version": "0.4.0",
-		"apiVersion": 1,
-		"minHostVersion": "0.4.0",
-		"main": "index.lua",
-		"permissions": {
-			"network": ["127.0.0.1"],
-			"privateHosts": ["127.0.0.1"]
-		}
-	}`, `
+	inst := startInlinePlugin(t, `
+id = "br-bin-json"
+name = "Binary & JSON Null Bridge"
+kind = "bridge"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+network = ["127.0.0.1"]
+private_hosts = ["127.0.0.1"]
+`, `
 		local http = require("bazaar.http")
 		local json = require("bazaar.json")
 		return {
@@ -740,19 +735,18 @@ func TestWebSocketCosocketRecvTimeoutAndToBeClosed(t *testing.T) {
 	defer srv.Close()
 
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
-	inst := startInlinePlugin(t, `{
-		"id": "br-ws-cosocket",
-		"name": "WS Cosocket Bridge",
-		"kind": "bridge",
-		"version": "0.4.0",
-		"apiVersion": 1,
-		"minHostVersion": "0.4.0",
-		"main": "index.lua",
-		"permissions": {
-			"network": ["127.0.0.1"],
-			"privateHosts": ["127.0.0.1"]
-		}
-	}`, `
+	inst := startInlinePlugin(t, `
+id = "br-ws-cosocket"
+name = "WS Cosocket Bridge"
+kind = "bridge"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+network = ["127.0.0.1"]
+private_hosts = ["127.0.0.1"]
+`, `
 		local bz_ws = require("bazaar.ws")
 		return {
 			start = function(url)
@@ -790,5 +784,61 @@ func TestWebSocketCosocketRecvTimeoutAndToBeClosed(t *testing.T) {
 	res := outRaw.(map[string]any)
 	if res["timedOut"] != true || res["reply1"] != "echo:ping" || res["reply2Len"] != int64(8) || res["kind2"] != "binary" || res["closedAfterScope"] != true {
 		t.Fatalf("unexpected cosocket ws result: %+v", res)
+	}
+}
+
+func TestHostAPICallNormalizesTypedStructsAndSlices(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	type item struct {
+		ID   string `json:"id"`
+		Seq  int64  `json:"seq"`
+		Rate float64 `json:"rate"`
+	}
+	inst := startInlinePlugin(t, `
+id = "br-hostapi-typed"
+name = "HostAPI Typed Bridge"
+kind = "bridge"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+host_api = ["events.*", "node.*"]
+`, `
+		local api = require("bazaar.api")
+		return {
+			start = function()
+				local res = api.call("events.since", { afterSeq = 0 })
+				local first = res.events[1]
+				return {
+					count = #res.events,
+					id = first.id,
+					seq = first.seq,
+					isInt = math.type(first.seq) == "integer",
+					rate = first.rate,
+				}
+			end,
+			stop = function() end,
+		}
+	`, plugin.PermissionOverrides{}, plugin.InstanceConfig{
+		HostAPIHandler: func(_ context.Context, method string, _ map[string]any) (any, error) {
+			if method != "events.since" {
+				return nil, fmt.Errorf("unexpected method %s", method)
+			}
+			return map[string]any{
+				"events": []item{{ID: "ev-1", Seq: 9007199254740993, Rate: 1.5}},
+			}, nil
+		},
+	})
+
+	outRaw, err := inst.Call(ctx, "start")
+	if err != nil {
+		t.Fatalf("bazaar.api.call with typed slice failed: %v", err)
+	}
+	res := outRaw.(map[string]any)
+	if res["count"] != int64(1) || res["id"] != "ev-1" || res["seq"] != int64(9007199254740993) || res["isInt"] != true || res["rate"] != 1.5 {
+		t.Fatalf("unexpected normalized hostApi result: %+v", res)
 	}
 }

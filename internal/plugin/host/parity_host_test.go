@@ -31,7 +31,15 @@ func TestFSReadFileTailAndLstat(t *testing.T) {
 
 	inst := startInlinePlugin(
 		t,
-		`{"id":"fs-tail","name":"FSTail","kind":"harness","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua"}`,
+		`
+id = "fs-tail"
+name = "FSTail"
+kind = "harness"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+`,
 		`
 			local fs = require("bazaar.fs")
 			local M = {}
@@ -112,10 +120,18 @@ func TestAttachmentsContentDispositionAndPartContentType(t *testing.T) {
 
 	inst := startInlinePlugin(
 		t,
-		`{
-			"id":"att-par","name":"AttPar","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua",
-			"permissions":{"network":["example.com"],"attachments":true}
-		}`,
+		`
+id = "att-par"
+name = "AttPar"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+network = ["example.com"]
+attachments = true
+`,
 		`
 			local attachments = require("bazaar.attachments")
 			local M = {}
@@ -186,10 +202,18 @@ func TestWebSocketPingIntervalHeartbeat(t *testing.T) {
 
 	inst := startInlinePlugin(
 		t,
-		`{
-			"id":"ws-hb","name":"WSHB","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua",
-			"permissions":{"network":["127.0.0.1"],"privateHosts":["127.0.0.1"]}
-		}`,
+		`
+id = "ws-hb"
+name = "WSHB"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+network = ["127.0.0.1"]
+private_hosts = ["127.0.0.1"]
+`,
 		`
 			local bz_ws = require("bazaar.ws")
 			local M = {}
@@ -239,10 +263,18 @@ func TestWebSocketRecvCancellationPreservesSocketAndFrame(t *testing.T) {
 
 	inst := startInlinePlugin(
 		t,
-		`{
-			"id":"ws-cancel","name":"WSCancel","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua",
-			"permissions":{"network":["127.0.0.1"],"privateHosts":["127.0.0.1"]}
-		}`,
+		`
+id = "ws-cancel"
+name = "WSCancel"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+network = ["127.0.0.1"]
+private_hosts = ["127.0.0.1"]
+`,
 		`
 			local bz_ws = require("bazaar.ws")
 			local sock = nil
@@ -348,10 +380,19 @@ func TestAttachmentUploadCanceledWithCallContext(t *testing.T) {
 
 	inst := startInlinePlugin(
 		t,
-		`{
-			"id":"att-cancel","name":"AttCancel","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua",
-			"permissions":{"network":["127.0.0.1"],"privateHosts":["127.0.0.1"],"attachments":true}
-		}`,
+		`
+id = "att-cancel"
+name = "AttCancel"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+network = ["127.0.0.1"]
+private_hosts = ["127.0.0.1"]
+attachments = true
+`,
 		`
 			local attachments = require("bazaar.attachments")
 			local M = {}
@@ -440,10 +481,17 @@ func TestCollectionsCanceledWithCallContext(t *testing.T) {
 
 	inst := startInlinePlugin(
 		t,
-		`{
-			"id":"col-cancel","name":"ColCancel","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua",
-			"collections":{"items":{"indexes":{"tag":"string"}}}
-		}`,
+		`
+id = "col-cancel"
+name = "ColCancel"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[collections.items.indexes]
+tag = "string"
+`,
 		`
 			local cols = require("bazaar.collections")
 			local M = {}
@@ -490,10 +538,17 @@ func TestMemoryCollectionStorePreservesInt64RoundTripInLua(t *testing.T) {
 
 	inst := startInlinePlugin(
 		t,
-		`{
-			"id":"col-int64","name":"ColInt64","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua",
-			"collections":{"items":{"indexes":{"tag":"string"}}}
-		}`,
+		`
+id = "col-int64"
+name = "ColInt64"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[collections.items.indexes]
+tag = "string"
+`,
 		`
 			local cols = require("bazaar.collections")
 			local M = {}

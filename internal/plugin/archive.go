@@ -152,9 +152,9 @@ func InspectArchiveBytes(data []byte, hostKind HostKind, hostVersion string, lim
 		files[cleanName] = content
 	}
 
-	rawManifest, ok := files["plugin.json"]
+	rawManifest, ok := files["plugin.toml"]
 	if !ok {
-		return nil, errors.New("plugin: archive missing root plugin.json")
+		return nil, errors.New("plugin: archive missing root plugin.toml")
 	}
 	manifest, err := ParseManifest(rawManifest, hostKind, hostVersion)
 	if err != nil {

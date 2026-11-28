@@ -11,7 +11,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/yuchanns/bazaar-compute-node/internal/migrate/v03"
+	"github.com/yuchanns/bazaar-compute-node/cmd/bcn-migrate/internal/v03"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/bootstrap"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/config"
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"

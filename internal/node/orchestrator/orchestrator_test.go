@@ -29,7 +29,7 @@ import (
 func installInlinePlugin(t *testing.T, store *plugin.PackageStore, manifestJSON, luaCode string) {
 	t.Helper()
 	rawZip, err := plugin.PackArchive(map[string][]byte{
-		"plugin.json": []byte(manifestJSON),
+		"plugin.toml": []byte(manifestJSON),
 		"index.lua":   []byte(luaCode),
 	})
 	if err != nil {
@@ -133,17 +133,19 @@ func (fc *fakeChannelServer) cancelList() []map[string]any {
 
 func installFakeChannelPlugin(t *testing.T, store *plugin.PackageStore) {
 	t.Helper()
-	installInlinePlugin(t, store, `{
-		"id": "chan-fake",
-		"name": "Fake Channel",
-		"kind": "channel",
-		"version": "0.4.0",
-		"apiVersion": 1,
-		"minHostVersion": "0.4.0",
-		"main": "index.lua",
-		"capabilities": ["typing", "interactive_prompt", "dm_resolve", "conversation_key"],
-		"permissions": {"network": ["127.0.0.1"], "privateHosts": ["127.0.0.1"]}
-	}`, `
+	installInlinePlugin(t, store, `
+id = "chan-fake"
+name = "Fake Channel"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+capabilities = ["typing", "interactive_prompt", "dm_resolve", "conversation_key"]
+[permissions]
+network = ["127.0.0.1"]
+private_hosts = ["127.0.0.1"]
+`, `
 		local http = require("bazaar.http")
 		local json = require("bazaar.json")
 		local task = require("bazaar.task")
@@ -341,17 +343,19 @@ func (fh *fakeHarnessServer) approvalList() []map[string]any {
 
 func installFakeHarnessPlugin(t *testing.T, store *plugin.PackageStore) {
 	t.Helper()
-	installInlinePlugin(t, store, `{
-		"id": "harn-fake",
-		"name": "Fake Harness",
-		"kind": "harness",
-		"version": "0.4.0",
-		"apiVersion": 1,
-		"minHostVersion": "0.4.0",
-		"main": "index.lua",
-		"capabilities": ["steer", "approval", "background_check", "inspect", "quota"],
-		"permissions": {"network": ["127.0.0.1"], "privateHosts": ["127.0.0.1"]}
-	}`, `
+	installInlinePlugin(t, store, `
+id = "harn-fake"
+name = "Fake Harness"
+kind = "harness"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+capabilities = ["steer", "approval", "background_check", "inspect", "quota"]
+[permissions]
+network = ["127.0.0.1"]
+private_hosts = ["127.0.0.1"]
+`, `
 		local http = require("bazaar.http")
 		local json = require("bazaar.json")
 		local task = require("bazaar.task")
@@ -1305,23 +1309,25 @@ func TestHotReloadPreservesSecretsAndReconcilesLive(t *testing.T) {
 
 	store := plugin.NewPackageStore(home, plugin.HostNode, "0.4.0")
 	// Install channel with a writeOnly secret option!
-	installInlinePlugin(t, store, `{
-		"id": "chan-sec",
-		"name": "Secret Channel",
-		"kind": "channel",
-		"version": "0.4.0",
-		"apiVersion": 1,
-		"minHostVersion": "0.4.0",
-		"main": "index.lua",
-		"configSchema": {
-			"type": "object",
-			"properties": {
-				"baseUrl": {"type": "string"},
-				"apiSecret": {"type": "string", "writeOnly": true}
-			}
-		},
-		"permissions": {"network": ["127.0.0.1"], "privateHosts": ["127.0.0.1"]}
-	}`, `
+	installInlinePlugin(t, store, `
+id = "chan-sec"
+name = "Secret Channel"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+network = ["127.0.0.1"]
+private_hosts = ["127.0.0.1"]
+[config_schema]
+type = "object"
+[config_schema.properties.baseUrl]
+type = "string"
+[config_schema.properties.apiSecret]
+type = "string"
+write_only = true
+`, `
 		local M = {}
 		function M.connect(ctx, cfg, emit)
 			emit({ type = "connected", identity = { id = "sec-bot", name = "SecBot" } })

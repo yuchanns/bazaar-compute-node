@@ -22,7 +22,7 @@ func buildTestPluginZip(t *testing.T, id, version string) string {
 	return buildTestPluginZipWithPerms(t, id, version, "0.4.0", "")
 }
 
-func buildTestPluginZipWithPerms(t *testing.T, id, version, minHost, permsJSON string) string {
+func buildTestPluginZipWithPerms(t *testing.T, id, version, minHost, permsTOML string) string {
 	t.Helper()
 	zipPath := filepath.Join(t.TempDir(), id+"-"+version+".zip")
 	f, err := os.Create(zipPath)
@@ -30,20 +30,18 @@ func buildTestPluginZipWithPerms(t *testing.T, id, version, minHost, permsJSON s
 		t.Fatal(err)
 	}
 	zw := zip.NewWriter(f)
-	permsField := ""
-	if permsJSON != "" {
-		permsField = `,"permissions":` + permsJSON
+	permsSection := ""
+	if permsTOML != "" {
+		permsSection = "\n[permissions]\n" + permsTOML + "\n"
 	}
-	manifest := `{
-		"id": "` + id + `",
-		"name": "Plugin ` + id + `",
-		"kind": "bridge",
-		"version": "` + version + `",
-		"apiVersion": 1,
-		"minHostVersion": "` + minHost + `",
-		"main": "index.lua"` + permsField + `
-	}`
-	w1, err := zw.Create("plugin.json")
+	manifest := "id = \"" + id + "\"\n" +
+		"name = \"Plugin " + id + "\"\n" +
+		"kind = \"bridge\"\n" +
+		"version = \"" + version + "\"\n" +
+		"api_version = 1\n" +
+		"min_host_version = \"" + minHost + "\"\n" +
+		"main = \"index.lua\"\n" + permsSection
+	w1, err := zw.Create("plugin.toml")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +78,7 @@ func TestCatalogClientTopicDiscoveryAndCheckUpdates(t *testing.T) {
 
 	// 1. Outdated plugin (0.4.0 -> GitHub release 0.4.2 with expanded network permission).
 	outdatedV1 := buildTestPluginZip(t, "br-outdated", "0.4.0")
-	outdatedV2Bytes, outdatedV2SHA := readFileAndSHA(t, buildTestPluginZipWithPerms(t, "br-outdated", "0.4.2", "0.4.0", `{"network":["api.new.example"]}`))
+	outdatedV2Bytes, outdatedV2SHA := readFileAndSHA(t, buildTestPluginZipWithPerms(t, "br-outdated", "0.4.2", "0.4.0", `network = ["api.new.example"]`))
 	if _, err := store.Install(ctx, plugin.InstallOptions{
 		ArchivePath: outdatedV1,
 		Source:      "github:open-bazaar/plugin-outdated",
