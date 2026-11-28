@@ -261,17 +261,16 @@ func (o *Orchestrator) Stop(ctx context.Context) error {
 	o.ready = false
 	cancel := o.cancel
 	o.cancel = nil
-	agents := make([]*agentRuntime, 0, len(o.agents))
-	for id, ar := range o.agents {
-		agents = append(agents, ar)
-		delete(o.agents, id)
-	}
-	bridges := make([]*bridgeSlot, 0, len(o.bridges))
-	for id, bs := range o.bridges {
-		bridges = append(bridges, bs)
-		delete(o.bridges, id)
-	}
 	o.mu.Unlock()
+
+	// Stop admitting new sends/commands FIRST while keeping o.agents routing available
+	// so already-admitted in-flight message sends can resolve their channel adapters and drain.
+	o.sendMu.Lock()
+	o.sendAccepting = false
+	o.sendMu.Unlock()
+	if o.bccDispatcher != nil {
+		o.bccDispatcher.StopAccepting()
+	}
 
 	if o.versionWatcher != nil {
 		o.versionWatcher.Stop()
@@ -287,6 +286,20 @@ func (o *Orchestrator) Stop(ctx context.Context) error {
 	_ = o.drainMessageSends(drainCtx)
 	_ = o.bccDispatcher.Drain(drainCtx)
 	drainCancel()
+
+	// Remove agent and bridge routing ONLY after in-flight sends have finished draining.
+	o.mu.Lock()
+	agents := make([]*agentRuntime, 0, len(o.agents))
+	for id, ar := range o.agents {
+		agents = append(agents, ar)
+		delete(o.agents, id)
+	}
+	bridges := make([]*bridgeSlot, 0, len(o.bridges))
+	for id, bs := range o.bridges {
+		bridges = append(bridges, bs)
+		delete(o.bridges, id)
+	}
+	o.mu.Unlock()
 
 	if cancel != nil {
 		cancel()
@@ -378,9 +391,9 @@ func (o *Orchestrator) ApplyConfig(ctx context.Context, nextCfg config.Config) e
 		o.mu.RUnlock()
 		if ar != nil {
 			ar.mu.Lock()
-			modeChanged := ar.cfg.Mode != ac.Mode
+			restartRequired := ar.cfg.Mode != ac.Mode || ar.cfg.Sandbox != ac.Sandbox
 			ar.mu.Unlock()
-			if modeChanged {
+			if restartRequired {
 				o.mu.Lock()
 				delete(o.agents, ac.ID)
 				o.mu.Unlock()
@@ -459,6 +472,7 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 		nextHarnesses     []*harnessSlot
 		retiringHarnesses []*harnessSlot
 		keptHarnesses     = make(map[string]bool)
+		startedNewHarness bool
 	)
 	for idx, hcfg := range ac.Harnesses {
 		if !hcfg.IsEnabled() {
@@ -484,6 +498,7 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 			priority: idx,
 		})
 		keptHarnesses[hcfg.ID] = true
+		startedNewHarness = true
 	}
 	for id, old := range existingHarnesses {
 		if !keptHarnesses[id] {
@@ -548,8 +563,12 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 	// Drain active turns referencing retiring channels before disconnecting them (hot-reload drain!).
 	for _, old := range retiringChannels {
 		o.drainChannelSlot(ctx, ar, old.cfg.ID)
-		routeKey := ar.id + "-" + old.cfg.ID
-		o.webhookDisp.Unregister(routeKey)
+		// Only unregister the webhook route when the channel was removed/disabled;
+		// reconfigured same-ID channels already registered/updated their replacement route.
+		if !keptChannels[old.cfg.ID] {
+			routeKey := ar.id + "-" + old.cfg.ID
+			o.webhookDisp.Unregister(routeKey)
+		}
 		if old.adapter != nil {
 			dctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			_ = old.adapter.Disconnect(dctx)
@@ -557,7 +576,7 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 		}
 	}
 
-	if startedNewChan {
+	if startedNewChan || startedNewHarness {
 		o.mu.RLock()
 		ready := o.ready
 		o.mu.RUnlock()
@@ -721,11 +740,13 @@ func (o *Orchestrator) startChannelPlugin(ctx context.Context, ar *agentRuntime,
 		_ = ad.Disconnect(context.Background())
 		return nil, err
 	}
+	routeKey := ar.id + "-" + cfg.ID
 	if ad.HasCapability("webhook") {
-		routeKey := ar.id + "-" + cfg.ID
 		o.webhookDisp.Register(routeKey, func(wctx context.Context, req host.WebhookRequest) (host.WebhookResponse, error) {
 			return ad.HandleWebhook(wctx, req)
 		})
+	} else {
+		o.webhookDisp.Unregister(routeKey)
 	}
 	return slot, nil
 }
@@ -927,7 +948,9 @@ func (o *Orchestrator) materializeAttachments(ctx context.Context, ar *agentRunt
 			_ = o.convStore.UpdateAttachment(ctx, att.ID, "failed", "", att.SizeBytes, att.SHA256, att.ErrorReason)
 			continue
 		}
-		relDir := filepath.Join(".bcn", "attachments", msg.ID)
+		// Isolate each attachment under its own attachment ID directory so multiple attachments
+		// sharing the same filename in one message never overwrite one another.
+		relDir := filepath.Join(".bcn", "attachments", msg.ID, att.ID)
 		dstDir := filepath.Join(ar.workspaceDir, relDir)
 		if err := os.MkdirAll(dstDir, 0o700); err != nil {
 			rc.Close()
@@ -1001,6 +1024,11 @@ func (o *Orchestrator) sendReviewReplyWithRetry(ctx context.Context, ar *agentRu
 		})
 		cancel()
 		if err == nil {
+			return
+		}
+		// Never retry ambiguous/partial delivery outcomes (channel.SendOutcomeError contract).
+		var outcomeErr *channel.SendOutcomeError
+		if errors.As(err, &outcomeErr) {
 			return
 		}
 		if attempt+1 < defaultReviewReplyAttempts {

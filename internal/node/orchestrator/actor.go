@@ -403,10 +403,13 @@ func (a *actorSession) run() {
 			a.prependPending(midPending)
 		}
 
+		// Read idle timeout BEFORE acquiring a.mu to preserve global lock order (ar.mu -> a.mu)
+		// and prevent deadlock with SnapshotActivity / drainHarnessSlot.
+		idleTimeout := a.idleTimeout()
 		a.mu.Lock()
 		a.workingSinceMs = 0
 		a.workingOn = ""
-		a.idleRemaining = a.idleTimeout()
+		a.idleRemaining = idleTimeout
 		shouldCloseStopping := a.binding != nil && a.binding.slot != nil && a.binding.slot.stopping && len(a.pending) == 0
 		a.mu.Unlock()
 

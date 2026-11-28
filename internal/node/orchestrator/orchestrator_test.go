@@ -1401,3 +1401,107 @@ func TestHotReloadPreservesSecretsAndReconcilesLive(t *testing.T) {
 		t.Fatalf("expected 2 live harnesses after hot reload, got %+v", acts)
 	}
 }
+
+func TestSandboxHotReloadRecreatesSessionsWithUpdatedPolicy(t *testing.T) {
+	chSrv := newFakeChannelServer(t)
+	harnSrv := newFakeHarnessServer(t)
+	harnSrv.nextAction = func(turn map[string]any) map[string]any {
+		env, _ := turn["env"].(map[string]any)
+		c := &bcc.Client{Endpoint: env["BCN_IPC_ENDPOINT"].(string), Token: env["BCN_SESSION_TOKEN"].(string)}
+		var chk conversation.CheckResult
+		_ = c.Call(context.Background(), bcc.MethodMessageCheck, map[string]any{}, &chk)
+		return map[string]any{"outcome": "completed"}
+	}
+
+	agentID := config.NewAgentID()
+	cfg := config.Config{
+		Version: config.CurrentVersion,
+		Agents: []config.AgentConfig{{
+			ID:        agentID,
+			Name:      "SandboxBot",
+			Mode:      config.ModeSession,
+			Sandbox:   config.SandboxDangerFullAccess,
+			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
+		}},
+	}
+	orch, _ := newTestOrchestrator(t, cfg, nil)
+
+	if _, err := orch.ConversationStore().RecordInbound(t.Context(), agentID, "ch-1", "bot-1", conversationInbound("dm:sbx1", "sbx-seed", "u1"), conversation.ReviewApproved); err != nil {
+		t.Fatal(err)
+	}
+	chSrv.push(map[string]any{
+		"type": "message", "target": "dm:sbx1", "conversationKey": "dm:sbx1",
+		"kind": "dm", "providerMsgId": "sbx-1", "senderId": "u1", "senderHandle": "u1", "senderType": "human",
+		"body": "turn one", "mentionsAgent": true,
+	})
+	waitUntil(t, 4*time.Second, func() bool { return len(harnSrv.turnList()) == 1 }, "first turn completed")
+	if got := harnSrv.openList()[0]["sandboxPolicy"]; got != config.SandboxDangerFullAccess {
+		t.Fatalf("expected initial sandboxPolicy=danger-full-access, got %v", got)
+	}
+
+	// Hot-reload sandbox policy to workspace-write: existing session must be recreated on next turn!
+	cfg.Agents[0].Sandbox = config.SandboxWorkspaceWrite
+	if err := orch.ApplyConfig(t.Context(), cfg); err != nil {
+		t.Fatalf("ApplyConfig(workspace-write): %v", err)
+	}
+	chSrv.push(map[string]any{
+		"type": "message", "target": "dm:sbx1", "conversationKey": "dm:sbx1",
+		"kind": "dm", "providerMsgId": "sbx-2", "senderId": "u1", "senderHandle": "u1", "senderType": "human",
+		"body": "turn two", "mentionsAgent": true,
+	})
+	waitUntil(t, 4*time.Second, func() bool { return len(harnSrv.turnList()) == 2 }, "second turn completed")
+	opens := harnSrv.openList()
+	if len(opens) < 2 || opens[len(opens)-1]["sandboxPolicy"] != config.SandboxWorkspaceWrite {
+		t.Fatalf("expected recreated session with sandboxPolicy=workspace-write, got %+v", opens)
+	}
+}
+
+func TestHotReloadEnablingHarnessRecoversUnreadMessages(t *testing.T) {
+	chSrv := newFakeChannelServer(t)
+	harnSrv := newFakeHarnessServer(t)
+	harnSrv.nextAction = func(turn map[string]any) map[string]any {
+		env, _ := turn["env"].(map[string]any)
+		c := &bcc.Client{Endpoint: env["BCN_IPC_ENDPOINT"].(string), Token: env["BCN_SESSION_TOKEN"].(string)}
+		var chk conversation.CheckResult
+		_ = c.Call(context.Background(), bcc.MethodMessageCheck, map[string]any{}, &chk)
+		return map[string]any{"outcome": "completed"}
+	}
+
+	agentID := config.NewAgentID()
+	disabled := false
+	enabled := true
+	cfg := config.Config{
+		Version: config.CurrentVersion,
+		Agents: []config.AgentConfig{{
+			ID:        agentID,
+			Name:      "RecoverHarnessBot",
+			Mode:      config.ModeSession,
+			Sandbox:   config.SandboxWorkspaceWrite,
+			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Enabled: &disabled, Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
+		}},
+	}
+	orch, _ := newTestOrchestrator(t, cfg, nil)
+
+	// Approve conversation and send an inbound message while all harnesses are disabled.
+	if _, err := orch.ConversationStore().RecordInbound(t.Context(), agentID, "ch-1", "bot-1", conversationInbound("dm:rec1", "rec-seed", "u1"), conversation.ReviewApproved); err != nil {
+		t.Fatal(err)
+	}
+	chSrv.push(map[string]any{
+		"type": "message", "target": "dm:rec1", "conversationKey": "dm:rec1",
+		"kind": "dm", "providerMsgId": "rec-1", "senderId": "u1", "senderHandle": "u1", "senderType": "human",
+		"body": "waiting for harness", "mentionsAgent": true,
+	})
+	time.Sleep(150 * time.Millisecond)
+	if len(harnSrv.turnList()) != 0 {
+		t.Fatalf("expected 0 turns while harness disabled, got %d", len(harnSrv.turnList()))
+	}
+
+	// Enable harness via hot reload without touching channel -> unread message must be recovered!
+	cfg.Agents[0].Harnesses[0].Enabled = &enabled
+	if err := orch.ApplyConfig(t.Context(), cfg); err != nil {
+		t.Fatalf("ApplyConfig(enable harness): %v", err)
+	}
+	waitUntil(t, 4*time.Second, func() bool { return len(harnSrv.turnList()) == 1 }, "unread recovered after harness enabled")
+}
