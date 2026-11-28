@@ -33,7 +33,6 @@ const (
 
 type kernelTimer struct {
 	tm        *timerwheel.Timer
-	cancelCh  chan struct{}
 	cancelOne sync.Once
 }
 
@@ -42,7 +41,6 @@ func (kt *kernelTimer) cancel() {
 		if kt.tm != nil {
 			kt.tm.Cancel()
 		}
-		close(kt.cancelCh)
 	})
 }
 
@@ -399,10 +397,7 @@ func (h *bcnHostService) Dispatch(actor *spnrt.Actor, msg *spnrt.Message) error 
 			return nil
 		}
 		tid := h.kernel.nextID()
-		h.kernel.timers.Store(tid, &kernelTimer{
-			tm:       tm,
-			cancelCh: make(chan struct{}),
-		})
+		h.kernel.timers.Store(tid, &kernelTimer{tm: tm})
 		h.reply(actor, source, session, int64(tid))
 		return nil
 
@@ -451,18 +446,12 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 			return []any{"cancelled"}
 		}
 		kt := raw.(*kernelTimer)
-		select {
-		case <-kt.tm.Done():
-			h.kernel.timers.Delete(tid)
+		err := kt.tm.Wait(h.ctx)
+		h.kernel.timers.Delete(tid)
+		if err == nil {
 			return []any{"fired"}
-		case <-kt.cancelCh:
-			h.kernel.timers.Delete(tid)
-			return []any{"cancelled"}
-		case <-h.ctx.Done():
-			kt.cancel()
-			h.kernel.timers.Delete(tid)
-			return []any{"cancelled"}
 		}
+		return []any{"cancelled"}
 
 	case "prepare_turn":
 		agentID := asString(argAt(args, 0))

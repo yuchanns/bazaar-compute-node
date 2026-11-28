@@ -455,7 +455,12 @@ func (o *Orchestrator) ApplyConfig(ctx context.Context, nextCfg config.Config) e
 			}
 			o.mu.Lock()
 			o.agents[ac.ID] = newAR
+			ready := o.ready
 			o.mu.Unlock()
+			newAR.published.Store(true)
+			if ready {
+				o.recoverUnreadForAgent(runCtx, newAR)
+			}
 		} else {
 			if err := o.reconcileAgentRuntime(runCtx, ar, ac); err != nil {
 				return fmt.Errorf("orchestrator: reconcile agent %q: %w", ac.Name, err)
@@ -673,7 +678,7 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 		o.mu.RLock()
 		ready := o.ready
 		o.mu.RUnlock()
-		if ready {
+		if ready && ar.published.Load() {
 			o.recoverUnreadForAgent(ctx, ar)
 		}
 	}
@@ -946,7 +951,7 @@ func (o *Orchestrator) handleChannelEvent(ar *agentRuntime, slot *channelSlot, e
 		o.mu.RLock()
 		ready := o.ready
 		o.mu.RUnlock()
-		if ready {
+		if ready && ar.published.Load() {
 			o.recoverUnreadForAgent(ctx, ar)
 		}
 
@@ -1006,6 +1011,11 @@ func (o *Orchestrator) handleChannelEvent(ar *agentRuntime, slot *channelSlot, e
 		// Approved conversation: materialize any opaque host attachments into agent workspace.
 		o.materializeAttachments(ctx, ar, &rec.Message)
 
+		if !ar.published.Load() {
+			// Agent runtime is still being registered into o.agents; ApplyConfig will
+			// run recoverUnreadForAgent immediately after publishing it.
+			return
+		}
 		if rec.NotifiesRuntime {
 			ar.wakeMessage(ctx, rec.Conversation, rec.Message, slot.cfg.ID, "")
 		} else if rec.ActivatedCount > 0 {

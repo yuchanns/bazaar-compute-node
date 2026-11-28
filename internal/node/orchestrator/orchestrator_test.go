@@ -2086,4 +2086,29 @@ func TestSpaceNetKernelServicesAndAgentActorLifecycle(t *testing.T) {
 		// Only .bcn_host + .bcn_supervisor remain active once agent plugins & actors stop.
 		return sn.Runtime().ActiveActors() == 2
 	}, "all plugin and agent actors reclaimed in SpaceNet runtime")
+
+	// Dynamically adding a new agent via live ApplyConfig while o.ready == true must
+	// publish o.agents[id] BEFORE recovering unread messages so the recovered turn runs.
+	addedAgentID := "agent-sn-added-live"
+	if _, err := orch.ConversationStore().RecordInbound(t.Context(), addedAgentID, "ch-1", "bot-1", conversationInbound("dm:live-add", "live-add-1", "u1"), conversation.ReviewApproved); err != nil {
+		t.Fatalf("RecordInbound for newly added agent: %v", err)
+	}
+	addCfg := config.Config{
+		Version:  config.CurrentVersion,
+		Revision: 3,
+		Agents: []config.AgentConfig{{
+			ID:        addedAgentID,
+			Name:      "LiveAddedBot",
+			Mode:      config.ModeSession,
+			Sandbox:   config.SandboxWorkspaceWrite,
+			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
+		}},
+	}
+	if err := orch.ApplyConfig(t.Context(), addCfg); err != nil {
+		t.Fatalf("ApplyConfig add live agent: %v", err)
+	}
+	waitUntil(t, 4*time.Second, func() bool {
+		return len(harnSrv.turnList()) >= 3
+	}, "newly added live agent recovered and executed unread turn")
 }

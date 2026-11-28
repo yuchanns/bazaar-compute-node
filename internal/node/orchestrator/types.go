@@ -205,4 +205,5 @@ type agentRuntime struct {
 	harnesses []*harnessSlot
 	notified  map[string]int64 // conversationID -> highest seq queued to actor
 	recovered bool
+	published atomic.Bool
 }

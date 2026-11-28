@@ -274,7 +274,9 @@ function CMD.stop_agent(agent_id)
 					end
 				end)
 			end
-			spacenet.wait()
+			while remaining > 0 do
+				spacenet.wait()
+			end
 		end
 	end
 

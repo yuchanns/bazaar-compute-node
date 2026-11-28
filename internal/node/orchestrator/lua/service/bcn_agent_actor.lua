@@ -29,6 +29,7 @@ local upgrade_announced = ""
 
 local loop_wait_co = nil
 local idle_timer_id = nil
+local idle_seq = 0
 local idle_fired = false
 local debounce_timer_id = nil
 local debounce_seq = 0
@@ -58,6 +59,8 @@ local function wake_turn()
 end
 
 local function cancel_idle_timer()
+	idle_seq = idle_seq + 1
+	idle_fired = false
 	if idle_timer_id then
 		local tid = idle_timer_id
 		idle_timer_id = nil
@@ -151,19 +154,9 @@ local function steer_active_turn()
 	local still_same = (active == cur) and cur.running and (not cur.finished)
 	local final_accepted = (accepted == true) and still_same
 
-	if fresh_count and fresh_count > 0 then
-		host_call(
-			"record_steer_outcome",
-			agent_id,
-			actor_id,
-			cur.slotPluginId,
-			cur.sessionId,
-			cur.turnId,
-			fresh_count,
-			final_accepted
-		)
-	end
-
+	-- Commit accepted participant and mid_pending mutations synchronously BEFORE
+	-- any yielding host call so a turn completing during audit publication cannot
+	-- race with this slice.
 	if final_accepted then
 		-- Drop only the first `count` items that were just steered; preserve any
 		-- items that arrived concurrently while steer_turn was yielded.
@@ -195,6 +188,19 @@ local function steer_active_turn()
 			rest[#rest + 1] = mid_pending[i]
 		end
 		mid_pending = rest
+	end
+
+	if fresh_count and fresh_count > 0 then
+		host_send(
+			"record_steer_outcome",
+			agent_id,
+			actor_id,
+			cur.slotPluginId,
+			cur.sessionId,
+			cur.turnId,
+			fresh_count,
+			final_accepted
+		)
 	end
 end
 
@@ -417,31 +423,36 @@ local function execute_turn(batch)
 
 			local turn_timeout_ms = host_call("get_turn_timeout_ms")
 			local turn_tid = nil
-			if turn_timeout_ms and turn_timeout_ms > 0 then
+			if not cur.finished and not stopped and turn_timeout_ms and turn_timeout_ms > 0 then
 				turn_tid = host_call("timer_create", turn_timeout_ms)
 				if turn_tid and turn_tid > 0 then
-					spacenet.fork(function()
-						local st = host_call("timer_wait", turn_tid)
-						if st == "fired" and not cur.finished then
-							host_call("cancel_turn", attempt_id)
-							if not cur.finished then
-								cur.terminal = {
-									type = "turn_failed",
-									sessionId = session_id,
-									turnId = turn_id,
-									error = "turn execution timed out",
-									failureReason = "timeout",
-									reconcile = true,
-								}
-								cur.finished = true
+					if cur.finished or stopped then
+						host_send("timer_cancel", turn_tid)
+						turn_tid = nil
+					else
+						spacenet.fork(function()
+							local st = host_call("timer_wait", turn_tid)
+							if st == "fired" and not cur.finished then
+								host_call("cancel_turn", attempt_id)
+								if not cur.finished then
+									cur.terminal = {
+										type = "turn_failed",
+										sessionId = session_id,
+										turnId = turn_id,
+										error = "turn execution timed out",
+										failureReason = "timeout",
+										reconcile = true,
+									}
+									cur.finished = true
+								end
+								if cur.waitCo then
+									local co = cur.waitCo
+									cur.waitCo = nil
+									spacenet.wakeup(co)
+								end
 							end
-							if cur.waitCo then
-								local co = cur.waitCo
-								cur.waitCo = nil
-								spacenet.wakeup(co)
-							end
-						end
-					end)
+						end)
+					end
 				end
 			end
 
@@ -532,51 +543,64 @@ end
 local function run_loop()
 	while not stopped do
 		if #pending == 0 then
-			local idle_sec = host_call("get_idle_timeout", agent_id)
-			if binding and idle_sec and idle_sec > 0 then
-				local rem_ms = idle_remaining_ms
-				if not rem_ms or rem_ms <= 0 then
-					rem_ms = idle_sec * 1000
-				end
-				idle_fired = false
-				local tid = host_call("timer_create", rem_ms)
-				if not tid or tid == 0 then
-					break
-				end
-				if stopped or #pending > 0 then
-					host_send("timer_cancel", tid)
-				else
-					idle_timer_id = tid
-					spacenet.fork(function()
-						local status = host_call("timer_wait", tid)
-						if idle_timer_id == tid then
-							idle_timer_id = nil
-						end
-						if status == "fired" then
-							idle_fired = true
-							wake_loop()
-						end
-					end)
-					loop_wait_co = coroutine.running()
-					spacenet.wait()
-					loop_wait_co = nil
-					cancel_idle_timer()
-
-					if stopped then
-						break
-					end
-					if idle_fired and #pending == 0 then
-						if has_background_job() then
-							idle_remaining_ms = idle_sec * 1000
-						else
-							close_session()
-						end
-					end
-				end
-			else
+			if binding then
+				local idle_sec = host_call("get_idle_timeout", agent_id)
 				if stopped then
 					break
 				end
+				if #pending > 0 then
+					-- New work arrived while querying idle timeout; process immediately.
+				elseif binding and idle_sec and idle_sec > 0 then
+					local rem_ms = idle_remaining_ms
+					if not rem_ms or rem_ms <= 0 then
+						rem_ms = idle_sec * 1000
+					end
+					idle_seq = idle_seq + 1
+					local my_idle_seq = idle_seq
+					idle_fired = false
+					local tid = host_call("timer_create", rem_ms)
+					if not tid or tid == 0 then
+						break
+					end
+					if stopped or #pending > 0 or my_idle_seq ~= idle_seq then
+						host_send("timer_cancel", tid)
+					else
+						idle_timer_id = tid
+						spacenet.fork(function()
+							local status = host_call("timer_wait", tid)
+							if idle_timer_id == tid then
+								idle_timer_id = nil
+							end
+							if status == "fired" and my_idle_seq == idle_seq then
+								idle_fired = true
+								wake_loop()
+							end
+						end)
+						if not stopped and #pending == 0 and not idle_fired then
+							loop_wait_co = coroutine.running()
+							spacenet.wait()
+							loop_wait_co = nil
+						end
+						local fired = idle_fired
+						cancel_idle_timer()
+
+						if stopped then
+							break
+						end
+						if fired and #pending == 0 then
+							if has_background_job() then
+								idle_remaining_ms = idle_sec * 1000
+							else
+								close_session()
+							end
+						end
+					end
+				elseif not stopped and #pending == 0 then
+					loop_wait_co = coroutine.running()
+					spacenet.wait()
+					loop_wait_co = nil
+				end
+			elseif not stopped and #pending == 0 then
 				loop_wait_co = coroutine.running()
 				spacenet.wait()
 				loop_wait_co = nil
