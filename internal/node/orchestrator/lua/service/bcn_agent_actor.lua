@@ -1,0 +1,799 @@
+-- bcn_agent_actor.lua: SpaceNet snlua cooperative-coroutine actor implementing
+-- BCN's per-(agent, actor) FIFO turn queue, 3s quiet steer debounce, idle-timeout
+-- session reaping with background-job check, harness failover/banning, and
+-- hot-reload drain queries with zero Go mutexes or per-actor goroutines.
+
+local spacenet = require "spacenet"
+
+local spawn_id = tonumber(...)
+
+local agent_id = ""
+local actor_id = ""
+local scope_id = ""
+
+local stopped = false
+local loop_started = false
+local loop_exited = false
+local stop_waiters = {}
+
+local pending = {}          -- FIFO list of item tables waiting for next turn
+local mid_pending = {}      -- items arriving mid-turn for 3s quiet steer debounce
+local in_turn = false
+
+local binding = nil         -- { sessionId, providerThreadId, sessionToken, slotId, slotGen, slotPluginId, expired }
+local active = nil          -- { turnId, sessionId, sessionToken, slotId, slotGen, slotPluginId, attemptId, running, finished, terminal, participants, primaryConv, waitCo }
+local working_since_ms = 0
+local working_on = ""
+local idle_remaining_ms = nil
+local upgrade_announced = ""
+
+local loop_wait_co = nil
+local idle_timer_id = nil
+local idle_fired = false
+local debounce_timer_id = nil
+local debounce_seq = 0
+
+local function host_call(op, ...)
+	return spacenet.call(".bcn_host", "lua", op, ...)
+end
+
+local function host_send(op, ...)
+	spacenet.send(".bcn_host", "lua", op, ...)
+end
+
+local function wake_loop()
+	if loop_wait_co then
+		local co = loop_wait_co
+		loop_wait_co = nil
+		spacenet.wakeup(co)
+	end
+end
+
+local function wake_turn()
+	if active and active.waitCo then
+		local co = active.waitCo
+		active.waitCo = nil
+		spacenet.wakeup(co)
+	end
+end
+
+local function cancel_idle_timer()
+	if idle_timer_id then
+		local tid = idle_timer_id
+		idle_timer_id = nil
+		host_send("timer_cancel", tid)
+	end
+end
+
+local function cancel_debounce_timer()
+	debounce_seq = debounce_seq + 1
+	if debounce_timer_id then
+		local tid = debounce_timer_id
+		debounce_timer_id = nil
+		host_send("timer_cancel", tid)
+	end
+end
+
+local function collect_item_ids(list)
+	local ids = {}
+	for i = 1, #list do
+		ids[i] = list[i].itemId
+	end
+	return ids
+end
+
+local function release_item_list(list)
+	if #list > 0 then
+		host_send("release_items", collect_item_ids(list))
+	end
+end
+
+local function close_session()
+	local b = binding
+	binding = nil
+	if not b then
+		return
+	end
+	host_call("close_session", agent_id, actor_id, b.slotGen, b.slotId, b.slotPluginId, b.sessionId, b.sessionToken)
+end
+
+local function has_background_job()
+	local b = binding
+	if not b then
+		return false
+	end
+	local has = host_call("has_background_job", agent_id, b.slotGen, b.sessionId)
+	return has == true
+end
+
+local function matches_active_turn(cur, ev)
+	if not cur or not ev then
+		return false
+	end
+	if ev.sessionId and ev.sessionId ~= "" and cur.sessionId and cur.sessionId ~= "" and ev.sessionId ~= cur.sessionId then
+		return false
+	end
+	if ev.turnId and ev.turnId ~= "" and cur.turnId and cur.turnId ~= "" and ev.turnId ~= cur.turnId then
+		return false
+	end
+	return true
+end
+
+local function steer_active_turn()
+	local cur = active
+	if not cur or not cur.running or cur.finished or #mid_pending == 0 or stopped then
+		return
+	end
+
+	local count = #mid_pending
+	local batch = {}
+	local item_ids = {}
+	for i = 1, count do
+		batch[i] = mid_pending[i]
+		item_ids[i] = mid_pending[i].itemId
+	end
+
+	local accepted, fresh_count, fresh_ids, new_upgrade = host_call(
+		"steer_turn",
+		agent_id,
+		actor_id,
+		scope_id,
+		cur.slotGen,
+		cur.sessionId,
+		cur.turnId,
+		item_ids,
+		upgrade_announced
+	)
+	if new_upgrade ~= nil then
+		upgrade_announced = new_upgrade
+	end
+
+	local still_same = (active == cur) and cur.running and (not cur.finished)
+	local final_accepted = (accepted == true) and still_same
+
+	if fresh_count and fresh_count > 0 then
+		host_call(
+			"record_steer_outcome",
+			agent_id,
+			actor_id,
+			cur.slotPluginId,
+			cur.sessionId,
+			cur.turnId,
+			fresh_count,
+			final_accepted
+		)
+	end
+
+	if final_accepted then
+		-- Drop only the first `count` items that were just steered; preserve any
+		-- items that arrived concurrently while steer_turn was yielded.
+		local keep_set = {}
+		if fresh_ids then
+			for _, id in ipairs(fresh_ids) do
+				keep_set[id] = true
+			end
+		end
+		local released = {}
+		local added_ids = {}
+		for i = 1, count do
+			local it = batch[i]
+			if keep_set[it.itemId] and not cur.participants[it.convId] then
+				cur.participants[it.convId] = it
+				added_ids[#added_ids + 1] = it.itemId
+			else
+				released[#released + 1] = it.itemId
+			end
+		end
+		if #added_ids > 0 and cur.attemptId then
+			host_send("add_turn_participants", cur.attemptId, added_ids)
+		end
+		if #released > 0 then
+			host_send("release_items", released)
+		end
+		local rest = {}
+		for i = count + 1, #mid_pending do
+			rest[#rest + 1] = mid_pending[i]
+		end
+		mid_pending = rest
+	end
+end
+
+local function arm_steer_debounce(my_seq)
+	if my_seq ~= debounce_seq or stopped or not in_turn or #mid_pending == 0 then
+		return
+	end
+	local delay_ms = host_call("get_steer_debounce_ms")
+	if not delay_ms or delay_ms <= 0 then
+		delay_ms = 3000
+	end
+	if my_seq ~= debounce_seq or stopped or not in_turn or #mid_pending == 0 then
+		return
+	end
+	local tid = host_call("timer_create", delay_ms)
+	if not tid or tid == 0 then
+		return
+	end
+	-- Re-check after yielding to timer_create.
+	if my_seq ~= debounce_seq or stopped or not in_turn then
+		host_send("timer_cancel", tid)
+		return
+	end
+	debounce_timer_id = tid
+	local status = host_call("timer_wait", tid)
+	if debounce_timer_id == tid then
+		debounce_timer_id = nil
+	end
+	if status == "fired" and my_seq == debounce_seq and in_turn and not stopped and #mid_pending > 0 then
+		steer_active_turn()
+	end
+end
+
+local function establish_session(slot_gen)
+	local cur = binding
+	if cur then
+		local stopping = host_call("is_slot_stopping", agent_id, cur.slotGen)
+		local reuse = (cur.slotGen == slot_gen) and (not stopping)
+		if reuse and cur.expired then
+			if not has_background_job() then
+				reuse = false
+			end
+		end
+		if reuse then
+			return cur, nil
+		end
+		close_session()
+	end
+
+	local ok, res_or_err = host_call("open_session", agent_id, actor_id, scope_id, slot_gen)
+	if not ok then
+		return nil, tostring(res_or_err or "harness session failed to open")
+	end
+	binding = {
+		sessionId = res_or_err.sessionId,
+		providerThreadId = res_or_err.providerThreadId or "",
+		sessionToken = res_or_err.sessionToken or "",
+		slotId = res_or_err.slotId,
+		slotGen = res_or_err.slotGen,
+		slotPluginId = res_or_err.slotPluginId or "",
+		expired = false,
+	}
+	return binding, nil
+end
+
+local function execute_turn(batch)
+	local batch_ids = collect_item_ids(batch)
+	local prep, new_upgrade = host_call("prepare_turn", agent_id, actor_id, scope_id, batch_ids, upgrade_announced)
+	if new_upgrade ~= nil then
+		upgrade_announced = new_upgrade
+	end
+	if stopped or not prep or prep.skip then
+		release_item_list(batch)
+		return
+	end
+
+	local primary = batch[1]
+	local turn_id = prep.turnId
+	local client_msg_id = prep.clientMsgId
+	local text = prep.text
+	local att_paths = prep.attPaths
+	local att_details = prep.attDetails
+
+	local participants = {}
+	local redundant_ids = {}
+	for i = 1, #batch do
+		local it = batch[i]
+		if not participants[it.convId] then
+			participants[it.convId] = it
+		else
+			redundant_ids[#redundant_ids + 1] = it.itemId
+		end
+	end
+	if #redundant_ids > 0 then
+		host_send("release_items", redundant_ids)
+	end
+
+	local function release_all_participants()
+		local ids = {}
+		for _, it in pairs(participants) do
+			ids[#ids + 1] = it.itemId
+		end
+		if #ids > 0 then
+			host_send("release_items", ids)
+		end
+	end
+
+	local bound_gen = binding and binding.slotGen or 0
+	local slot = host_call("select_harness", agent_id, bound_gen, {})
+	if not slot or not slot.slotGen or slot.slotGen == 0 then
+		release_all_participants()
+		return
+	end
+
+	local attempted = {}
+	local recorded = false
+
+	while slot and slot.slotGen and slot.slotGen > 0 do
+		if stopped then
+			release_all_participants()
+			return
+		end
+		attempted[#attempted + 1] = slot.slotGen
+
+		local b, est_err = establish_session(slot.slotGen)
+		if stopped then
+			if b then
+				close_session()
+			end
+			release_all_participants()
+			return
+		end
+		local session_id = ""
+		local session_token = ""
+		if b then
+			session_id = b.sessionId
+			session_token = b.sessionToken
+		else
+			session_id = host_call("new_uuid")
+		end
+
+		if not recorded then
+			host_call("record_runtime_attempt", agent_id, turn_id, session_id, client_msg_id)
+			recorded = true
+		end
+
+		local cur = {
+			turnId = turn_id,
+			sessionId = session_id,
+			sessionToken = session_token,
+			slotId = slot.slotId,
+			slotGen = slot.slotGen,
+			slotPluginId = slot.slotPluginId or "",
+			attemptId = nil,
+			running = false,
+			finished = false,
+			terminal = nil,
+			participants = {},
+			primaryConv = primary.convId,
+			waitCo = nil,
+		}
+		for conv_id, it in pairs(participants) do
+			cur.participants[conv_id] = it
+		end
+		active = cur
+
+		if est_err then
+			cur.terminal = {
+				type = "turn_failed",
+				sessionId = session_id,
+				turnId = turn_id,
+				error = host_call("scrub_token", est_err, session_token),
+				failureReason = "unavailable",
+				reconcile = false,
+			}
+			cur.finished = true
+		else
+			local attempt_id = host_call(
+				"begin_turn_attempt",
+				agent_id,
+				actor_id,
+				slot.slotGen,
+				session_id,
+				turn_id,
+				session_token,
+				primary.itemId
+			)
+			cur.attemptId = attempt_id
+
+			host_call("set_typing", agent_id, primary.itemId, true)
+			host_call("publish_event", "harness.turn.requested", agent_id, actor_id, slot.slotPluginId or "", {
+				sessionId = session_id,
+				turnId = turn_id,
+				harnessId = slot.slotId,
+			})
+
+			local start_returned = false
+			spacenet.fork(function()
+				local ok, err_msg, reason, reconcile = host_call("start_turn", attempt_id, text, att_paths, att_details)
+				start_returned = true
+				if not ok then
+					if not cur.finished then
+						cur.terminal = {
+							type = "turn_failed",
+							sessionId = session_id,
+							turnId = turn_id,
+							error = err_msg or "turn failed",
+							failureReason = reason or "execution",
+							reconcile = reconcile == true,
+						}
+						cur.finished = true
+					end
+				end
+				if cur.finished and cur.waitCo then
+					local co = cur.waitCo
+					cur.waitCo = nil
+					spacenet.wakeup(co)
+				end
+			end)
+
+			local turn_timeout_ms = host_call("get_turn_timeout_ms")
+			local turn_tid = nil
+			if turn_timeout_ms and turn_timeout_ms > 0 then
+				turn_tid = host_call("timer_create", turn_timeout_ms)
+				if turn_tid and turn_tid > 0 then
+					spacenet.fork(function()
+						local st = host_call("timer_wait", turn_tid)
+						if st == "fired" and not cur.finished then
+							host_call("cancel_turn", attempt_id)
+							if not cur.finished then
+								cur.terminal = {
+									type = "turn_failed",
+									sessionId = session_id,
+									turnId = turn_id,
+									error = "turn execution timed out",
+									failureReason = "timeout",
+									reconcile = true,
+								}
+								cur.finished = true
+							end
+							if cur.waitCo then
+								local co = cur.waitCo
+								cur.waitCo = nil
+								spacenet.wakeup(co)
+							end
+						end
+					end)
+				end
+			end
+
+			while not cur.finished and not stopped do
+				cur.waitCo = coroutine.running()
+				spacenet.wait()
+				cur.waitCo = nil
+			end
+
+			if turn_tid and turn_tid > 0 then
+				host_send("timer_cancel", turn_tid)
+			end
+
+			if stopped and not cur.finished then
+				host_call("cancel_turn", attempt_id)
+				cur.terminal = {
+					type = "turn_cancelled",
+					sessionId = session_id,
+					turnId = turn_id,
+				}
+				cur.finished = true
+			end
+
+			host_call("set_typing", agent_id, primary.itemId, false)
+			host_call("end_turn_attempt", attempt_id, not start_returned)
+		end
+
+		if active == cur then
+			active = nil
+		end
+
+		-- Propagate any newly steered participants across fallback attempts.
+		for conv_id, it in pairs(cur.participants) do
+			if not participants[conv_id] then
+				participants[conv_id] = it
+			end
+		end
+
+		local term = cur.terminal or { type = "turn_failed", failureReason = "execution" }
+		local reason_lower = string.lower(tostring(term.failureReason or ""))
+
+		-- Strict 0.3 terminal classification:
+		-- 1. stopped, turn_cancelled, or interrupted -> NEVER ban, NEVER report error.
+		if stopped or term.type == "turn_cancelled" or (term.type == "turn_failed" and reason_lower == "interrupted") then
+			release_all_participants()
+			return
+		end
+
+		-- 2. turn_completed -> clear any ban on this slot and return.
+		if term.type == "turn_completed" then
+			host_call("clear_harness_ban", agent_id, actor_id, slot.slotGen)
+			release_all_participants()
+			return
+		end
+
+		-- 3. Real failure -> reconcile/close broken session, ban slot, try fallback or report error.
+		local err_msg = host_call("scrub_token", tostring(term.error or ""), session_token)
+		if err_msg == "" then
+			err_msg = tostring(term.failureReason or "")
+		end
+		local needs_reconcile = (term.reconcile == true)
+		if not needs_reconcile and b then
+			needs_reconcile = host_call("consume_reconcile", agent_id, slot.slotGen, b.sessionId) == true
+		end
+		if needs_reconcile or est_err ~= nil then
+			close_session()
+		end
+
+		local cur_bound = binding and binding.slotGen or 0
+		local alt = host_call("ban_harness", agent_id, actor_id, slot.slotGen, tostring(term.failureReason or ""), cur_bound, attempted)
+		if alt and alt.slotGen and alt.slotGen > 0 then
+			close_session()
+			slot = alt
+		else
+			local part_ids = {}
+			for _, it in pairs(cur.participants) do
+				part_ids[#part_ids + 1] = it.itemId
+			end
+			host_call("report_turn_error", agent_id, actor_id, part_ids, err_msg, needs_reconcile)
+			release_all_participants()
+			return
+		end
+	end
+
+	release_all_participants()
+end
+
+local function run_loop()
+	while not stopped do
+		if #pending == 0 then
+			local idle_sec = host_call("get_idle_timeout", agent_id)
+			if binding and idle_sec and idle_sec > 0 then
+				local rem_ms = idle_remaining_ms
+				if not rem_ms or rem_ms <= 0 then
+					rem_ms = idle_sec * 1000
+				end
+				idle_fired = false
+				local tid = host_call("timer_create", rem_ms)
+				if not tid or tid == 0 then
+					break
+				end
+				if stopped or #pending > 0 then
+					host_send("timer_cancel", tid)
+				else
+					idle_timer_id = tid
+					spacenet.fork(function()
+						local status = host_call("timer_wait", tid)
+						if idle_timer_id == tid then
+							idle_timer_id = nil
+						end
+						if status == "fired" then
+							idle_fired = true
+							wake_loop()
+						end
+					end)
+					loop_wait_co = coroutine.running()
+					spacenet.wait()
+					loop_wait_co = nil
+					cancel_idle_timer()
+
+					if stopped then
+						break
+					end
+					if idle_fired and #pending == 0 then
+						if has_background_job() then
+							idle_remaining_ms = idle_sec * 1000
+						else
+							close_session()
+						end
+					end
+				end
+			else
+				if stopped then
+					break
+				end
+				loop_wait_co = coroutine.running()
+				spacenet.wait()
+				loop_wait_co = nil
+			end
+		else
+			local batch = pending
+			pending = {}
+			mid_pending = {}
+			in_turn = true
+
+			working_since_ms = host_call("now_ms") or 0
+			working_on = batch[1].workLabel or ""
+
+			local ok, err = pcall(execute_turn, batch)
+			if not ok then
+				spacenet.error("bcn_agent_actor execute_turn error: " .. tostring(err))
+			end
+
+			cancel_debounce_timer()
+			in_turn = false
+
+			if #mid_pending > 0 then
+				if not stopped then
+					local combined = {}
+					for i = 1, #mid_pending do
+						combined[#combined + 1] = mid_pending[i]
+					end
+					for i = 1, #pending do
+						combined[#combined + 1] = pending[i]
+					end
+					pending = combined
+				else
+					release_item_list(mid_pending)
+				end
+				mid_pending = {}
+			end
+
+			local idle_sec = host_call("get_idle_timeout", agent_id)
+			working_since_ms = 0
+			working_on = ""
+			if idle_sec and idle_sec > 0 then
+				idle_remaining_ms = idle_sec * 1000
+			else
+				idle_remaining_ms = 0
+			end
+
+			if binding and #pending == 0 and not stopped then
+				if host_call("is_slot_stopping", agent_id, binding.slotGen) then
+					close_session()
+				end
+			end
+		end
+	end
+
+	cancel_idle_timer()
+	cancel_debounce_timer()
+	release_item_list(pending)
+	pending = {}
+	release_item_list(mid_pending)
+	mid_pending = {}
+	close_session()
+
+	loop_exited = true
+	for _, co in ipairs(stop_waiters) do
+		spacenet.wakeup(co)
+	end
+	stop_waiters = {}
+end
+
+local CMD = {}
+
+function CMD.init(a_id, act_id, sc_id)
+	agent_id = a_id or ""
+	actor_id = act_id or ""
+	scope_id = sc_id or ""
+	local idle_sec = host_call("get_idle_timeout", agent_id)
+	if idle_sec and idle_sec > 0 then
+		idle_remaining_ms = idle_sec * 1000
+	end
+	loop_started = true
+	spacenet.fork(run_loop)
+	return true
+end
+
+function CMD.enqueue(item)
+	if stopped then
+		return false
+	end
+	if in_turn then
+		mid_pending[#mid_pending + 1] = item
+		cancel_debounce_timer()
+		local my_seq = debounce_seq
+		spacenet.fork(function()
+			arm_steer_debounce(my_seq)
+		end)
+	else
+		pending[#pending + 1] = item
+		cancel_idle_timer()
+		wake_loop()
+	end
+	return true
+end
+
+function CMD.harness_event(ev)
+	if not ev or not ev.type then
+		return
+	end
+	local t = ev.type
+	if t == "session_started" then
+		if binding and ev.providerThreadId and ev.providerThreadId ~= "" then
+			if (not ev.sessionId or ev.sessionId == "") or binding.sessionId == ev.sessionId then
+				binding.providerThreadId = ev.providerThreadId
+			end
+		end
+	elseif t == "turn_started" then
+		if active and matches_active_turn(active, ev) and not active.finished then
+			active.running = true
+		end
+	elseif t == "turn_completed" or t == "turn_failed" or t == "turn_cancelled" then
+		if active and matches_active_turn(active, ev) and not active.finished then
+			active.terminal = ev
+			active.finished = true
+			wake_turn()
+		end
+	end
+end
+
+function CMD.matches_binding(slot_gen, session_id)
+	return binding ~= nil and binding.slotGen == slot_gen and binding.sessionId == session_id
+end
+
+function CMD.expire_slot_binding(slot_gen)
+	if binding and binding.slotGen == slot_gen then
+		binding.expired = true
+		host_send("clear_provider_thread", agent_id, actor_id, binding.slotId)
+		return true
+	end
+	return false
+end
+
+function CMD.snapshot()
+	return {
+		boundSlotId = binding and binding.slotId or "",
+		activeTurnId = active and active.turnId or "",
+		workingSinceMs = active and working_since_ms or 0,
+		workingOn = active and working_on or "",
+	}
+end
+
+function CMD.is_harness_busy(slot_gen)
+	return active ~= nil and active.slotGen == slot_gen
+end
+
+local function item_matches_channel(it, channel_id, channel_gen)
+	if not it then
+		return false
+	end
+	if it.channelGen and it.channelGen > 0 then
+		return it.channelGen == channel_gen
+	end
+	return it.channelId == channel_id
+end
+
+function CMD.is_channel_busy(channel_id, channel_gen)
+	if active and active.participants then
+		for _, it in pairs(active.participants) do
+			if item_matches_channel(it, channel_id, channel_gen) then
+				return true
+			end
+		end
+	end
+	for i = 1, #pending do
+		if item_matches_channel(pending[i], channel_id, channel_gen) then
+			return true
+		end
+	end
+	for i = 1, #mid_pending do
+		if item_matches_channel(mid_pending[i], channel_id, channel_gen) then
+			return true
+		end
+	end
+	return false
+end
+
+function CMD.stop()
+	if not stopped then
+		stopped = true
+		cancel_idle_timer()
+		cancel_debounce_timer()
+		wake_loop()
+		wake_turn()
+	end
+	if loop_started and not loop_exited then
+		stop_waiters[#stop_waiters + 1] = coroutine.running()
+		spacenet.wait()
+	end
+	-- Exit asynchronously right after sending reply so spacenet.call returns cleanly.
+	spacenet.fork(function()
+		spacenet.exit()
+	end)
+	return true
+end
+
+spacenet.start(function()
+	spacenet.dispatch("lua", function(session, _source, cmd, ...)
+		local f = CMD[cmd]
+		if not f then
+			if session ~= 0 then
+				error("bcn_agent_actor: unknown command " .. tostring(cmd))
+			end
+			return
+		end
+		if session ~= 0 then
+			spacenet.ret(spacenet.pack(f(...)))
+		else
+			f(...)
+		end
+	end)
+	spacenet.send(".bcn_supervisor", "lua", "actor_ready", spawn_id, spacenet.self())
+end)

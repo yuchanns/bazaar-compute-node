@@ -61,11 +61,37 @@ func New(opts Options) (*Orchestrator, error) {
 		ownWheel = true
 	}
 
+	o := &Orchestrator{
+		opts:          opts,
+		wheel:         wheel,
+		ownWheel:      ownWheel,
+		dbSrc:         opts.DBSource,
+		convStore:     conversation.NewStore(opts.DBSource),
+		events:        bridge.NewEventBus(opts.DBSource),
+		activity:      NewActivityTracker(),
+		webhookDisp:   host.NewWebhookDispatcher(),
+		kvStore:       storage.NewPluginKVStore(opts.DBSource),
+		agents:        make(map[string]*agentRuntime),
+		bridges:       make(map[string]*bridgeSlot),
+		sendAccepting: true,
+		approvals:     make(map[string]*pendingApproval),
+	}
+	o.kernel = newKernelState(o)
+
 	snNode := opts.SpaceNet
 	ownSpaceNet := false
 	if snNode == nil {
-		var err error
-		snNode, err = plugin.NewSpaceNetNode(0)
+		kernelContrib, err := KernelSpaceNetContrib()
+		if err != nil {
+			if ownWheel {
+				wheel.Close()
+			}
+			return nil, err
+		}
+		snOpts := make([]spacenet.Option, 0, 1+len(opts.SpaceNetOptions))
+		snOpts = append(snOpts, spacenet.WithContrib(kernelContrib))
+		snOpts = append(snOpts, opts.SpaceNetOptions...)
+		snNode, err = plugin.NewSpaceNetNode(0, snOpts...)
 		if err != nil {
 			if ownWheel {
 				wheel.Close()
@@ -74,8 +100,13 @@ func New(opts Options) (*Orchestrator, error) {
 		}
 		ownSpaceNet = true
 	}
+	o.spaceNet = snNode
+	o.ownSpaceNet = ownSpaceNet
 
 	cleanupOwned := func() {
+		if o.ipcServer != nil {
+			_ = o.ipcServer.Close()
+		}
 		if ownSpaceNet && snNode != nil {
 			_ = snNode.Close()
 		}
@@ -89,31 +120,18 @@ func New(opts Options) (*Orchestrator, error) {
 		cleanupOwned()
 		return nil, fmt.Errorf("orchestrator: attachment store: %w", err)
 	}
+	o.attStore = attStore
 
 	ipcSrv, err := ipc.NewServer(opts.HomeDir)
 	if err != nil {
 		cleanupOwned()
 		return nil, fmt.Errorf("orchestrator: ipc server: %w", err)
 	}
+	o.ipcServer = ipcSrv
 
-	o := &Orchestrator{
-		opts:        opts,
-		wheel:       wheel,
-		ownWheel:    ownWheel,
-		spaceNet:    snNode,
-		ownSpaceNet: ownSpaceNet,
-		dbSrc:       opts.DBSource,
-		convStore:   conversation.NewStore(opts.DBSource),
-		events:      bridge.NewEventBus(opts.DBSource),
-		ipcServer:   ipcSrv,
-		activity:    NewActivityTracker(),
-		webhookDisp: host.NewWebhookDispatcher(),
-		attStore:    attStore,
-		kvStore:     storage.NewPluginKVStore(opts.DBSource),
-		agents:        make(map[string]*agentRuntime),
-		bridges:       make(map[string]*bridgeSlot),
-		sendAccepting: true,
-		approvals:     make(map[string]*pendingApproval),
+	if err := o.startKernel(); err != nil {
+		cleanupOwned()
+		return nil, err
 	}
 	if opts.NowFunc != nil {
 		o.activity.nowFunc = opts.NowFunc
@@ -473,7 +491,6 @@ func (o *Orchestrator) startAgentRuntime(ctx context.Context, ac config.AgentCon
 		cancel:       cancel,
 		cfg:          ac,
 		channels:     make(map[string]*channelSlot),
-		actors:       make(map[string]*actorSession),
 		notified:     make(map[string]int64),
 	}
 	if err := o.reconcileAgentRuntime(arCtx, ar, ac); err != nil {
@@ -524,6 +541,7 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 			// Roll back any newly started harness instances before returning so failed reloads
 			// never leak orphan plugin instances or leave existing slots marked stopping.
 			for _, started := range startedHarnesses {
+				o.kernel.unregisterSlot(started)
 				if started.adapter != nil {
 					_ = started.adapter.Stop()
 				}
@@ -535,6 +553,7 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 			adapter:  ad,
 			priority: idx,
 		}
+		o.kernel.registerSlot(slot)
 		startedHarnesses = append(startedHarnesses, slot)
 		stagedHarnesses = append(stagedHarnesses, stagedHarness{slot: slot, priority: idx})
 		keptHarnesses[hcfg.ID] = true
@@ -563,6 +582,7 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 	for _, old := range retiringHarnesses {
 		o.drainHarnessSlot(ctx, ar, old)
 		o.quotaWatcher.InvalidateAdapter(ar.id, old.cfg.ID, old.adapter)
+		o.kernel.unregisterSlot(old)
 		if old.adapter != nil {
 			_ = old.adapter.Stop()
 		}
@@ -666,20 +686,7 @@ func (o *Orchestrator) drainHarnessSlot(ctx context.Context, ar *agentRuntime, s
 	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		busy := false
-		ar.mu.Lock()
-		for _, actor := range ar.actors {
-			actor.mu.Lock()
-			if actor.active != nil && actor.active.slot == slot {
-				busy = true
-			}
-			actor.mu.Unlock()
-			if busy {
-				break
-			}
-		}
-		ar.mu.Unlock()
-		if !busy {
+		if !o.isHarnessBusy(ctx, ar.id, slot.gen) {
 			return
 		}
 		select {
@@ -697,37 +704,8 @@ func (o *Orchestrator) drainChannelSlot(ctx context.Context, ar *agentRuntime, s
 	defer deadline.Stop()
 	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()
-	matchesSlot := func(p wakeupItem) bool {
-		return p.channelSlot == slot || (p.channelSlot == nil && p.channelID == slot.cfg.ID)
-	}
 	for {
-		busy := false
-		ar.mu.Lock()
-		for _, actor := range ar.actors {
-			actor.mu.Lock()
-			if actor.active != nil {
-				for _, p := range actor.active.snapshotParticipants() {
-					if matchesSlot(p) {
-						busy = true
-						break
-					}
-				}
-			}
-			if !busy {
-				for _, p := range actor.pending {
-					if matchesSlot(p) {
-						busy = true
-						break
-					}
-				}
-			}
-			actor.mu.Unlock()
-			if busy {
-				break
-			}
-		}
-		ar.mu.Unlock()
-		if !busy {
+		if !o.isChannelBusy(ctx, ar.id, slot.cfg.ID, slot.gen) {
 			return
 		}
 		select {
@@ -745,6 +723,7 @@ func (o *Orchestrator) stopAgentRuntime(ctx context.Context, ar *agentRuntime) {
 		return
 	}
 	ar.cancel()
+	o.stopAgentActors(ctx, ar.id)
 	ar.wg.Wait()
 
 	ar.mu.Lock()
@@ -767,6 +746,7 @@ func (o *Orchestrator) stopAgentRuntime(ctx context.Context, ar *agentRuntime) {
 	}
 	for _, hs := range harns {
 		o.quotaWatcher.InvalidateAdapter(ar.id, hs.cfg.ID, hs.adapter)
+		o.kernel.unregisterSlot(hs)
 		if hs != nil && hs.adapter != nil {
 			_ = hs.adapter.Stop()
 		}
@@ -817,6 +797,7 @@ func (o *Orchestrator) startChannelPlugin(ctx context.Context, ar *agentRuntime,
 		return nil, err
 	}
 	slot := &channelSlot{
+		gen:     o.kernel.nextID(),
 		cfg:     cfg,
 		adapter: ad,
 	}

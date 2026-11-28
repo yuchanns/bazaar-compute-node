@@ -791,31 +791,20 @@ func (o *Orchestrator) SnapshotActivity(ctx context.Context, refreshQuota bool) 
 
 	out := make([]AgentActivity, 0, len(agents))
 	for _, ar := range agents {
+		actorSnap := o.snapshotAgentActors(ctx, ar.id)
+		turns := actorSnap.turns
+		inUseSlots := actorSnap.inUseSlots
+		var earliestWork *WorkingStatus
+		if actorSnap.workingSinceMs > 0 {
+			earliestWork = &WorkingStatus{
+				SinceMs:      actorSnap.workingSinceMs,
+				Conversation: actorSnap.workingOn,
+			}
+		}
+
 		ar.mu.Lock()
 		cfg := ar.cfg
 		startedAt := ar.startedAtMs
-
-		var turns []string
-		var earliestWork *WorkingStatus
-		inUseSlots := make(map[string]struct{})
-		for _, actor := range ar.actors {
-			actor.mu.Lock()
-			if actor.binding != nil && actor.binding.slot != nil {
-				inUseSlots[actor.binding.slot.cfg.ID] = struct{}{}
-			}
-			if actor.active != nil {
-				if actor.active.turnID != "" {
-					turns = append(turns, actor.active.turnID)
-				}
-				if actor.workingSinceMs > 0 && (earliestWork == nil || actor.workingSinceMs < earliestWork.SinceMs) {
-					earliestWork = &WorkingStatus{
-						SinceMs:      actor.workingSinceMs,
-						Conversation: actor.workingOn,
-					}
-				}
-			}
-			actor.mu.Unlock()
-		}
 
 		channels := make([]ChannelStatus, 0, len(cfg.Channels))
 		for _, ccfg := range cfg.Channels {

@@ -1992,3 +1992,98 @@ func TestApprovingParentGroupWakesPendingChildTopic(t *testing.T) {
 		t.Fatalf("expected migrated buffered topic msg woken via silent promotion, got %+v", gotBodies)
 	}
 }
+
+func TestSpaceNetKernelServicesAndAgentActorLifecycle(t *testing.T) {
+	chSrv := newFakeChannelServer(t)
+	harnSrv := newFakeHarnessServer(t)
+	harnSrv.nextAction = func(turn map[string]any) map[string]any {
+		return map[string]any{"status": "completed"}
+	}
+
+	agentID := "agent-sn-kernel"
+	cfg := config.Config{
+		Version: config.CurrentVersion,
+		Agents: []config.AgentConfig{{
+			ID:        agentID,
+			Name:      "KernelBot",
+			Mode:      config.ModeSession,
+			Sandbox:   config.SandboxWorkspaceWrite,
+			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
+		}},
+	}
+
+	orch, _ := newTestOrchestrator(t, cfg, nil)
+	sn := orch.SpaceNet()
+	if sn == nil {
+		t.Fatal("expected Orchestrator.SpaceNet() to be non-nil")
+	}
+
+	// Verify native Go ".bcn_host" and snlua ".bcn_supervisor" are live named services.
+	if h := sn.Runtime().Handles().FindName("bcn_host"); h == 0 {
+		t.Fatal("expected .bcn_host named SpaceNet service")
+	}
+	if h := sn.Runtime().Handles().FindName("bcn_supervisor"); h == 0 {
+		t.Fatal("expected .bcn_supervisor named SpaceNet snlua service")
+	}
+
+	// Baseline: .bcn_host + .bcn_supervisor + 1 channel plugin + 1 harness plugin = 4 active actors.
+	baseActors := sn.Runtime().ActiveActors()
+	if baseActors < 4 {
+		t.Fatalf("expected at least 4 active SpaceNet actors (.bcn_host, .bcn_supervisor, channel, harness), got %d", baseActors)
+	}
+
+	// Pre-approve two distinct conversations so session mode spawns 2 isolated snlua bcn_agent_actor VMs.
+	for _, tc := range []struct {
+		target string
+		seedID string
+		msgID  string
+	}{
+		{"dm:sn-2001", "sn-seed-1", "sn-m1"},
+		{"dm:sn-2002", "sn-seed-2", "sn-m2"},
+	} {
+		if _, err := orch.ConversationStore().RecordInbound(t.Context(), agentID, "ch-1", "bot-1", conversationInbound(tc.target, tc.seedID, "u1"), conversation.ReviewApproved); err != nil {
+			t.Fatalf("RecordInbound %s: %v", tc.target, err)
+		}
+		chSrv.push(map[string]any{
+			"type":            "message",
+			"target":          tc.target,
+			"conversationKey": tc.target,
+			"kind":            "dm",
+			"providerMsgId":   tc.msgID,
+			"senderId":        "u1",
+			"senderHandle":    "alice",
+			"senderType":      "human",
+			"body":            "ping " + tc.msgID,
+			"mentionsAgent":   true,
+		})
+	}
+
+	waitUntil(t, 4*time.Second, func() bool {
+		return len(harnSrv.turnList()) == 2
+	}, "both session actors completed turns")
+
+	res, err := sn.Call(t.Context(), ".bcn_supervisor", "actor_count", agentID)
+	if err != nil || len(res) == 0 || res[0] != int64(2) {
+		t.Fatalf("expected 2 live snlua bcn_agent_actor instances in .bcn_supervisor, got res=%+v err=%v", res, err)
+	}
+	if got := sn.Runtime().ActiveActors(); got < baseActors+2 {
+		t.Fatalf("expected ActiveActors >= %d after spawning 2 agent actors, got %d", baseActors+2, got)
+	}
+
+	// Removing the agent via live hot reload must stop and retire both snlua agent actors cleanly.
+	emptyCfg := config.Config{Version: config.CurrentVersion, Revision: 2}
+	if err := orch.ApplyConfig(t.Context(), emptyCfg); err != nil {
+		t.Fatalf("ApplyConfig empty: %v", err)
+	}
+
+	waitUntil(t, 3*time.Second, func() bool {
+		res, err := sn.Call(t.Context(), ".bcn_supervisor", "actor_count", agentID)
+		return err == nil && len(res) > 0 && res[0] == int64(0)
+	}, "agent actors retired on agent removal")
+
+	waitUntil(t, 3*time.Second, func() bool {
+		// Only .bcn_host + .bcn_supervisor remain active once agent plugins & actors stop.
+		return sn.Runtime().ActiveActors() == 2
+	}, "all plugin and agent actors reclaimed in SpaceNet runtime")
+}
