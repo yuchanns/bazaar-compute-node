@@ -135,6 +135,7 @@ func NewRootCmd(in io.Reader, out, errOut io.Writer) *cobra.Command {
 				EnvFile:          envFile,
 				TargetDB:         targetDB,
 				TargetConfigPath: targetConfigPath,
+				BootstrapPath:    bootstrapPath,
 				TargetConfig:     targetConfig,
 				AgentID:          agentID,
 				DryRun:           dryRun,
@@ -157,6 +158,12 @@ func NewRootCmd(in io.Reader, out, errOut io.Writer) *cobra.Command {
 			fmt.Fprintf(w, "%s (source schema: %s)\n", mode, rep.SourceSchema)
 			if rep.SourceDBPath != "" {
 				fmt.Fprintf(w, "  Source DB:     %s\n", rep.SourceDBPath)
+			}
+			if rep.ConfigPath != "" {
+				fmt.Fprintf(w, "  Config:        %s\n", rep.ConfigPath)
+			}
+			if rep.BootstrapCreated != "" {
+				fmt.Fprintf(w, "  Bootstrap:     %s\n", rep.BootstrapCreated)
 			}
 			fmt.Fprintf(w, "  Conversations: %d imported (%d skipped)\n", rep.ConversationsCreated, rep.ConversationsSkipped)
 			fmt.Fprintf(w, "  Messages:      %d imported (%d skipped, %d legacy handoffs dropped)\n", rep.MessagesCreated, rep.MessagesSkipped, rep.HandoffsDropped)

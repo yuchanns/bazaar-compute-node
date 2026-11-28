@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/yuchanns/bazaar-compute-node/internal/node/bootstrap"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/config"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/conversation"
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
@@ -224,5 +225,178 @@ main = "index.lua"
 	}
 	if conv.ChannelID != "ch-remote" {
 		t.Fatalf("expected conversation ChannelID resolved from active plugin config-source (ch-remote), got %q", conv.ChannelID)
+	}
+}
+
+func TestMigrateV03InPlaceAutoCreatesBootstrapAndIsIdempotent(t *testing.T) {
+	homeDir := t.TempDir()
+
+	legacyCfg := `
+[[contribs]]
+package = "bazaar-contrib-sqlite"
+  [[contribs.enabled]]
+  entry = "sqlite"
+    [contribs.enabled.config]
+    name = "telegram.sqlite3"
+
+[[contribs]]
+package = "bazaar-contrib-agents"
+  [[contribs.enabled]]
+  entry = "agents"
+    [[contribs.enabled.config.agents]]
+    id = "ag-inplace"
+    name = "InPlaceAgent"
+    mode = "session"
+      [[contribs.enabled.config.agents.channels]]
+      id = "ch-1"
+      kind = "telegram"
+      token_env = "TG_TOKEN"
+      [[contribs.enabled.config.agents.harnesses]]
+      id = "h-1"
+      kind = "codex"
+`
+	origCfgPath := filepath.Join(homeDir, "config.toml")
+	if err := os.WriteFile(origCfgPath, []byte(legacyCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srcDB, err := sql.Open("sqlite", filepath.Join(homeDir, "telegram.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`CREATE TABLE channel_sessions (id TEXT PRIMARY KEY, channel TEXT, provider_thread_id TEXT, target_kind TEXT, following INTEGER, created_at_ms INTEGER, updated_at_ms INTEGER, agent_id TEXT, target_display_name TEXT, review TEXT)`,
+		`CREATE TABLE messages (message_id TEXT PRIMARY KEY, seq INTEGER, direction TEXT, agent_id TEXT, thread_id TEXT, channel_session_id TEXT, channel TEXT, provider_thread_id TEXT, provider_message_id TEXT, received_at_ms INTEGER, created_at_ms INTEGER, provider_time_ms INTEGER, sender TEXT, message_type TEXT, target TEXT, target_kind TEXT, reply_to_message_id TEXT, body TEXT, mentions_agent INTEGER)`,
+		`INSERT INTO channel_sessions VALUES ('th-1', 'telegram', 'dm:u1', 'dm', 1, 1000, 2000, 'ag-inplace', 'Alice', 'approved')`,
+		`INSERT INTO messages VALUES ('m-1', 1, 'inbound', 'ag-inplace', 'th-1', 'th-1', 'telegram', 'dm:u1', 'pm-1', 1500, 1500, 1500, 'alice', 'human', 'dm:u1', 'dm', '', 'hi', 1)`,
+	} {
+		if _, err := srcDB.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = srcDB.Close()
+
+	sidecarCfgPath := filepath.Join(homeDir, "config.04.toml")
+	bootPath := filepath.Join(homeDir, "bootstrap.toml")
+	nodeDBPath := filepath.Join(homeDir, "node.sqlite3")
+
+	// 1. Dry-run must not create config.04.toml, bootstrap.toml, or node.sqlite3.
+	var dryOut, dryErr bytes.Buffer
+	dryCmd := NewRootCmd(bytes.NewReader(nil), &dryOut, &dryErr)
+	dryCmd.SetArgs([]string{"--home", homeDir, "--dry-run"})
+	if err := dryCmd.Execute(); err != nil {
+		t.Fatalf("dry-run failed: %v (stderr=%s)", err, dryErr.String())
+	}
+	for _, p := range []string{sidecarCfgPath, bootPath, nodeDBPath} {
+		if _, statErr := os.Stat(p); !os.IsNotExist(statErr) {
+			t.Fatalf("dry-run must not create %s", p)
+		}
+	}
+
+	// 2. Real in-place migration creates config.04.toml + bootstrap.toml and leaves 0.3 config.toml untouched.
+	var out1, errOut1 bytes.Buffer
+	cmd1 := NewRootCmd(bytes.NewReader(nil), &out1, &errOut1)
+	cmd1.SetArgs([]string{"--home", homeDir})
+	if err := cmd1.Execute(); err != nil {
+		t.Fatalf("in-place bcn-migrate failed: %v (stderr=%s)", err, errOut1.String())
+	}
+	origBytes, err := os.ReadFile(origCfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(origBytes) != legacyCfg {
+		t.Fatalf("original 0.3 config.toml was modified during in-place migration")
+	}
+
+	// Verify 0.4 bootstrap.Load resolves config.04.toml and node.sqlite3 automatically with zero manual edits.
+	boot, err := bootstrap.Load(homeDir, "")
+	if err != nil {
+		t.Fatalf("bootstrap.Load failed: %v", err)
+	}
+	if boot.ConfigSource.Type != "file" || boot.ConfigSource.Path != sidecarCfgPath {
+		t.Fatalf("expected bootstrap config_source -> %s, got %+v", sidecarCfgPath, boot.ConfigSource)
+	}
+	if boot.DBResolver.Type != "sqlite" || boot.DBResolver.DSN != nodeDBPath {
+		t.Fatalf("expected default sqlite db_resolver -> %s, got %+v", nodeDBPath, boot.DBResolver)
+	}
+	loadedCfg, err := (&config.FileStore{Path: boot.ConfigSource.Path}).Load()
+	if err != nil {
+		t.Fatalf("load config via bootstrap.toml: %v", err)
+	}
+	if len(loadedCfg.Agents) != 1 || loadedCfg.Agents[0].ID != "ag-inplace" || loadedCfg.Agents[0].Name != "InPlaceAgent" {
+		t.Fatalf("unexpected migrated agents in config.04.toml: %+v", loadedCfg.Agents)
+	}
+	if !strings.Contains(out1.String(), "Bootstrap:") {
+		t.Fatalf("expected Bootstrap output line, got:\n%s", out1.String())
+	}
+
+	// 3. Re-running in-place migration must remain completely idempotent and leave bootstrap.toml untouched.
+	bootBefore, err := os.ReadFile(bootPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out2, errOut2 bytes.Buffer
+	cmd2 := NewRootCmd(bytes.NewReader(nil), &out2, &errOut2)
+	cmd2.SetArgs([]string{"--home", homeDir})
+	if err := cmd2.Execute(); err != nil {
+		t.Fatalf("idempotent re-run failed: %v (stderr=%s)", err, errOut2.String())
+	}
+	if !strings.Contains(out2.String(), "Agents:        0 migrated (1 skipped)") {
+		t.Fatalf("expected 0 migrated (1 skipped) on re-run, got:\n%s", out2.String())
+	}
+	if strings.Contains(out2.String(), "Bootstrap:") {
+		t.Fatalf("re-run must not report creating bootstrap.toml again:\n%s", out2.String())
+	}
+	bootAfter, err := os.ReadFile(bootPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(bootAfter) != string(bootBefore) {
+		t.Fatalf("bootstrap.toml changed on idempotent re-run")
+	}
+}
+
+func TestMigrateV03InPlacePreservesExistingBootstrapToml(t *testing.T) {
+	homeDir := t.TempDir()
+
+	legacyCfg := `
+[[agents]]
+id = "ag-keep"
+name = "KeepBoot"
+mode = "session"
+  [[agents.channels]]
+  id = "ch-1"
+  kind = "telegram"
+  [[agents.harnesses]]
+  id = "h-1"
+  kind = "codex"
+`
+	if err := os.WriteFile(filepath.Join(homeDir, "config.toml"), []byte(legacyCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	customBoot := "log_level = \"debug\"\n"
+	bootPath := filepath.Join(homeDir, "bootstrap.toml")
+	if err := os.WriteFile(bootPath, []byte(customBoot), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errOut bytes.Buffer
+	cmd := NewRootCmd(bytes.NewReader(nil), &out, &errOut)
+	cmd.SetArgs([]string{"--home", homeDir})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("in-place bcn-migrate with existing bootstrap failed: %v (stderr=%s)", err, errOut.String())
+	}
+
+	gotBoot, err := os.ReadFile(bootPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotBoot) != customBoot {
+		t.Fatalf("existing custom bootstrap.toml was overwritten: got %q, want %q", string(gotBoot), customBoot)
+	}
+	if !strings.Contains(out.String(), "was left unchanged") {
+		t.Fatalf("expected warning explaining existing bootstrap.toml was preserved, got:\n%s", out.String())
+	}
+	if _, err := os.Stat(filepath.Join(homeDir, "config.04.toml")); err != nil {
+		t.Fatalf("expected sidecar config.04.toml created: %v", err)
 	}
 }
