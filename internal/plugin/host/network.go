@@ -10,7 +10,6 @@ import (
 	"net/url"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -242,7 +241,11 @@ type wsConn struct {
 	cancel       context.CancelFunc
 	pingInterval time.Duration
 	frames       chan wsFrame
-	reading      atomic.Bool
+
+	recvMu     sync.Mutex
+	recvActive bool
+	recvCtx    context.Context
+	recvDone   chan struct{}
 
 	mu          sync.Mutex
 	closed      bool
@@ -326,13 +329,30 @@ func (m *WebSocketManager) registerMetatable(s *moelua.State) error {
 			timeout = time.Duration(ms) * time.Millisecond
 		}
 
-		// Fast path: return an already-buffered frame or closed status without yielding.
-		if !c.reading.CompareAndSwap(false, true) {
+		callCtx := c.mgr.loop.CurrentCallContext()
+		if callCtx != nil && callCtx.Err() != nil {
+			return 0, nil, callCtx.Err()
+		}
+
+		// Acquire exclusive read ownership. If a prior call was canceled, wait briefly
+		// for its receive goroutine to unwind so the reusable socket never falsely reports
+		// "socket is already reading" or drops the next frame.
+		c.recvMu.Lock()
+		for c.recvActive {
+			if c.recvCtx != nil && c.recvCtx.Err() != nil {
+				done := c.recvDone
+				c.recvMu.Unlock()
+				<-done
+				c.recvMu.Lock()
+				continue
+			}
+			c.recvMu.Unlock()
 			return 0, nil, errors.New("host.ws.recv: socket is already reading")
 		}
+		// Fast path: return an already-buffered frame or closed status without yielding.
 		select {
 		case frame, ok := <-c.frames:
-			c.reading.Store(false)
+			c.recvMu.Unlock()
 			if !ok {
 				vals, buildErr := c.buildClosedValues(s)
 				return 0, vals, buildErr
@@ -342,16 +362,37 @@ func (m *WebSocketManager) registerMetatable(s *moelua.State) error {
 		default:
 		}
 
+		doneCh := make(chan struct{})
+		c.recvActive = true
+		c.recvCtx = callCtx
+		c.recvDone = doneCh
+		c.recvMu.Unlock()
+
+		var callDone <-chan struct{}
+		if callCtx != nil {
+			callDone = callCtx.Done()
+		}
+
 		opID, resolve := c.mgr.loop.NewAsyncOp()
 		go func() {
 			released := false
 			releaseGuard := func() {
 				if !released {
 					released = true
-					c.reading.Store(false)
+					c.recvMu.Lock()
+					c.recvActive = false
+					c.recvCtx = nil
+					close(doneCh)
+					c.recvMu.Unlock()
 				}
 			}
 			defer releaseGuard()
+
+			if callCtx != nil && callCtx.Err() != nil {
+				releaseGuard()
+				luatask.ResolveErr(resolve, callCtx.Err())
+				return
+			}
 
 			if timeout > 0 {
 				c.mgr.mu.Lock()
@@ -375,6 +416,10 @@ func (m *WebSocketManager) registerMetatable(s *moelua.State) error {
 							releaseGuard()
 							resolve(buildWSTimeoutValues)
 							return
+						case <-callDone:
+							releaseGuard()
+							luatask.ResolveErr(resolve, callCtx.Err())
+							return
 						}
 					}
 				}
@@ -393,19 +438,27 @@ func (m *WebSocketManager) registerMetatable(s *moelua.State) error {
 				case <-t.C:
 					releaseGuard()
 					resolve(buildWSTimeoutValues)
+				case <-callDone:
+					releaseGuard()
+					luatask.ResolveErr(resolve, callCtx.Err())
 				}
 				return
 			}
 
-			frame, ok := <-c.frames
-			releaseGuard()
-			if !ok {
-				resolve(c.buildClosedValues)
-				return
+			select {
+			case frame, ok := <-c.frames:
+				releaseGuard()
+				if !ok {
+					resolve(c.buildClosedValues)
+					return
+				}
+				resolve(func(s *moelua.State) ([]moelua.Value, error) {
+					return buildWSFrameValues(s, frame)
+				})
+			case <-callDone:
+				releaseGuard()
+				luatask.ResolveErr(resolve, callCtx.Err())
 			}
-			resolve(func(s *moelua.State) ([]moelua.Value, error) {
-				return buildWSFrameValues(s, frame)
-			})
 		}()
 		return opID, nil, nil
 	}); err != nil {

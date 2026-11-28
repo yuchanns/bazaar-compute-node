@@ -215,6 +215,80 @@ func TestWebSocketPingIntervalHeartbeat(t *testing.T) {
 	}
 }
 
+func TestWebSocketRecvCancellationPreservesSocketAndFrame(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	sendFrame := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		select {
+		case msg := <-sendFrame:
+			_ = c.Write(r.Context(), websocket.MessageText, []byte(msg))
+			// Keep connection open briefly until client closes.
+			_, _, _ = c.Read(r.Context())
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	inst := startInlinePlugin(
+		t,
+		`{
+			"id":"ws-cancel","name":"WSCancel","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua",
+			"permissions":{"network":["127.0.0.1"],"privateHosts":["127.0.0.1"]}
+		}`,
+		`
+			local bz_ws = require("bazaar.ws")
+			local sock = nil
+			local M = {}
+			function M.openSock(url)
+				sock = bz_ws.connect(url)
+				return true
+			end
+			function M.recvOnce()
+				return sock:recv()
+			end
+			function M.closeSock()
+				if sock then sock:close() end
+			end
+			function M.connect() end
+			function M.send() return { status = "sent" } end
+			function M.disconnect() end
+			return M
+		`,
+		plugin.PermissionOverrides{},
+		plugin.InstanceConfig{InstanceID: "ws-cancel-1"},
+	)
+
+	if _, err := inst.Call(ctx, "openSock", wsURL); err != nil {
+		t.Fatalf("openSock failed: %v", err)
+	}
+	defer func() { _, _ = inst.Call(context.Background(), "closeSock") }()
+
+	// First recv is canceled while awaiting an untimed frame.
+	callCtx, callCancel := context.WithTimeout(ctx, 80*time.Millisecond)
+	defer callCancel()
+	if _, err := inst.Call(callCtx, "recvOnce"); err == nil {
+		t.Fatal("expected canceled recvOnce call to return error")
+	}
+
+	// Now server sends a frame; a subsequent recv on the SAME socket must succeed and receive it intact.
+	sendFrame <- "after-cancel"
+	got, err := inst.Call(ctx, "recvOnce")
+	if err != nil {
+		t.Fatalf("subsequent recvOnce after cancellation failed: %v", err)
+	}
+	if got != "after-cancel" {
+		t.Fatalf("expected frame 'after-cancel' after canceled recv, got %v", got)
+	}
+}
+
 func TestRedactorConcurrentAddAndRedact(t *testing.T) {
 	r := host.NewRedactor("initial-secret-0000")
 	var wg sync.WaitGroup

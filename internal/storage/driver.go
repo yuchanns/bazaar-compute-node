@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
@@ -182,6 +183,8 @@ func (d *DB) QueryRowContext(ctx context.Context, query string, args ...any) *sq
 	return d.SQL.QueryRowContext(ctx, d.Rebind(query), args...)
 }
 
+var memDBSeq atomic.Uint64
+
 func normalizeTarget(t Target) (driverName string, dsn string, err error) {
 	switch t.Driver {
 	case DialectSQLite:
@@ -205,7 +208,9 @@ func normalizeTarget(t Target) (driverName string, dsn string, err error) {
 			}
 			dsn = "file:" + (&url.URL{Path: slashed}).EscapedPath() + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
 		} else if dsn == ":memory:" {
-			dsn = "file::memory:?cache=shared&_pragma=foreign_keys(1)"
+			// Assign a unique named in-memory URI per Open call so connections within one pool
+			// share the same in-memory DB while independent pools stay strictly isolated.
+			dsn = fmt.Sprintf("file:bcn_mem_%d?mode=memory&cache=shared&_pragma=foreign_keys(1)", memDBSeq.Add(1))
 		}
 		return "sqlite", dsn, nil
 	case DialectPostgres:

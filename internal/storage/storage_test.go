@@ -210,3 +210,45 @@ type resolverFunc func(ctx context.Context, req storage.ResolveRequest) (storage
 func (f resolverFunc) Resolve(ctx context.Context, req storage.ResolveRequest) (storage.Target, error) {
 	return f(ctx, req)
 }
+
+func TestSQLiteInMemoryPoolsAreIsolated(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	t.Chdir(tmp)
+
+	db1, err := storage.Open(ctx, storage.Target{
+		Driver: storage.DialectSQLite,
+		DSN:    ":memory:",
+	})
+	if err != nil {
+		t.Fatalf("open db1: %v", err)
+	}
+	defer db1.Close()
+
+	db2, err := storage.Open(ctx, storage.Target{
+		Driver: storage.DialectSQLite,
+		DSN:    ":memory:",
+	})
+	if err != nil {
+		t.Fatalf("open db2: %v", err)
+	}
+	defer db2.Close()
+
+	kv1 := storage.NewPluginKVStore(db1)
+	kv2 := storage.NewPluginKVStore(db2)
+	if err := kv1.Set(ctx, "p1", "i1", "isolated-key", "from-db1", 0); err != nil {
+		t.Fatalf("kv1.Set: %v", err)
+	}
+	if val, ok, err := kv2.Get(ctx, "p1", "i1", "isolated-key"); err != nil || ok {
+		t.Fatalf("independent :memory: pools leaked state: val=%q ok=%v err=%v", val, ok, err)
+	}
+
+	// Verify named in-memory URI did not materialize any files in cwd.
+	entries, err := os.ReadDir(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected no files on disk for :memory: pools, found %d entries", len(entries))
+	}
+}
