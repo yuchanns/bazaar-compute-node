@@ -237,6 +237,12 @@ func fromGoDepth(s *moelua.State, v any, depth int) (moelua.Value, error) {
 			if err != nil {
 				return moelua.Nil(), err
 			}
+			if lv.IsNil() {
+				lv, err = NullValue(s)
+				if err != nil {
+					return moelua.Nil(), err
+				}
+			}
 			if err := tbl.SetString(k, lv); err != nil {
 				return moelua.Nil(), err
 			}

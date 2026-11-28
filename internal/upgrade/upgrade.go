@@ -255,8 +255,10 @@ func (o Options) httpClient() *http.Client {
 }
 
 type githubReleaseResp struct {
-	TagName string `json:"tag_name"`
-	Assets  []struct {
+	TagName    string `json:"tag_name"`
+	Draft      bool   `json:"draft"`
+	Prerelease bool   `json:"prerelease"`
+	Assets     []struct {
 		Name               string `json:"name"`
 		BrowserDownloadURL string `json:"browser_download_url"`
 		Digest             string `json:"digest"`
@@ -475,6 +477,7 @@ func resolveDirectRelease(ctx context.Context, opts Options, tag string) (Releas
 
 func resolveReleaseViaGitHubAPI(ctx context.Context, opts Options) (ReleaseInfo, error) {
 	base := strings.TrimRight(opts.GitHubAPIBase, "/")
+	listMode := false
 	endpoint := fmt.Sprintf("%s/repos/%s/releases/latest", base, opts.Repo)
 	if opts.TargetTag != "" {
 		tag := opts.TargetTag
@@ -482,6 +485,9 @@ func resolveReleaseViaGitHubAPI(ctx context.Context, opts Options) (ReleaseInfo,
 			tag = "v" + tag
 		}
 		endpoint = fmt.Sprintf("%s/repos/%s/releases/tags/%s", base, opts.Repo, url.PathEscape(tag))
+	} else if opts.IncludePrerelease {
+		listMode = true
+		endpoint = fmt.Sprintf("%s/repos/%s/releases?per_page=100", base, opts.Repo)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
@@ -501,8 +507,28 @@ func resolveReleaseViaGitHubAPI(ctx context.Context, opts Options) (ReleaseInfo,
 	}
 
 	var rel githubReleaseResp
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&rel); err != nil {
-		return ReleaseInfo{}, fmt.Errorf("upgrade: decode release metadata: %w", err)
+	if listMode {
+		var list []githubReleaseResp
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&list); err != nil {
+			return ReleaseInfo{}, fmt.Errorf("upgrade: decode release list: %w", err)
+		}
+		found := false
+		for _, item := range list {
+			if item.Draft || !IsReleaseTag(item.TagName) {
+				continue
+			}
+			if !found || CompareVersions(item.TagName, rel.TagName) > 0 {
+				rel = item
+				found = true
+			}
+		}
+		if !found {
+			return ReleaseInfo{}, fmt.Errorf("%w: no eligible releases returned by %s", ErrAssetNotFound, endpoint)
+		}
+	} else {
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&rel); err != nil {
+			return ReleaseInfo{}, fmt.Errorf("upgrade: decode release metadata: %w", err)
+		}
 	}
 
 	wantAsset := ExpectedAssetName(opts.GOOS, opts.GOARCH)

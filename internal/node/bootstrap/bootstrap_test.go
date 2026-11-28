@@ -543,3 +543,65 @@ func TestPluginConfigSourcePersistsEnvelopeRevisionAndValidatesBeforeSave(t *tes
 		t.Fatalf("expected cached fallback TOML to preserve envelope revision=7, got revision=%d\n%s", parsedCached.Revision, string(cachedBytes))
 	}
 }
+
+func TestPluginConfigSourceWatchBurstDoesNotDeadlockOnCallbackLoad(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	home := t.TempDir()
+	zips := t.TempDir()
+	store := plugin.NewPackageStore(home, plugin.HostNode, "0.4.0")
+	cache, err := bootstrap.NewEncryptedCache(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	installInfraPlugin(t, store, zips, "cfg-burst.zip", `{
+		"id": "mock-config-burst",
+		"name": "Burst Config Source",
+		"kind": "config-source",
+		"version": "0.4.0",
+		"apiVersion": 1,
+		"minHostVersion": "0.4.0",
+		"main": "index.lua"
+	}`, `
+		local M = {}
+		function M.load()
+			return { revision = 1, document = "version = 1\nrevision = 1\n" }
+		end
+		function M.watch(_ctx, _opts, emit)
+			-- Synchronous burst exceeding old 16-entry channel capacity.
+			for i = 1, 32 do
+				emit({ revision = i, document = "version = 1\nrevision = " .. i .. "\n" })
+			end
+		end
+		return M
+	`)
+
+	src, err := bootstrap.NewPluginConfigSource(ctx, store, "mock-config-burst", map[string]any{}, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+
+	var received atomic.Int32
+	doneCh := make(chan struct{})
+	if err := src.Watch(ctx, func(cfg config.Config) {
+		if cfg.Revision == 1 {
+			if _, err := src.Load(ctx); err != nil {
+				t.Errorf("re-entrant Load inside onChange failed: %v", err)
+			}
+		}
+		if received.Add(1) == 32 {
+			close(doneCh)
+		}
+	}); err != nil {
+		t.Fatalf("Watch burst failed: %v", err)
+	}
+
+	select {
+	case <-doneCh:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for 32 burst watch deliveries (got %d)", received.Load())
+	}
+}

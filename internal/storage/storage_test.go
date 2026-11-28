@@ -176,6 +176,33 @@ func TestSQLiteMigrationsPluginKVCollectionsAndPoolInvalidation(t *testing.T) {
 	for err := range errCh {
 		t.Fatalf("concurrent upsert failed: %v", err)
 	}
+
+	// Concurrent Put + Delete on the same document must never leave orphaned index rows.
+	for round := range 20 {
+		var pdWG sync.WaitGroup
+		pdWG.Go(func() {
+			_ = colsConc.Put(ctx, "p1", "i1", "threads", "flip-doc", map[string]any{"chatId": "c-flip", "seq": round})
+		})
+		pdWG.Go(func() {
+			_ = colsConc.Delete(ctx, "p1", "i1", "threads", "flip-doc")
+		})
+		pdWG.Wait()
+		_, exists, err := colsConc.Get(ctx, "p1", "i1", "threads", "flip-doc")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cnt, err := colsConc.Count(ctx, "p1", "i1", "threads", map[string]any{"chatId": "c-flip"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wantCnt int64
+		if exists {
+			wantCnt = 1
+		}
+		if cnt != wantCnt {
+			t.Fatalf("round %d: doc exists=%v but indexed count=%d (orphan/missing index)", round, exists, cnt)
+		}
+	}
 }
 
 type resolverFunc func(ctx context.Context, req storage.ResolveRequest) (storage.Target, error)

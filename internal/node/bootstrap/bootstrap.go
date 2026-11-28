@@ -285,16 +285,39 @@ func (p *PluginConfigSource) Watch(ctx context.Context, onChange func(config.Con
 	}
 	dispatchCtx, cancel := context.WithCancel(ctx)
 	p.watchCancel = cancel
-	ch := make(chan config.Config, 16)
+
+	var qMu sync.Mutex
+	qCond := sync.NewCond(&qMu)
+	var queue []config.Config
+	closed := false
+
+	stopWake := context.AfterFunc(dispatchCtx, func() {
+		qMu.Lock()
+		closed = true
+		qCond.Broadcast()
+		qMu.Unlock()
+	})
+
 	go func() {
+		defer stopWake()
 		for {
-			select {
-			case <-dispatchCtx.Done():
+			qMu.Lock()
+			for len(queue) == 0 && !closed {
+				qCond.Wait()
+			}
+			if closed {
+				qMu.Unlock()
 				return
-			case cfg := <-ch:
-				if onChange != nil {
-					onChange(cfg)
-				}
+			}
+			cfg := queue[0]
+			queue[0] = config.Config{}
+			queue = queue[1:]
+			if len(queue) == 0 {
+				queue = nil
+			}
+			qMu.Unlock()
+			if onChange != nil {
+				onChange(cfg)
 			}
 		}
 	}()
@@ -307,10 +330,12 @@ func (p *PluginConfigSource) Watch(ctx context.Context, onChange func(config.Con
 		if !p.acceptAndCache(cfg.Revision, rawBytes) {
 			return
 		}
-		select {
-		case ch <- cfg:
-		case <-dispatchCtx.Done():
+		qMu.Lock()
+		if !closed {
+			queue = append(queue, cfg)
+			qCond.Signal()
 		}
+		qMu.Unlock()
 	}, map[string]any{}, p.options)
 	if err != nil {
 		cancel()
@@ -408,16 +433,39 @@ func NewPluginDBResolverWithWheel(ctx context.Context, store *plugin.PackageStor
 		return nil, err
 	}
 	dispatchCtx, cancel := context.WithCancel(context.Background())
-	ch := make(chan []string, 16)
+
+	var qMu sync.Mutex
+	qCond := sync.NewCond(&qMu)
+	var queue [][]string
+	closed := false
+
+	stopWake := context.AfterFunc(dispatchCtx, func() {
+		qMu.Lock()
+		closed = true
+		qCond.Broadcast()
+		qMu.Unlock()
+	})
+
 	go func() {
+		defer stopWake()
 		for {
-			select {
-			case <-dispatchCtx.Done():
+			qMu.Lock()
+			for len(queue) == 0 && !closed {
+				qCond.Wait()
+			}
+			if closed {
+				qMu.Unlock()
 				return
-			case keys := <-ch:
-				if onInvalidate != nil {
-					onInvalidate(keys)
-				}
+			}
+			keys := queue[0]
+			queue[0] = nil
+			queue = queue[1:]
+			if len(queue) == 0 {
+				queue = nil
+			}
+			qMu.Unlock()
+			if onInvalidate != nil {
+				onInvalidate(keys)
 			}
 		}
 	}()
@@ -445,10 +493,12 @@ func NewPluginDBResolverWithWheel(ctx context.Context, store *plugin.PackageStor
 			}
 		}
 		if len(keys) > 0 {
-			select {
-			case ch <- keys:
-			case <-dispatchCtx.Done():
+			qMu.Lock()
+			if !closed {
+				queue = append(queue, keys)
+				qCond.Signal()
 			}
+			qMu.Unlock()
 		}
 	}, map[string]any{}, options); err != nil {
 		cancel()

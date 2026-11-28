@@ -11,6 +11,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin/host"
@@ -131,19 +132,39 @@ func (s *PluginKVStore) List(ctx context.Context, pluginID, instanceID, prefix s
 type PluginCollectionStore struct {
 	dbSrc   DBSource
 	schemas map[string]map[string]string // collection -> field -> type
+
+	docLocksMu sync.Mutex
+	docLocks   map[string]*sync.Mutex
 }
 
 // NewPluginCollectionStore creates a SQL-backed CollectionStore for a plugin's declared schemas.
 func NewPluginCollectionStore(dbSrc DBSource, schemas map[string]map[string]string) *PluginCollectionStore {
 	return &PluginCollectionStore{
-		dbSrc:   dbSrc,
-		schemas: schemas,
+		dbSrc:    dbSrc,
+		schemas:  schemas,
+		docLocks: make(map[string]*sync.Mutex),
 	}
+}
+
+func (s *PluginCollectionStore) lockDoc(pluginID, instanceID, collection, docID string) func() {
+	key := pluginID + "\x00" + instanceID + "\x00" + collection + "\x00" + docID
+	s.docLocksMu.Lock()
+	mu, ok := s.docLocks[key]
+	if !ok {
+		mu = &sync.Mutex{}
+		s.docLocks[key] = mu
+	}
+	s.docLocksMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
 }
 
 var _ host.CollectionStore = (*PluginCollectionStore)(nil)
 
 func (s *PluginCollectionStore) Put(ctx context.Context, pluginID, instanceID, collection, docID string, doc map[string]any) error {
+	unlock := s.lockDoc(pluginID, instanceID, collection, docID)
+	defer unlock()
+
 	db, err := s.dbSrc.DB(ctx)
 	if err != nil {
 		return err
@@ -244,6 +265,9 @@ func (s *PluginCollectionStore) Get(ctx context.Context, pluginID, instanceID, c
 }
 
 func (s *PluginCollectionStore) Delete(ctx context.Context, pluginID, instanceID, collection, docID string) error {
+	unlock := s.lockDoc(pluginID, instanceID, collection, docID)
+	defer unlock()
+
 	db, err := s.dbSrc.DB(ctx)
 	if err != nil {
 		return err
@@ -254,17 +278,24 @@ func (s *PluginCollectionStore) Delete(ctx context.Context, pluginID, instanceID
 	}
 	defer tx.Rollback()
 
-	if _, err := tx.ExecContext(ctx,
-		db.Rebind(`DELETE FROM plugin_doc_indexes WHERE plugin_id = ? AND instance_id = ? AND collection = ? AND doc_id = ?`),
-		pluginID, instanceID, collection, docID,
-	); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx,
+	// Delete the document row FIRST to match Put's row-lock order on plugin_docs across
+	// concurrent PostgreSQL/MySQL transactions, then remove indexes only when a row was deleted
+	// (preventing concurrent Put+Delete interleavings from leaving orphaned or missing indexes).
+	res, err := tx.ExecContext(ctx,
 		db.Rebind(`DELETE FROM plugin_docs WHERE plugin_id = ? AND instance_id = ? AND collection = ? AND doc_id = ?`),
 		pluginID, instanceID, collection, docID,
-	); err != nil {
+	)
+	if err != nil {
 		return err
+	}
+	deletedRows, raErr := res.RowsAffected()
+	if raErr != nil || deletedRows > 0 {
+		if _, err := tx.ExecContext(ctx,
+			db.Rebind(`DELETE FROM plugin_doc_indexes WHERE plugin_id = ? AND instance_id = ? AND collection = ? AND doc_id = ?`),
+			pluginID, instanceID, collection, docID,
+		); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

@@ -326,3 +326,55 @@ func TestGoProxyDiscoveryDirectDownloadAndPrereleaseSelection(t *testing.T) {
 		t.Fatalf("expected zero GitHub API calls, got %d", apiHits)
 	}
 }
+
+func TestUpgradeGitHubAPIDiscoveryHonorsPrerelease(t *testing.T) {
+	ctx := context.Background()
+	goos := runtime.GOOS
+	goarch := runtime.GOARCH
+	assetName := upgrade.ExpectedAssetName(goos, goarch)
+	goodSHA := strings.Repeat("a", 64)
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/yuchanns/bazaar-compute-node/releases":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"tag_name":   "v0.4.1-rc.5",
+					"draft":      true,
+					"prerelease": true,
+					"assets":     []map[string]any{{"name": assetName, "browser_download_url": srv.URL + "/draft", "digest": "sha256:" + goodSHA}},
+				},
+				{
+					"tag_name":   "v0.4.0",
+					"draft":      false,
+					"prerelease": false,
+					"assets":     []map[string]any{{"name": assetName, "browser_download_url": srv.URL + "/stable", "digest": "sha256:" + goodSHA}},
+				},
+				{
+					"tag_name":   "v0.4.1-rc.2",
+					"draft":      false,
+					"prerelease": true,
+					"assets":     []map[string]any{{"name": assetName, "browser_download_url": srv.URL + "/rc2", "digest": "sha256:" + goodSHA}},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// CurrentVersion is a prerelease -> auto-enables IncludePrerelease and selects v0.4.1-rc.2 over v0.4.0 while skipping draft rc.5.
+	chk, err := upgrade.Check(ctx, upgrade.Options{
+		CurrentVersion: "0.4.1-rc.1",
+		GitHubAPIBase:  srv.URL,
+		GOOS:           goos,
+		GOARCH:         goarch,
+	})
+	if err != nil {
+		t.Fatalf("prerelease GitHub API Check failed: %v", err)
+	}
+	if chk.UpToDate || chk.LatestVersion != "0.4.1-rc.2" {
+		t.Fatalf("expected prerelease latest 0.4.1-rc.2, got %+v", chk)
+	}
+}

@@ -1,6 +1,7 @@
 package host_test
 
 import (
+	"encoding/json"
 	"errors"
 	"testing"
 
@@ -192,6 +193,40 @@ func TestBazaarJSONMemoryLimitSafe(t *testing.T) {
 		t.Fatal("expected tight memory limit to reject huge JSON decode")
 	} else if !errors.Is(luatask.WrapError(err), luatask.ErrMemoryLimit) {
 		t.Fatalf("expected luatask.ErrMemoryLimit, got: %v", err)
+	}
+}
+
+func TestFromGoPreservesExplicitNullMapFields(t *testing.T) {
+	s := newJSONTestState(t)
+	v, err := luatask.FromGo(s, map[string]any{"a": nil, "b": "ok"})
+	if err != nil {
+		t.Fatalf("FromGo failed: %v", err)
+	}
+	res, err := s.DoString(`
+		local json = require("bazaar.json")
+		return function(tbl)
+			assert(tbl.a == json.null, "expected explicit null field to equal json.null")
+			assert(tbl.b == "ok")
+			return json.encode(tbl)
+		end
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outVal, err := s.Call1(res[0], v)
+	if err != nil {
+		t.Fatalf("Lua assertion failed: %v", err)
+	}
+	encoded, ok := s.ToString(outVal)
+	if !ok {
+		t.Fatalf("expected string result, got %v", outVal)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal([]byte(encoded), &decoded); err != nil {
+		t.Fatalf("unmarshal %q: %v", encoded, err)
+	}
+	if v, ok := decoded["a"]; !ok || v != nil || decoded["b"] != "ok" {
+		t.Fatalf("expected explicit null preserved in JSON round-trip, got %s", encoded)
 	}
 }
 
