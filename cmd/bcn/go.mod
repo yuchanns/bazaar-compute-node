@@ -7,7 +7,7 @@ require (
 	github.com/BurntSushi/toml v1.6.0
 	github.com/charmbracelet/colorprofile v0.4.3
 	github.com/spf13/cobra v1.10.2
-	github.com/yuchanns/bazaar-compute-node v0.0.0
+	github.com/yuchanns/bazaar-compute-node v0.2.4-0.20261128184323-8ce0359b10b8
 	golang.org/x/term v0.48.0
 )
 
