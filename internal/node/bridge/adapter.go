@@ -56,18 +56,30 @@ func (b *EventBus) SetLogger(l *slog.Logger) {
 	b.logger.Store(l)
 }
 
+func auditEventLogLevel(eventType string) slog.Level {
+	ev := strings.ToLower(strings.TrimSpace(eventType))
+	switch {
+	case strings.HasSuffix(ev, ".error"),
+		strings.HasSuffix(ev, "_error"),
+		strings.HasSuffix(ev, ".failed"),
+		strings.HasSuffix(ev, "_failed"):
+		return slog.LevelError
+	case strings.HasSuffix(ev, ".disconnected"),
+		strings.HasSuffix(ev, "_disconnected"),
+		strings.HasSuffix(ev, ".banned"),
+		strings.HasSuffix(ev, "_expired"):
+		return slog.LevelWarn
+	default:
+		return slog.LevelInfo
+	}
+}
+
 func (b *EventBus) logEvent(ctx context.Context, ev AuditEvent) {
 	l := b.logger.Load()
 	if l == nil {
 		return
 	}
-	lvl := slog.LevelInfo
-	switch {
-	case strings.HasSuffix(ev.Type, ".error"), strings.HasSuffix(ev.Type, ".failed"):
-		lvl = slog.LevelError
-	case strings.HasSuffix(ev.Type, ".disconnected"):
-		lvl = slog.LevelWarn
-	}
+	lvl := auditEventLogLevel(ev.Type)
 	if !l.Enabled(ctx, lvl) {
 		return
 	}

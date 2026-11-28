@@ -231,6 +231,7 @@ func Load(homeDir, overridePath string) (Bootstrap, error) {
 		if !filepath.IsAbs(cfg.Logging.Dir) {
 			cfg.Logging.Dir = filepath.Join(homeDir, cfg.Logging.Dir)
 		}
+		cfg.Logging.Dir = filepath.Clean(cfg.Logging.Dir)
 	}
 	if cfg.ConfigSource.Type == "" {
 		cfg.ConfigSource.Type = "file"
