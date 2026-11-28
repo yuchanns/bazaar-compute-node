@@ -1546,6 +1546,31 @@ func (o *Orchestrator) performNodeUpgrade(ctx context.Context, targetVersion str
 	}, nil
 }
 
+// SnapshotBridges returns a deterministic status snapshot of all configured bridges.
+func (o *Orchestrator) SnapshotBridges() []BridgeStatus {
+	o.mu.RLock()
+	out := make([]BridgeStatus, 0, len(o.bridges))
+	for _, slot := range o.bridges {
+		state := "running"
+		if slot.errMsg != "" {
+			state = "error"
+		} else if slot.adapter == nil {
+			state = "stopped"
+		}
+		out = append(out, BridgeStatus{
+			ID:       slot.cfg.ID,
+			PluginID: slot.cfg.PluginID,
+			State:    state,
+			Error:    slot.errMsg,
+		})
+	}
+	o.mu.RUnlock()
+	slices.SortFunc(out, func(a, b BridgeStatus) int {
+		return strings.Compare(a.ID, b.ID)
+	})
+	return out
+}
+
 // HandleControl executes local admin CLI and bridge (Starlink) HostAPI control methods.
 func (o *Orchestrator) HandleControl(ctx context.Context, method string, params map[string]any) (any, error) {
 	if params == nil {
@@ -1558,21 +1583,24 @@ func (o *Orchestrator) HandleControl(ctx context.Context, method string, params 
 		ready := o.ready
 		startedAt := o.startedAtMs
 		agentCount := len(o.agents)
-		bridgeCount := len(o.bridges)
 		o.mu.RUnlock()
+		bridges := o.SnapshotBridges()
 		return map[string]any{
 			"version":          o.hostVersion(),
 			"availableVersion": o.versionWatcher.AvailableVersion(),
 			"runId":            o.events.RunID(),
 			"homeDir":          o.opts.HomeDir,
+			"endpoint":         o.IPCEndpoint(),
 			"ready":            ready,
 			"startedAtMs":      startedAt,
 			"goos":             runtime.GOOS,
 			"goarch":           runtime.GOARCH,
 			"hostname":         hostname,
 			"cpuCount":         runtime.NumCPU(),
+			"agents":           agentCount,
 			"agentCount":       agentCount,
-			"bridgeCount":      bridgeCount,
+			"bridgeCount":      len(bridges),
+			"bridges":          bridges,
 		}, nil
 
 	case "node.check_updates":

@@ -35,5 +35,10 @@ jobs:
       - name: Vet
         run: go vet ./...
 
+      - name: Build CLI binaries
+        run: |
+          go build ./cmd/bcn
+          go build ./cmd/bcn-migrate
+
       - name: Test
         run: go test -race -count=1 ./...
