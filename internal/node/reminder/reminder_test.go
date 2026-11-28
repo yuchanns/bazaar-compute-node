@@ -523,3 +523,18 @@ func TestSchedulerStartRecoversPersistedUnreadReminderWake(t *testing.T) {
 		t.Fatalf("expected startup recovery to wake persisted reminder notification, got %+v", woken)
 	}
 }
+
+func TestDurationAndRepeatOverflowRejected(t *testing.T) {
+	if _, err := reminder.ParseRepeatRule("every:9223372036854775807d"); err == nil {
+		t.Fatal("expected overflow error for max-int64 days repeat rule")
+	}
+	if _, err := reminder.ParseRepeatRule("every:153722867280913m"); err == nil {
+		t.Fatal("expected overflow error for overflowing minutes repeat rule")
+	}
+	if _, _, err := reminder.ParseDuration("9223372036854775807d"); err == nil {
+		t.Fatal("expected overflow error for max-int64 days duration")
+	}
+	if _, err := reminder.NextRecurrenceMs(1<<62, "every:100000000000d", "UTC"); err == nil {
+		t.Fatal("expected overflow error when advancing recurrence past MaxInt64")
+	}
+}

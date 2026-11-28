@@ -2,6 +2,7 @@ package reminder
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"slices"
 	"strconv"
@@ -97,6 +98,12 @@ func ParseDuration(raw string) (int64, string, error) {
 	case "d":
 		unitMs = msPerDay
 	}
+	if n > math.MaxInt64/unitMs {
+		return 0, "", &conversation.CommandError{
+			Code:    "INVALID_DURATION",
+			Message: "duration exceeds representable millisecond range",
+		}
+	}
 	return n * unitMs, fmt.Sprintf("%d%s", n, m[2]), nil
 }
 
@@ -118,6 +125,12 @@ func ParseRepeatRule(raw string) (Recurrence, error) {
 			unitMs = msPerHour
 		case "d":
 			unitMs = msPerDay
+		}
+		if n > math.MaxInt64/unitMs {
+			return Recurrence{}, &conversation.CommandError{
+				Code:    "INVALID_REPEAT_RULE",
+				Message: "repeat interval exceeds representable millisecond range",
+			}
 		}
 		return Recurrence{
 			Kind:       RecurrenceEvery,
@@ -276,7 +289,14 @@ func ResolveSchedule(evaluatedAtMs int64, delaySeconds *int, fireAt, repeatRule,
 	var nextFireMs int64
 	switch {
 	case delaySeconds != nil:
-		nextFireMs = evaluatedAtMs + int64(*delaySeconds)*msPerSecond
+		sec := int64(*delaySeconds)
+		if sec > math.MaxInt64/msPerSecond || evaluatedAtMs > math.MaxInt64-sec*msPerSecond {
+			return Schedule{}, &conversation.CommandError{
+				Code:    "INVALID_DELAY",
+				Message: "delay_seconds exceeds representable timestamp range",
+			}
+		}
+		nextFireMs = evaluatedAtMs + sec*msPerSecond
 	case fireAt != "":
 		nextFireMs, err = ParseFireAt(fireAt)
 		if err != nil {
@@ -321,7 +341,20 @@ func NextRecurrenceMs(scheduledForMs int64, repeatRule, tz string) (int64, error
 // FirstAfter returns the first occurrence strictly after timestampMs in loc.
 func (r Recurrence) FirstAfter(timestampMs int64, loc *time.Location) (int64, error) {
 	if r.Kind == RecurrenceEvery {
-		return timestampMs + r.IntervalMs, nil
+		if r.IntervalMs <= 0 || timestampMs > math.MaxInt64-r.IntervalMs {
+			return 0, &conversation.CommandError{
+				Code:    "INVALID_REPEAT_RULE",
+				Message: "repeat interval exceeds representable timestamp range",
+			}
+		}
+		nextMs := timestampMs + r.IntervalMs
+		if nextMs <= timestampMs {
+			return 0, &conversation.CommandError{
+				Code:    "INVALID_REPEAT_RULE",
+				Message: "repeat interval must advance reminder fire time",
+			}
+		}
+		return nextMs, nil
 	}
 	cur := time.UnixMilli(timestampMs).In(loc)
 	y, m, d := cur.Date()

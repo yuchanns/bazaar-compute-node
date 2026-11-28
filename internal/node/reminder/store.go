@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -398,6 +399,12 @@ func (s *Store) Snooze(ctx context.Context, req SnoozeRequest) (*Reminder, error
 	} else {
 		baseMs = atMs
 	}
+	if baseMs > math.MaxInt64-durMs {
+		return nil, &conversation.CommandError{
+			Code:    "INVALID_DURATION",
+			Message: "snooze duration exceeds representable timestamp range",
+		}
+	}
 	updated := *cur
 	updated.Status = StatusScheduled
 	updated.FireAt = baseMs + durMs
@@ -468,6 +475,12 @@ func (s *Store) Update(ctx context.Context, req UpdateRequest) (*Reminder, error
 		durMs, _, err := ParseDuration(*req.InDuration)
 		if err != nil {
 			return nil, err
+		}
+		if atMs > math.MaxInt64-durMs {
+			return nil, &conversation.CommandError{
+				Code:    "INVALID_DURATION",
+				Message: "duration exceeds representable timestamp range",
+			}
 		}
 		ms := atMs + durMs
 		newFireAt = &ms
