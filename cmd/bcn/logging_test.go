@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -12,119 +13,59 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/node/bootstrap"
 )
 
-func TestRotatingFileWriterDailySizeAndRetention(t *testing.T) {
-	dir := t.TempDir()
-	now := time.Date(2026, 11, 29, 23, 59, 0, 0, time.Local)
-	var mu sync.Mutex
-	clock := func() time.Time {
-		mu.Lock()
-		defer mu.Unlock()
-		return now
-	}
-	setNow := func(next time.Time) {
-		mu.Lock()
-		now = next
-		mu.Unlock()
-	}
-
-	// Seed an expired archive (older than 3-day retention) and an unrelated file that must survive pruning.
-	expired := filepath.Join(dir, "bcn.log.2026-11-20")
-	if err := os.WriteFile(expired, []byte("old\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	unrelated := filepath.Join(dir, "keep.txt")
-	if err := os.WriteFile(unrelated, []byte("keep\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	w, err := openRotatingFileWriter(dir, "bcn.log", 32, 3, clock)
+func readRotatedLogContent(t *testing.T, dir, prefix string) ([]string, string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
 	if err != nil {
-		t.Fatalf("openRotatingFileWriter: %v", err)
+		t.Fatalf("ReadDir(%s): %v", dir, err)
 	}
-	defer w.Close()
-
-	if _, err := os.Stat(expired); !os.IsNotExist(err) {
-		t.Fatalf("expected expired archive to be pruned on open, stat err=%v", err)
-	}
-	if _, err := os.Stat(unrelated); err != nil {
-		t.Fatalf("unrelated file should not be pruned: %v", err)
-	}
-
-	// First write fits under 32 bytes; second write triggers size rollover on same day (.2026-11-29.1).
-	if _, err := w.Write([]byte("12345678901234567890\n")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := w.Write([]byte("abcdefghijklmnopqrst\n")); err != nil {
-		t.Fatal(err)
-	}
-	sizeArchive := filepath.Join(dir, "bcn.log.2026-11-29.1")
-	if raw, err := os.ReadFile(sizeArchive); err != nil || string(raw) != "12345678901234567890\n" {
-		t.Fatalf("expected size-rotated archive %s with first payload, got %q (err=%v)", sizeArchive, string(raw), err)
-	}
-
-	// Advance past midnight -> daily rollover (.2026-11-29) and write to fresh active file.
-	setNow(time.Date(2026, 11, 30, 0, 1, 0, 0, time.Local))
-	if _, err := w.Write([]byte("next-day-entry\n")); err != nil {
-		t.Fatal(err)
-	}
-	dayArchive := filepath.Join(dir, "bcn.log.2026-11-29")
-	if raw, err := os.ReadFile(dayArchive); err != nil || string(raw) != "abcdefghijklmnopqrst\n" {
-		t.Fatalf("expected daily archive %s with previous active payload, got %q (err=%v)", dayArchive, string(raw), err)
-	}
-	if raw, err := os.ReadFile(filepath.Join(dir, "bcn.log")); err != nil || string(raw) != "next-day-entry\n" {
-		t.Fatalf("expected active log to contain next-day payload, got %q (err=%v)", string(raw), err)
-	}
-
-	// Advance 5 days later -> 2026-11-29 archives must be pruned under 3-day retention.
-	setNow(time.Date(2026, 12, 5, 1, 0, 0, 0, time.Local))
-	if _, err := w.Write([]byte("dec-5-entry\n")); err != nil {
-		t.Fatal(err)
-	}
-	for _, old := range []string{sizeArchive, dayArchive, filepath.Join(dir, "bcn.log.2026-11-30")} {
-		if _, err := os.Stat(old); !os.IsNotExist(err) {
-			t.Fatalf("expected old archive %s to be pruned, stat err=%v", old, err)
+	var files []string
+	var combined strings.Builder
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if name == prefix+".log" {
+			continue // skip symlink on Unix
+		}
+		if strings.HasPrefix(name, prefix+".") && strings.HasSuffix(name, ".log") {
+			p := filepath.Join(dir, name)
+			raw, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatalf("ReadFile(%s): %v", p, err)
+			}
+			if len(raw) > 0 {
+				files = append(files, p)
+				combined.Write(raw)
+			}
 		}
 	}
+	return files, combined.String()
 }
 
-func TestRotatingFileWriterStartupRotatesStaleDayAndSupportsConcurrency(t *testing.T) {
-	dir := t.TempDir()
-	active := filepath.Join(dir, "service.log")
-	if err := os.WriteFile(active, []byte("yesterday-output\n"), 0o600); err != nil {
-		t.Fatal(err)
+func waitForCondition(t *testing.T, timeout time.Duration, check func() bool, desc string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if check() {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
 	}
-	yesterday := time.Date(2026, 11, 28, 12, 0, 0, 0, time.Local)
-	if err := os.Chtimes(active, yesterday, yesterday); err != nil {
-		t.Fatal(err)
-	}
+	t.Fatalf("timed out waiting for %s", desc)
+}
 
-	today := time.Date(2026, 11, 29, 9, 0, 0, 0, time.Local)
-	w, err := openRotatingFileWriter(dir, "service.log", 256, 7, func() time.Time { return today })
-	if err != nil {
-		t.Fatalf("openRotatingFileWriter: %v", err)
+func waitForRotateBackground(t *testing.T, dir, baseName string) {
+	t.Helper()
+	if runtime.GOOS != "windows" {
+		waitForCondition(t, time.Second, func() bool {
+			_, err := os.Lstat(filepath.Join(dir, baseName))
+			return err == nil
+		}, baseName+" symlink")
+		return
 	}
-	defer w.Close()
-
-	if raw, err := os.ReadFile(filepath.Join(dir, "service.log.2026-11-28")); err != nil || string(raw) != "yesterday-output\n" {
-		t.Fatalf("expected stale previous-day file rotated on startup, got %q (err=%v)", string(raw), err)
-	}
-
-	var wg sync.WaitGroup
-	for range 8 {
-		wg.Go(func() {
-			for range 20 {
-				_, _ = w.Write([]byte("concurrent-line-0123456789\n"))
-			}
-		})
-	}
-	wg.Wait()
-
-	if err := w.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	if _, err := w.Write([]byte("after-close\n")); !os.IsTimeout(err) && err != os.ErrClosed {
-		t.Fatalf("expected os.ErrClosed after Close, got %v", err)
-	}
+	time.Sleep(50 * time.Millisecond)
 }
 
 func TestOpenNodeLoggerJSONAndTextWithSlogFiltering(t *testing.T) {
@@ -140,18 +81,19 @@ func TestOpenNodeLoggerJSONAndTextWithSlogFiltering(t *testing.T) {
 		t.Fatalf("openNodeLogger(json): %v", err)
 	}
 	logger.Info("filtered-out", "k", "v")
-	logger.Warn("kept-warn", "source", "plugin", "plugin_id", "channel-telegram")
+	logger.Warn("kept-warn", "source", "plugin", "plugin_id", "channel-telegram", "fields", map[string]any{"step": "boot"})
 	if err := closer.Close(); err != nil {
 		t.Fatal(err)
 	}
+	waitForRotateBackground(t, jsonDir, nodeLogFilename)
 
-	rawJSON, err := os.ReadFile(filepath.Join(jsonDir, nodeLogFilename))
-	if err != nil {
-		t.Fatal(err)
+	files, rawJSON := readRotatedLogContent(t, jsonDir, "bcn")
+	if len(files) < 1 {
+		t.Fatalf("expected at least 1 non-empty bcn.*.log file in %s", jsonDir)
 	}
-	lines := strings.Split(strings.TrimSpace(string(rawJSON)), "\n")
+	lines := strings.Split(strings.TrimSpace(rawJSON), "\n")
 	if len(lines) != 1 {
-		t.Fatalf("expected 1 JSON log line after warn filter, got %d: %q", len(lines), string(rawJSON))
+		t.Fatalf("expected 1 JSON log line after warn filter, got %d: %q", len(lines), rawJSON)
 	}
 	var rec map[string]any
 	if err := json.Unmarshal([]byte(lines[0]), &rec); err != nil {
@@ -159,6 +101,10 @@ func TestOpenNodeLoggerJSONAndTextWithSlogFiltering(t *testing.T) {
 	}
 	if rec["msg"] != "kept-warn" || rec["level"] != "WARN" || rec["plugin_id"] != "channel-telegram" {
 		t.Fatalf("unexpected JSON slog record: %+v", rec)
+	}
+	fields, _ := rec["fields"].(map[string]any)
+	if fields["step"] != "boot" {
+		t.Fatalf("expected nested fields map preserved in JSON slog record, got %+v", rec)
 	}
 
 	textDir := t.TempDir()
@@ -176,11 +122,80 @@ func TestOpenNodeLoggerJSONAndTextWithSlogFiltering(t *testing.T) {
 	if err := textCloser.Close(); err != nil {
 		t.Fatal(err)
 	}
-	rawText, err := os.ReadFile(filepath.Join(textDir, nodeLogFilename))
-	if err != nil {
+	waitForRotateBackground(t, textDir, nodeLogFilename)
+
+	textFiles, rawText := readRotatedLogContent(t, textDir, "bcn")
+	if len(textFiles) < 1 {
+		t.Fatalf("expected at least 1 non-empty text bcn.*.log file in %s", textDir)
+	}
+	if !strings.Contains(rawText, "level=DEBUG") || !strings.Contains(rawText, "msg=hello-text") || !strings.Contains(rawText, "agent=kana") {
+		t.Fatalf("unexpected text slog line: %q", rawText)
+	}
+}
+
+func TestOpenServiceLogWriterRotatesBySizeDayAndPrunesExpired(t *testing.T) {
+	dir := t.TempDir()
+
+	// Seed an old rotated file (older than 3-day retention) and an unrelated file that must survive.
+	expired := filepath.Join(dir, "service.2020-01-01T00-00-00.log")
+	if err := os.WriteFile(expired, []byte("old\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(rawText), "level=DEBUG") || !strings.Contains(string(rawText), "msg=hello-text") || !strings.Contains(string(rawText), "agent=kana") {
-		t.Fatalf("unexpected text slog line: %q", string(rawText))
+	oldTime := time.Now().AddDate(0, 0, -10)
+	if err := os.Chtimes(expired, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	unrelated := filepath.Join(dir, "keep.txt")
+	if err := os.WriteFile(unrelated, []byte("keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	w, err := openRotatingFileWriter(bootstrap.LoggingConfig{
+		Dir:           dir,
+		MaxSize:       "32B",
+		RetentionDays: 3,
+	}, serviceLogFilename)
+	if err != nil {
+		t.Fatalf("openRotatingFileWriter: %v", err)
+	}
+
+	if _, err := w.Write([]byte("012345678901234567890123456789012345\n")); err != nil {
+		t.Fatal(err)
+	}
+	// Cross a 1s timestamp boundary AND simulate day rollover to exercise both size and daily rotation.
+	time.Sleep(1100 * time.Millisecond)
+	w.mu.Lock()
+	w.curDay = "2020-01-01"
+	w.mu.Unlock()
+
+	if _, err := w.Write([]byte("second-file-after-rotation\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 10 {
+				_, _ = w.Write([]byte("concurrent-line\n"))
+			}
+		})
+	}
+	wg.Wait()
+
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	waitForCondition(t, 2*time.Second, func() bool {
+		_, err := os.Stat(expired)
+		return os.IsNotExist(err)
+	}, "expired service log archive to be pruned")
+
+	if _, err := os.Stat(unrelated); err != nil {
+		t.Fatalf("unrelated file should not be pruned: %v", err)
+	}
+	files, _ := readRotatedLogContent(t, dir, "service")
+	if len(files) < 2 {
+		t.Fatalf("expected rotation to produce at least 2 service.*.log files, got %v", files)
 	}
 }
