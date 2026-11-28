@@ -3,6 +3,7 @@ package ipc_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -68,5 +69,61 @@ func TestCallAdminTreatsStaleUnreachableEndpointAsOffline(t *testing.T) {
 	online, callErr := ipc.CallAdmin(context.Background(), home, "config.get", nil, nil)
 	if online || callErr != nil {
 		t.Fatalf("expected (online=false, err=nil) for unreachable stale endpoint, got online=%v err=%v", online, callErr)
+	}
+}
+
+func TestCallCancelsPromptlyAfterConnecting(t *testing.T) {
+	home := t.TempDir()
+	srv, err := ipc.NewServer(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	defer close(release)
+
+	srv.Register("slow.op", func(ctx context.Context, _ ipc.SessionClaims, _ json.RawMessage) (any, error) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+			return map[string]any{"ok": true}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+	tok := srv.IssueToken(ipc.SessionClaims{AgentID: "a1"})
+	srv.Start(t.Context())
+
+	callCtx, callCancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		var out map[string]any
+		done <- ipc.Call(callCtx, srv.Endpoint(), tok, "slow.op", map[string]any{}, &out)
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for server handler to start")
+	}
+
+	start := time.Now()
+	callCancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("Call took %v to unblock after cancellation", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ipc.Call remained blocked after caller context was canceled")
 	}
 }

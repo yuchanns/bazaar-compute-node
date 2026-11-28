@@ -483,3 +483,46 @@ func TestCollectionsCanceledWithCallContext(t *testing.T) {
 		t.Fatal("expected canceled putSlow call to return an error")
 	}
 }
+
+func TestMemoryCollectionStorePreservesInt64RoundTripInLua(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	inst := startInlinePlugin(
+		t,
+		`{
+			"id":"col-int64","name":"ColInt64","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua",
+			"collections":{"items":{"indexes":{"tag":"string"}}}
+		}`,
+		`
+			local cols = require("bazaar.collections")
+			local M = {}
+			function M.roundTrip()
+				local big = 9007199254740993
+				cols.put("items", "doc1", { tag = "v1", big = big })
+				local got = cols.get("items", "doc1")
+				local rows = cols.query("items", { where = { tag = "v1" } })
+				return {
+					getStr = tostring(got.big),
+					queryStr = tostring(rows[1].big),
+					exactEq = (got.big == big) and (rows[1].big == big),
+				}
+			end
+			function M.connect() end
+			function M.send() return { status = "sent" } end
+			function M.disconnect() end
+			return M
+		`,
+		plugin.PermissionOverrides{},
+		plugin.InstanceConfig{InstanceID: "col-int64-1"},
+	)
+
+	raw, err := inst.Call(ctx, "roundTrip")
+	if err != nil {
+		t.Fatalf("roundTrip failed: %v", err)
+	}
+	res := raw.(map[string]any)
+	if res["getStr"] != "9007199254740993" || res["queryStr"] != "9007199254740993" || res["exactEq"] != true {
+		t.Fatalf("64-bit integer lost precision across MemoryCollectionStore round-trip: %+v", res)
+	}
+}

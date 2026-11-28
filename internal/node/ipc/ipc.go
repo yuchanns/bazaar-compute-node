@@ -230,8 +230,14 @@ func (e *DialError) Unwrap() error { return e.Err }
 
 // Call invokes a local IPC method directly (used by built-in bcc and CLI admin commands).
 func Call(ctx context.Context, endpoint, token, method string, params any, resultOut any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	conn, err := dialLocal(ctx, endpoint)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		return &DialError{Endpoint: endpoint, Err: err}
 	}
 	defer conn.Close()
@@ -240,6 +246,16 @@ func Call(ctx context.Context, endpoint, token, method string, params any, resul
 		_ = conn.SetDeadline(deadline)
 	} else {
 		_ = conn.SetDeadline(time.Now().Add(DefaultCallTimeout))
+	}
+
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+		_ = conn.Close()
+	})
+	defer stopCancel()
+
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	var rawParams json.RawMessage
@@ -256,16 +272,25 @@ func Call(ctx context.Context, endpoint, token, method string, params any, resul
 	}
 	line = append(line, '\n')
 	if _, err := conn.Write(line); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		return err
 	}
 
 	scanner := bufio.NewScanner(conn)
 	scanner.Buffer(make([]byte, 64<<10), 8<<20)
 	if !scanner.Scan() {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		if err := scanner.Err(); err != nil {
 			return err
 		}
 		return errors.New("ipc: empty response from node")
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
 	}
 
 	var resp Response

@@ -1,6 +1,8 @@
 package storage
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -128,13 +130,18 @@ func (s *PluginKVStore) List(ctx context.Context, pluginID, instanceID, prefix s
 	return out, rows.Err()
 }
 
+type docLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
 // PluginCollectionStore implements host.CollectionStore on top of fixed plugin_docs + plugin_doc_indexes tables.
 type PluginCollectionStore struct {
 	dbSrc   DBSource
 	schemas map[string]map[string]string // collection -> field -> type
 
 	docLocksMu sync.Mutex
-	docLocks   map[string]*sync.Mutex
+	docLocks   map[string]*docLockEntry
 }
 
 // NewPluginCollectionStore creates a SQL-backed CollectionStore for a plugin's declared schemas.
@@ -142,21 +149,38 @@ func NewPluginCollectionStore(dbSrc DBSource, schemas map[string]map[string]stri
 	return &PluginCollectionStore{
 		dbSrc:    dbSrc,
 		schemas:  schemas,
-		docLocks: make(map[string]*sync.Mutex),
+		docLocks: make(map[string]*docLockEntry),
 	}
 }
 
 func (s *PluginCollectionStore) lockDoc(pluginID, instanceID, collection, docID string) func() {
 	key := pluginID + "\x00" + instanceID + "\x00" + collection + "\x00" + docID
 	s.docLocksMu.Lock()
-	mu, ok := s.docLocks[key]
+	entry, ok := s.docLocks[key]
 	if !ok {
-		mu = &sync.Mutex{}
-		s.docLocks[key] = mu
+		entry = &docLockEntry{}
+		s.docLocks[key] = entry
 	}
+	entry.refs++
 	s.docLocksMu.Unlock()
-	mu.Lock()
-	return mu.Unlock
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		s.docLocksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 && s.docLocks[key] == entry {
+			delete(s.docLocks, key)
+		}
+		s.docLocksMu.Unlock()
+	}
+}
+
+// activeDocLockCount reports the number of currently retained per-document locks (used by tests).
+func (s *PluginCollectionStore) activeDocLockCount() int {
+	s.docLocksMu.Lock()
+	defer s.docLocksMu.Unlock()
+	return len(s.docLocks)
 }
 
 var _ host.CollectionStore = (*PluginCollectionStore)(nil)
@@ -257,8 +281,8 @@ func (s *PluginCollectionStore) Get(ctx context.Context, pluginID, instanceID, c
 	if err != nil {
 		return nil, false, err
 	}
-	var doc map[string]any
-	if err := json.Unmarshal([]byte(body), &doc); err != nil {
+	doc, err := decodeJSONDoc([]byte(body))
+	if err != nil {
 		return nil, false, err
 	}
 	return doc, true, nil
@@ -344,8 +368,8 @@ func (s *PluginCollectionStore) Query(ctx context.Context, pluginID, instanceID,
 					_ = rows.Close()
 					return nil, err
 				}
-				var doc map[string]any
-				if err := json.Unmarshal([]byte(body), &doc); err != nil {
+				doc, err := decodeJSONDoc([]byte(body))
+				if err != nil {
 					_ = rows.Close()
 					return nil, err
 				}
@@ -371,8 +395,8 @@ func (s *PluginCollectionStore) Query(ctx context.Context, pluginID, instanceID,
 			if err := rows.Scan(&id, &body); err != nil {
 				return nil, err
 			}
-			var doc map[string]any
-			if err := json.Unmarshal([]byte(body), &doc); err != nil {
+			doc, err := decodeJSONDoc([]byte(body))
+			if err != nil {
 				return nil, err
 			}
 			entries = append(entries, docEntry{id: id, doc: doc})
@@ -540,20 +564,77 @@ func encodeIndexValue(typ string, val any) (string, sql.NullFloat64, error) {
 	}
 }
 
+func decodeJSONDoc(raw []byte) (map[string]any, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var doc map[string]any
+	if err := dec.Decode(&doc); err != nil {
+		return nil, err
+	}
+	normalizeJSONNumbersInMap(doc)
+	return doc, nil
+}
+
+func normalizeJSONNumbersInMap(m map[string]any) {
+	for k, v := range m {
+		m[k] = normalizeJSONValue(v)
+	}
+}
+
+func normalizeJSONValue(v any) any {
+	switch x := v.(type) {
+	case json.Number:
+		s := x.String()
+		if !strings.ContainsAny(s, ".eE") {
+			if i, err := x.Int64(); err == nil {
+				return i
+			}
+		}
+		if f, err := x.Float64(); err == nil {
+			return f
+		}
+		return s
+	case map[string]any:
+		normalizeJSONNumbersInMap(x)
+		return x
+	case []any:
+		for i, item := range x {
+			x[i] = normalizeJSONValue(item)
+		}
+		return x
+	default:
+		return v
+	}
+}
+
 func compareJSONVal(a, b any) int {
+	if ai, aInt := asInt64(a); aInt {
+		if bi, bInt := asInt64(b); bInt {
+			return cmp.Compare(ai, bi)
+		}
+	}
 	af, aOK := asFloat(a)
 	bf, bOK := asFloat(b)
 	if aOK && bOK {
-		switch {
-		case af < bf:
-			return -1
-		case af > bf:
-			return 1
-		default:
-			return 0
-		}
+		return cmp.Compare(af, bf)
 	}
 	return strings.Compare(fmt.Sprint(a), fmt.Sprint(b))
+}
+
+func asInt64(v any) (int64, bool) {
+	switch n := v.(type) {
+	case int64:
+		return n, true
+	case int:
+		return int64(n), true
+	case json.Number:
+		if !strings.ContainsAny(n.String(), ".eE") {
+			if i, err := n.Int64(); err == nil {
+				return i, true
+			}
+		}
+	}
+	return 0, false
 }
 
 func asFloat(v any) (float64, bool) {
@@ -564,7 +645,10 @@ func asFloat(v any) (float64, bool) {
 		return float64(n), true
 	case int64:
 		return float64(n), true
-	default:
-		return 0, false
+	case json.Number:
+		if f, err := n.Float64(); err == nil {
+			return f, true
+		}
 	}
+	return 0, false
 }

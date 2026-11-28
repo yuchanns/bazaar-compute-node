@@ -1,11 +1,13 @@
 package luatask
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/yuchanns/moelua"
@@ -216,6 +218,16 @@ func fromGoDepth(s *moelua.State, v any, depth int) (moelua.Value, error) {
 			return moelua.Int(int64(x)), nil
 		}
 		return moelua.Float(x), nil
+	case json.Number:
+		if !strings.ContainsAny(x.String(), ".eE") {
+			if i, err := x.Int64(); err == nil {
+				return moelua.Int(i), nil
+			}
+		}
+		if f, err := x.Float64(); err == nil {
+			return moelua.Float(f), nil
+		}
+		return s.TryString(x.String())
 	case string:
 		return s.TryString(x)
 	case []byte:

@@ -904,8 +904,8 @@ func (s *MemoryCollectionStore) Get(_ context.Context, pluginID, instanceID, col
 	if !ok {
 		return nil, false, nil
 	}
-	var out map[string]any
-	if err := json.Unmarshal(raw, &out); err != nil {
+	out, err := decodeCollectionJSONDoc(raw)
+	if err != nil {
 		return nil, false, err
 	}
 	return out, true, nil
@@ -927,8 +927,8 @@ func (s *MemoryCollectionStore) Query(_ context.Context, pluginID, instanceID, c
 	}
 	var matched []item
 	for id, raw := range bucket {
-		var doc map[string]any
-		if err := json.Unmarshal(raw, &doc); err != nil {
+		doc, err := decodeCollectionJSONDoc(raw)
+		if err != nil {
 			continue
 		}
 		if matchesWhere(doc, q.Where) {
@@ -987,6 +987,49 @@ func matchesWhere(doc, where map[string]any) bool {
 	return true
 }
 
+func decodeCollectionJSONDoc(raw []byte) (map[string]any, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var doc map[string]any
+	if err := dec.Decode(&doc); err != nil {
+		return nil, err
+	}
+	normalizeCollectionJSONMap(doc)
+	return doc, nil
+}
+
+func normalizeCollectionJSONMap(m map[string]any) {
+	for k, v := range m {
+		m[k] = normalizeCollectionJSONValue(v)
+	}
+}
+
+func normalizeCollectionJSONValue(v any) any {
+	switch x := v.(type) {
+	case json.Number:
+		s := x.String()
+		if !strings.ContainsAny(s, ".eE") {
+			if i, err := x.Int64(); err == nil {
+				return i
+			}
+		}
+		if f, err := x.Float64(); err == nil {
+			return f
+		}
+		return s
+	case map[string]any:
+		normalizeCollectionJSONMap(x)
+		return x
+	case []any:
+		for i, item := range x {
+			x[i] = normalizeCollectionJSONValue(item)
+		}
+		return x
+	default:
+		return v
+	}
+}
+
 func scalarEqual(actual, expected any) bool {
 	switch e := expected.(type) {
 	case string:
@@ -996,6 +1039,11 @@ func scalarEqual(actual, expected any) bool {
 		a, ok := actual.(bool)
 		return ok && a == e
 	default:
+		if ei, eInt := toInt64(expected); eInt {
+			if ai, aInt := toInt64(actual); aInt {
+				return ai == ei
+			}
+		}
 		ef, eNum := toFloat(expected)
 		af, aNum := toFloat(actual)
 		if eNum && aNum {
@@ -1006,6 +1054,18 @@ func scalarEqual(actual, expected any) bool {
 }
 
 func compareField(a, b any) int {
+	if ai, aInt := toInt64(a); aInt {
+		if bi, bInt := toInt64(b); bInt {
+			switch {
+			case ai < bi:
+				return -1
+			case ai > bi:
+				return 1
+			default:
+				return 0
+			}
+		}
+	}
 	af, aNum := toFloat(a)
 	bf, bNum := toFloat(b)
 	if aNum && bNum {
@@ -1021,6 +1081,22 @@ func compareField(a, b any) int {
 	return strings.Compare(fmt.Sprint(a), fmt.Sprint(b))
 }
 
+func toInt64(v any) (int64, bool) {
+	switch n := v.(type) {
+	case int64:
+		return n, true
+	case int:
+		return int64(n), true
+	case json.Number:
+		if !strings.ContainsAny(n.String(), ".eE") {
+			if i, err := n.Int64(); err == nil {
+				return i, true
+			}
+		}
+	}
+	return 0, false
+}
+
 func toFloat(v any) (float64, bool) {
 	switch n := v.(type) {
 	case float64:
@@ -1029,9 +1105,12 @@ func toFloat(v any) (float64, bool) {
 		return float64(n), true
 	case int:
 		return float64(n), true
-	default:
-		return 0, false
+	case json.Number:
+		if f, err := n.Float64(); err == nil {
+			return f, true
+		}
 	}
+	return 0, false
 }
 
 // RegisterCollectionsModule registers the lazy "bazaar.collections" module into package.preload.
