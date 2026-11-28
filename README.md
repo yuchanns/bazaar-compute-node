@@ -54,9 +54,9 @@ New conversations wait for approval before waking an agent (`bcn agent review li
 
 ## Plugins / 插件
 
-Channels, harnesses, and bridges are standalone sandboxed plugins discovered directly from GitHub (`topic:bazaar-compute-plugin`) or installed via `owner/repo`, URL, or a local archive. Anyone can publish a plugin by adding the `bazaar-compute-plugin` topic to their repository and publishing a GitHub Release; run `bcn plugin search` to browse discoverable plugins.
+Discover and install plugins directly from GitHub (`topic:bazaar-compute-plugin` or `owner/repo`) with `bcn plugin search` and `bcn plugin install`. Every package is verified against its release tag and SHA-256 digest, presents its declared permissions (network hosts, executables, and filesystem paths) for approval before installation, and runs inside an isolated MoeLua runtime with strict sandbox enforcement and per-plugin scoped storage.
 
-渠道、运行时与桥接均为独立的沙箱插件，支持直接通过 GitHub Topic（`topic:bazaar-compute-plugin`）发现，或通过 `owner/repo`、URL 与本地压缩包安装。任何开发者都可以为仓库添加 `bazaar-compute-plugin` topic 并发布 GitHub Release 来分发插件；运行 `bcn plugin search` 即可浏览可发现的插件。
+直接从 GitHub（`topic:bazaar-compute-plugin` 或 `owner/repo`）发现并安装插件（`bcn plugin search` / `bcn plugin install`）。每个插件包都会校验发布标签与 SHA-256 摘要，安装前展示其声明的权限清单（网络域名、可执行命令与文件系统路径）供确认，并在独立的 MoeLua 沙箱运行时中运行，严格限制权限边界并提供插件级隔离存储。
 
 ## License / 许可证
 
