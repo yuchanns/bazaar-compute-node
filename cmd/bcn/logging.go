@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -18,7 +19,10 @@ import (
 const (
 	nodeLogFilename    = "bcn.log"
 	serviceLogFilename = "service.log"
+	rotatedTimeFormat  = "2006-01-02T15-04-05.000000000"
 )
+
+var rotatedTimestampRe = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:\.\d+)?$`)
 
 // dailyFileWriter wraps phuslu/log's FileWriter (which handles size rotation, symlinks,
 // and backup cleanup) and calls FileWriter.Rotate() on local calendar day rollover.
@@ -67,6 +71,7 @@ func openRotatingFileWriter(cfg bootstrap.LoggingConfig, filename string) (*dail
 		FileMode:     0o600,
 		MaxSize:      maxBytes,
 		MaxBackups:   retentionDays,
+		TimeFormat:   rotatedTimeFormat,
 		LocalTime:    true,
 		EnsureFolder: true,
 		Cleaner:      newRetentionCleaner(retentionDays),
@@ -74,18 +79,51 @@ func openRotatingFileWriter(cfg bootstrap.LoggingConfig, filename string) (*dail
 	return &dailyFileWriter{fw: fw}, nil
 }
 
+func isRotatedArchiveName(name, prefix, ext string) bool {
+	if !strings.HasPrefix(name, prefix) {
+		return false
+	}
+	rest := strings.TrimPrefix(name, prefix)
+	switch {
+	case strings.HasSuffix(rest, ext+".gz"):
+		rest = strings.TrimSuffix(rest, ext+".gz")
+	case strings.HasSuffix(rest, ext):
+		rest = strings.TrimSuffix(rest, ext)
+	default:
+		return false
+	}
+	return rotatedTimestampRe.MatchString(rest)
+}
+
 func newRetentionCleaner(retentionDays int) func(filename string, maxBackups int, matches []os.FileInfo) {
 	return func(filename string, _ int, matches []os.FileInfo) {
-		if retentionDays <= 0 || len(matches) <= 1 {
+		if retentionDays <= 0 || len(matches) == 0 {
 			return
 		}
+		dir := filepath.Dir(filename)
+		base := filepath.Base(filename)
+		ext := filepath.Ext(base)
+		prefix := strings.TrimSuffix(base, ext) + "."
+
+		// Filter to strictly timestamped archives so companion files such as
+		// launchd's service.out.log / service.err.log are never touched.
+		archives := make([]os.FileInfo, 0, len(matches))
+		for _, info := range matches {
+			if isRotatedArchiveName(info.Name(), prefix, ext) {
+				archives = append(archives, info)
+			}
+		}
+		if len(archives) <= 1 {
+			return
+		}
+
 		now := time.Now().Local()
 		localDay := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 		cutoff := localDay.AddDate(0, 0, -(retentionDays - 1))
-		dir := filepath.Dir(filename)
-		// matches is sorted oldest-first; never prune the newest (active) file.
-		for _, info := range matches[:len(matches)-1] {
-			if info.ModTime().Before(cutoff) {
+
+		// archives preserves phuslu/log's oldest-first order; never prune the newest active archive.
+		for _, info := range archives[:len(archives)-1] {
+			if info.ModTime().Before(cutoff) || info.Size() == 0 {
 				_ = os.Remove(filepath.Join(dir, info.Name()))
 			}
 		}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -26,19 +27,20 @@ func readRotatedLogContent(t *testing.T, dir, prefix string) ([]string, string) 
 			continue
 		}
 		name := e.Name()
-		if name == prefix+".log" {
-			continue // skip symlink on Unix
+		if !isRotatedArchiveName(name, prefix+".", ".log") {
+			continue
 		}
-		if strings.HasPrefix(name, prefix+".") && strings.HasSuffix(name, ".log") {
-			p := filepath.Join(dir, name)
-			raw, err := os.ReadFile(p)
-			if err != nil {
-				t.Fatalf("ReadFile(%s): %v", p, err)
-			}
-			if len(raw) > 0 {
-				files = append(files, p)
-				combined.Write(raw)
-			}
+		p := filepath.Join(dir, name)
+		raw, err := os.ReadFile(p)
+		if errors.Is(err, os.ErrNotExist) {
+			continue // removed concurrently by async retention cleaner
+		}
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", p, err)
+		}
+		if len(raw) > 0 {
+			files = append(files, p)
+			combined.Write(raw)
 		}
 	}
 	return files, combined.String()
@@ -133,21 +135,23 @@ func TestOpenNodeLoggerJSONAndTextWithSlogFiltering(t *testing.T) {
 	}
 }
 
-func TestOpenServiceLogWriterRotatesBySizeDayAndPrunesExpired(t *testing.T) {
+func TestOpenServiceLogWriterRotatesSameSecondAndPreservesLaunchdOutputs(t *testing.T) {
 	dir := t.TempDir()
-
-	// Seed an old rotated file (older than 3-day retention) and an unrelated file that must survive.
-	expired := filepath.Join(dir, "service.2020-01-01T00-00-00.log")
-	if err := os.WriteFile(expired, []byte("old\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	oldTime := time.Now().AddDate(0, 0, -10)
-	if err := os.Chtimes(expired, oldTime, oldTime); err != nil {
-		t.Fatal(err)
-	}
+
+	// Seed an expired timestamped archive (must be pruned) plus old launchd stdout/stderr files
+	// and an unrelated file (all must be preserved regardless of age).
+	expired := filepath.Join(dir, "service.2020-01-01T00-00-00.000000000.log")
+	launchdOut := filepath.Join(dir, "service.out.log")
+	launchdErr := filepath.Join(dir, "service.err.log")
 	unrelated := filepath.Join(dir, "keep.txt")
-	if err := os.WriteFile(unrelated, []byte("keep\n"), 0o600); err != nil {
-		t.Fatal(err)
+	for _, p := range []string{expired, launchdOut, launchdErr, unrelated} {
+		if err := os.WriteFile(p, []byte("old\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	w, err := openRotatingFileWriter(bootstrap.LoggingConfig{
@@ -159,16 +163,20 @@ func TestOpenServiceLogWriterRotatesBySizeDayAndPrunesExpired(t *testing.T) {
 		t.Fatalf("openRotatingFileWriter: %v", err)
 	}
 
+	// Write back-to-back size-exceeding payloads within the SAME second (no sleep) to verify
+	// successive rotations produce distinct size-capped archive files.
 	if _, err := w.Write([]byte("012345678901234567890123456789012345\n")); err != nil {
 		t.Fatal(err)
 	}
-	// Cross a 1s timestamp boundary AND simulate day rollover to exercise both size and daily rotation.
-	time.Sleep(1100 * time.Millisecond)
+	if _, err := w.Write([]byte("abcdefghijklmnopqrstuvwxyz0123456789\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate day rollover to exercise daily rotation too.
 	w.mu.Lock()
 	w.curDay = "2020-01-01"
 	w.mu.Unlock()
-
-	if _, err := w.Write([]byte("second-file-after-rotation\n")); err != nil {
+	if _, err := w.Write([]byte("next-day-rotated-payload\n")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -191,11 +199,13 @@ func TestOpenServiceLogWriterRotatesBySizeDayAndPrunesExpired(t *testing.T) {
 		return os.IsNotExist(err)
 	}, "expired service log archive to be pruned")
 
-	if _, err := os.Stat(unrelated); err != nil {
-		t.Fatalf("unrelated file should not be pruned: %v", err)
+	for _, mustKeep := range []string{launchdOut, launchdErr, unrelated} {
+		if _, err := os.Stat(mustKeep); err != nil {
+			t.Fatalf("companion file %s must NOT be pruned: %v", mustKeep, err)
+		}
 	}
 	files, _ := readRotatedLogContent(t, dir, "service")
-	if len(files) < 2 {
-		t.Fatalf("expected rotation to produce at least 2 service.*.log files, got %v", files)
+	if len(files) < 3 {
+		t.Fatalf("expected same-second size rotations + daily rotation to produce at least 3 distinct archives, got %d: %v", len(files), files)
 	}
 }
