@@ -1,0 +1,2970 @@
+package v03
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"maps"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/BurntSushi/toml"
+	_ "modernc.org/sqlite"
+
+	"github.com/yuchanns/bazaar-compute-node/internal/node/config"
+	"github.com/yuchanns/bazaar-compute-node/internal/node/conversation"
+	"github.com/yuchanns/bazaar-compute-node/internal/storage"
+)
+
+// InstalledPlugin describes an installed 0.4 plugin in the destination home directory so
+// migration can automatically map legacy short plugin kinds (e.g. "telegram" -> "channel-telegram")
+// and prune obsolete 0.3 options rejected by strict plugin config schemas.
+type InstalledPlugin struct {
+	ID             string
+	Kind           string
+	AllowedOptions map[string]bool
+	StrictOptions  bool
+}
+
+// Options controls an offline, read-only migration from a 0.2/0.3 BCN home directory into 0.4.
+type Options struct {
+	FromDir          string
+	ToDir            string
+	SourceDBPath     string            // optional explicit source sqlite3 path (defaults to sqlite.name from config.toml or <FromDir>/bcn.sqlite3)
+	EnvFile          string            // optional 0.3 .env / runtime.env file; when non-empty, expands *_env credentials into 0.4 config.toml (otherwise *_env options are preserved)
+	TargetDB         *storage.Target   // optional explicit 0.4 DB target (defaults to sqlite <ToDir>/node.sqlite3)
+	TargetConfigPath string            // optional explicit destination config.toml path (e.g. from bootstrap.toml)
+	TargetConfig     *config.Config    // optional pre-loaded destination config (e.g. from a plugin config-source during --db-only)
+	AgentID          string            // optional owning agent ID for v0.2 databases when multiple agents are configured
+	DryRun           bool              // inspect source and report counts without writing destination
+	DBOnly           bool              // migrate database only; do not write config.toml
+	ForceConfig      bool              // overwrite matching agents/bridges in destination config.toml
+	CopyWorkspaces   bool              // opt-in: copy <FromDir>/workspaces and referenced attachment payloads into <ToDir>/workspaces when FromDir != ToDir
+	PluginMap        map[string]string // optional legacy-name -> 0.4-plugin-id mapping
+	ChannelMap       map[string]string // optional legacy-channel-name (or agentID:channel) -> 0.4-channel-instance-id mapping
+	InstalledPlugins []InstalledPlugin // optional destination installed plugins for automatic ID & schema mapping
+}
+
+// Report summarizes the outcome of a migration run.
+type Report struct {
+	SourceSchema          string   `json:"sourceSchema"`
+	SourceDBPath          string   `json:"sourceDBPath,omitempty"`
+	DryRun                bool     `json:"dryRun"`
+	ConversationsCreated  int      `json:"conversationsCreated"`
+	ConversationsSkipped  int      `json:"conversationsSkipped"`
+	MessagesCreated       int      `json:"messagesCreated"`
+	MessagesSkipped       int      `json:"messagesSkipped"`
+	HandoffsDropped       int      `json:"handoffsDropped"`
+	AttachmentsCreated    int      `json:"attachmentsCreated"`
+	AttachmentsSkipped    int      `json:"attachmentsSkipped"`
+	AttachmentFilesCopied int      `json:"attachmentFilesCopied"`
+	RemindersCreated      int      `json:"remindersCreated"`
+	RemindersSkipped      int      `json:"remindersSkipped"`
+	AttemptsCreated       int      `json:"attemptsCreated"`
+	AttemptsSkipped       int      `json:"attemptsSkipped"`
+	SettingsCreated       int      `json:"settingsCreated"`
+	SettingsSkipped       int      `json:"settingsSkipped"`
+	AgentsMigrated        int      `json:"agentsMigrated"`
+	AgentsSkipped         int      `json:"agentsSkipped"`
+	BridgesMigrated       int      `json:"bridgesMigrated"`
+	BridgesSkipped        int      `json:"bridgesSkipped"`
+	WorkspaceFilesCopied  int      `json:"workspaceFilesCopied"`
+	Warnings              []string `json:"warnings,omitempty"`
+}
+
+// Run executes an idempotent, source-read-only migration from 0.2/0.3 data into 0.4.
+// Source files and databases are opened strictly read-only and are never modified.
+func Run(ctx context.Context, opts Options) (*Report, error) {
+	if strings.TrimSpace(opts.FromDir) == "" {
+		return nil, errors.New("migrate-v03: FromDir is required")
+	}
+	if strings.TrimSpace(opts.ToDir) == "" {
+		opts.ToDir = opts.FromDir
+	}
+	fromAbs, err := filepath.Abs(opts.FromDir)
+	if err != nil {
+		return nil, fmt.Errorf("migrate-v03: resolve source dir: %w", err)
+	}
+	toAbs, err := filepath.Abs(opts.ToDir)
+	if err != nil {
+		return nil, fmt.Errorf("migrate-v03: resolve destination dir: %w", err)
+	}
+	if _, err := os.Stat(fromAbs); err != nil {
+		return nil, fmt.Errorf("migrate-v03: source dir %s: %w", fromAbs, err)
+	}
+
+	// Only expand *_env credentials when the caller explicitly provides --env-file;
+	// otherwise preserve *_env options so 0.4 plugins with permissions.env read secrets from runtime env.
+	var lookupEnv func(string) (string, bool)
+	if strings.TrimSpace(opts.EnvFile) != "" {
+		lookupEnv, err = loadEnvLookup(opts.EnvFile)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	report := &Report{DryRun: opts.DryRun}
+	reviewReplies := make(map[string]string) // agent_id -> review.reply from 0.3 settings table
+	resolver := newPluginResolver(opts.PluginMap, opts.InstalledPlugins)
+
+	// Pre-parse legacy config.toml (and any existing destination config.toml) read-only once so DB
+	// migration and config migration share deterministic agent IDs, modes, harnesses, and channel instance mappings.
+	var parsedLegacy []legacyAgentEntry
+	var parsedBridges []config.PluginConfig
+	var legacyDoc map[string]any
+	srcCfgPath := filepath.Join(fromAbs, "config.toml")
+	srcCfgExists := false
+	if info, statErr := os.Stat(srcCfgPath); statErr == nil && !info.IsDir() {
+		srcCfgExists = true
+		raw, err := os.ReadFile(srcCfgPath)
+		if err != nil {
+			return report, fmt.Errorf("migrate-v03: read source config %s: %w", srcCfgPath, err)
+		}
+		if _, err := toml.Decode(string(raw), &legacyDoc); err != nil {
+			return report, fmt.Errorf("migrate-v03: parse source config %s: %w", srcCfgPath, err)
+		}
+		parsedLegacy = extractLegacyAgents(legacyDoc, resolver, lookupEnv, nil, &report.Warnings)
+		parsedBridges = extractLegacyBridges(legacyDoc, resolver, lookupEnv, &report.Warnings)
+	}
+	meta := buildMigrationMeta(toAbs, srcCfgPath, opts, resolver, parsedLegacy)
+
+	// 1. Migrate SQLite database (strictly read-only on source).
+	srcDBPath := strings.TrimSpace(opts.SourceDBPath)
+	if srcDBPath == "" {
+		if detected := detectLegacySQLitePath(fromAbs, legacyDoc); detected != "" {
+			srcDBPath = detected
+		} else {
+			srcDBPath = filepath.Join(fromAbs, "bcn.sqlite3")
+		}
+	}
+	report.SourceDBPath = srcDBPath
+	if info, statErr := os.Stat(srcDBPath); statErr == nil && !info.IsDir() {
+		if err := migrateDatabase(ctx, fromAbs, srcDBPath, toAbs, opts, meta, report, reviewReplies); err != nil {
+			return report, err
+		}
+	} else if opts.SourceDBPath != "" {
+		return report, fmt.Errorf("migrate-v03: source database %s: %w", srcDBPath, statErr)
+	} else {
+		report.Warnings = append(report.Warnings, fmt.Sprintf("source database %s not found; skipped DB migration", srcDBPath))
+	}
+
+	// 2. Migrate config.toml (unless DBOnly).
+	if !opts.DBOnly {
+		if srcCfgExists {
+			if err := writeMigratedConfig(srcCfgPath, toAbs, parsedLegacy, parsedBridges, opts, reviewReplies, report); err != nil {
+				return report, err
+			}
+		} else {
+			report.Warnings = append(report.Warnings, fmt.Sprintf("source config %s not found; skipped config migration", srcCfgPath))
+		}
+	}
+
+	// 3. Optionally copy workspaces when migrating into a separate directory (strictly opt-in via --copy-workspaces).
+	if opts.CopyWorkspaces {
+		sameDir := sameDirectory(fromAbs, toAbs)
+		if !sameDir {
+			srcWS := filepath.Join(fromAbs, "workspaces")
+			dstWS := filepath.Join(toAbs, "workspaces")
+			if info, statErr := os.Stat(srcWS); statErr == nil && info.IsDir() {
+				copied, err := copyWorkspaces(srcWS, dstWS, opts.DryRun)
+				if err != nil {
+					return report, fmt.Errorf("migrate-v03: copy workspaces: %w", err)
+				}
+				report.WorkspaceFilesCopied = copied
+			}
+		}
+	}
+
+	return report, nil
+}
+
+func openReadOnlySQLite(path string) (*sql.DB, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	slashed := filepath.ToSlash(abs)
+	if !strings.HasPrefix(slashed, "/") {
+		slashed = "/" + slashed
+	}
+	dsn := "file:" + (&url.URL{Path: slashed}).EscapedPath() + "?mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(3000)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("migrate-v03: open source sqlite %s: %w", abs, err)
+	}
+	db.SetMaxOpenConns(1)
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate-v03: ping source sqlite %s: %w", abs, err)
+	}
+	return db, nil
+}
+
+func migrateDatabase(
+	ctx context.Context,
+	fromDir, srcDBPath, toDir string,
+	opts Options,
+	meta *migrationMeta,
+	report *Report,
+	reviewReplies map[string]string,
+) error {
+	target := storage.Target{
+		Driver:   storage.DialectSQLite,
+		DSN:      filepath.Join(toDir, "node.sqlite3"),
+		CacheKey: "migrate-dst",
+	}
+	if opts.TargetDB != nil {
+		target = *opts.TargetDB
+	}
+	// Refuse any SQLite destination that aliases the migration source (including symlink aliases)
+	// BEFORE opening read-write or running migrations, preserving guaranteed 0.3 rollback safety.
+	if err := ensureDistinctSQLiteTarget(srcDBPath, target); err != nil {
+		return err
+	}
+
+	src, err := openReadOnlySQLite(srcDBPath)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+
+	tables, err := listTables(ctx, src)
+	if err != nil {
+		return fmt.Errorf("migrate-v03: inspect source tables: %w", err)
+	}
+
+	var data *extractedData
+	switch {
+	case tables["messages"]:
+		report.SourceSchema = "v0.3"
+		data, err = extractV03(ctx, src, tables, report)
+	case tables["inbound_messages"] || tables["outbound_messages"]:
+		report.SourceSchema = "v0.2"
+		data, err = extractV02(ctx, src, tables, report)
+	default:
+		report.SourceSchema = "empty"
+		report.Warnings = append(report.Warnings, "source sqlite database contains no recognized 0.2/0.3 message tables")
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	// Extract 0.3 settings (including review.reply) and any persisted provider_thread_id bindings.
+	extractSettingsAndThreads(ctx, src, tables, meta, data, reviewReplies)
+
+	// For v0.2 schemas (which lack agent_id columns), resolve owning destination agent ID from config/metadata
+	// and fail closed if ownership is ambiguous across multiple configured agents.
+	if report.SourceSchema == "v0.2" {
+		if err := assignV02Ownership(data, meta, opts.AgentID); err != nil {
+			return err
+		}
+	}
+
+	// Remap legacy channel names to configured 0.4 channel instance IDs while preserving exact
+	// 0.3 provider_thread_id addresses in conversation_key and provider_target (zero address translation).
+	// Also advance delivered_seq past trailing outbound-only messages to prevent phantom wakeups.
+	convAgentByID := make(map[string]string, len(data.conversations))
+	for i := range data.conversations {
+		if meta != nil {
+			data.conversations[i].channelID = meta.ResolveChannel(data.conversations[i].agentID, data.conversations[i].channelID)
+		}
+		convAgentByID[data.conversations[i].id] = data.conversations[i].agentID
+	}
+
+	maxInboundSeq := make(map[string]int64, len(data.conversations))
+	for _, m := range data.messages {
+		if m.isOutbound == 0 && m.seq > maxInboundSeq[m.conversationID] {
+			maxInboundSeq[m.conversationID] = m.seq
+		}
+	}
+	for i := range data.conversations {
+		c := &data.conversations[i]
+		if c.deliveredSeq >= maxInboundSeq[c.id] && c.latestSeq > c.deliveredSeq {
+			c.deliveredSeq = c.latestSeq
+		}
+	}
+
+	for i := range data.reminders {
+		r := &data.reminders[i]
+		if (r.agentID == "" || r.agentID == "default") && convAgentByID[r.conversationID] != "" {
+			r.agentID = convAgentByID[r.conversationID]
+		}
+	}
+
+	// Only copy attachment payload files into <ToDir>/workspaces when CopyWorkspaces is explicitly requested;
+	// otherwise preserve existing relative/workspace attachment paths untouched without writing into <ToDir>/workspaces.
+	if opts.CopyWorkspaces {
+		if err := migrateAttachmentFiles(fromDir, toDir, data, convAgentByID, opts.DryRun, report); err != nil {
+			return err
+		}
+	}
+
+	if opts.DryRun {
+		report.ConversationsCreated = len(data.conversations)
+		report.MessagesCreated = len(data.messages)
+		report.AttachmentsCreated = len(data.attachments)
+		report.RemindersCreated = len(data.reminders)
+		report.AttemptsCreated = len(data.attempts)
+		report.SettingsCreated = len(data.settings)
+		return nil
+	}
+
+	dst, err := storage.Open(ctx, target)
+	if err != nil {
+		return fmt.Errorf("migrate-v03: open destination db: %w", err)
+	}
+	defer dst.Close()
+
+	return writeExtractedData(ctx, dst, data, report)
+}
+
+func extractSettingsAndThreads(
+	ctx context.Context,
+	src *sql.DB,
+	tables map[string]bool,
+	meta *migrationMeta,
+	data *extractedData,
+	reviewReplies map[string]string,
+) {
+	nowMs := time.Now().UTC().UnixMilli()
+	seenKey := make(map[string]bool)
+	addSetting := func(agentID, k, v string, updatedAt int64) {
+		if agentID == "" || k == "" {
+			return
+		}
+		if updatedAt <= 0 {
+			updatedAt = nowMs
+		}
+		slot := agentID + "\x00" + k
+		if seenKey[slot] {
+			return
+		}
+		seenKey[slot] = true
+		data.settings = append(data.settings, settingRow{
+			agentID:   agentID,
+			key:       k,
+			value:     v,
+			updatedAt: updatedAt,
+		})
+	}
+
+	if tables["settings"] {
+		cols, _ := tableColumns(ctx, src, "settings")
+		selUpd := "0"
+		if cols["updated_at_ms"] {
+			selUpd = "COALESCE(updated_at_ms, 0)"
+		} else if cols["updated_at"] {
+			selUpd = "COALESCE(updated_at, 0)"
+		}
+		if rows, err := src.QueryContext(ctx, fmt.Sprintf(`SELECT COALESCE(agent_id, ''), COALESCE(key, ''), COALESCE(value, ''), %s FROM settings`, selUpd)); err == nil {
+			for rows.Next() {
+				var agID, k, v string
+				var upd int64
+				if rows.Scan(&agID, &k, &v, &upd) != nil || agID == "" || k == "" {
+					continue
+				}
+				if k == "review.reply" && v != "" {
+					reviewReplies[agID] = v
+				}
+				addSetting(agID, k, v, upd)
+			}
+			rows.Close()
+		}
+	}
+
+	// Preserve runtime_sessions.provider_thread_id (if present in 0.2/0.3 DB) into 0.4 settings
+	// as provider_thread:<actorID>:<harnessID> so resumed harness sessions survive migration.
+	if tables["runtime_sessions"] {
+		cols, _ := tableColumns(ctx, src, "runtime_sessions")
+		if cols["provider_thread_id"] && cols["runtime"] {
+			selAgent := "'default'"
+			if cols["agent_id"] {
+				selAgent = "COALESCE(agent_id, 'default')"
+			}
+			selSession := "''"
+			if cols["bcn_session_id"] {
+				selSession = "COALESCE(bcn_session_id, '')"
+			} else if cols["thread_id"] {
+				selSession = "COALESCE(thread_id, '')"
+			}
+			selUpd := "0"
+			if cols["updated_at_ms"] {
+				selUpd = "COALESCE(updated_at_ms, 0)"
+			}
+			q := fmt.Sprintf(
+				`SELECT %s, %s, COALESCE(runtime, ''), COALESCE(provider_thread_id, ''), %s
+				 FROM runtime_sessions WHERE COALESCE(provider_thread_id, '') != ''
+				 ORDER BY %s DESC`,
+				selAgent, selSession, selUpd, selUpd,
+			)
+			if rows, err := src.QueryContext(ctx, q); err == nil {
+				for rows.Next() {
+					var agID, sessID, runtimeKind, provThreadID string
+					var upd int64
+					if rows.Scan(&agID, &sessID, &runtimeKind, &provThreadID, &upd) != nil {
+						continue
+					}
+					if provThreadID == "" {
+						continue
+					}
+					actorID := sessID
+					if meta != nil && meta.AgentMode(agID) == config.ModeDangerousIndividual {
+						actorID = agID
+					}
+					if actorID == "" {
+						actorID = agID
+					}
+					harnessID := runtimeKind
+					if meta != nil {
+						harnessID = meta.ResolveHarness(agID, runtimeKind)
+					}
+					if harnessID != "" {
+						addSetting(agID, "provider_thread:"+actorID+":"+harnessID, provThreadID, upd)
+					}
+				}
+				rows.Close()
+			}
+		}
+	}
+
+	// Preserve any provider_thread_id stored inside threads.metadata_json.
+	if tables["threads"] {
+		cols, _ := tableColumns(ctx, src, "threads")
+		if cols["metadata_json"] {
+			selAgent := "'default'"
+			if cols["agent_id"] {
+				selAgent = "COALESCE(agent_id, 'default')"
+			}
+			selUpd := "0"
+			if cols["updated_at_ms"] {
+				selUpd = "COALESCE(updated_at_ms, 0)"
+			}
+			q := fmt.Sprintf(`SELECT id, %s, COALESCE(metadata_json, ''), %s FROM threads WHERE COALESCE(metadata_json, '') != ''`, selAgent, selUpd)
+			if rows, err := src.QueryContext(ctx, q); err == nil {
+				for rows.Next() {
+					var thID, agID, metaJSON string
+					var upd int64
+					if rows.Scan(&thID, &agID, &metaJSON, &upd) != nil || thID == "" || metaJSON == "" {
+						continue
+					}
+					var m map[string]any
+					if json.Unmarshal([]byte(metaJSON), &m) != nil {
+						continue
+					}
+					actorID := thID
+					if meta != nil && meta.AgentMode(agID) == config.ModeDangerousIndividual {
+						actorID = agID
+					}
+					if ptid, _ := m["provider_thread_id"].(string); strings.TrimSpace(ptid) != "" {
+						rawRuntime, _ := m["runtime"].(string)
+						harnessID := rawRuntime
+						if meta != nil {
+							harnessID = meta.ResolveHarness(agID, rawRuntime)
+						}
+						if harnessID != "" {
+							addSetting(agID, "provider_thread:"+actorID+":"+harnessID, strings.TrimSpace(ptid), upd)
+						}
+					}
+					if ptMap, ok := m["provider_threads"].(map[string]any); ok {
+						for _, rawKey := range slices.Sorted(maps.Keys(ptMap)) {
+							ptid, _ := ptMap[rawKey].(string)
+							if strings.TrimSpace(ptid) == "" {
+								continue
+							}
+							harnessID := rawKey
+							if meta != nil {
+								harnessID = meta.ResolveHarness(agID, rawKey)
+							}
+							if harnessID != "" {
+								addSetting(agID, "provider_thread:"+actorID+":"+harnessID, strings.TrimSpace(ptid), upd)
+							}
+						}
+					}
+				}
+				rows.Close()
+			}
+		}
+	}
+}
+
+func assignV02Ownership(data *extractedData, meta *migrationMeta, explicitAgentID string) error {
+	explicitAgentID = strings.TrimSpace(explicitAgentID)
+	convAgent := make(map[string]string, len(data.conversations))
+
+	for i := range data.conversations {
+		c := &data.conversations[i]
+		resolved, err := meta.ResolveV02Agent(explicitAgentID, c.channelID)
+		if err != nil {
+			return fmt.Errorf("migrate-v03: conversation %q (%s): %w", c.id, c.target, err)
+		}
+		c.agentID = resolved
+		convAgent[c.id] = resolved
+	}
+	for i := range data.messages {
+		if ag, ok := convAgent[data.messages[i].conversationID]; ok && ag != "" {
+			data.messages[i].agentID = ag
+		} else if explicitAgentID != "" {
+			data.messages[i].agentID = explicitAgentID
+		}
+	}
+	for i := range data.reminders {
+		if ag, ok := convAgent[data.reminders[i].conversationID]; ok && ag != "" {
+			data.reminders[i].agentID = ag
+		} else {
+			resolved, err := meta.ResolveV02Agent(explicitAgentID, "")
+			if err != nil {
+				return fmt.Errorf("migrate-v03: reminder %q: %w", data.reminders[i].id, err)
+			}
+			data.reminders[i].agentID = resolved
+		}
+	}
+	for i := range data.attempts {
+		if ag, ok := convAgent[data.attempts[i].sessionID]; ok && ag != "" {
+			data.attempts[i].agentID = ag
+		} else if data.attempts[i].agentID == "" || data.attempts[i].agentID == "default" {
+			if resolved, err := meta.ResolveV02Agent(explicitAgentID, ""); err == nil {
+				data.attempts[i].agentID = resolved
+			}
+		}
+	}
+	for i := range data.settings {
+		if data.settings[i].agentID == "" || data.settings[i].agentID == "default" {
+			if resolved, err := meta.ResolveV02Agent(explicitAgentID, ""); err == nil {
+				data.settings[i].agentID = resolved
+			}
+		}
+	}
+	return nil
+}
+
+func migrateAttachmentFiles(
+	fromDir, toDir string,
+	data *extractedData,
+	convAgentByID map[string]string,
+	dryRun bool,
+	report *Report,
+) error {
+	for i := range data.attachments {
+		a := &data.attachments[i]
+		rawPath := strings.TrimSpace(a.localPath)
+		if rawPath == "" {
+			continue
+		}
+		agentID := convAgentByID[a.conversationID]
+		if agentID == "" {
+			agentID = "default"
+		}
+		srcFile, found := resolveLegacyAttachmentSource(fromDir, agentID, rawPath)
+		if !found {
+			a.localPath = ""
+			if strings.EqualFold(a.status, "downloaded") {
+				a.status = "missing"
+				if a.errorReason == "" {
+					a.errorReason = "legacy attachment file not found in source directory"
+				}
+			}
+			continue
+		}
+
+		dstAttDir := filepath.Join(toDir, "workspaces", safePathSegment(agentID), "attachments")
+		baseName := filepath.Base(srcFile)
+		if a.filename != "" {
+			baseName = filepath.Base(strings.ReplaceAll(a.filename, "\\", "/"))
+		}
+		dstFile := filepath.Join(dstAttDir, safePathSegment(a.id)+"-"+baseName)
+
+		if sameFilePath(srcFile, dstFile) {
+			a.localPath = dstFile
+			continue
+		}
+		if _, err := os.Stat(dstFile); err == nil {
+			a.localPath = dstFile
+			continue
+		}
+		if dryRun {
+			a.localPath = dstFile
+			report.AttachmentFilesCopied++
+			continue
+		}
+		if err := os.MkdirAll(dstAttDir, 0o700); err != nil {
+			return fmt.Errorf("migrate-v03: create attachment dir %s: %w", dstAttDir, err)
+		}
+		if err := copyFileReadOnly(srcFile, dstFile); err != nil {
+			return fmt.Errorf("migrate-v03: copy attachment %s -> %s: %w", srcFile, dstFile, err)
+		}
+		a.localPath = dstFile
+		report.AttachmentFilesCopied++
+	}
+	return nil
+}
+
+func resolveLegacyAttachmentSource(fromDir, agentID, rawPath string) (string, bool) {
+	fromReal, err := filepath.EvalSymlinks(fromDir)
+	if err != nil {
+		fromReal = filepath.Clean(fromDir)
+	}
+	norm := filepath.FromSlash(strings.ReplaceAll(rawPath, "\\", "/"))
+	var candidates []string
+	if filepath.IsAbs(norm) {
+		candidates = append(candidates, norm)
+	} else {
+		cleanRel := filepath.Clean(norm)
+		if !strings.HasPrefix(cleanRel, "..") && cleanRel != "." {
+			if agentID != "" {
+				candidates = append(candidates, filepath.Join(fromReal, "workspaces", safePathSegment(agentID), cleanRel))
+			}
+			candidates = append(candidates, filepath.Join(fromReal, cleanRel))
+		}
+	}
+	for _, cand := range candidates {
+		realPath, err := filepath.EvalSymlinks(cand)
+		if err != nil {
+			continue
+		}
+		// Never copy files outside the legacy source home directory.
+		rel, err := filepath.Rel(fromReal, realPath)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		fi, err := os.Stat(realPath)
+		if err != nil || !fi.Mode().IsRegular() {
+			continue
+		}
+		return realPath, true
+	}
+	return "", false
+}
+
+func safePathSegment(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "default"
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	out := strings.Trim(b.String(), ".")
+	if out == "" {
+		return "default"
+	}
+	return out
+}
+
+func ensureDistinctSQLiteTarget(srcDBPath string, target storage.Target) error {
+	driver := strings.ToLower(strings.TrimSpace(string(target.Driver)))
+	if driver != "" && driver != string(storage.DialectSQLite) && driver != "sqlite3" {
+		return nil
+	}
+	dsn := strings.TrimSpace(target.DSN)
+	if dsn == "" || dsn == ":memory:" || strings.HasPrefix(dsn, "file::memory:") {
+		return nil
+	}
+	dstPath := dsn
+	if strings.HasPrefix(dsn, "file:") {
+		u, err := url.Parse(dsn)
+		if err == nil {
+			if strings.EqualFold(u.Query().Get("mode"), "memory") {
+				return nil
+			}
+			if u.Path != "" {
+				dstPath = u.Path
+			} else if u.Opaque != "" {
+				dstPath = u.Opaque
+			}
+		} else {
+			dstPath = strings.TrimPrefix(dsn, "file:")
+			if q := strings.IndexByte(dstPath, '?'); q >= 0 {
+				dstPath = dstPath[:q]
+			}
+		}
+		if len(dstPath) >= 3 && dstPath[0] == '/' && dstPath[2] == ':' {
+			dstPath = dstPath[1:]
+		}
+		dstPath = filepath.FromSlash(dstPath)
+	}
+	srcAbs, err := filepath.Abs(srcDBPath)
+	if err != nil {
+		return fmt.Errorf("migrate-v03: resolve source db path: %w", err)
+	}
+	dstAbs, err := filepath.Abs(dstPath)
+	if err != nil {
+		return fmt.Errorf("migrate-v03: resolve destination db path: %w", err)
+	}
+	if sameFilePath(srcAbs, dstAbs) {
+		return fmt.Errorf("migrate-v03: destination SQLite database %s aliases source database %s (refusing to modify source)", dstAbs, srcAbs)
+	}
+	return nil
+}
+
+type convRow struct {
+	id                   string
+	agentID              string
+	channelID            string
+	target               string
+	conversationKey      string
+	providerTarget       string
+	parentConversationID string
+	kind                 string
+	displayName          string
+	targetHandle         string
+	targetHandleKey      string
+	channelIdentity      string
+	reviewStatus         string
+	following            int
+	deliveredSeq         int64
+	latestSeq            int64
+	lastInboundAt        int64
+	lastOutboundAt       int64
+	createdAt            int64
+	updatedAt            int64
+}
+
+type msgRow struct {
+	id                 string
+	conversationID     string
+	agentID            string
+	seq                int64
+	target             string
+	providerMsgID      string
+	providerMsgIDsJSON string
+	senderID           string
+	senderHandle       string
+	senderName         string
+	senderType         string
+	body               string
+	replyToID          string
+	editOfID           string
+	editVersion        int
+	mentionsAgent      int
+	notifiesRuntime    int
+	isOutbound         int
+	deliveryState      string
+	errorMessage       string
+	metadataJSON       string
+	createdAt          int64
+}
+
+type attRow struct {
+	id             string
+	messageID      string
+	conversationID string
+	attachmentID   string
+	filename       string
+	contentType    string
+	sizeBytes      int64
+	localPath      string
+	status         string
+	errorReason    string
+	createdAt      int64
+}
+
+type remRow struct {
+	id               string
+	agentID          string
+	conversationID   string
+	target           string
+	anchorMessageID  string
+	anchorSenderID   string
+	title            string
+	status           string
+	fireAt           int64
+	repeatRule       string
+	tz               string
+	revision         int64
+	lastOccurrenceNo int64
+	firedAt          int64
+	canceledAt       int64
+	createdAt        int64
+	updatedAt        int64
+}
+
+type attemptRow struct {
+	turnID          string
+	agentID         string
+	sessionID       string
+	clientMessageID string
+	startedAt       int64
+}
+
+type settingRow struct {
+	agentID   string
+	key       string
+	value     string
+	updatedAt int64
+}
+
+type extractedData struct {
+	conversations []convRow
+	messages      []msgRow
+	attachments   []attRow
+	reminders     []remRow
+	attempts      []attemptRow
+	settings      []settingRow
+}
+
+func extractV03(ctx context.Context, src *sql.DB, tables map[string]bool, report *Report) (*extractedData, error) {
+	out := &extractedData{}
+	nowMs := time.Now().UTC().UnixMilli()
+
+	// Load consumer_cursors keyed by thread_id (or session_id).
+	cursors := make(map[string]int64)
+	if tables["consumer_cursors"] {
+		cols, _ := tableColumns(ctx, src, "consumer_cursors")
+		keyCol := "thread_id"
+		if !cols["thread_id"] && cols["session_id"] {
+			keyCol = "session_id"
+		}
+		if cols[keyCol] && cols["delivered_through_seq"] {
+			if rows, err := src.QueryContext(ctx, fmt.Sprintf(`SELECT %s, COALESCE(delivered_through_seq, 0) FROM consumer_cursors`, keyCol)); err == nil {
+				for rows.Next() {
+					var k string
+					var seq int64
+					if rows.Scan(&k, &seq) == nil && k != "" {
+						cursors[k] = seq
+					}
+				}
+				rows.Close()
+			}
+		}
+	}
+
+	// Load channel_sessions metadata keyed by id.
+	type chSess struct {
+		channel         string
+		providerKey     string
+		targetKind      string
+		following       int
+		agentID         string
+		displayName     string
+		targetHandle    string
+		targetHandleKey string
+		channelIdentity string
+		review          string
+		lastInboundAt   int64
+		lastOutboundAt  int64
+		createdAtMs     int64
+		updatedAtMs     int64
+	}
+	chSessions := make(map[string]chSess)
+	if tables["channel_sessions"] {
+		cols, _ := tableColumns(ctx, src, "channel_sessions")
+		optStr := func(name, def string) string {
+			if cols[name] {
+				return fmt.Sprintf("COALESCE(%s, %s)", name, def)
+			}
+			return def
+		}
+		optInt := func(name string) string {
+			if cols[name] {
+				return fmt.Sprintf("COALESCE(%s, 0)", name)
+			}
+			return "0"
+		}
+		selRev := "'approved'"
+		if cols["review"] {
+			selRev = "COALESCE(review, 'pending')"
+		}
+		q := fmt.Sprintf(
+			`SELECT id, COALESCE(channel, ''), COALESCE(provider_thread_id, ''), COALESCE(target_kind, 'dm'),
+			        COALESCE(following, 1), %s, %s, %s, %s, %s, %s, %s, %s, COALESCE(created_at_ms, 0), COALESCE(updated_at_ms, 0)
+			 FROM channel_sessions`,
+			optStr("agent_id", "''"),
+			optStr("target_display_name", "''"),
+			optStr("target_handle", "''"),
+			optStr("target_handle_key", "''"),
+			optStr("channel_identity", "''"),
+			selRev,
+			optInt("last_inbound_at_ms"),
+			optInt("last_outbound_at_ms"),
+		)
+		if rows, err := src.QueryContext(ctx, q); err == nil {
+			for rows.Next() {
+				var id string
+				var cs chSess
+				if rows.Scan(
+					&id, &cs.channel, &cs.providerKey, &cs.targetKind,
+					&cs.following, &cs.agentID, &cs.displayName,
+					&cs.targetHandle, &cs.targetHandleKey, &cs.channelIdentity,
+					&cs.review, &cs.lastInboundAt, &cs.lastOutboundAt,
+					&cs.createdAtMs, &cs.updatedAtMs,
+				) == nil {
+					chSessions[id] = cs
+				}
+			}
+			rows.Close()
+		}
+	}
+
+	// Build conversation map starting from threads table (if present).
+	convsByID := make(map[string]*convRow)
+	if tables["threads"] {
+		cols, _ := tableColumns(ctx, src, "threads")
+		selAgent := "''"
+		if cols["agent_id"] {
+			selAgent = "COALESCE(agent_id, '')"
+		}
+		q := fmt.Sprintf(
+			`SELECT id, COALESCE(channel_session_id, ''), %s, COALESCE(created_at_ms, 0), COALESCE(updated_at_ms, 0) FROM threads`,
+			selAgent,
+		)
+		if rows, err := src.QueryContext(ctx, q); err == nil {
+			for rows.Next() {
+				var id, csID, agID string
+				var created, updated int64
+				if rows.Scan(&id, &csID, &agID, &created, &updated) != nil || id == "" {
+					continue
+				}
+				cs := chSessions[csID]
+				if agID == "" {
+					agID = cs.agentID
+				}
+				if agID == "" {
+					agID = "default"
+				}
+				if created == 0 {
+					created = firstPositive(cs.createdAtMs, nowMs)
+				}
+				if updated == 0 {
+					updated = firstPositive(cs.updatedAtMs, created)
+				}
+				kind := normalizeKind(cs.targetKind, cs.providerKey)
+				target := cs.providerKey
+				if cs.targetHandle != "" && kind == conversation.KindDM {
+					target = "dm:" + cs.targetHandle
+				}
+				convsByID[id] = &convRow{
+					id:              id,
+					agentID:         agID,
+					channelID:       cs.channel,
+					target:          target,
+					conversationKey: cs.providerKey,
+					providerTarget:  cs.providerKey,
+					kind:            kind,
+					displayName:     cs.displayName,
+					targetHandle:    cs.targetHandle,
+					targetHandleKey: cs.targetHandleKey,
+					channelIdentity: cs.channelIdentity,
+					reviewStatus:    normalizeReview(cs.review),
+					following:       cs.following,
+					deliveredSeq:    cursors[id],
+					lastInboundAt:   cs.lastInboundAt,
+					lastOutboundAt:  cs.lastOutboundAt,
+					createdAt:       created,
+					updatedAt:       updated,
+				}
+			}
+			rows.Close()
+		}
+	}
+
+	// Extract messages table and backfill/enrich conversation metadata + latest_seq.
+	msgCols, err := tableColumns(ctx, src, "messages")
+	if err != nil {
+		return nil, err
+	}
+	optStr := func(name, def string) string {
+		if msgCols[name] {
+			return fmt.Sprintf("COALESCE(%s, %s)", name, def)
+		}
+		return def
+	}
+	selNotifies := "-1"
+	if msgCols["notifies_runtime"] {
+		selNotifies = "COALESCE(notifies_runtime, -1)"
+	}
+
+	q := fmt.Sprintf(
+		`SELECT message_id, seq, COALESCE(direction, 'inbound'), COALESCE(agent_id, 'default'),
+		        COALESCE(thread_id, ''), COALESCE(channel_session_id, ''), COALESCE(channel, ''),
+		        COALESCE(provider_thread_id, ''), COALESCE(provider_message_id, ''),
+		        COALESCE(received_at_ms, created_at_ms, provider_time_ms, 0),
+		        COALESCE(sender, ''), %s, %s, COALESCE(message_type, 'human'),
+		        COALESCE(target, ''), COALESCE(target_kind, 'dm'),
+		        COALESCE(reply_to_message_id, ''), COALESCE(body, ''),
+		        COALESCE(mentions_agent, 0), %s, %s, %s, %s, %s, %s
+		 FROM messages ORDER BY seq ASC`,
+		optStr("sender_id", "''"),
+		optStr("sender_display_name", "''"),
+		selNotifies,
+		optStr("delivery_state", "''"),
+		optStr("error_message", "''"),
+		optStr("edit_version", "''"),
+		optStr("edit_of_message_id", "''"),
+		optStr("metadata_json", "'{}'"),
+	)
+	rows, err := src.QueryContext(ctx, q)
+	if err != nil {
+		return nil, fmt.Errorf("migrate-v03: query messages: %w", err)
+	}
+	msgConvByID := make(map[string]string)
+	msgSenderByID := make(map[string]string)
+	msgTargetByID := make(map[string]string)
+	for rows.Next() {
+		var m msgRow
+		var direction, csID, channelName, provThreadID, msgType, targetKind, editVerStr string
+		var notifiesRaw int
+		if err := rows.Scan(
+			&m.id, &m.seq, &direction, &m.agentID,
+			&m.conversationID, &csID, &channelName,
+			&provThreadID, &m.providerMsgID,
+			&m.createdAt,
+			&m.senderHandle, &m.senderID, &m.senderName, &msgType,
+			&m.target, &targetKind,
+			&m.replyToID, &m.body,
+			&m.mentionsAgent, &notifiesRaw, &m.deliveryState, &m.errorMessage,
+			&editVerStr, &m.editOfID, &m.metadataJSON,
+		); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("migrate-v03: scan message: %w", err)
+		}
+		if isHandoffMessage(msgType, m.metadataJSON) {
+			report.HandoffsDropped++
+			continue
+		}
+		if m.conversationID == "" {
+			m.conversationID = firstNonEmpty(csID, m.target, "conv-default")
+		}
+		if m.createdAt <= 0 {
+			m.createdAt = nowMs
+		}
+		m.senderType = normalizeSenderType(direction, msgType)
+		if strings.EqualFold(strings.TrimSpace(direction), "outbound") {
+			m.isOutbound = 1
+		}
+		if notifiesRaw < 0 {
+			if m.isOutbound == 1 {
+				m.notifiesRuntime = 0
+			} else {
+				m.notifiesRuntime = 1
+			}
+		} else {
+			m.notifiesRuntime = notifiesRaw
+		}
+		if strings.TrimSpace(m.metadataJSON) == "" {
+			m.metadataJSON = "{}"
+		}
+		m.providerMsgIDsJSON = "[]"
+		if m.providerMsgID != "" {
+			if b, err := json.Marshal([]string{m.providerMsgID}); err == nil {
+				m.providerMsgIDsJSON = string(b)
+			}
+		}
+		m.editVersion, _ = strconv.Atoi(strings.TrimSpace(editVerStr))
+
+		c, exists := convsByID[m.conversationID]
+		if !exists {
+			cs, hasCS := chSessions[csID]
+			rev := cs.review
+			if rev == "" {
+				rev = conversation.ReviewApproved
+			}
+			following := 1
+			if hasCS {
+				following = cs.following
+			}
+			convKey := firstNonEmpty(provThreadID, cs.providerKey, m.target)
+			c = &convRow{
+				id:              m.conversationID,
+				agentID:         firstNonEmpty(m.agentID, cs.agentID, "default"),
+				channelID:       firstNonEmpty(channelName, cs.channel),
+				target:          firstNonEmpty(m.target, cs.providerKey),
+				conversationKey: convKey,
+				providerTarget:  convKey,
+				kind:            normalizeKind(firstNonEmpty(targetKind, cs.targetKind), convKey),
+				displayName:     cs.displayName,
+				targetHandle:    cs.targetHandle,
+				targetHandleKey: cs.targetHandleKey,
+				channelIdentity: cs.channelIdentity,
+				reviewStatus:    normalizeReview(rev),
+				following:       following,
+				deliveredSeq:    cursors[m.conversationID],
+				lastInboundAt:   cs.lastInboundAt,
+				lastOutboundAt:  cs.lastOutboundAt,
+				createdAt:       m.createdAt,
+				updatedAt:       m.createdAt,
+			}
+			convsByID[m.conversationID] = c
+		} else {
+			if m.target != "" {
+				c.target = m.target
+			}
+			if c.channelID == "" && channelName != "" {
+				c.channelID = channelName
+			}
+			if c.conversationKey == "" {
+				c.conversationKey = firstNonEmpty(provThreadID, m.target)
+			}
+			if c.providerTarget == "" {
+				c.providerTarget = firstNonEmpty(provThreadID, c.conversationKey)
+			}
+			if m.createdAt > c.updatedAt {
+				c.updatedAt = m.createdAt
+			}
+		}
+		if m.isOutbound == 0 && m.createdAt > c.lastInboundAt {
+			c.lastInboundAt = m.createdAt
+		}
+		if m.isOutbound == 1 && m.createdAt > c.lastOutboundAt {
+			c.lastOutboundAt = m.createdAt
+		}
+		if m.seq > c.latestSeq {
+			c.latestSeq = m.seq
+		}
+		out.messages = append(out.messages, m)
+		msgConvByID[m.id] = m.conversationID
+		msgSenderByID[m.id] = firstNonEmpty(m.senderID, m.senderHandle)
+		msgTargetByID[m.id] = m.target
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	// Ensure any channel_sessions without a threads/messages row (e.g. denied/pending chats with no retained messages)
+	// are still imported so review decisions are never lost across cutover.
+	seenProviderKeys := make(map[string]bool, len(convsByID))
+	for _, c := range convsByID {
+		if c.conversationKey != "" {
+			seenProviderKeys[c.agentID+"\x00"+c.channelID+"\x00"+c.conversationKey] = true
+		}
+	}
+	for csID, cs := range chSessions {
+		if _, already := convsByID[csID]; already {
+			continue
+		}
+		agID := firstNonEmpty(cs.agentID, "default")
+		if cs.providerKey != "" && seenProviderKeys[agID+"\x00"+cs.channel+"\x00"+cs.providerKey] {
+			continue
+		}
+		created := firstPositive(cs.createdAtMs, nowMs)
+		updated := firstPositive(cs.updatedAtMs, created)
+		kind := normalizeKind(cs.targetKind, cs.providerKey)
+		target := cs.providerKey
+		if cs.targetHandle != "" && kind == conversation.KindDM {
+			target = "dm:" + cs.targetHandle
+		}
+		convsByID[csID] = &convRow{
+			id:              csID,
+			agentID:         agID,
+			channelID:       cs.channel,
+			target:          target,
+			conversationKey: cs.providerKey,
+			providerTarget:  cs.providerKey,
+			kind:            kind,
+			displayName:     cs.displayName,
+			targetHandle:    cs.targetHandle,
+			targetHandleKey: cs.targetHandleKey,
+			channelIdentity: cs.channelIdentity,
+			reviewStatus:    normalizeReview(cs.review),
+			following:       cs.following,
+			deliveredSeq:    cursors[csID],
+			lastInboundAt:   cs.lastInboundAt,
+			lastOutboundAt:  cs.lastOutboundAt,
+			createdAt:       created,
+			updatedAt:       updated,
+		}
+	}
+
+	for _, cid := range slices.Sorted(maps.Keys(convsByID)) {
+		c := convsByID[cid]
+		if c.target == "" {
+			c.target = c.conversationKey
+		}
+		if c.conversationKey == "" {
+			c.conversationKey = c.target
+		}
+		if c.providerTarget == "" {
+			c.providerTarget = c.conversationKey
+		}
+		if c.deliveredSeq > c.latestSeq {
+			c.deliveredSeq = c.latestSeq
+		}
+		out.conversations = append(out.conversations, *c)
+	}
+
+	// Extract inbound_attachments.
+	if tables["inbound_attachments"] {
+		if attRows, err := src.QueryContext(ctx,
+			`SELECT attachment_id, COALESCE(message_id, ''), COALESCE(name, ''), COALESCE(media_type, ''),
+			        COALESCE(size_bytes, 0), COALESCE(relative_path, ''), COALESCE(state, 'downloaded'), COALESCE(error, '')
+			 FROM inbound_attachments`); err == nil {
+			for attRows.Next() {
+				var a attRow
+				if attRows.Scan(&a.id, &a.messageID, &a.filename, &a.contentType, &a.sizeBytes, &a.localPath, &a.status, &a.errorReason) != nil {
+					continue
+				}
+				if a.id == "" || a.messageID == "" {
+					continue
+				}
+				convID := msgConvByID[a.messageID]
+				if convID == "" {
+					continue
+				}
+				a.conversationID = convID
+				a.attachmentID = a.id
+				a.createdAt = nowMs
+				out.attachments = append(out.attachments, a)
+			}
+			attRows.Close()
+		}
+	}
+
+	// Extract reminders and runtime_attempts.
+	out.reminders = extractReminders(ctx, src, tables, convsByID, msgSenderByID, msgTargetByID, nowMs)
+	out.attempts = extractRuntimeAttempts(ctx, src, tables, convsByID)
+
+	return out, nil
+}
+
+func extractReminders(
+	ctx context.Context,
+	src *sql.DB,
+	tables map[string]bool,
+	convsByID map[string]*convRow,
+	msgSenderByID map[string]string,
+	msgTargetByID map[string]string,
+	nowMs int64,
+) []remRow {
+	if !tables["reminders"] {
+		return nil
+	}
+	remCols, err := tableColumns(ctx, src, "reminders")
+	if err != nil {
+		return nil
+	}
+	selAgent := "'default'"
+	if remCols["agent_id"] {
+		selAgent = "COALESCE(agent_id, 'default')"
+	}
+	ownerCol := "''"
+	switch {
+	case remCols["owner_thread_id"]:
+		ownerCol = "COALESCE(owner_thread_id, '')"
+	case remCols["thread_id"]:
+		ownerCol = "COALESCE(thread_id, '')"
+	case remCols["session_id"]:
+		ownerCol = "COALESCE(session_id, '')"
+	}
+	anchorCol := "''"
+	if remCols["anchor_message_id"] {
+		anchorCol = "COALESCE(anchor_message_id, '')"
+	}
+	fireCol := "0"
+	switch {
+	case remCols["next_fire_at_ms"]:
+		fireCol = "COALESCE(next_fire_at_ms, 0)"
+	case remCols["fire_at_ms"]:
+		fireCol = "COALESCE(fire_at_ms, 0)"
+	}
+	idCol := "reminder_id"
+	if !remCols["reminder_id"] && remCols["id"] {
+		idCol = "id"
+	}
+	optInt := func(col string, def int64) string {
+		if remCols[col] {
+			return fmt.Sprintf("COALESCE(%s, %d)", col, def)
+		}
+		return strconv.FormatInt(def, 10)
+	}
+	firedCol := optInt("last_fired_at_ms", 0)
+	if !remCols["last_fired_at_ms"] && remCols["fired_at_ms"] {
+		firedCol = optInt("fired_at_ms", 0)
+	}
+	rq := fmt.Sprintf(
+		`SELECT %s, %s, %s, %s,
+		        COALESCE(title, ''), COALESCE(state, 'scheduled'), %s,
+		        COALESCE(repeat_rule, ''), COALESCE(timezone, 'UTC'),
+		        %s, %s, %s, %s,
+		        COALESCE(created_at_ms, 0), COALESCE(updated_at_ms, 0)
+		 FROM reminders`,
+		idCol, selAgent, ownerCol, anchorCol, fireCol,
+		optInt("revision", 1),
+		optInt("last_occurrence_no", 0),
+		firedCol,
+		optInt("canceled_at_ms", 0),
+	)
+	remRows, err := src.QueryContext(ctx, rq)
+	if err != nil {
+		return nil
+	}
+	defer remRows.Close()
+
+	var out []remRow
+	for remRows.Next() {
+		var r remRow
+		if remRows.Scan(
+			&r.id, &r.agentID, &r.conversationID, &r.anchorMessageID,
+			&r.title, &r.status, &r.fireAt,
+			&r.repeatRule, &r.tz,
+			&r.revision, &r.lastOccurrenceNo, &r.firedAt, &r.canceledAt,
+			&r.createdAt, &r.updatedAt,
+		) != nil {
+			continue
+		}
+		if r.id == "" {
+			continue
+		}
+		if c, ok := convsByID[r.conversationID]; ok {
+			r.target = c.target
+			if r.agentID == "" || r.agentID == "default" {
+				r.agentID = c.agentID
+			}
+		} else if tgt := msgTargetByID[r.anchorMessageID]; tgt != "" {
+			r.target = tgt
+		}
+		r.anchorSenderID = msgSenderByID[r.anchorMessageID]
+		r.status = normalizeReminderStatus(r.status)
+		if r.tz == "" {
+			r.tz = "UTC"
+		}
+		if r.revision <= 0 {
+			r.revision = 1
+		}
+		if r.createdAt <= 0 {
+			r.createdAt = nowMs
+		}
+		if r.updatedAt <= 0 {
+			r.updatedAt = r.createdAt
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+func extractRuntimeAttempts(ctx context.Context, src *sql.DB, tables map[string]bool, convsByID map[string]*convRow) []attemptRow {
+	if !tables["runtime_attempts"] {
+		return nil
+	}
+	cols, err := tableColumns(ctx, src, "runtime_attempts")
+	if err != nil {
+		return nil
+	}
+	selAgent := "'default'"
+	if cols["agent_id"] {
+		selAgent = "COALESCE(agent_id, 'default')"
+	}
+	selClient := "''"
+	if cols["client_user_message_id"] {
+		selClient = "COALESCE(client_user_message_id, '')"
+	} else if cols["client_message_id"] {
+		selClient = "COALESCE(client_message_id, '')"
+	}
+	q := fmt.Sprintf(
+		`SELECT COALESCE(turn_id, ''), %s, COALESCE(session_id, ''), %s, COALESCE(started_at_ms, 0) FROM runtime_attempts`,
+		selAgent, selClient,
+	)
+	rows, err := src.QueryContext(ctx, q)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []attemptRow
+	for rows.Next() {
+		var a attemptRow
+		if rows.Scan(&a.turnID, &a.agentID, &a.sessionID, &a.clientMessageID, &a.startedAt) != nil || a.turnID == "" {
+			continue
+		}
+		if (a.agentID == "" || a.agentID == "default") && convsByID[a.sessionID] != nil {
+			a.agentID = convsByID[a.sessionID].agentID
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+func extractV02(ctx context.Context, src *sql.DB, tables map[string]bool, report *Report) (*extractedData, error) {
+	out := &extractedData{}
+	nowMs := time.Now().UTC().UnixMilli()
+	convsByID := make(map[string]*convRow)
+	msgConvByID := make(map[string]string)
+	msgSenderByID := make(map[string]string)
+	msgTargetByID := make(map[string]string)
+
+	cursors := make(map[string]int64)
+	if tables["consumer_cursors"] {
+		cols, _ := tableColumns(ctx, src, "consumer_cursors")
+		keyCol := "session_id"
+		if !cols["session_id"] && cols["thread_id"] {
+			keyCol = "thread_id"
+		}
+		if cols[keyCol] && cols["delivered_through_seq"] {
+			if rows, err := src.QueryContext(ctx, fmt.Sprintf(`SELECT %s, COALESCE(delivered_through_seq, 0) FROM consumer_cursors`, keyCol)); err == nil {
+				for rows.Next() {
+					var sid string
+					var seq int64
+					if rows.Scan(&sid, &seq) == nil && sid != "" {
+						cursors[sid] = seq
+					}
+				}
+				rows.Close()
+			}
+		}
+	}
+
+	type v02Entry struct {
+		msg        msgRow
+		isOutbound bool
+		origSeq    int64
+		order      int
+	}
+	entriesByConv := make(map[string][]v02Entry)
+	orderCounter := 0
+
+	if tables["inbound_messages"] {
+		rows, err := src.QueryContext(ctx,
+			`SELECT message_id, COALESCE(seq, 0), COALESCE(session_id, channel_session_id, ''), COALESCE(channel, ''),
+			        COALESCE(provider_thread_id, ''), COALESCE(provider_message_id, ''),
+			        COALESCE(received_at_ms, provider_time_ms, 0), COALESCE(sender, ''),
+			        COALESCE(message_type, 'human'), COALESCE(canonical_target, ''), COALESCE(target_kind, 'dm'),
+			        COALESCE(reply_to_message_id, ''), COALESCE(body, ''), COALESCE(mentions_agent, 0), COALESCE(metadata_json, '{}')
+			 FROM inbound_messages ORDER BY seq ASC`)
+		if err != nil {
+			return nil, fmt.Errorf("migrate-v03: query v0.2 inbound_messages: %w", err)
+		}
+		for rows.Next() {
+			var m msgRow
+			var channelName, provThread, msgType, targetKind string
+			if err := rows.Scan(&m.id, &m.seq, &m.conversationID, &channelName, &provThread, &m.providerMsgID, &m.createdAt, &m.senderHandle, &msgType, &m.target, &targetKind, &m.replyToID, &m.body, &m.mentionsAgent, &m.metadataJSON); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if isHandoffMessage(msgType, m.metadataJSON) {
+				report.HandoffsDropped++
+				continue
+			}
+			m.agentID = "default"
+			m.notifiesRuntime = 1
+			if strings.TrimSpace(m.metadataJSON) == "" {
+				m.metadataJSON = "{}"
+			}
+			m.providerMsgIDsJSON = "[]"
+			if m.providerMsgID != "" {
+				if b, err := json.Marshal([]string{m.providerMsgID}); err == nil {
+					m.providerMsgIDsJSON = string(b)
+				}
+			}
+			if m.conversationID == "" {
+				m.conversationID = firstNonEmpty(m.target, "conv-default")
+			}
+			if m.createdAt <= 0 {
+				m.createdAt = nowMs
+			}
+			m.senderType = normalizeSenderType("inbound", msgType)
+			c, ok := convsByID[m.conversationID]
+			if !ok {
+				convKey := firstNonEmpty(provThread, m.target)
+				c = &convRow{
+					id:              m.conversationID,
+					agentID:         "default",
+					channelID:       channelName,
+					target:          firstNonEmpty(m.target, provThread),
+					conversationKey: convKey,
+					providerTarget:  convKey,
+					kind:            normalizeKind(targetKind, convKey),
+					reviewStatus:    conversation.ReviewApproved,
+					following:       1,
+					lastInboundAt:   m.createdAt,
+					createdAt:       m.createdAt,
+					updatedAt:       m.createdAt,
+				}
+				convsByID[m.conversationID] = c
+			} else {
+				if c.channelID == "" && channelName != "" {
+					c.channelID = channelName
+				}
+				if m.target != "" && c.target == "" {
+					c.target = m.target
+				}
+				if m.createdAt < c.createdAt {
+					c.createdAt = m.createdAt
+				}
+				if m.createdAt > c.updatedAt {
+					c.updatedAt = m.createdAt
+				}
+				if m.createdAt > c.lastInboundAt {
+					c.lastInboundAt = m.createdAt
+				}
+			}
+			origSeq := m.seq
+			orderCounter++
+			entriesByConv[m.conversationID] = append(entriesByConv[m.conversationID], v02Entry{
+				msg:        m,
+				isOutbound: false,
+				origSeq:    origSeq,
+				order:      orderCounter,
+			})
+			msgConvByID[m.id] = m.conversationID
+			msgSenderByID[m.id] = firstNonEmpty(m.senderID, m.senderHandle)
+			msgTargetByID[m.id] = m.target
+		}
+		rows.Close()
+	}
+
+	if tables["outbound_messages"] {
+		rows, err := src.QueryContext(ctx,
+			`SELECT outbound_message_id, COALESCE(session_id, channel_session_id, ''), COALESCE(target, ''),
+			        COALESCE(reply_to_message_id, ''), COALESCE(body, ''), COALESCE(provider_message_id, ''),
+			        COALESCE(state, 'sent'), COALESCE(created_at_ms, completed_at_ms, 0)
+			 FROM outbound_messages WHERE COALESCE(state, 'sent') IN ('sent', 'partial') ORDER BY created_at_ms ASC`)
+		if err == nil {
+			for rows.Next() {
+				var m msgRow
+				if rows.Scan(&m.id, &m.conversationID, &m.target, &m.replyToID, &m.body, &m.providerMsgID, &m.deliveryState, &m.createdAt) != nil {
+					continue
+				}
+				m.agentID = "default"
+				m.senderType = "agent"
+				m.senderHandle = "agent"
+				m.isOutbound = 1
+				m.notifiesRuntime = 0
+				m.metadataJSON = "{}"
+				m.providerMsgIDsJSON = "[]"
+				if m.providerMsgID != "" {
+					if b, err := json.Marshal([]string{m.providerMsgID}); err == nil {
+						m.providerMsgIDsJSON = string(b)
+					}
+				}
+				if m.conversationID == "" {
+					m.conversationID = firstNonEmpty(m.target, "conv-default")
+				}
+				if m.createdAt <= 0 {
+					m.createdAt = nowMs
+				}
+				c, ok := convsByID[m.conversationID]
+				if !ok {
+					c = &convRow{
+						id:              m.conversationID,
+						agentID:         "default",
+						target:          m.target,
+						conversationKey: m.target,
+						providerTarget:  m.target,
+						kind:            normalizeKind("", m.target),
+						reviewStatus:    conversation.ReviewApproved,
+						following:       1,
+						lastOutboundAt:  m.createdAt,
+						createdAt:       m.createdAt,
+						updatedAt:       m.createdAt,
+					}
+					convsByID[m.conversationID] = c
+				} else {
+					if m.createdAt < c.createdAt {
+						c.createdAt = m.createdAt
+					}
+					if m.createdAt > c.updatedAt {
+						c.updatedAt = m.createdAt
+					}
+					if m.createdAt > c.lastOutboundAt {
+						c.lastOutboundAt = m.createdAt
+					}
+				}
+				orderCounter++
+				entriesByConv[m.conversationID] = append(entriesByConv[m.conversationID], v02Entry{
+					msg:        m,
+					isOutbound: true,
+					order:      orderCounter,
+				})
+				msgConvByID[m.id] = m.conversationID
+				msgTargetByID[m.id] = m.target
+			}
+			rows.Close()
+		}
+	}
+
+	// Merge inbound and outbound streams per conversation in chronological order before assigning
+	// destination sequences, and translate the v0.2 inbound cursor to the interleaved sequence space.
+	convIDs := slices.Sorted(maps.Keys(convsByID))
+	for _, cid := range convIDs {
+		c := convsByID[cid]
+		entries := entriesByConv[cid]
+		slices.SortStableFunc(entries, func(a, b v02Entry) int {
+			if a.msg.createdAt != b.msg.createdAt {
+				if a.msg.createdAt < b.msg.createdAt {
+					return -1
+				}
+				return 1
+			}
+			if a.isOutbound != b.isOutbound {
+				if !a.isOutbound {
+					return -1 // inbound precedes outbound reply at identical millisecond
+				}
+				return 1
+			}
+			if !a.isOutbound && !b.isOutbound && a.origSeq != b.origSeq {
+				if a.origSeq < b.origSeq {
+					return -1
+				}
+				return 1
+			}
+			return a.order - b.order
+		})
+
+		origDelivered := cursors[cid]
+		var translatedDelivered int64
+		seenUnreadInbound := false
+		for i := range entries {
+			newSeq := int64(i + 1)
+			entries[i].msg.seq = newSeq
+			out.messages = append(out.messages, entries[i].msg)
+			c.latestSeq = newSeq
+
+			if origDelivered > 0 && !seenUnreadInbound {
+				if entries[i].isOutbound {
+					if translatedDelivered > 0 {
+						translatedDelivered = newSeq
+					}
+				} else if entries[i].origSeq <= origDelivered {
+					translatedDelivered = newSeq
+				} else {
+					seenUnreadInbound = true
+				}
+			}
+		}
+		c.deliveredSeq = min(translatedDelivered, c.latestSeq)
+		out.conversations = append(out.conversations, *c)
+	}
+
+	if tables["inbound_attachments"] {
+		if attRows, err := src.QueryContext(ctx,
+			`SELECT attachment_id, COALESCE(message_id, ''), COALESCE(name, ''), COALESCE(media_type, ''),
+			        COALESCE(size_bytes, 0), COALESCE(relative_path, ''), COALESCE(state, 'downloaded'), COALESCE(error, '')
+			 FROM inbound_attachments`); err == nil {
+			for attRows.Next() {
+				var a attRow
+				if attRows.Scan(&a.id, &a.messageID, &a.filename, &a.contentType, &a.sizeBytes, &a.localPath, &a.status, &a.errorReason) != nil {
+					continue
+				}
+				convID := msgConvByID[a.messageID]
+				if a.id == "" || convID == "" {
+					continue
+				}
+				a.conversationID = convID
+				a.attachmentID = a.id
+				a.createdAt = nowMs
+				out.attachments = append(out.attachments, a)
+			}
+			attRows.Close()
+		}
+	}
+
+	out.reminders = extractReminders(ctx, src, tables, convsByID, msgSenderByID, msgTargetByID, nowMs)
+	out.attempts = extractRuntimeAttempts(ctx, src, tables, convsByID)
+
+	return out, nil
+}
+
+func writeExtractedData(ctx context.Context, dst *storage.DB, data *extractedData, report *Report) error {
+	tx, err := dst.SQL.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	existsInTx := func(table, col, id string) (bool, error) {
+		var one int
+		err := tx.QueryRowContext(ctx, dst.Rebind(fmt.Sprintf(`SELECT 1 FROM %s WHERE %s = ?`, table, col)), id).Scan(&one)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return err == nil, err
+	}
+
+	convStmt, err := tx.PrepareContext(ctx, dst.Rebind(
+		`INSERT INTO conversations (
+			id, agent_id, channel_id, target, conversation_key, provider_target,
+			parent_conversation_id, kind, display_name, target_handle, target_handle_key,
+			channel_identity, review_status, following, delivered_seq, latest_seq,
+			last_inbound_at, last_outbound_at, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`))
+	if err != nil {
+		return err
+	}
+	defer convStmt.Close()
+
+	for _, c := range data.conversations {
+		ex, err := existsInTx("conversations", "id", c.id)
+		if err != nil {
+			return err
+		}
+		if ex {
+			report.ConversationsSkipped++
+			continue
+		}
+		if _, err := convStmt.ExecContext(ctx,
+			c.id, c.agentID, c.channelID, c.target, c.conversationKey, c.providerTarget,
+			c.parentConversationID, c.kind, c.displayName, c.targetHandle, c.targetHandleKey,
+			c.channelIdentity, c.reviewStatus, c.following, c.deliveredSeq, c.latestSeq,
+			c.lastInboundAt, c.lastOutboundAt, c.createdAt, c.updatedAt,
+		); err != nil {
+			return fmt.Errorf("migrate-v03: insert conversation %s: %w", c.id, err)
+		}
+		report.ConversationsCreated++
+	}
+
+	msgStmt, err := tx.PrepareContext(ctx, dst.Rebind(
+		`INSERT INTO messages (
+			id, conversation_id, agent_id, seq, target, provider_msg_id, provider_msg_ids_json,
+			sender_id, sender_handle, sender_name, sender_type, body, reply_to_id,
+			edit_of_id, edit_version, mentions_agent, notifies_runtime, is_outbound,
+			delivery_state, error_message, metadata_json, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`))
+	if err != nil {
+		return err
+	}
+	defer msgStmt.Close()
+
+	for _, m := range data.messages {
+		ex, err := existsInTx("messages", "id", m.id)
+		if err != nil {
+			return err
+		}
+		if ex {
+			report.MessagesSkipped++
+			continue
+		}
+		if _, err := msgStmt.ExecContext(ctx,
+			m.id, m.conversationID, m.agentID, m.seq, m.target, m.providerMsgID, m.providerMsgIDsJSON,
+			m.senderID, m.senderHandle, m.senderName, m.senderType, m.body, m.replyToID,
+			m.editOfID, m.editVersion, m.mentionsAgent, m.notifiesRuntime, m.isOutbound,
+			m.deliveryState, m.errorMessage, m.metadataJSON, m.createdAt,
+		); err != nil {
+			return fmt.Errorf("migrate-v03: insert message %s: %w", m.id, err)
+		}
+		report.MessagesCreated++
+	}
+
+	attStmt, err := tx.PrepareContext(ctx, dst.Rebind(
+		`INSERT INTO message_attachments (
+			id, message_id, conversation_id, attachment_id, filename, content_type,
+			size_bytes, sha256, local_path, status, error_reason, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?)`))
+	if err != nil {
+		return err
+	}
+	defer attStmt.Close()
+
+	for _, a := range data.attachments {
+		ex, err := existsInTx("message_attachments", "id", a.id)
+		if err != nil {
+			return err
+		}
+		if ex {
+			report.AttachmentsSkipped++
+			continue
+		}
+		if _, err := attStmt.ExecContext(ctx,
+			a.id, a.messageID, a.conversationID, a.attachmentID, a.filename, a.contentType,
+			a.sizeBytes, a.localPath, a.status, a.errorReason, a.createdAt,
+		); err != nil {
+			return fmt.Errorf("migrate-v03: insert attachment %s: %w", a.id, err)
+		}
+		report.AttachmentsCreated++
+	}
+
+	remStmt, err := tx.PrepareContext(ctx, dst.Rebind(
+		`INSERT INTO reminders (
+			id, agent_id, conversation_id, target, anchor_message_id, anchor_sender_id,
+			title, status, fire_at, repeat_rule, tz, revision, last_occurrence_no,
+			fired_at, canceled_at, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`))
+	if err != nil {
+		return err
+	}
+	defer remStmt.Close()
+
+	for _, r := range data.reminders {
+		ex, err := existsInTx("reminders", "id", r.id)
+		if err != nil {
+			return err
+		}
+		if ex {
+			report.RemindersSkipped++
+			continue
+		}
+		if _, err := remStmt.ExecContext(ctx,
+			r.id, r.agentID, r.conversationID, r.target, r.anchorMessageID, r.anchorSenderID,
+			r.title, r.status, r.fireAt, r.repeatRule, r.tz, r.revision, r.lastOccurrenceNo,
+			r.firedAt, r.canceledAt, r.createdAt, r.updatedAt,
+		); err != nil {
+			return fmt.Errorf("migrate-v03: insert reminder %s: %w", r.id, err)
+		}
+		report.RemindersCreated++
+	}
+
+	attpStmt, err := tx.PrepareContext(ctx, dst.Rebind(
+		`INSERT INTO runtime_attempts (turn_id, agent_id, session_id, client_message_id, started_at)
+		 VALUES (?, ?, ?, ?, ?)`))
+	if err != nil {
+		return err
+	}
+	defer attpStmt.Close()
+
+	for _, a := range data.attempts {
+		ex, err := existsInTx("runtime_attempts", "turn_id", a.turnID)
+		if err != nil {
+			return err
+		}
+		if ex {
+			report.AttemptsSkipped++
+			continue
+		}
+		if _, err := attpStmt.ExecContext(ctx, a.turnID, a.agentID, a.sessionID, a.clientMessageID, a.startedAt); err != nil {
+			return fmt.Errorf("migrate-v03: insert runtime attempt %s: %w", a.turnID, err)
+		}
+		report.AttemptsCreated++
+	}
+
+	setStmt, err := tx.PrepareContext(ctx, dst.Rebind(
+		`INSERT INTO settings (agent_id, k, v, updated_at) VALUES (?, ?, ?, ?)`))
+	if err != nil {
+		return err
+	}
+	defer setStmt.Close()
+
+	for _, s := range data.settings {
+		var one int
+		qErr := tx.QueryRowContext(ctx, dst.Rebind(`SELECT 1 FROM settings WHERE agent_id = ? AND k = ?`), s.agentID, s.key).Scan(&one)
+		if qErr == nil {
+			report.SettingsSkipped++
+			continue
+		}
+		if !errors.Is(qErr, sql.ErrNoRows) {
+			return qErr
+		}
+		if _, err := setStmt.ExecContext(ctx, s.agentID, s.key, s.value, s.updatedAt); err != nil {
+			return fmt.Errorf("migrate-v03: insert setting %s/%s: %w", s.agentID, s.key, err)
+		}
+		report.SettingsCreated++
+	}
+
+	return tx.Commit()
+}
+
+func resolveDestConfigPath(toDir, srcCfgPath, targetConfigPath string) (string, bool) {
+	dstPath := strings.TrimSpace(targetConfigPath)
+	if dstPath == "" {
+		dstPath = filepath.Join(toDir, "config.toml")
+	} else if abs, err := filepath.Abs(dstPath); err == nil {
+		// Match `bcn run` / `FileStore` startup semantics: relative paths in bootstrap.toml
+		// resolve against the current working directory rather than being rebased beneath toDir.
+		dstPath = abs
+	}
+	if srcCfgPath != "" && sameFilePath(srcCfgPath, dstPath) {
+		// Never overwrite the original 0.3 config.toml in place; write config.04.toml alongside it so rollback is safe!
+		return filepath.Join(filepath.Dir(dstPath), "config.04.toml"), true
+	}
+	return dstPath, false
+}
+
+func writeMigratedConfig(srcPath, toDir string, parsedEntries []legacyAgentEntry, parsedBridges []config.PluginConfig, opts Options, reviewReplies map[string]string, report *Report) error {
+	if len(parsedEntries) == 0 && len(parsedBridges) == 0 {
+		report.Warnings = append(report.Warnings, "no legacy agent or bridge definitions detected in source config.toml")
+		return nil
+	}
+
+	if opts.DryRun {
+		report.AgentsMigrated = len(parsedEntries)
+		report.BridgesMigrated = len(parsedBridges)
+		return nil
+	}
+
+	dstPath, redirected := resolveDestConfigPath(toDir, srcPath, opts.TargetConfigPath)
+	if redirected {
+		report.Warnings = append(report.Warnings, fmt.Sprintf("destination config aliases source; wrote migrated 0.4 config to %s so original 0.3 config.toml remains untouched", dstPath))
+	}
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o700); err != nil {
+		return fmt.Errorf("migrate-v03: create destination config dir %s: %w", filepath.Dir(dstPath), err)
+	}
+
+	store := &config.FileStore{Path: dstPath}
+	dstCfg, err := store.Load()
+	if err != nil {
+		return fmt.Errorf("migrate-v03: load destination config %s: %w", dstPath, err)
+	}
+
+	existingByID := make(map[string]int, len(dstCfg.Agents))
+	existingByName := make(map[string]int, len(dstCfg.Agents))
+	for i, a := range dstCfg.Agents {
+		existingByID[a.ID] = i
+		existingByName[strings.ToLower(strings.TrimSpace(a.Name))] = i
+	}
+
+	for _, entry := range parsedEntries {
+		ag := entry.agent
+		if ag.ReviewReply == "" && reviewReplies[ag.ID] != "" {
+			ag.ReviewReply = reviewReplies[ag.ID]
+		}
+		if idx, ok := existingByID[ag.ID]; ok {
+			if opts.ForceConfig {
+				dstCfg.Agents[idx] = ag
+				report.AgentsMigrated++
+			} else {
+				report.AgentsSkipped++
+			}
+			continue
+		}
+		if _, dupName := existingByName[strings.ToLower(strings.TrimSpace(ag.Name))]; dupName {
+			report.AgentsSkipped++
+			report.Warnings = append(report.Warnings, fmt.Sprintf("skipped legacy agent %q (%s): name already exists in destination config", ag.Name, ag.ID))
+			continue
+		}
+		dstCfg.Agents = append(dstCfg.Agents, ag)
+		existingByID[ag.ID] = len(dstCfg.Agents) - 1
+		existingByName[strings.ToLower(strings.TrimSpace(ag.Name))] = len(dstCfg.Agents) - 1
+		report.AgentsMigrated++
+	}
+
+	existingBridgeByID := make(map[string]int, len(dstCfg.Bridges))
+	for i, b := range dstCfg.Bridges {
+		existingBridgeByID[b.ID] = i
+	}
+	for _, b := range parsedBridges {
+		if idx, ok := existingBridgeByID[b.ID]; ok {
+			if opts.ForceConfig {
+				dstCfg.Bridges[idx] = b
+				report.BridgesMigrated++
+			} else {
+				report.BridgesSkipped++
+			}
+			continue
+		}
+		dstCfg.Bridges = append(dstCfg.Bridges, b)
+		existingBridgeByID[b.ID] = len(dstCfg.Bridges) - 1
+		report.BridgesMigrated++
+	}
+
+	if report.AgentsMigrated > 0 || report.BridgesMigrated > 0 {
+		if _, err := store.Save(dstCfg, dstCfg.Revision); err != nil {
+			return fmt.Errorf("migrate-v03: save destination config %s: %w", dstPath, err)
+		}
+		if len(opts.InstalledPlugins) == 0 {
+			report.Warnings = append(report.Warnings, "plugins are not auto-migrated from 0.3; install required 0.4 plugins via `bcn plugin install` before starting `bcn run`")
+		}
+	}
+	return nil
+}
+
+type legacyPluginMeta struct {
+	instanceID string
+	pluginID   string
+	rawKind    string
+	enabled    bool
+	options    map[string]any
+}
+
+type legacyAgentEntry struct {
+	agent     config.AgentConfig
+	channels  []legacyPluginMeta
+	harnesses []legacyPluginMeta
+}
+
+type migrationMeta struct {
+	explicit         map[string]string // "agentID:legacy" or "legacy" -> instanceID
+	byAgent          map[string][]legacyPluginMeta
+	harnessesByAgent map[string][]legacyPluginMeta
+	allChans         []legacyPluginMeta
+	agentOrder       []string
+	agentModes       map[string]string
+	pluginMap        map[string]string
+	resolver         *pluginResolver
+	legacyIDToPlugin map[string]string // "agentID:legacyInstanceID" -> mapped pluginID
+}
+
+func buildMigrationMeta(toDir, srcCfgPath string, opts Options, resolver *pluginResolver, legacy []legacyAgentEntry) *migrationMeta {
+	m := &migrationMeta{
+		explicit:         make(map[string]string, len(opts.ChannelMap)),
+		byAgent:          make(map[string][]legacyPluginMeta),
+		harnessesByAgent: make(map[string][]legacyPluginMeta),
+		agentModes:       make(map[string]string),
+		pluginMap:        opts.PluginMap,
+		resolver:         resolver,
+		legacyIDToPlugin: make(map[string]string),
+	}
+	for k, v := range opts.ChannelMap {
+		m.explicit[strings.TrimSpace(k)] = strings.TrimSpace(v)
+	}
+	for _, entry := range legacy {
+		for _, ch := range entry.channels {
+			if ch.instanceID != "" && ch.pluginID != "" {
+				m.legacyIDToPlugin[entry.agent.ID+":"+ch.instanceID] = ch.pluginID
+			}
+		}
+	}
+
+	seenAgent := make(map[string]bool)
+	addAgent := func(id, mode string, chans, harms []legacyPluginMeta) {
+		if !seenAgent[id] {
+			seenAgent[id] = true
+			m.agentOrder = append(m.agentOrder, id)
+		}
+		if _, hasMode := m.agentModes[id]; !hasMode && mode != "" {
+			m.agentModes[id] = mode
+		}
+		if len(m.byAgent[id]) == 0 && len(chans) > 0 {
+			m.byAgent[id] = append(m.byAgent[id], chans...)
+			m.allChans = append(m.allChans, chans...)
+		}
+		if len(m.harnessesByAgent[id]) == 0 && len(harms) > 0 {
+			m.harnessesByAgent[id] = append(m.harnessesByAgent[id], harms...)
+		}
+	}
+
+	var dstEntries []legacyAgentEntry
+	appendDestConfig := func(dstCfg config.Config) {
+		for _, ag := range dstCfg.Agents {
+			var chans, harms []legacyPluginMeta
+			for _, ch := range ag.Channels {
+				chans = append(chans, legacyPluginMeta{
+					instanceID: ch.ID,
+					pluginID:   ch.PluginID,
+					enabled:    ch.IsEnabled(),
+					options:    ch.Options,
+				})
+			}
+			for _, h := range ag.Harnesses {
+				harms = append(harms, legacyPluginMeta{
+					instanceID: h.ID,
+					pluginID:   h.PluginID,
+					enabled:    h.IsEnabled(),
+					options:    h.Options,
+				})
+			}
+			dstEntries = append(dstEntries, legacyAgentEntry{
+				agent:     ag,
+				channels:  chans,
+				harnesses: harms,
+			})
+		}
+	}
+	if opts.TargetConfig != nil {
+		appendDestConfig(*opts.TargetConfig)
+	} else {
+		dstPath, _ := resolveDestConfigPath(toDir, srcCfgPath, opts.TargetConfigPath)
+		if _, statErr := os.Stat(dstPath); statErr == nil {
+			if dstCfg, err := (&config.FileStore{Path: dstPath}).Load(); err == nil {
+				appendDestConfig(dstCfg)
+			}
+		}
+	}
+
+	if !opts.DBOnly && opts.ForceConfig {
+		for _, entry := range legacy {
+			addAgent(entry.agent.ID, entry.agent.Mode, entry.channels, entry.harnesses)
+		}
+		for _, entry := range dstEntries {
+			addAgent(entry.agent.ID, entry.agent.Mode, entry.channels, entry.harnesses)
+		}
+	} else {
+		for _, entry := range dstEntries {
+			addAgent(entry.agent.ID, entry.agent.Mode, entry.channels, entry.harnesses)
+		}
+		for _, entry := range legacy {
+			addAgent(entry.agent.ID, entry.agent.Mode, entry.channels, entry.harnesses)
+		}
+	}
+	return m
+}
+
+func (m *migrationMeta) AgentMode(agentID string) string {
+	if m == nil {
+		return config.ModeSession
+	}
+	if mode, ok := m.agentModes[agentID]; ok && mode != "" {
+		return mode
+	}
+	return config.ModeSession
+}
+
+func (m *migrationMeta) ResolveHarness(agentID, legacyRuntime string) string {
+	legacyRuntime = strings.TrimSpace(legacyRuntime)
+	if m == nil {
+		return legacyRuntime
+	}
+	cands := m.harnessesByAgent[agentID]
+	if len(cands) == 0 {
+		return legacyRuntime
+	}
+	if legacyRuntime == "" && len(cands) == 1 {
+		return cands[0].instanceID
+	}
+	for _, h := range cands {
+		if h.instanceID == legacyRuntime {
+			return h.instanceID
+		}
+	}
+	mapped := legacyRuntime
+	if m.resolver != nil && legacyRuntime != "" {
+		mapped = m.resolver.resolve("harness", legacyRuntime)
+	}
+	for _, h := range cands {
+		if strings.EqualFold(h.rawKind, legacyRuntime) ||
+			strings.EqualFold(h.pluginID, legacyRuntime) ||
+			(mapped != "" && strings.EqualFold(h.pluginID, mapped)) {
+			return h.instanceID
+		}
+	}
+	if len(cands) == 1 {
+		return cands[0].instanceID
+	}
+	return legacyRuntime
+}
+
+func (m *migrationMeta) ResolveV02Agent(explicitAgentID, legacyChannel string) (string, error) {
+	if explicitAgentID != "" {
+		return explicitAgentID, nil
+	}
+	if m == nil || len(m.agentOrder) == 0 {
+		return "default", nil
+	}
+	if len(m.agentOrder) == 1 {
+		return m.agentOrder[0], nil
+	}
+	legacyChannel = strings.TrimSpace(legacyChannel)
+	if legacyChannel != "" {
+		mappedPlugin := strings.TrimSpace(m.pluginMap[legacyChannel])
+		var matchingAgents []string
+		for _, agID := range m.agentOrder {
+			if exp := m.explicit[agID+":"+legacyChannel]; exp != "" {
+				matchingAgents = append(matchingAgents, agID)
+				continue
+			}
+			for _, c := range m.byAgent[agID] {
+				if c.instanceID == legacyChannel ||
+					strings.EqualFold(c.rawKind, legacyChannel) ||
+					strings.EqualFold(c.pluginID, legacyChannel) ||
+					(mappedPlugin != "" && strings.EqualFold(c.pluginID, mappedPlugin)) {
+					matchingAgents = append(matchingAgents, agID)
+					break
+				}
+			}
+		}
+		if len(matchingAgents) == 1 {
+			return matchingAgents[0], nil
+		}
+	}
+	return "", fmt.Errorf("ambiguous v0.2 history ownership across configured agents %v; pass --agent-id to specify the owning destination agent", m.agentOrder)
+}
+
+func (m *migrationMeta) ResolveChannel(agentID, legacyChannel string) string {
+	if m == nil {
+		return legacyChannel
+	}
+	legacyChannel = strings.TrimSpace(legacyChannel)
+	if v, ok := m.explicit[agentID+":"+legacyChannel]; ok && v != "" {
+		return v
+	}
+	if v, ok := m.explicit[legacyChannel]; ok && v != "" {
+		return v
+	}
+	cands := m.byAgent[agentID]
+	if len(cands) == 0 && (agentID == "" || agentID == "default") {
+		cands = m.allChans
+	}
+	if len(cands) == 0 {
+		return legacyChannel
+	}
+	for _, c := range cands {
+		if c.instanceID == legacyChannel {
+			return c.instanceID
+		}
+	}
+	mappedPlugin := ""
+	if m.resolver != nil {
+		mappedPlugin = m.resolver.resolve("channel", legacyChannel)
+	} else {
+		mappedPlugin = strings.TrimSpace(m.pluginMap[legacyChannel])
+	}
+	if mappedPlugin == "" {
+		mappedPlugin = strings.TrimSpace(m.legacyIDToPlugin[agentID+":"+legacyChannel])
+	}
+	var matched, enabledMatched []string
+	for _, c := range cands {
+		if strings.EqualFold(c.rawKind, legacyChannel) ||
+			strings.EqualFold(c.pluginID, legacyChannel) ||
+			(mappedPlugin != "" && strings.EqualFold(c.pluginID, mappedPlugin)) {
+			matched = append(matched, c.instanceID)
+			if c.enabled {
+				enabledMatched = append(enabledMatched, c.instanceID)
+			}
+		}
+	}
+	if len(matched) == 1 {
+		return matched[0]
+	}
+	if len(enabledMatched) == 1 {
+		return enabledMatched[0]
+	}
+	if len(cands) == 1 {
+		return cands[0].instanceID
+	}
+	return legacyChannel
+}
+
+type pluginResolver struct {
+	explicit  map[string]string
+	installed map[string]InstalledPlugin // lowercase ID -> plugin
+	byKind    map[string][]InstalledPlugin
+}
+
+func newPluginResolver(explicit map[string]string, installed []InstalledPlugin) *pluginResolver {
+	r := &pluginResolver{
+		explicit:  explicit,
+		installed: make(map[string]InstalledPlugin, len(installed)),
+		byKind:    make(map[string][]InstalledPlugin),
+	}
+	for _, p := range installed {
+		id := strings.TrimSpace(p.ID)
+		if id == "" {
+			continue
+		}
+		p.ID = id
+		p.Kind = strings.ToLower(strings.TrimSpace(p.Kind))
+		r.installed[strings.ToLower(id)] = p
+		if p.Kind != "" {
+			r.byKind[p.Kind] = append(r.byKind[p.Kind], p)
+		}
+	}
+	return r
+}
+
+func (r *pluginResolver) resolve(slotKind, rawKind string) string {
+	rawKind = strings.TrimSpace(rawKind)
+	if rawKind == "" {
+		return ""
+	}
+	if r == nil {
+		return rawKind
+	}
+	if mapped, ok := r.explicit[rawKind]; ok && strings.TrimSpace(mapped) != "" {
+		return strings.TrimSpace(mapped)
+	}
+	low := strings.ToLower(rawKind)
+	if p, ok := r.installed[low]; ok {
+		return p.ID
+	}
+	if slotKind != "" {
+		prefixed := strings.ToLower(slotKind) + "-" + low
+		if p, ok := r.installed[prefixed]; ok {
+			return p.ID
+		}
+	}
+	return rawKind
+}
+
+func (r *pluginResolver) pruneOptions(pluginID string, opts map[string]any, warnings *[]string) map[string]any {
+	if r == nil || len(opts) == 0 {
+		return opts
+	}
+	p, ok := r.installed[strings.ToLower(strings.TrimSpace(pluginID))]
+	if !ok || !p.StrictOptions {
+		return opts
+	}
+	for _, k := range slices.Sorted(maps.Keys(opts)) {
+		if !p.AllowedOptions[k] {
+			delete(opts, k)
+			if warnings != nil {
+				*warnings = append(*warnings, fmt.Sprintf("dropped unsupported legacy option %q for plugin %s", k, p.ID))
+			}
+		}
+	}
+	if len(opts) == 0 {
+		return nil
+	}
+	return opts
+}
+
+func detectLegacySQLitePath(fromAbs string, doc map[string]any) string {
+	if doc == nil {
+		return ""
+	}
+	for _, contrib := range asTableSlice(doc["contribs"]) {
+		for _, enabled := range asTableSlice(contrib["enabled"]) {
+			if !strings.EqualFold(stringField(enabled, "entry"), "sqlite") {
+				continue
+			}
+			cfgMap, ok := enabled["config"].(map[string]any)
+			if !ok {
+				continue
+			}
+			name := stringField(cfgMap, "name")
+			if name == "" {
+				continue
+			}
+			cand := name
+			if !filepath.IsAbs(cand) {
+				cand = filepath.Join(fromAbs, filepath.Clean(cand))
+			}
+			if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+				return cand
+			}
+		}
+	}
+	return ""
+}
+
+func loadEnvLookup(envFile string) (func(string) (string, bool), error) {
+	fileVars := make(map[string]string)
+	if p := strings.TrimSpace(envFile); p != "" {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return nil, fmt.Errorf("migrate-v03: read env file %s: %w", p, err)
+		}
+		for line := range strings.SplitSeq(string(raw), "\n") {
+			s := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+			if s == "" || strings.HasPrefix(s, "#") {
+				continue
+			}
+			if strings.HasPrefix(s, "export") && len(s) > len("export") && (s[6] == ' ' || s[6] == '\t') {
+				s = strings.TrimSpace(s[6:])
+			}
+			k, v, ok := strings.Cut(s, "=")
+			if !ok {
+				continue
+			}
+			k = strings.TrimSpace(k)
+			if k == "" {
+				continue
+			}
+			fileVars[k] = parseEnvValue(strings.TrimSpace(v))
+		}
+	}
+	return func(key string) (string, bool) {
+		if v, ok := fileVars[key]; ok {
+			return v, true
+		}
+		return os.LookupEnv(key)
+	}, nil
+}
+
+func parseEnvValue(v string) string {
+	if len(v) >= 2 && v[0] == '\'' && v[len(v)-1] == '\'' {
+		return v[1 : len(v)-1]
+	}
+	if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+		inner := v[1 : len(v)-1]
+		var b strings.Builder
+		b.Grow(len(inner))
+		for i := 0; i < len(inner); i++ {
+			if inner[i] == '\\' && i+1 < len(inner) {
+				i++
+				switch inner[i] {
+				case 'n':
+					b.WriteByte('\n')
+				case 'r':
+					b.WriteByte('\r')
+				case 't':
+					b.WriteByte('\t')
+				case '"', '\\':
+					b.WriteByte(inner[i])
+				default:
+					b.WriteByte('\\')
+					b.WriteByte(inner[i])
+				}
+				continue
+			}
+			b.WriteByte(inner[i])
+		}
+		return b.String()
+	}
+	return v
+}
+
+// extractLegacyBridges extracts 0.3 bridge contribs (such as starlink) and top-level [[bridges]].
+func extractLegacyBridges(doc map[string]any, resolver *pluginResolver, lookupEnv func(string) (string, bool), warnings *[]string) []config.PluginConfig {
+	var out []config.PluginConfig
+	idx := 0
+
+	addBridge := func(rawKind string, cfgMap map[string]any) {
+		pid := resolver.resolve("bridge", rawKind)
+		if pid == "" {
+			return
+		}
+		idx++
+		id := firstNonEmpty(stringField(cfgMap, "id"), fmt.Sprintf("%s-%d", pid, idx))
+		var enabledPtr *bool
+		if b, ok := cfgMap["enabled"].(bool); ok {
+			enabledPtr = new(b)
+		}
+		opts := extractLegacyOptionsWithEnv(cfgMap, lookupEnv, warnings)
+		opts = resolver.pruneOptions(pid, opts, warnings)
+		out = append(out, config.PluginConfig{
+			ID:       id,
+			PluginID: pid,
+			Enabled:  enabledPtr,
+			Options:  opts,
+		})
+	}
+
+	for _, b := range asTableSlice(doc["bridges"]) {
+		rawKind := firstNonEmpty(stringField(b, "plugin"), stringField(b, "kind"), stringField(b, "type"), stringField(b, "name"))
+		addBridge(rawKind, b)
+	}
+	for _, contrib := range asTableSlice(doc["contribs"]) {
+		for _, enabled := range asTableSlice(contrib["enabled"]) {
+			entry := stringField(enabled, "entry")
+			if !strings.EqualFold(entry, "starlink") {
+				continue
+			}
+			cfgMap, _ := enabled["config"].(map[string]any)
+			if cfgMap == nil {
+				cfgMap = map[string]any{}
+			}
+			addBridge(entry, cfgMap)
+		}
+	}
+	return out
+}
+
+// extractLegacyAgents extracts agent definitions generically from 0.2/0.3 TOML layouts
+// (both top-level [[agents]]/[agents.<id>] and nested [[contribs.enabled.config.agents]]).
+func extractLegacyAgents(doc map[string]any, resolver *pluginResolver, lookupEnv func(string) (string, bool), reviewReplies map[string]string, warnings *[]string) []legacyAgentEntry {
+	var rawList []map[string]any
+
+	collectAgentsFromMap := func(container map[string]any) {
+		for _, key := range []string{"agents", "agent"} {
+			switch v := container[key].(type) {
+			case []map[string]any:
+				rawList = append(rawList, v...)
+			case []any:
+				for _, elem := range v {
+					if m, ok := elem.(map[string]any); ok {
+						rawList = append(rawList, m)
+					}
+				}
+			case map[string]any:
+				for _, subKey := range slices.Sorted(maps.Keys(v)) {
+					if m, ok := v[subKey].(map[string]any); ok {
+						cp := make(map[string]any, len(m)+1)
+						maps.Copy(cp, m)
+						if _, hasID := cp["id"]; !hasID {
+							cp["id"] = subKey
+						}
+						rawList = append(rawList, cp)
+					}
+				}
+			}
+		}
+	}
+
+	collectAgentsFromMap(doc)
+	for _, contrib := range asTableSlice(doc["contribs"]) {
+		for _, enabled := range asTableSlice(contrib["enabled"]) {
+			if cfgMap, ok := enabled["config"].(map[string]any); ok {
+				collectAgentsFromMap(cfgMap)
+			}
+		}
+	}
+
+	var out []legacyAgentEntry
+	for i, m := range rawList {
+		id := stringField(m, "id")
+		if id == "" {
+			id = config.NewAgentID()
+		}
+		name := stringField(m, "name")
+		if name == "" {
+			name = fmt.Sprintf("agent-%d", i+1)
+		}
+		mode := stringField(m, "mode")
+		if mode != config.ModeSession && mode != config.ModeDangerousIndividual {
+			mode = config.ModeSession
+		}
+		sandbox := stringField(m, "sandbox")
+		if mode == config.ModeDangerousIndividual {
+			sandbox = config.SandboxDangerFullAccess
+		} else if sandbox != config.SandboxWorkspaceWrite && sandbox != config.SandboxDangerFullAccess {
+			sandbox = config.SandboxWorkspaceWrite
+		}
+		// Strict 0.3 parity: default idle_timeout is 0 (disabled).
+		idleSec := intField(m, "idle_timeout", 0)
+		reviewReply := reviewReplies[id]
+		if revMap, ok := m["review"].(map[string]any); ok {
+			if r := stringField(revMap, "reply"); r != "" {
+				reviewReply = r
+			}
+		}
+		if r := stringField(m, "review_reply"); r != "" {
+			reviewReply = r
+		}
+
+		channels, chMeta := extractLegacyPlugins(m, []string{"channels", "channel"}, "channel", resolver, lookupEnv, warnings)
+		harnesses, hMeta := extractLegacyPlugins(m, []string{"harnesses", "harness", "runtimes", "runtime"}, "harness", resolver, lookupEnv, warnings)
+		if len(channels) == 0 || len(harnesses) == 0 {
+			continue
+		}
+		out = append(out, legacyAgentEntry{
+			agent: config.AgentConfig{
+				ID:                 id,
+				Name:               name,
+				Mode:               mode,
+				Sandbox:            sandbox,
+				IdleTimeoutSeconds: idleSec,
+				ReviewReply:        reviewReply,
+				Channels:           channels,
+				Harnesses:          harnesses,
+			},
+			channels:  chMeta,
+			harnesses: hMeta,
+		})
+	}
+	return out
+}
+
+func asTableSlice(v any) []map[string]any {
+	switch typed := v.(type) {
+	case []map[string]any:
+		return typed
+	case []any:
+		out := make([]map[string]any, 0, len(typed))
+		for _, elem := range typed {
+			if m, ok := elem.(map[string]any); ok {
+				out = append(out, m)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func extractLegacyPlugins(parent map[string]any, keys []string, slotKind string, resolver *pluginResolver, lookupEnv func(string) (string, bool), warnings *[]string) ([]config.PluginConfig, []legacyPluginMeta) {
+	var out []config.PluginConfig
+	var metas []legacyPluginMeta
+	addItem := func(idx int, item map[string]any) {
+		rawKind := firstNonEmpty(
+			stringField(item, "plugin"),
+			stringField(item, "kind"),
+			stringField(item, "type"),
+			stringField(item, "provider"),
+			stringField(item, "name"),
+		)
+		pid := resolver.resolve(slotKind, rawKind)
+		if pid == "" {
+			return
+		}
+		id := firstNonEmpty(stringField(item, "id"), fmt.Sprintf("%s-%d", pid, idx+1))
+		var enabledPtr *bool
+		enabledVal := true
+		if b, ok := item["enabled"].(bool); ok {
+			enabledPtr = new(b)
+			enabledVal = b
+		}
+		opts := extractLegacyOptionsWithEnv(item, lookupEnv, warnings)
+		opts = resolver.pruneOptions(pid, opts, warnings)
+		out = append(out, config.PluginConfig{ID: id, PluginID: pid, Enabled: enabledPtr, Options: opts})
+		metas = append(metas, legacyPluginMeta{instanceID: id, pluginID: pid, rawKind: rawKind, enabled: enabledVal, options: opts})
+	}
+	for _, key := range keys {
+		val, ok := parent[key]
+		if !ok {
+			continue
+		}
+		switch typed := val.(type) {
+		case []map[string]any:
+			for idx, item := range typed {
+				addItem(idx, item)
+			}
+		case []any:
+			for idx, elem := range typed {
+				if item, ok := elem.(map[string]any); ok {
+					addItem(idx, item)
+				} else if s, ok := elem.(string); ok && strings.TrimSpace(s) != "" {
+					pid := resolver.resolve(slotKind, s)
+					id := fmt.Sprintf("%s-%d", pid, idx+1)
+					out = append(out, config.PluginConfig{ID: id, PluginID: pid})
+					metas = append(metas, legacyPluginMeta{instanceID: id, pluginID: pid, rawKind: strings.TrimSpace(s), enabled: true})
+				}
+			}
+		case map[string]any:
+			addItem(0, typed)
+		}
+		if len(out) > 0 {
+			break
+		}
+	}
+	return out, metas
+}
+
+func snakeToCamel(s string) string {
+	if !strings.ContainsRune(s, '_') {
+		return s
+	}
+	parts := strings.Split(s, "_")
+	var b strings.Builder
+	b.Grow(len(s))
+	first := true
+	for _, p := range parts {
+		if p == "" {
+			continue
+		}
+		if first {
+			b.WriteString(p)
+			first = false
+			continue
+		}
+		if p[0] >= 'a' && p[0] <= 'z' {
+			b.WriteByte(p[0] - ('a' - 'A'))
+			b.WriteString(p[1:])
+		} else {
+			b.WriteString(p)
+		}
+	}
+	if b.Len() == 0 {
+		return s
+	}
+	return b.String()
+}
+
+func normalizeOptionKeys(src map[string]any) map[string]any {
+	out := make(map[string]any, len(src))
+	// Preserve explicitly camelCase keys first so snake_case aliases never clobber them.
+	for k, v := range src {
+		if !strings.ContainsRune(k, '_') {
+			out[k] = v
+		}
+	}
+	for k, v := range src {
+		if strings.ContainsRune(k, '_') {
+			camel := snakeToCamel(k)
+			if _, exists := out[camel]; !exists {
+				out[camel] = v
+			}
+		}
+	}
+	return out
+}
+
+func extractLegacyOptionsWithEnv(item map[string]any, lookupEnv func(string) (string, bool), warnings *[]string) map[string]any {
+	var out map[string]any
+	if explicit, ok := item["options"].(map[string]any); ok && len(explicit) > 0 {
+		out = normalizeOptionKeys(explicit)
+	} else {
+		skip := map[string]bool{"id": true, "plugin": true, "kind": true, "type": true, "provider": true, "enabled": true}
+		raw := make(map[string]any)
+		for k, v := range item {
+			if !skip[k] {
+				raw[k] = v
+			}
+		}
+		if len(raw) == 0 {
+			return nil
+		}
+		out = normalizeOptionKeys(raw)
+	}
+	if lookupEnv == nil {
+		return out
+	}
+	for _, k := range slices.Sorted(maps.Keys(out)) {
+		if !strings.HasSuffix(k, "Env") || len(k) <= len("Env") {
+			continue
+		}
+		envName, ok := out[k].(string)
+		if !ok || strings.TrimSpace(envName) == "" {
+			continue
+		}
+		envName = strings.TrimSpace(envName)
+		baseKey := strings.TrimSuffix(k, "Env")
+		if existing, has := out[baseKey].(string); has && strings.TrimSpace(existing) != "" {
+			delete(out, k)
+			continue
+		}
+		if val, found := lookupEnv(envName); found && val != "" {
+			out[baseKey] = val
+			delete(out, k)
+		} else if warnings != nil {
+			*warnings = append(*warnings, fmt.Sprintf("env var %q referenced by %s was not found; kept %s for runtime env resolution", envName, k, k))
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func copyWorkspaces(srcRoot, dstRoot string, dryRun bool) (int, error) {
+	srcReal, err := filepath.EvalSymlinks(srcRoot)
+	if err != nil {
+		return 0, err
+	}
+	copied := 0
+	err = filepath.WalkDir(srcReal, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		rel, err := filepath.Rel(srcReal, path)
+		if err != nil || rel == "." {
+			return err
+		}
+		dstPath := filepath.Join(dstRoot, rel)
+		if d.IsDir() {
+			if !dryRun {
+				return os.MkdirAll(dstPath, 0o700)
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		if _, err := os.Stat(dstPath); err == nil {
+			return nil
+		}
+		if dryRun {
+			copied++
+			return nil
+		}
+		if err := os.MkdirAll(filepath.Dir(dstPath), 0o700); err != nil {
+			return err
+		}
+		mode := os.FileMode(0o600)
+		if info, infoErr := d.Info(); infoErr == nil {
+			perm := info.Mode().Perm()
+			if perm&0o111 != 0 {
+				mode = (perm & 0o755) | 0o600
+			}
+		}
+		if err := copyFileWithMode(path, dstPath, mode); err != nil {
+			return err
+		}
+		copied++
+		return nil
+	})
+	return copied, err
+}
+
+func copyFileReadOnly(src, dst string) error {
+	return copyFileWithMode(src, dst, 0o600)
+}
+
+func copyFileWithMode(src, dst string, mode os.FileMode) error {
+	if cloned, err := tryCloneFile(src, dst, mode); cloned || err != nil {
+		return err
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		_ = os.Remove(dst)
+		return err
+	}
+	if err := out.Chmod(mode); err != nil {
+		out.Close()
+		_ = os.Remove(dst)
+		return err
+	}
+	return out.Close()
+}
+
+func listTables(ctx context.Context, db *sql.DB) (map[string]bool, error) {
+	rows, err := db.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table'`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]bool)
+	for rows.Next() {
+		var name string
+		if rows.Scan(&name) == nil {
+			out[name] = true
+		}
+	}
+	return out, rows.Err()
+}
+
+func tableColumns(ctx context.Context, db *sql.DB, table string) (map[string]bool, error) {
+	rows, err := db.QueryContext(ctx, fmt.Sprintf(`PRAGMA table_info("%s")`, table))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]bool)
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notnull, pk int
+		var dflt any
+		if rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk) == nil {
+			out[name] = true
+		}
+	}
+	return out, rows.Err()
+}
+
+func isHandoffMessage(msgType, metaJSON string) bool {
+	if strings.EqualFold(strings.TrimSpace(msgType), "handoff") {
+		return true
+	}
+	if strings.TrimSpace(metaJSON) != "" {
+		var m map[string]any
+		if json.Unmarshal([]byte(metaJSON), &m) == nil {
+			if k, _ := m["system_message_kind"].(string); strings.EqualFold(k, "handoff") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func normalizeReview(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case conversation.ReviewApproved:
+		return conversation.ReviewApproved
+	case conversation.ReviewDenied, "rejected":
+		return conversation.ReviewDenied
+	default:
+		return conversation.ReviewPending
+	}
+}
+
+func normalizeKind(kind, providerKey string) string {
+	k := strings.ToLower(strings.TrimSpace(kind))
+	if k == conversation.KindDM || k == conversation.KindThread {
+		return k
+	}
+	if k == conversation.KindGroup {
+		if isThreadProviderKey(providerKey) {
+			return conversation.KindThread
+		}
+		return conversation.KindGroup
+	}
+	if strings.HasPrefix(providerKey, "dm:") {
+		return conversation.KindDM
+	}
+	if isThreadProviderKey(providerKey) {
+		return conversation.KindThread
+	}
+	return conversation.KindGroup
+}
+
+func isThreadProviderKey(providerKey string) bool {
+	key := strings.TrimSpace(providerKey)
+	if strings.HasPrefix(key, "telegram:") {
+		parts := strings.Split(key, ":")
+		if len(parts) == 4 && parts[3] != "" && parts[3] != "0" {
+			return true
+		}
+	}
+	if strings.HasPrefix(key, "lark:bot:") {
+		parts := strings.Split(key, ":")
+		if len(parts) == 7 && parts[5] == "thread" && parts[6] != "" && parts[6] != "0" {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeSenderType(direction, msgType string) string {
+	if strings.EqualFold(direction, "outbound") {
+		return "agent"
+	}
+	switch strings.ToLower(strings.TrimSpace(msgType)) {
+	case "system":
+		return "system"
+	case "agent":
+		return "agent"
+	default:
+		return "human"
+	}
+}
+
+func normalizeReminderStatus(state string) string {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "scheduled", "pending", "active":
+		return "scheduled"
+	case "fired", "completed":
+		return "fired"
+	case "canceled", "cancelled":
+		return "canceled"
+	case "retired":
+		return "retired"
+	default:
+		return "scheduled"
+	}
+}
+
+func stringField(m map[string]any, key string) string {
+	if v, ok := m[key].(string); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
+func intField(m map[string]any, key string, fallback int) int {
+	switch v := m[key].(type) {
+	case int64:
+		return int(v)
+	case int:
+		return v
+	case float64:
+		return int(v)
+	default:
+		return fallback
+	}
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func firstPositive(vals ...int64) int64 {
+	for _, v := range vals {
+		if v > 0 {
+			return v
+		}
+	}
+	return 0
+}
+
+func sameDirectory(a, b string) bool {
+	ra, errA := filepath.EvalSymlinks(a)
+	rb, errB := filepath.EvalSymlinks(b)
+	if errA == nil && errB == nil {
+		return ra == rb
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
+}
+
+func sameFilePath(a, b string) bool {
+	if ra, errA := filepath.EvalSymlinks(a); errA == nil {
+		a = ra
+	}
+	if rb, errB := filepath.EvalSymlinks(b); errB == nil {
+		b = rb
+	}
+	if fiA, errA := os.Stat(a); errA == nil {
+		if fiB, errB := os.Stat(b); errB == nil && os.SameFile(fiA, fiB) {
+			return true
+		}
+	}
+	return sameDirectory(filepath.Dir(a), filepath.Dir(b)) && filepath.Base(a) == filepath.Base(b)
+}
