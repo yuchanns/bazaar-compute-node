@@ -6,3 +6,8 @@ __pycache__/
 dist/
 build/
 *.egg-info/
+*.out
+coverage.txt
+/bcn
+/bcn-migrate
+/bcs

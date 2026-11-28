@@ -1,0 +1,614 @@
+package luatask
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/yuchanns/moelua"
+)
+
+func newTestLoop(t *testing.T, opts Options) *Loop {
+	t.Helper()
+	state := moelua.New(moelua.WithLibs(moelua.LibSafe|moelua.LibPackageSafe), moelua.WithJIT())
+	loop, err := New(state, opts)
+	if err != nil {
+		state.Close()
+		t.Fatalf("luatask.New: %v", err)
+	}
+	if err := loop.RegisterTaskModule(); err != nil {
+		loop.Terminate()
+		t.Fatalf("RegisterTaskModule: %v", err)
+	}
+	testTbl, err := state.TryNewTable(0, 4)
+	if err != nil {
+		loop.Terminate()
+		t.Fatalf("TryNewTable: %v", err)
+	}
+	pin := state.Pin(testTbl.Value())
+	if err := state.TrySetGlobal("testHost", testTbl.Value()); err != nil {
+		pin.Release()
+		loop.Terminate()
+		t.Fatalf("TrySetGlobal: %v", err)
+	}
+	pin.Release()
+	return loop
+}
+
+func runLuaTask(t *testing.T, l *Loop, src string) (any, error) {
+	t.Helper()
+	ch, err := moelua.Compile("=test", src)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	resCh := make(chan struct {
+		val any
+		err error
+	}, 1)
+	if !l.RunOnLoop(func(s *moelua.State) {
+		fn, loadErr := s.Load(ch)
+		if loadErr != nil {
+			resCh <- struct {
+				val any
+				err error
+			}{nil, loadErr}
+			return
+		}
+		pin := s.Pin(fn)
+		dispatchErr := l.Dispatch(fn, nil, func(val any, callErr error) {
+			resCh <- struct {
+				val any
+				err error
+			}{val, callErr}
+		})
+		pin.Release()
+		if dispatchErr != nil {
+			resCh <- struct {
+				val any
+				err error
+			}{nil, dispatchErr}
+		}
+	}) {
+		t.Fatal("RunOnLoop returned false")
+	}
+
+	select {
+	case out := <-resCh:
+		return out.val, out.err
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for luatask coroutine")
+		return nil, nil
+	}
+}
+
+func TestSchedulerForkWaitWakeupMultiReturn(t *testing.T) {
+	l := newTestLoop(t, Options{})
+	t.Cleanup(l.Terminate)
+
+	// Register a multi-return async Go function to test both suspension and immediate return.
+	s := l.State()
+	hostTbl := s.TableOf(s.GetGlobal("testHost"))
+	if err := l.SetAsyncMethod(hostTbl, "fetchPair", "testHost.fetchPair", func(s *moelua.State, args []moelua.Value) (int64, []moelua.Value, error) {
+		tag, _ := ArgString(s, args, 0)
+		if tag == "fast" {
+			v1, _ := s.TryString("instant")
+			return 0, []moelua.Value{v1, moelua.Int(7)}, nil
+		}
+		opID, resolve := l.NewAsyncOp()
+		go func() {
+			time.Sleep(15 * time.Millisecond)
+			resolve(func(s *moelua.State) ([]moelua.Value, error) {
+				v1, err := s.TryString("async:" + tag)
+				if err != nil {
+					return nil, err
+				}
+				return []moelua.Value{v1, moelua.Int(42)}, nil
+			})
+		}()
+		return opID, nil, nil
+	}); err != nil {
+		t.Fatalf("SetAsyncMethod: %v", err)
+	}
+
+	if err := l.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	val, err := runLuaTask(t, l, `
+		local task = require("bazaar.task")
+		local a, an = testHost.fetchPair("fast")
+		assert(a == "instant" and an == 7)
+
+		local tok = {}
+		task.fork(function()
+			local b, bn = testHost.fetchPair("slow")
+			task.wakeup(tok, b, bn, "extra")
+		end)
+		local r1, r2, r3 = task.wait(tok)
+		return { r1 = r1, r2 = r2, r3 = r3 }
+	`)
+	if err != nil {
+		t.Fatalf("runLuaTask: %v", err)
+	}
+	m, ok := val.(map[string]any)
+	if !ok || m["r1"] != "async:slow" || m["r2"] != int64(42) || m["r3"] != "extra" {
+		t.Fatalf("unexpected result: %#v", val)
+	}
+}
+
+func TestSchedulerMultiWaitAndInterrupt(t *testing.T) {
+	l := newTestLoop(t, Options{})
+	t.Cleanup(l.Terminate)
+	if err := l.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	val, err := runLuaTask(t, l, `
+		local task = require("bazaar.task")
+		local ready = {}
+		local results = {}
+		for i = 1, 3 do
+			task.fork(function()
+				local v = task.multi_wait(ready)
+				results[i] = v + i
+			end)
+		end
+		task.yield()
+		assert(task.multi_wakeup(ready, 10))
+		task.yield()
+
+		local errTok = {}
+		local caught
+		task.fork(function()
+			local ok, msg = pcall(task.wait, errTok)
+			assert(not ok)
+			caught = tostring(msg)
+		end)
+		task.yield()
+		assert(task.interrupt(errTok, "aborted"))
+		task.yield()
+		return { sum = results[1] + results[2] + results[3], caught = caught }
+	`)
+	if err != nil {
+		t.Fatalf("runLuaTask: %v", err)
+	}
+	m := val.(map[string]any)
+	if m["sum"] != int64(36) || !strings.Contains(m["caught"].(string), "aborted") {
+		t.Fatalf("unexpected result: %#v", m)
+	}
+}
+
+func TestSchedulerChannelBoundedAndClose(t *testing.T) {
+	l := newTestLoop(t, Options{})
+	t.Cleanup(l.Terminate)
+	if err := l.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	val, err := runLuaTask(t, l, `
+		local task = require("bazaar.task")
+		local ch = task.channel(2)
+		local order = {}
+		task.fork(function()
+			for i = 1, 5 do
+				ch:send(i)
+				order[#order + 1] = "s" .. i
+			end
+			ch:close()
+		end)
+		local sum = 0
+		for v in ch:iter() do
+			sum = sum + v
+			order[#order + 1] = "r" .. v
+		end
+		local afterVal, afterOk = ch:recv()
+		assert(afterVal == nil and afterOk == false)
+		assert(ch:closed())
+		local sendOk = pcall(function() ch:send(99) end)
+		assert(not sendOk)
+		return { sum = sum, count = #order }
+	`)
+	if err != nil {
+		t.Fatalf("runLuaTask: %v", err)
+	}
+	m := val.(map[string]any)
+	if m["sum"] != int64(15) || m["count"] != int64(10) {
+		t.Fatalf("unexpected channel result: %#v", m)
+	}
+}
+
+func TestSchedulerParallelAndUserCoroutineTransparency(t *testing.T) {
+	l := newTestLoop(t, Options{})
+	t.Cleanup(l.Terminate)
+
+	s := l.State()
+	hostTbl := s.TableOf(s.GetGlobal("testHost"))
+	if err := l.SetSimpleAsyncMethod(hostTbl, "delayEcho", "testHost.delayEcho", func(s *moelua.State, args []moelua.Value) (int64, error) {
+		ms, _ := ArgNumber(args, 0)
+		label, _ := ArgString(s, args, 1)
+		opID, resolve := l.NewAsyncOp()
+		go func() {
+			time.Sleep(time.Duration(ms) * time.Millisecond)
+			ResolveValue(resolve, func(s *moelua.State) (moelua.Value, error) {
+				return s.TryString(label)
+			})
+		}()
+		return opID, nil
+	}); err != nil {
+		t.Fatalf("SetSimpleAsyncMethod: %v", err)
+	}
+	if err := l.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	val, err := runLuaTask(t, l, `
+		local task = require("bazaar.task")
+		-- Test user coroutine transparently yielding across host async I/O.
+		local gen = coroutine.wrap(function()
+			coroutine.yield(testHost.delayEcho(10, "first"))
+			coroutine.yield(testHost.delayEcho(10, "second"))
+			return "done"
+		end)
+		local g1 = gen()
+		local g2 = gen()
+		local g3 = gen()
+
+		-- Test ltask-style task.parallel completing in arrival order.
+		local completed = {}
+		local tasks = {
+			{ testHost.delayEcho, 40, "slow" },
+			{ testHost.delayEcho, 5, "fast" },
+		}
+		for req, resp in task.parallel(tasks) do
+			completed[#completed + 1] = resp[1]
+		end
+		return { g = g1 .. "," .. g2 .. "," .. g3, first = completed[1], second = completed[2] }
+	`)
+	if err != nil {
+		t.Fatalf("runLuaTask: %v", err)
+	}
+	m := val.(map[string]any)
+	if m["g"] != "first,second,done" || m["first"] != "fast" || m["second"] != "slow" {
+		t.Fatalf("unexpected result: %#v", m)
+	}
+}
+
+func TestSchedulerToBeClosedOnShutdown(t *testing.T) {
+	var closedCount atomic.Int32
+	l := newTestLoop(t, Options{})
+	s := l.State()
+	hostTbl := s.TableOf(s.GetGlobal("testHost"))
+	markClosed, err := s.TryNewFunc1("markClosed", func(_ *moelua.State, _ []moelua.Value) (moelua.Value, error) {
+		closedCount.Add(1)
+		return moelua.Nil(), nil
+	})
+	if err != nil {
+		t.Fatalf("TryNewFunc1: %v", err)
+	}
+	if err := hostTbl.SetString("markClosed", markClosed); err != nil {
+		t.Fatalf("SetString: %v", err)
+	}
+	if err := l.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	ready := make(chan struct{})
+	_ = l.RunOnLoop(func(s *moelua.State) {
+		signalReady, _ := s.TryNewFunc1("signalReady", func(_ *moelua.State, _ []moelua.Value) (moelua.Value, error) {
+			close(ready)
+			return moelua.Nil(), nil
+		})
+		_ = s.TableOf(s.GetGlobal("testHost")).SetString("signalReady", signalReady)
+		ch, _ := moelua.Compile("=tbc", `
+			local task = require("bazaar.task")
+			local guard <close> = setmetatable({}, {
+				__close = function() testHost.markClosed() end
+			})
+			task.fork(function()
+				testHost.signalReady()
+			end)
+			task.wait({})
+		`)
+		fn, _ := s.Load(ch)
+		_ = l.Dispatch(fn, nil, nil)
+	})
+
+	select {
+	case <-ready:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for suspended task")
+	}
+	l.Terminate()
+	if closedCount.Load() != 1 {
+		t.Fatalf("expected <close> metamethod to run once on Terminate, got %d", closedCount.Load())
+	}
+}
+
+func TestConvertCyclicTableRejected(t *testing.T) {
+	s := moelua.New(moelua.WithLibs(moelua.LibSafe))
+	defer s.Close()
+	ch, err := moelua.Compile("=cycle", `local t = {}; t.self = t; return t`)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	fn, err := s.Load(ch)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	v, err := s.Call1(fn)
+	if err != nil {
+		t.Fatalf("Call1: %v", err)
+	}
+	if _, err := ToGo(s, v); err == nil || !strings.Contains(err.Error(), "cyclic") {
+		t.Fatalf("expected cyclic table error, got %v", err)
+	}
+}
+
+func TestMemoryLimitWrapsErrMemoryLimit(t *testing.T) {
+	state := moelua.New(moelua.WithLibs(moelua.LibSafe), moelua.WithMemoryLimit(1<<20))
+	loop, err := New(state, Options{})
+	if err != nil {
+		state.Close()
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(loop.Terminate)
+	if err := loop.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	_, err = runLuaTask(t, loop, `
+		local s = "x"
+		for i = 1, 30 do
+			s = s .. s
+		end
+		return #s
+	`)
+	if err == nil || !errors.Is(err, ErrMemoryLimit) {
+		t.Fatalf("expected ErrMemoryLimit, got %v", err)
+	}
+}
+
+func TestSchedulerYieldLoopDoesNotStarveAsyncIO(t *testing.T) {
+	l := newTestLoop(t, Options{})
+	t.Cleanup(l.Terminate)
+
+	s := l.State()
+	hostTbl := s.TableOf(s.GetGlobal("testHost"))
+	if err := l.SetSimpleAsyncMethod(hostTbl, "delaySignal", "testHost.delaySignal", func(_ *moelua.State, _ []moelua.Value) (int64, error) {
+		opID, resolve := l.NewAsyncOp()
+		go func() {
+			time.Sleep(25 * time.Millisecond)
+			ResolveValue(resolve, func(*moelua.State) (moelua.Value, error) {
+				return moelua.Bool(true), nil
+			})
+		}()
+		return opID, nil
+	}); err != nil {
+		t.Fatalf("SetSimpleAsyncMethod: %v", err)
+	}
+	if err := l.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	val, err := runLuaTask(t, l, `
+		local task = require("bazaar.task")
+		local done = false
+		local yields = 0
+		task.fork(function()
+			done = testHost.delaySignal()
+		end)
+		while not done do
+			yields = yields + 1
+			task.yield()
+		end
+		return yields
+	`)
+	if err != nil {
+		t.Fatalf("yield loop failed: %v", err)
+	}
+	if n, ok := val.(int64); !ok || n < 1 {
+		t.Fatalf("expected positive yield count before async IO completed, got %#v", val)
+	}
+}
+
+func TestSchedulerToBeClosedInfiniteLoopBounded(t *testing.T) {
+	l := newTestLoop(t, Options{CloseTimeout: 100 * time.Millisecond})
+	if err := l.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	ready := make(chan struct{})
+	_ = l.RunOnLoop(func(s *moelua.State) {
+		signalReady, _ := s.TryNewFunc1("signalReady", func(_ *moelua.State, _ []moelua.Value) (moelua.Value, error) {
+			close(ready)
+			return moelua.Nil(), nil
+		})
+		_ = s.TableOf(s.GetGlobal("testHost")).SetString("signalReady", signalReady)
+		ch, _ := moelua.Compile("=hang_tbc", `
+			local task = require("bazaar.task")
+			local guard <close> = setmetatable({}, {
+				__close = function()
+					while true do end
+				end
+			})
+			task.fork(function() testHost.signalReady() end)
+			task.wait({})
+		`)
+		fn, _ := s.Load(ch)
+		_ = l.Dispatch(fn, nil, nil)
+	})
+	select {
+	case <-ready:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for task suspension")
+	}
+
+	start := time.Now()
+	l.Terminate()
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("Terminate was not bounded by CloseTimeout: %v", elapsed)
+	}
+}
+
+func TestSchedulerDrainsModuleScopeTasksOnStart(t *testing.T) {
+	l := newTestLoop(t, Options{})
+
+	ran := make(chan string, 1)
+	signalRan, err := l.State().TryNewFunc1("signalRan", func(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
+		msg, _ := s.ToString(Arg(args, 0))
+		select {
+		case ran <- msg:
+		default:
+		}
+		return moelua.Nil(), nil
+	})
+	if err != nil {
+		t.Fatalf("TryNewFunc1: %v", err)
+	}
+	if err := l.State().TableOf(l.State().GetGlobal("testHost")).SetString("signalRan", signalRan); err != nil {
+		t.Fatalf("set signalRan: %v", err)
+	}
+
+	// Simulate top-level plugin module evaluation queuing a task before Loop.Start().
+	ch, err := moelua.Compile("=module_scope", `
+		local task = require("bazaar.task")
+		task.fork(function()
+			task.yield()
+			testHost.signalRan("booted")
+		end)
+	`)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	fn, err := l.State().Load(ch)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if _, err := l.State().Call(fn); err != nil {
+		t.Fatalf("module eval: %v", err)
+	}
+
+	if err := l.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	// Do NOT dispatch any call — the module-scope task must run immediately on Start().
+	select {
+	case got := <-ran:
+		if got != "booted" {
+			t.Fatalf("unexpected signal value %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("module-scope task.fork did not run after Loop.Start()")
+	}
+}
+
+func TestSchedulerCanceledChannelWaitersDoNotLoseOrInjectMessages(t *testing.T) {
+	l := newTestLoop(t, Options{})
+	t.Cleanup(l.Terminate)
+
+	if err := l.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	dispatchCall := func(ctx context.Context, code string) (any, error) {
+		type res struct {
+			v   any
+			err error
+		}
+		ch := make(chan res, 1)
+		ok := l.RunOnLoop(func(s *moelua.State) {
+			chunk, err := moelua.Compile("=chan_cancel", code)
+			if err != nil {
+				ch <- res{err: err}
+				return
+			}
+			fn, err := s.Load(chunk)
+			if err != nil {
+				ch <- res{err: err}
+				return
+			}
+			if err := l.DispatchWithContext(ctx, fn, nil, func(v any, err error) {
+				ch <- res{v: v, err: err}
+			}); err != nil {
+				ch <- res{err: err}
+			}
+		})
+		if !ok {
+			t.Fatal("loop closed")
+		}
+		select {
+		case r := <-ch:
+			return r.v, r.err
+		case <-time.After(3 * time.Second):
+			t.Fatal("dispatchCall timed out")
+			return nil, nil
+		}
+	}
+
+	// Create a retained capacity-1 channel on _G.
+	if _, err := dispatchCall(t.Context(), `
+		local task = require("bazaar.task")
+		_G.testCh = task.channel(1)
+	`); err != nil {
+		t.Fatalf("create channel: %v", err)
+	}
+
+	// Part 1: Canceled blocked receiver must not silently swallow a subsequent send.
+	recvCtx, recvCancel := context.WithCancel(t.Context())
+	recvDone := make(chan error, 1)
+	go func() {
+		_, err := dispatchCall(recvCtx, `return _G.testCh:recv()`)
+		recvDone <- err
+	}()
+	time.Sleep(40 * time.Millisecond)
+	recvCancel()
+	if err := <-recvDone; err == nil {
+		t.Fatal("expected canceled recv call to return an error")
+	}
+	// Allow cancel_call to run on the scheduler loop before sending.
+	got, err := dispatchCall(t.Context(), `
+		assert(_G.testCh:try_send("preserved") == true)
+		local v, ok = _G.testCh:recv()
+		assert(ok == true)
+		return v
+	`)
+	if err != nil {
+		t.Fatalf("send/recv after canceled receiver failed: %v", err)
+	}
+	if got != "preserved" {
+		t.Fatalf("expected 'preserved' to reach live receiver, got %#v", got)
+	}
+
+	// Part 2: Canceled blocked sender must not inject its abandoned value on a later recv.
+	if _, err := dispatchCall(t.Context(), `assert(_G.testCh:try_send("first") == true)`); err != nil {
+		t.Fatalf("seed channel: %v", err)
+	}
+	sendCtx, sendCancel := context.WithCancel(t.Context())
+	sendDone := make(chan error, 1)
+	go func() {
+		_, err := dispatchCall(sendCtx, `return _G.testCh:send("abandoned")`)
+		sendDone <- err
+	}()
+	time.Sleep(40 * time.Millisecond)
+	sendCancel()
+	if err := <-sendDone; err == nil {
+		t.Fatal("expected canceled blocked send call to return an error")
+	}
+	got2, err := dispatchCall(t.Context(), `
+		local v1, ok1 = _G.testCh:try_recv()
+		assert(ok1 == true and v1 == "first")
+		local v2, ok2 = _G.testCh:try_recv()
+		return { ok2 = ok2, v2 = v2 }
+	`)
+	if err != nil {
+		t.Fatalf("drain after canceled sender failed: %v", err)
+	}
+	m := got2.(map[string]any)
+	if m["ok2"] != false {
+		t.Fatalf("expected canceled sender value to be discarded, got %+v", m)
+	}
+}

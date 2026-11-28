@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- {{.ManagedMarker}} -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{{.Label}}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{{.BinaryPath}}</string>
+    <string>service</string>
+    <string>supervise</string>
+    <string>--home</string>
+    <string>{{.HomeDir}}</string>
+{{- if .EnvFile}}
+    <string>--env-file</string>
+    <string>{{.EnvFile}}</string>
+{{- end}}
+{{- if .Bootstrap}}
+    <string>--bootstrap</string>
+    <string>{{.Bootstrap}}</string>
+{{- end}}
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>BCN_HOME</key>
+    <string>{{.HomeDir}}</string>
+  </dict>
+  <key>WorkingDirectory</key>
+  <string>{{.HomeDir}}</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>{{.StdoutLog}}</string>
+  <key>StandardErrorPath</key>
+  <string>{{.StderrLog}}</string>
+</dict>
+</plist>
