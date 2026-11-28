@@ -687,7 +687,7 @@ func (ar *agentRuntime) handleApprovalRequest(actorID string, slot *harnessSlot,
 	orch := ar.orch
 	evCtx := orch.kernel.actorCtx(context.Background(), ar.id, actorID)
 	respond := func(decision, reason string) {
-		rctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		rctx, cancel := context.WithTimeout(evCtx, 15*time.Second)
 		_ = slot.adapter.RespondApproval(rctx, ev.SessionID, ev.RequestID, decision)
 		cancel()
 		_, _ = orch.events.Publish(evCtx, "approval.decided", ar.id, actorID, slot.cfg.PluginID, map[string]any{

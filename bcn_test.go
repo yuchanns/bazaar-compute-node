@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -179,6 +180,7 @@ main = "index.lua"
 `)},
 		"plugins/app-agent/index.lua": {Data: []byte(`
 local task = require("bazaar.task")
+local kv = require("bazaar.kv")
 local agent = require("app.agent")
 local M = {}
 local emitters = {}
@@ -213,6 +215,7 @@ function M.cancelTurn(_sid, _turnId)
 end
 
 function M.closeSession(sid)
+	kv.set("closed_session", sid)
 	emitters[sid] = nil
 	return {}
 end
@@ -503,7 +506,18 @@ return M
 		t.Fatalf("expected alpha plugin_kv last_sent to record error feedback via routed ctx, got %q", errKV)
 	}
 
-	// Node.Close must stop everything and call DBSource.Close exactly once.
+	// Node.Stop must close active harness sessions with their tenant RouteMeta intact before DBs close.
+	if err := node.Stop(ctx); err != nil {
+		t.Fatalf("node.Stop: %v", err)
+	}
+	for _, tenant := range []string{"alpha", "beta"} {
+		var closedSID string
+		if err := dbSrc.dbs[tenant].SQL.QueryRowContext(ctx, `SELECT v FROM plugin_kv WHERE k = 'closed_session'`).Scan(&closedSID); err != nil || closedSID == "" {
+			t.Fatalf("expected tenant %s plugin_kv closed_session written during routed closeSession, got %q err=%v", tenant, closedSID, err)
+		}
+	}
+
+	// Node.Close must release DBSource exactly once.
 	if err := node.Close(); err != nil {
 		t.Fatalf("node.Close: %v", err)
 	}
@@ -636,5 +650,73 @@ return M
 	}
 	if err := node.Close(); err != nil {
 		t.Fatalf("node.Close: %v", err)
+	}
+}
+
+func TestSDKHandleControlConfigSaveEnforcesInt64ExpectedRevision(t *testing.T) {
+	ctx := t.Context()
+	home := t.TempDir()
+	stDB, err := sqlitetest.Open(ctx, filepath.Join(home, "cfg.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubDB := bcn.NewDB(stDB.SQL, bcn.NewSQLiteDialect())
+
+	cfgPath := filepath.Join(home, "config.toml")
+	node, err := bcn.New(
+		bcn.WithHomeDir(home),
+		bcn.WithConfigSource(bcn.NewFileConfigSource(cfgPath)),
+		bcn.WithDBSource(pubDB),
+	)
+	if err != nil {
+		t.Fatalf("bcn.New: %v", err)
+	}
+	defer func() { _ = node.Close() }()
+	if err := node.Start(ctx); err != nil {
+		t.Fatalf("node.Start: %v", err)
+	}
+
+	cfg := bcn.DefaultConfig()
+	cfg.DiscoveryTopic = "rev-one"
+	res, err := node.HandleControl(ctx, "config.save", map[string]any{
+		"config":           cfg,
+		"expectedRevision": int64(0),
+	})
+	if err != nil {
+		t.Fatalf("initial config.save with int64(0) failed: %v", err)
+	}
+	rev1, _ := res.(map[string]any)["revision"].(int64)
+	if rev1 != 1 {
+		t.Fatalf("expected revision 1 after first save, got %#v", res)
+	}
+
+	// Re-saving with stale int64(0) MUST fail with ErrRevisionConflict (never silently bypassed to -1).
+	cfg.DiscoveryTopic = "stale-overwrite"
+	if _, err := node.HandleControl(ctx, "config.save", map[string]any{
+		"config":           cfg,
+		"expectedRevision": int64(0),
+	}); !errors.Is(err, bcn.ErrRevisionConflict) {
+		t.Fatalf("expected ErrRevisionConflict on stale int64 expectedRevision, got err=%v", err)
+	}
+
+	// Non-integer expectedRevision must fail closed.
+	if _, err := node.HandleControl(ctx, "config.save", map[string]any{
+		"config":           cfg,
+		"expectedRevision": "not-a-number",
+	}); err == nil {
+		t.Fatal("expected error for non-integer expectedRevision")
+	}
+
+	// Saving with current int64(1) succeeds.
+	cfg.DiscoveryTopic = "rev-two"
+	res2, err := node.HandleControl(ctx, "config.save", map[string]any{
+		"config":           cfg,
+		"expectedRevision": rev1,
+	})
+	if err != nil {
+		t.Fatalf("config.save with current int64(%d) failed: %v", rev1, err)
+	}
+	if rev2, _ := res2.(map[string]any)["revision"].(int64); rev2 != 2 {
+		t.Fatalf("expected revision 2, got %#v", res2)
 	}
 }

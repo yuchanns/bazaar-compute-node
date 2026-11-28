@@ -107,7 +107,7 @@ local function has_background_job()
 	if not b then
 		return false
 	end
-	local has = host_call("has_background_job", agent_id, b.slotGen, b.sessionId)
+	local has = host_call("has_background_job", agent_id, b.slotGen, b.sessionId, actor_id)
 	return has == true
 end
 

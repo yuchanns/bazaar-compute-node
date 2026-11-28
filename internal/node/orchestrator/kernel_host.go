@@ -694,7 +694,7 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 		if raw, ok := h.kernel.attempts.Load(attemptID); ok {
 			ta := raw.(*turnAttempt)
 			if ta.slot != nil && ta.slot.adapter != nil {
-				cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				cctx, cancel := context.WithTimeout(h.kernel.actorCtx(context.Background(), ta.agentID, ta.actorID), 5*time.Second)
 				_ = ta.slot.adapter.CancelTurn(cctx, ta.sessionID, ta.turnID)
 				cancel()
 			}
@@ -772,13 +772,14 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 		agentID := asString(argAt(args, 0))
 		slotGen := asUint64(argAt(args, 1))
 		sessionID := asString(argAt(args, 2))
+		actorID := asString(argAt(args, 3))
 		ar := o.lookupAgent(agentID)
 		slot := h.kernel.lookupSlot(slotGen)
 		if ar == nil || slot == nil || slot.adapter == nil {
 			return []any{false}
 		}
 		baseCtx, baseCancel := h.opCtx(ar.ctx)
-		chkCtx, cancel := context.WithTimeout(baseCtx, defaultBackgroundCheckTimeout)
+		chkCtx, cancel := context.WithTimeout(h.kernel.actorCtx(baseCtx, agentID, actorID), defaultBackgroundCheckTimeout)
 		has, err := slot.adapter.HasBackgroundJob(chkCtx, sessionID)
 		cancel()
 		baseCancel()
@@ -805,10 +806,11 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 		}
 		slot := h.kernel.lookupSlot(slotGen)
 		if slot != nil && slot.adapter != nil {
-			closeCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			evCtx := h.kernel.actorCtx(context.Background(), agentID, actorID)
+			closeCtx, cancel := context.WithTimeout(evCtx, 30*time.Second)
 			_ = slot.adapter.CloseSession(closeCtx, sessionID)
 			cancel()
-			_, _ = o.events.Publish(h.kernel.actorCtx(context.Background(), agentID, actorID), "harness.session.stopped", agentID, actorID, pluginID, map[string]any{
+			_, _ = o.events.Publish(evCtx, "harness.session.stopped", agentID, actorID, pluginID, map[string]any{
 				"sessionId": sessionID,
 				"harnessId": slotID,
 			})

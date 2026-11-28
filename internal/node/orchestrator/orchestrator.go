@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -823,9 +824,14 @@ func parseSlogLevel(raw string) slog.Level {
 }
 
 func (o *Orchestrator) startHarnessPlugin(ctx context.Context, ar *agentRuntime, cfg config.PluginConfig) (*harness.Adapter, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	instID := fmt.Sprintf("agent-%s-harness-%s", ar.id, cfg.ID)
 	colStore := o.buildCollectionStore(cfg.PluginID)
-	inst, err := plugin.StartInstance(ctx, o.opts.Store, cfg.PluginID, plugin.InstanceConfig{
+	// Decouple the plugin VM lifetime from ar.ctx so graceful teardown calls (closeSession)
+	// can complete before stopAgentRuntime explicitly terminates the instance via adapter.Stop().
+	inst, err := plugin.StartInstance(context.WithoutCancel(ctx), o.opts.Store, cfg.PluginID, plugin.InstanceConfig{
 		InstanceID:      instID,
 		WorkspaceDir:    ar.workspaceDir,
 		Secrets:         plugin.ExtractWriteOnlySecrets(o.opts.Store, cfg.PluginID, cfg.Options),
@@ -848,9 +854,14 @@ func (o *Orchestrator) startHarnessPlugin(ctx context.Context, ar *agentRuntime,
 }
 
 func (o *Orchestrator) startChannelPlugin(ctx context.Context, ar *agentRuntime, cfg config.PluginConfig) (*channelSlot, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	instID := fmt.Sprintf("agent-%s-channel-%s", ar.id, cfg.ID)
 	colStore := o.buildCollectionStore(cfg.PluginID)
-	inst, err := plugin.StartInstance(ctx, o.opts.Store, cfg.PluginID, plugin.InstanceConfig{
+	// Decouple the plugin VM lifetime from ar.ctx so Disconnect() can invoke Lua disconnect()
+	// before terminating the instance cleanly.
+	inst, err := plugin.StartInstance(context.WithoutCancel(ctx), o.opts.Store, cfg.PluginID, plugin.InstanceConfig{
 		InstanceID:      instID,
 		Secrets:         plugin.ExtractWriteOnlySecrets(o.opts.Store, cfg.PluginID, cfg.Options),
 		AttachmentStore: o.attStore,
@@ -954,9 +965,14 @@ func (o *Orchestrator) reconcileBridges(ctx context.Context, desired []config.Pl
 }
 
 func (o *Orchestrator) startBridgePlugin(ctx context.Context, cfg config.PluginConfig) (*bridgeSlot, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	instID := "bridge-" + cfg.ID
 	colStore := o.buildCollectionStore(cfg.PluginID)
-	inst, err := plugin.StartInstance(ctx, o.opts.Store, cfg.PluginID, plugin.InstanceConfig{
+	// Decouple the plugin VM lifetime from o.ctx so bridge.Adapter.Stop() can invoke Lua stop()
+	// before terminating the instance cleanly.
+	inst, err := plugin.StartInstance(context.WithoutCancel(ctx), o.opts.Store, cfg.PluginID, plugin.InstanceConfig{
 		InstanceID:      instID,
 		Secrets:         plugin.ExtractWriteOnlySecrets(o.opts.Store, cfg.PluginID, cfg.Options),
 		KVStore:         o.kvStore,
@@ -1857,16 +1873,11 @@ func (o *Orchestrator) HandleControl(ctx context.Context, method string, params 
 
 	case "events.since":
 		var afterSeq int64
-		switch v := params["afterSeq"].(type) {
-		case float64:
-			afterSeq = int64(v)
-		case int64:
+		if v, ok := asInt64Param(params["afterSeq"]); ok {
 			afterSeq = v
-		case int:
-			afterSeq = int64(v)
 		}
 		limit := 200
-		if v, ok := params["limit"].(float64); ok && int(v) > 0 {
+		if v, ok := asInt64Param(params["limit"]); ok && v > 0 {
 			limit = int(v)
 		}
 		evs, err := o.events.Since(ctx, afterSeq, limit)
@@ -1922,8 +1933,12 @@ func (o *Orchestrator) handleConfigSave(ctx context.Context, params map[string]a
 		return nil, err
 	}
 	expectedRev := int64(-1)
-	if v, ok := params["expectedRevision"].(float64); ok {
-		expectedRev = int64(v)
+	if rawRev, hasRev := params["expectedRevision"]; hasRev && rawRev != nil {
+		v, ok := asInt64Param(rawRev)
+		if !ok {
+			return nil, errors.New("config.save: expectedRevision must be an integer")
+		}
+		expectedRev = v
 	}
 
 	o.mu.RLock()
@@ -1942,6 +1957,53 @@ func (o *Orchestrator) handleConfigSave(ctx context.Context, params map[string]a
 		"config":   o.maskConfigSecrets(saved),
 		"revision": saved.Revision,
 	}, nil
+}
+
+func asInt64Param(v any) (int64, bool) {
+	switch n := v.(type) {
+	case int:
+		return int64(n), true
+	case int64:
+		return n, true
+	case int32:
+		return int64(n), true
+	case int16:
+		return int64(n), true
+	case int8:
+		return int64(n), true
+	case uint:
+		if uint64(n) > math.MaxInt64 {
+			return 0, false
+		}
+		return int64(n), true
+	case uint64:
+		if n > math.MaxInt64 {
+			return 0, false
+		}
+		return int64(n), true
+	case uint32:
+		return int64(n), true
+	case uint16:
+		return int64(n), true
+	case uint8:
+		return int64(n), true
+	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) || math.Trunc(n) != n || n < math.MinInt64 || n >= math.MaxInt64 {
+			return 0, false
+		}
+		return int64(n), true
+	case float32:
+		f := float64(n)
+		if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f || f < math.MinInt64 || f >= math.MaxInt64 {
+			return 0, false
+		}
+		return int64(f), true
+	case json.Number:
+		parsed, err := n.Int64()
+		return parsed, err == nil
+	default:
+		return 0, false
+	}
 }
 
 func (o *Orchestrator) writeOnlyFields(pluginID string) []string {
