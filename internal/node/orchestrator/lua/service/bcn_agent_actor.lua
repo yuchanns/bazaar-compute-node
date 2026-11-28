@@ -33,6 +33,8 @@ local idle_seq = 0
 local idle_fired = false
 local debounce_timer_id = nil
 local debounce_seq = 0
+local steering_in_flight = false
+local steer_pending_after = false
 
 local function host_call(op, ...)
 	return spacenet.call(".bcn_host", "lua", op, ...)
@@ -122,18 +124,21 @@ local function matches_active_turn(cur, ev)
 	return true
 end
 
-local function steer_active_turn()
+local function steer_active_turn_once()
 	local cur = active
 	if not cur or not cur.running or cur.finished or #mid_pending == 0 or stopped then
-		return
+		return false
 	end
 
 	local count = #mid_pending
 	local batch = {}
 	local item_ids = {}
+	local batch_id_set = {}
 	for i = 1, count do
-		batch[i] = mid_pending[i]
-		item_ids[i] = mid_pending[i].itemId
+		local it = mid_pending[i]
+		batch[i] = it
+		item_ids[i] = it.itemId
+		batch_id_set[it.itemId] = true
 	end
 
 	local accepted, fresh_count, fresh_ids, new_upgrade = host_call(
@@ -155,11 +160,9 @@ local function steer_active_turn()
 	local final_accepted = (accepted == true) and still_same
 
 	-- Commit accepted participant and mid_pending mutations synchronously BEFORE
-	-- any yielding host call so a turn completing during audit publication cannot
-	-- race with this slice.
+	-- any yielding host call, filtering strictly by the exact itemIds owned by
+	-- this accepted batch rather than slicing by count.
 	if final_accepted then
-		-- Drop only the first `count` items that were just steered; preserve any
-		-- items that arrived concurrently while steer_turn was yielded.
 		local keep_set = {}
 		if fresh_ids then
 			for _, id in ipairs(fresh_ids) do
@@ -184,8 +187,11 @@ local function steer_active_turn()
 			host_send("release_items", released)
 		end
 		local rest = {}
-		for i = count + 1, #mid_pending do
-			rest[#rest + 1] = mid_pending[i]
+		for i = 1, #mid_pending do
+			local it = mid_pending[i]
+			if not batch_id_set[it.itemId] then
+				rest[#rest + 1] = it
+			end
 		end
 		mid_pending = rest
 	end
@@ -202,6 +208,34 @@ local function steer_active_turn()
 			final_accepted
 		)
 	end
+	return final_accepted
+end
+
+local function steer_active_turn()
+	if steering_in_flight then
+		steer_pending_after = true
+		return
+	end
+	steering_in_flight = true
+	while true do
+		steer_pending_after = false
+		local ok, err = pcall(steer_active_turn_once)
+		if not ok then
+			spacenet.error("bcn_agent_actor steer_active_turn error: " .. tostring(err))
+			break
+		end
+		if not steer_pending_after then
+			break
+		end
+		if debounce_timer_id ~= nil or not in_turn or stopped or #mid_pending == 0 then
+			break
+		end
+		if not active or not active.running or active.finished then
+			break
+		end
+	end
+	steer_pending_after = false
+	steering_in_flight = false
 end
 
 local function arm_steer_debounce(my_seq)
@@ -620,6 +654,7 @@ local function run_loop()
 			end
 
 			cancel_debounce_timer()
+			steer_pending_after = false
 			in_turn = false
 
 			if #mid_pending > 0 then
