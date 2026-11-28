@@ -102,7 +102,7 @@ func TestUpgradeCheckApplyChecksumAndSupervisorProtection(t *testing.T) {
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/repos/yuchanns/bazaar-compute-node/releases/latest":
+		case "/repos/yuchanns/bazaar-compute-node/releases":
 			assets := []map[string]any{{
 				"name":                 assetName,
 				"browser_download_url": srv.URL + "/dl/" + assetName + "?token=presigned",
@@ -113,9 +113,27 @@ func TestUpgradeCheckApplyChecksumAndSupervisorProtection(t *testing.T) {
 					"browser_download_url": srv.URL + "/dl/SHA256SUMS",
 				})
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"tag_name": "v0.4.2",
-				"assets":   assets,
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				// Unrelated sibling command release with higher version must be ignored by bcn.
+				{
+					"tag_name":   "cmd/bcn-migrate/v9.9.9",
+					"draft":      false,
+					"prerelease": false,
+					"assets":     assets,
+				},
+				// Higher prerelease must be skipped for stable CurrentVersion.
+				{
+					"tag_name":   "cmd/bcn/v0.4.3-rc.1",
+					"draft":      false,
+					"prerelease": true,
+					"assets":     assets,
+				},
+				{
+					"tag_name":   "cmd/bcn/v0.4.2",
+					"draft":      false,
+					"prerelease": false,
+					"assets":     assets,
+				},
 			})
 		case "/dl/" + assetName:
 			_, _ = w.Write(archiveBytes)
@@ -131,7 +149,7 @@ func TestUpgradeCheckApplyChecksumAndSupervisorProtection(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// 1. Check detects 0.4.0 -> 0.4.2.
+	// 1. Check detects 0.4.0 -> 0.4.2 while ignoring cmd/bcn-migrate/v9.9.9 and cmd/bcn/v0.4.3-rc.1.
 	chk, err := upgrade.Check(ctx, upgrade.Options{
 		CurrentVersion: "0.4.0",
 		GitHubAPIBase:  srv.URL,
@@ -141,7 +159,7 @@ func TestUpgradeCheckApplyChecksumAndSupervisorProtection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Check failed: %v", err)
 	}
-	if chk.UpToDate || chk.LatestVersion != "0.4.2" || chk.Release.SHA256 != goodSHA {
+	if chk.UpToDate || chk.LatestVersion != "0.4.2" || chk.Release.TagName != "cmd/bcn/v0.4.2" || chk.Release.SHA256 != goodSHA {
 		t.Fatalf("unexpected Check result: %+v", chk)
 	}
 
@@ -340,19 +358,25 @@ func TestUpgradeGitHubAPIDiscoveryHonorsPrerelease(t *testing.T) {
 		case "/repos/yuchanns/bazaar-compute-node/releases":
 			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{
-					"tag_name":   "v0.4.1-rc.5",
+					"tag_name":   "cmd/bcn-migrate/v9.0.0",
+					"draft":      false,
+					"prerelease": false,
+					"assets":     []map[string]any{{"name": assetName, "browser_download_url": srv.URL + "/other-cmd", "digest": "sha256:" + goodSHA}},
+				},
+				{
+					"tag_name":   "cmd/bcn/v0.4.1-rc.5",
 					"draft":      true,
 					"prerelease": true,
 					"assets":     []map[string]any{{"name": assetName, "browser_download_url": srv.URL + "/draft", "digest": "sha256:" + goodSHA}},
 				},
 				{
-					"tag_name":   "v0.4.0",
+					"tag_name":   "cmd/bcn/v0.4.0",
 					"draft":      false,
 					"prerelease": false,
 					"assets":     []map[string]any{{"name": assetName, "browser_download_url": srv.URL + "/stable", "digest": "sha256:" + goodSHA}},
 				},
 				{
-					"tag_name":   "v0.4.1-rc.2",
+					"tag_name":   "cmd/bcn/v0.4.1-rc.2",
 					"draft":      false,
 					"prerelease": true,
 					"assets":     []map[string]any{{"name": assetName, "browser_download_url": srv.URL + "/rc2", "digest": "sha256:" + goodSHA}},
@@ -364,7 +388,8 @@ func TestUpgradeGitHubAPIDiscoveryHonorsPrerelease(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// CurrentVersion is a prerelease -> auto-enables IncludePrerelease and selects v0.4.1-rc.2 over v0.4.0 while skipping draft rc.5.
+	// CurrentVersion is a prerelease -> auto-enables IncludePrerelease and selects cmd/bcn/v0.4.1-rc.2
+	// over cmd/bcn/v0.4.0 while skipping draft rc.5 and unrelated cmd/bcn-migrate/v9.0.0.
 	chk, err := upgrade.Check(ctx, upgrade.Options{
 		CurrentVersion: "0.4.1-rc.1",
 		GitHubAPIBase:  srv.URL,
@@ -374,8 +399,130 @@ func TestUpgradeGitHubAPIDiscoveryHonorsPrerelease(t *testing.T) {
 	if err != nil {
 		t.Fatalf("prerelease GitHub API Check failed: %v", err)
 	}
-	if chk.UpToDate || chk.LatestVersion != "0.4.1-rc.2" {
-		t.Fatalf("expected prerelease latest 0.4.1-rc.2, got %+v", chk)
+	if chk.UpToDate || chk.LatestVersion != "0.4.1-rc.2" || chk.Release.TagName != "cmd/bcn/v0.4.1-rc.2" {
+		t.Fatalf("expected prerelease latest 0.4.1-rc.2 (cmd/bcn/v0.4.1-rc.2), got %+v", chk)
+	}
+}
+
+func TestSubmoduleGoProxyAndExplicitTargetTagDiscovery(t *testing.T) {
+	ctx := context.Background()
+	goos := runtime.GOOS
+	goarch := runtime.GOARCH
+	assetName := upgrade.ExpectedAssetName(goos, goarch)
+	goodSHA := strings.Repeat("b", 64)
+
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/github.com/yuchanns/bazaar-compute-node/cmd/bcn/@latest":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Version": "v0.4.5",
+				"Time":    "2026-11-29T00:00:00Z",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer proxySrv.Close()
+
+	releaseSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/yuchanns/bazaar-compute-node/releases/download/cmd/bcn/v0.4.5/SHA256SUMS":
+			_, _ = fmt.Fprintf(w, "%s  %s\n", goodSHA, assetName)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer releaseSrv.Close()
+
+	// Default Repo uses DefaultModulePath (cmd/bcn) and cmd/bcn/ Git tag prefix.
+	chk, err := upgrade.Check(ctx, upgrade.Options{
+		CurrentVersion:      "0.4.0",
+		GoProxy:             proxySrv.URL,
+		ReleaseDownloadBase: releaseSrv.URL,
+		GOOS:                goos,
+		GOARCH:              goarch,
+	})
+	if err != nil {
+		t.Fatalf("default submodule GOPROXY Check failed: %v", err)
+	}
+	if chk.UpToDate || chk.LatestVersion != "0.4.5" || chk.Release.TagName != "cmd/bcn/v0.4.5" || chk.Release.SHA256 != goodSHA {
+		t.Fatalf("unexpected default submodule Check result: %+v", chk)
+	}
+
+	// Explicit TargetTag accepts bare version, v-prefixed version, or full submodule tag.
+	for _, rawTarget := range []string{"0.4.5", "v0.4.5", "cmd/bcn/v0.4.5"} {
+		res, err := upgrade.Check(ctx, upgrade.Options{
+			CurrentVersion:      "0.4.0",
+			TargetTag:           rawTarget,
+			ReleaseDownloadBase: releaseSrv.URL,
+			GOOS:                goos,
+			GOARCH:              goarch,
+		})
+		if err != nil {
+			t.Fatalf("Check(TargetTag=%q) failed: %v", rawTarget, err)
+		}
+		if res.LatestVersion != "0.4.5" || res.Release.TagName != "cmd/bcn/v0.4.5" {
+			t.Fatalf("Check(TargetTag=%q) unexpected result: %+v", rawTarget, res)
+		}
+	}
+}
+
+func TestUpgradeGitHubAPIDiscoveryPaginatesAcrossSiblingCommandReleases(t *testing.T) {
+	ctx := context.Background()
+	goos := runtime.GOOS
+	goarch := runtime.GOARCH
+	assetName := upgrade.ExpectedAssetName(goos, goarch)
+	goodSHA := strings.Repeat("c", 64)
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/yuchanns/bazaar-compute-node/releases" {
+			http.NotFound(w, r)
+			return
+		}
+		switch r.URL.Query().Get("page") {
+		case "", "1":
+			w.Header().Set("Link", fmt.Sprintf(`<%s/repos/yuchanns/bazaar-compute-node/releases?per_page=100&page=2>; rel="next"`, srv.URL))
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"tag_name":   "cmd/bcn-migrate/v0.5.0",
+					"draft":      false,
+					"prerelease": false,
+					"assets":     []map[string]any{{"name": assetName, "browser_download_url": srv.URL + "/migrate", "digest": "sha256:" + goodSHA}},
+				},
+				{
+					"tag_name":   "cmd/bcn/v0.4.3-rc.1",
+					"draft":      false,
+					"prerelease": true,
+					"assets":     []map[string]any{{"name": assetName, "browser_download_url": srv.URL + "/rc1", "digest": "sha256:" + goodSHA}},
+				},
+			})
+		case "2":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"tag_name":   "cmd/bcn/v0.4.2",
+					"draft":      false,
+					"prerelease": false,
+					"assets":     []map[string]any{{"name": assetName, "browser_download_url": srv.URL + "/stable", "digest": "sha256:" + goodSHA}},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	chk, err := upgrade.Check(ctx, upgrade.Options{
+		CurrentVersion: "0.4.0",
+		GitHubAPIBase:  srv.URL,
+		GOOS:           goos,
+		GOARCH:         goarch,
+	})
+	if err != nil {
+		t.Fatalf("paginated GitHub API Check failed: %v", err)
+	}
+	if chk.UpToDate || chk.LatestVersion != "0.4.2" || chk.Release.TagName != "cmd/bcn/v0.4.2" {
+		t.Fatalf("expected paginated stable release 0.4.2 (cmd/bcn/v0.4.2), got %+v", chk)
 	}
 }
 

@@ -31,14 +31,32 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+          cache-dependency-path: "**/go.sum"
 
-      - name: Vet
-        run: go vet ./...
+      - name: Verify command modules have no local replace directives
+        shell: bash
+        run: |
+          for mod in cmd/*/go.mod; do
+            if grep -Eq '^[[:space:]]*replace([[:space:]]|\()' "$mod"; then
+              echo "Error: $mod must not contain replace directives (keep local replaces in go.work)" >&2
+              exit 1
+            fi
+          done
+
+      - name: Vet all workspace modules
+        shell: bash
+        run: go vet ./... ./cmd/bcn/... ./cmd/bcn-migrate/...
 
       - name: Build CLI binaries
+        shell: bash
+        env:
+          CGO_ENABLED: "0"
         run: |
-          go build ./cmd/bcn
-          go build ./cmd/bcn-migrate
+          mkdir -p .ci-bin
+          go build -o .ci-bin/ ./cmd/bcn
+          go build -o .ci-bin/ ./cmd/bcn-migrate
+          rm -rf .ci-bin
 
-      - name: Test
-        run: go test -race -count=1 ./...
+      - name: Test all workspace modules
+        shell: bash
+        run: go test -race -count=1 ./... ./cmd/bcn/... ./cmd/bcn-migrate/...

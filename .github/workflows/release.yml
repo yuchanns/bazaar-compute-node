@@ -1,22 +1,265 @@
-name: Release bcn
+name: Release
 
 on:
-  push:
-    tags:
-      - "v0.4.*"
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Release tag (e.g. v0.4.0-rc.1)"
+      command:
+        description: "Command module to release"
+        required: true
+        type: choice
+        options:
+          - bcn
+          - bcn-migrate
+      version:
+        description: "SemVer version without leading v (e.g. 0.4.0-rc.1 or 0.4.0)"
         required: true
         type: string
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ inputs.command }}
+  cancel-in-progress: false
+
 jobs:
+  validate:
+    name: Validate release inputs
+    runs-on: ubuntu-latest
+    outputs:
+      command: ${{ steps.meta.outputs.command }}
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      base_sha: ${{ steps.meta.outputs.base_sha }}
+      root_module: ${{ steps.meta.outputs.root_module }}
+      cmd_module: ${{ steps.meta.outputs.cmd_module }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate command, version, and tag availability
+        id: meta
+        shell: bash
+        env:
+          CMD: ${{ inputs.command }}
+          RAW_VERSION: ${{ inputs.version }}
+          REF_TYPE: ${{ github.ref_type }}
+          BASE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          if [ "${REF_TYPE}" != "branch" ]; then
+            echo "Error: Release workflow must be dispatched from a branch (got ref_type=${REF_TYPE})" >&2
+            exit 1
+          fi
+
+          if [ ! -f "cmd/${CMD}/go.mod" ]; then
+            echo "Error: command module cmd/${CMD}/go.mod not found" >&2
+            exit 1
+          fi
+
+          if grep -Eq '^[[:space:]]*replace([[:space:]]|\()' "cmd/${CMD}/go.mod"; then
+            echo "Error: cmd/${CMD}/go.mod must not contain replace directives" >&2
+            exit 1
+          fi
+
+          VERSION="${RAW_VERSION#v}"
+          SEMVER_CORE='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
+          SEMVER_PRE_ID='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+          if ! [[ "${VERSION}" =~ ^${SEMVER_CORE}(-${SEMVER_PRE_ID}(\.${SEMVER_PRE_ID})*)?$ ]] || \
+             [[ "${VERSION}" =~ ([-.]0\.|-)[0-9]{14}-[0-9a-f]{12}$ ]]; then
+            echo "Error: invalid SemVer release version '${RAW_VERSION}' (expected e.g. 0.4.0-rc.1 or 0.4.0 without leading zeros)" >&2
+            exit 1
+          fi
+
+          TAG="cmd/${CMD}/v${VERSION}"
+          if [ -n "$(git ls-remote --tags origin "refs/tags/${TAG}")" ]; then
+            echo "Error: tag '${TAG}' already exists on origin; delete it first only if retagging an unreleased RC" >&2
+            exit 1
+          fi
+
+          IS_PRE="false"
+          if [[ "${VERSION}" == *-* ]]; then
+            IS_PRE="true"
+          fi
+
+          ROOT_MOD=$(awk '/^module / {print $2; exit}' go.mod)
+          CMD_MOD=$(awk '/^module / {print $2; exit}' "cmd/${CMD}/go.mod")
+
+          {
+            echo "command=${CMD}"
+            echo "version=${VERSION}"
+            echo "tag=${TAG}"
+            echo "is_prerelease=${IS_PRE}"
+            echo "base_sha=${BASE_SHA}"
+            echo "root_module=${ROOT_MOD}"
+            echo "cmd_module=${CMD_MOD}"
+          } >> "$GITHUB_OUTPUT"
+
+  test:
+    name: Test ${{ needs.validate.outputs.command }} (${{ matrix.os }})
+    needs: [validate]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.base_sha }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: "**/go.sum"
+
+      - name: Vet root and command module
+        shell: bash
+        run: go vet ./... "./cmd/${{ needs.validate.outputs.command }}/..."
+
+      - name: Test root and command module
+        shell: bash
+        run: go test -race -count=1 ./... "./cmd/${{ needs.validate.outputs.command }}/..."
+
+  prepare:
+    name: Pin ${{ needs.validate.outputs.command }} module & verify standalone
+    needs: [validate, test]
+    runs-on: ubuntu-latest
+    outputs:
+      release_sha: ${{ steps.pin.outputs.release_sha }}
+      root_version: ${{ steps.pin.outputs.root_version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.base_sha }}
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: "**/go.sum"
+
+      - name: Pin root module pseudo-version and verify standalone GOWORK=off build
+        id: pin
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CMD: ${{ needs.validate.outputs.command }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          BASE_SHA: ${{ needs.validate.outputs.base_sha }}
+          ROOT_MOD: ${{ needs.validate.outputs.root_module }}
+          BRANCH: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
+
+          (
+            cd "cmd/${CMD}"
+            GOWORK=off go mod edit -droprequire="${ROOT_MOD}"
+            GOWORK=off GONOPROXY="${ROOT_MOD}" GONOSUMDB="${ROOT_MOD}" \
+              go get "${ROOT_MOD}@${BASE_SHA}"
+            GOWORK=off GONOPROXY="${ROOT_MOD}" GONOSUMDB="${ROOT_MOD}" \
+              go mod tidy
+            GOWORK=off GONOPROXY="${ROOT_MOD}" GONOSUMDB="${ROOT_MOD}" \
+              go vet ./...
+            GOWORK=off GONOPROXY="${ROOT_MOD}" GONOSUMDB="${ROOT_MOD}" \
+              go test -count=1 ./...
+          )
+
+          ROOT_VER=$(cd "cmd/${CMD}" && GOWORK=off go list -m -f '{{.Version}}' "${ROOT_MOD}")
+          echo "Pinned ${ROOT_MOD} to ${ROOT_VER} inside cmd/${CMD}/go.mod"
+
+          if [ -z "$(git status --porcelain -- "cmd/${CMD}/go.mod" "cmd/${CMD}/go.sum")" ]; then
+            echo "release_sha=${BASE_SHA}" >> "$GITHUB_OUTPUT"
+            echo "root_version=${ROOT_VER}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          RELEASE_SHA=$(python3 - <<'PY'
+          import base64, json, os, subprocess, sys
+
+          cmd = os.environ["CMD"]
+          version = os.environ["VERSION"]
+          repo = os.environ["REPO"]
+          branch = os.environ["BRANCH"]
+          base_sha = os.environ["BASE_SHA"]
+
+          additions = []
+          deletions = []
+          for name in ("go.mod", "go.sum"):
+              rel = f"cmd/{cmd}/{name}"
+              if os.path.exists(rel):
+                  with open(rel, "rb") as f:
+                      additions.append({
+                          "path": rel,
+                          "contents": base64.b64encode(f.read()).decode("ascii"),
+                      })
+              else:
+                  tracked = subprocess.run(
+                      ["git", "ls-files", "--error-unmatch", rel],
+                      stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL,
+                      check=False,
+                  )
+                  if tracked.returncode == 0:
+                      deletions.append({"path": rel})
+
+          file_changes = {"additions": additions}
+          if deletions:
+              file_changes["deletions"] = deletions
+
+          payload = {
+              "query": """
+                  mutation($input: CreateCommitOnBranchInput!) {
+                    createCommitOnBranch(input: $input) {
+                      commit { oid }
+                    }
+                  }
+              """,
+              "variables": {
+                  "input": {
+                      "branch": {
+                          "repositoryNameWithOwner": repo,
+                          "branchName": branch,
+                      },
+                      "message": {
+                          "headline": f"chore(release): pin cmd/{cmd} module dependencies for v{version}",
+                      },
+                      "fileChanges": file_changes,
+                      "expectedHeadOid": base_sha,
+                  }
+              },
+          }
+
+          proc = subprocess.run(
+              ["gh", "api", "graphql", "--input", "-"],
+              input=json.dumps(payload).encode("utf-8"),
+              capture_output=True,
+              check=False,
+          )
+          if proc.returncode != 0:
+              sys.stderr.write(proc.stderr.decode("utf-8", errors="replace"))
+              sys.exit(proc.returncode)
+          resp = json.loads(proc.stdout.decode("utf-8"))
+          if resp.get("errors"):
+              sys.stderr.write(json.dumps(resp["errors"]) + "\n")
+              sys.exit(1)
+          print(resp["data"]["createCommitOnBranch"]["commit"]["oid"])
+          PY
+          )
+
+          echo "Created verified release commit ${RELEASE_SHA} on ${BRANCH}"
+          echo "release_sha=${RELEASE_SHA}" >> "$GITHUB_OUTPUT"
+          echo "root_version=${ROOT_VER}" >> "$GITHUB_OUTPUT"
+
   build:
-    name: Build (${{ matrix.goos }}/${{ matrix.goarch }})
+    name: Build ${{ needs.validate.outputs.command }} (${{ matrix.goos }}/${{ matrix.goarch }})
+    needs: [validate, prepare]
     strategy:
       fail-fast: false
       matrix:
@@ -25,76 +268,68 @@ jobs:
             goos: linux
             goarch: amd64
             ext: tar.gz
-            native: true
-          - os: ubuntu-latest
-            goos: linux
-            goarch: arm64
-            ext: tar.gz
-            native: false
           - os: macos-latest
             goos: darwin
             goarch: arm64
             ext: tar.gz
-            native: true
-          - os: macos-latest
-            goos: darwin
-            goarch: amd64
-            ext: tar.gz
-            native: false
           - os: windows-latest
             goos: windows
             goarch: amd64
             ext: zip
-            native: true
-          - os: windows-latest
-            goos: windows
-            goarch: arm64
-            ext: zip
-            native: false
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.prepare.outputs.release_sha }}
 
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
+          cache-dependency-path: "**/go.sum"
 
-      - name: Resolve version
-        id: ver
-        shell: bash
-        run: |
-          TAG="${{ inputs.tag }}"
-          if [ -z "$TAG" ]; then
-            TAG="${GITHUB_REF_NAME}"
-          fi
-          VERSION="${TAG#v}"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-
-      - name: Build static bcn binary
+      - name: Build static ${{ needs.validate.outputs.command }} binary
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
           CGO_ENABLED: "0"
+          GOWORK: "off"
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
+          CMD: ${{ needs.validate.outputs.command }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          ROOT_MOD: ${{ needs.validate.outputs.root_module }}
         run: |
+          set -euo pipefail
+
+          git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
+
           mkdir -p dist/bin dist/out
-          BIN_NAME="bcn"
+          BIN_NAME="${CMD}"
           if [ "${GOOS}" = "windows" ]; then
-            BIN_NAME="bcn.exe"
+            BIN_NAME="${CMD}.exe"
           fi
-          go build -trimpath \
-            -ldflags "-s -w -X main.HostVersion=${{ steps.ver.outputs.version }}" \
-            -o "dist/bin/${BIN_NAME}" \
-            ./cmd/bcn
-          if [ "${{ matrix.native }}" = "true" ]; then
-            "./dist/bin/${BIN_NAME}" --version
+
+          (
+            cd "cmd/${CMD}"
+            GONOPROXY="${ROOT_MOD}" GONOSUMDB="${ROOT_MOD}" \
+              go build -trimpath \
+                -ldflags "-s -w -X main.HostVersion=${VERSION}" \
+                -o "../../dist/bin/${BIN_NAME}" \
+                .
+          )
+
+          VER_OUT=$("./dist/bin/${BIN_NAME}" --version)
+          echo "${VER_OUT}"
+          if [[ "${VER_OUT}" != *"${VERSION}"* ]]; then
+            echo "Error: expected --version output to include ${VERSION}" >&2
+            exit 1
+          fi
+          if [ "${CMD}" = "bcn" ]; then
             "./dist/bin/${BIN_NAME}" version
           fi
-          ARCHIVE="bcn_${GOOS}_${GOARCH}.${{ matrix.ext }}"
+
+          ARCHIVE="${CMD}_${GOOS}_${GOARCH}.${{ matrix.ext }}"
           if [ "${{ matrix.ext }}" = "zip" ]; then
             pwsh -NoProfile -Command "Compress-Archive -Path 'dist/bin/${BIN_NAME}' -DestinationPath 'dist/out/${ARCHIVE}' -Force"
           else
@@ -104,17 +339,17 @@ jobs:
       - name: Upload archive artifact
         uses: actions/upload-artifact@v4
         with:
-          name: bcn-${{ matrix.goos }}-${{ matrix.goarch }}
+          name: ${{ needs.validate.outputs.command }}-${{ matrix.goos }}-${{ matrix.goarch }}
           path: dist/out/*
 
   publish:
-    name: Publish GitHub Release
-    needs: [build]
+    name: Tag & Publish ${{ needs.validate.outputs.tag }}
+    needs: [validate, prepare, build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.prepare.outputs.release_sha }}
 
       - name: Download built archives
         uses: actions/download-artifact@v4
@@ -124,41 +359,66 @@ jobs:
 
       - name: Generate SHA256SUMS
         shell: bash
+        env:
+          CMD: ${{ needs.validate.outputs.command }}
         run: |
+          set -euo pipefail
           cd release-artifacts
-          sha256sum bcn_* | sort -k2 > SHA256SUMS
+          sha256sum "${CMD}_"* | sort -k2 > SHA256SUMS
           cat SHA256SUMS
 
-      - name: Create or update GitHub Release
+      - name: Create tag and publish GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          CMD: ${{ needs.validate.outputs.command }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          IS_PRE: ${{ needs.validate.outputs.is_prerelease }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.release_sha }}
         run: |
-          TAG="${{ inputs.tag }}"
-          if [ -z "$TAG" ]; then
-            TAG="${GITHUB_REF_NAME}"
+          set -euo pipefail
+          if [ -n "$(git ls-remote --tags origin "refs/tags/${TAG}")" ]; then
+            echo "Error: tag '${TAG}' already exists on origin" >&2
+            exit 1
           fi
           PRE_FLAG=""
-          if [[ "$TAG" == *-* ]]; then
+          if [ "${IS_PRE}" = "true" ]; then
             PRE_FLAG="--prerelease"
           fi
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-artifacts/* --clobber
-          else
-            gh release create "$TAG" release-artifacts/* \
-              --title "$TAG" \
-              $PRE_FLAG \
-              --generate-notes
-          fi
+          gh release create "${TAG}" release-artifacts/* \
+            --target "${RELEASE_SHA}" \
+            --title "${CMD} v${VERSION}" \
+            ${PRE_FLAG} \
+            --generate-notes
 
       - name: Warm Go module proxy index
         continue-on-error: true
         shell: bash
+        env:
+          ROOT_MOD: ${{ needs.validate.outputs.root_module }}
+          CMD_MOD: ${{ needs.validate.outputs.cmd_module }}
+          ROOT_VER: ${{ needs.prepare.outputs.root_version }}
+          VERSION: ${{ needs.validate.outputs.version }}
         run: |
-          TAG="${{ inputs.tag }}"
-          if [ -z "$TAG" ]; then
-            TAG="${GITHUB_REF_NAME}"
-          fi
-          curl -fsSL --retry 3 --retry-delay 5 \
-            "https://proxy.golang.org/github.com/yuchanns/bazaar-compute-node/@v/${TAG}.info"
-          echo ""
+          python3 - <<'PY'
+          import os, subprocess
+
+          def escape_mod(path: str) -> str:
+              return "".join(f"!{c.lower()}" if "A" <= c <= "Z" else c for c in path)
+
+          targets = [
+              (os.environ["ROOT_MOD"], os.environ["ROOT_VER"]),
+              (os.environ["CMD_MOD"], f"v{os.environ['VERSION']}"),
+          ]
+          for mod, ver in targets:
+              if not mod or not ver:
+                  continue
+              url = f"https://proxy.golang.org/{escape_mod(mod)}/@v/{ver}.info"
+              print(f"Warming {url}")
+              subprocess.run(
+                  ["curl", "-fsSL", "--retry", "3", "--retry-delay", "5", url],
+                  check=False,
+              )
+              print("")
+          PY
