@@ -15,6 +15,14 @@ func TestMySQLMigrationsAvoidTextLiteralDefaults(t *testing.T) {
 			t.Fatalf("MySQL migration statement %d uses unsupported literal DEFAULT on TEXT column:\n%s", i+1, stmt)
 		}
 	}
+	for _, upg := range coreColumnUpgrades {
+		for j, stmt := range columnUpgradeStatements(DialectMySQL, upg) {
+			upper := strings.ToUpper(stmt)
+			if strings.Contains(upper, "TEXT NOT NULL DEFAULT") || strings.Contains(upper, "TEXT DEFAULT") {
+				t.Fatalf("MySQL column upgrade %s.%s statement %d uses unsupported literal DEFAULT on TEXT column:\n%s", upg.table, upg.column, j+1, stmt)
+			}
+		}
+	}
 }
 
 func TestMySQLCompositeKeysWithinInnoDBLimit(t *testing.T) {

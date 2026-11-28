@@ -2,6 +2,7 @@ package storage_test
 
 import (
 	"context"
+	"database/sql"
 	"os"
 	"path/filepath"
 	"strings"
@@ -250,5 +251,102 @@ func TestSQLiteInMemoryPoolsAreIsolated(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Fatalf("expected no files on disk for :memory: pools, found %d entries", len(entries))
+	}
+}
+
+func TestMigrateUpgradesExistingTablesWithMissingColumns(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy-v04.sqlite3")
+
+	// Seed a SQLite database with the pre-PR#187 schema lacking conversations.provider_target and messages.metadata_json.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	legacyDDL := []string{
+		`CREATE TABLE conversations (
+			id TEXT PRIMARY KEY,
+			agent_id TEXT NOT NULL,
+			channel_id TEXT NOT NULL,
+			target TEXT NOT NULL,
+			conversation_key TEXT NOT NULL,
+			parent_conversation_id TEXT NOT NULL DEFAULT '',
+			kind TEXT NOT NULL,
+			display_name TEXT NOT NULL DEFAULT '',
+			target_handle TEXT NOT NULL DEFAULT '',
+			target_handle_key TEXT NOT NULL DEFAULT '',
+			channel_identity TEXT NOT NULL DEFAULT '',
+			review_status TEXT NOT NULL DEFAULT 'pending',
+			following INTEGER NOT NULL DEFAULT 0,
+			delivered_seq INTEGER NOT NULL DEFAULT 0,
+			latest_seq INTEGER NOT NULL DEFAULT 0,
+			last_inbound_at INTEGER NOT NULL DEFAULT 0,
+			last_outbound_at INTEGER NOT NULL DEFAULT 0,
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL
+		)`,
+		`CREATE TABLE messages (
+			id TEXT PRIMARY KEY,
+			conversation_id TEXT NOT NULL,
+			agent_id TEXT NOT NULL,
+			seq INTEGER NOT NULL,
+			target TEXT NOT NULL,
+			provider_msg_id TEXT NOT NULL DEFAULT '',
+			provider_msg_ids_json TEXT NOT NULL DEFAULT '[]',
+			sender_id TEXT NOT NULL DEFAULT '',
+			sender_handle TEXT NOT NULL DEFAULT '',
+			sender_name TEXT NOT NULL DEFAULT '',
+			sender_type TEXT NOT NULL,
+			body TEXT NOT NULL DEFAULT '',
+			reply_to_id TEXT NOT NULL DEFAULT '',
+			edit_of_id TEXT NOT NULL DEFAULT '',
+			edit_version INTEGER NOT NULL DEFAULT 0,
+			mentions_agent INTEGER NOT NULL DEFAULT 0,
+			notifies_runtime INTEGER NOT NULL DEFAULT 1,
+			is_outbound INTEGER NOT NULL DEFAULT 0,
+			delivery_state TEXT NOT NULL DEFAULT '',
+			error_message TEXT NOT NULL DEFAULT '',
+			created_at INTEGER NOT NULL
+		)`,
+		`INSERT INTO conversations (id, agent_id, channel_id, target, conversation_key, kind, created_at, updated_at)
+		 VALUES ('conv-1', 'ag-1', 'tg-1', 'dm:@alice', 'telegram:1:100', 'dm', 1000, 1000)`,
+		`INSERT INTO messages (id, conversation_id, agent_id, seq, target, sender_type, body, created_at)
+		 VALUES ('msg-1', 'conv-1', 'ag-1', 1, 'dm:@alice', 'human', 'hello', 1000)`,
+	}
+	for _, stmt := range legacyDDL {
+		if _, err := rawDB.ExecContext(ctx, stmt); err != nil {
+			rawDB.Close()
+			t.Fatalf("seed legacy schema: %v", err)
+		}
+	}
+	rawDB.Close()
+
+	// Opening via storage.Open invokes Migrate and must upgrade existing tables in place.
+	db, err := storage.Open(ctx, storage.Target{
+		Driver: storage.DialectSQLite,
+		DSN:    dbPath,
+	})
+	if err != nil {
+		t.Fatalf("storage.Open upgrade failed: %v", err)
+	}
+	defer db.Close()
+
+	// Second Migrate must remain strictly idempotent.
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("second Migrate failed: %v", err)
+	}
+
+	var providerTarget, metadataJSON string
+	if err := db.SQL.QueryRowContext(ctx, `SELECT provider_target FROM conversations WHERE id = 'conv-1'`).Scan(&providerTarget); err != nil {
+		t.Fatalf("select upgraded provider_target: %v", err)
+	}
+	if providerTarget != "" {
+		t.Fatalf("expected default empty provider_target, got %q", providerTarget)
+	}
+	if err := db.SQL.QueryRowContext(ctx, `SELECT metadata_json FROM messages WHERE id = 'msg-1'`).Scan(&metadataJSON); err != nil {
+		t.Fatalf("select upgraded metadata_json: %v", err)
+	}
+	if metadataJSON != "{}" {
+		t.Fatalf("expected default '{}' metadata_json, got %q", metadataJSON)
 	}
 }

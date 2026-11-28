@@ -2,9 +2,24 @@ package storage
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 )
+
+type columnUpgrade struct {
+	table      string
+	column     string
+	defaultVal string
+}
+
+// coreColumnUpgrades lists additive columns introduced after the initial v0.4 schema
+// so existing installations upgrade idempotently during Migrate.
+var coreColumnUpgrades = []columnUpgrade{
+	{table: "conversations", column: "provider_target", defaultVal: ""},
+	{table: "messages", column: "metadata_json", defaultVal: "{}"},
+}
 
 // Migrate runs idempotent DDL migrations for Node Core tables and generic plugin storage tables
 // across SQLite, PostgreSQL, and MySQL.
@@ -17,6 +32,98 @@ func (d *DB) Migrate(ctx context.Context) error {
 				continue
 			}
 			return fmt.Errorf("migration statement %d failed: %w", i+1, err)
+		}
+	}
+	for _, upg := range coreColumnUpgrades {
+		if err := d.ensureColumn(ctx, upg); err != nil {
+			return fmt.Errorf("migration column upgrade %s.%s failed: %w", upg.table, upg.column, err)
+		}
+	}
+	return nil
+}
+
+func (d *DB) hasColumn(ctx context.Context, table, column string) (bool, error) {
+	switch d.Dialect {
+	case DialectSQLite:
+		rows, err := d.SQL.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
+		if err != nil {
+			return false, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var (
+				cid     int
+				name    string
+				typ     string
+				notNull int
+				dflt    sql.NullString
+				pk      int
+			)
+			if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+				return false, err
+			}
+			if strings.EqualFold(name, column) {
+				return true, nil
+			}
+		}
+		return false, rows.Err()
+	case DialectPostgres:
+		var one int
+		err := d.SQL.QueryRowContext(ctx,
+			`SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 AND column_name = $2 LIMIT 1`,
+			table, column,
+		).Scan(&one)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return err == nil, err
+	case DialectMySQL:
+		var one int
+		err := d.SQL.QueryRowContext(ctx,
+			`SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ? LIMIT 1`,
+			table, column,
+		).Scan(&one)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return err == nil, err
+	default:
+		return false, fmt.Errorf("unsupported dialect %q", d.Dialect)
+	}
+}
+
+func columnUpgradeStatements(dialect Dialect, u columnUpgrade) []string {
+	escapedDefault := strings.ReplaceAll(u.defaultVal, "'", "''")
+	if dialect == DialectMySQL {
+		// MySQL forbids literal defaults on TEXT columns and rejects adding NOT NULL TEXT
+		// without a default to a populated table under strict SQL modes.
+		return []string{
+			fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s TEXT NULL`, u.table, u.column),
+			fmt.Sprintf(`UPDATE %s SET %s = '%s' WHERE %s IS NULL`, u.table, u.column, escapedDefault, u.column),
+			fmt.Sprintf(`ALTER TABLE %s MODIFY COLUMN %s TEXT NOT NULL`, u.table, u.column),
+		}
+	}
+	return []string{
+		fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s TEXT NOT NULL DEFAULT '%s'`, u.table, u.column, escapedDefault),
+	}
+}
+
+func (d *DB) ensureColumn(ctx context.Context, u columnUpgrade) error {
+	exists, err := d.hasColumn(ctx, u.table, u.column)
+	if err != nil {
+		return err
+	}
+	if exists {
+		return nil
+	}
+	stmts := columnUpgradeStatements(d.Dialect, u)
+	for i, stmt := range stmts {
+		if _, err := d.SQL.ExecContext(ctx, stmt); err != nil {
+			low := strings.ToLower(err.Error())
+			if i == 0 && (strings.Contains(low, "duplicate column") || strings.Contains(low, "already exists")) {
+				continue
+			}
+			return err
 		}
 	}
 	return nil
@@ -68,6 +175,7 @@ func coreStatements(dialect Dialect) []string {
 			channel_id %s NOT NULL,
 			target %s NOT NULL,
 			conversation_key %s NOT NULL,
+			provider_target %s,
 			parent_conversation_id %s NOT NULL DEFAULT '',
 			kind %s NOT NULL,
 			display_name %s,
@@ -82,7 +190,7 @@ func coreStatements(dialect Dialect) []string {
 			last_outbound_at %s NOT NULL DEFAULT 0,
 			created_at %s NOT NULL,
 			updated_at %s NOT NULL
-		)`, textPK, varKey, varKey, varKey, varKey, varKey, varKey, textWithDefault(""), varKey, varKey, varKey, varKey, bigInt, bigInt, bigInt, bigInt, bigInt, bigInt, bigInt),
+		)`, textPK, varKey, varKey, varKey, varKey, textWithDefault(""), varKey, varKey, textWithDefault(""), varKey, varKey, varKey, varKey, bigInt, bigInt, bigInt, bigInt, bigInt, bigInt, bigInt),
 
 		fmt.Sprintf(`%s idx_conversations_agent_target ON conversations (agent_id, target)`, idxPrefix),
 		fmt.Sprintf(`%s idx_conversations_agent_key ON conversations (agent_id, channel_id, conversation_key)`, idxPrefix),
@@ -109,8 +217,9 @@ func coreStatements(dialect Dialect) []string {
 			is_outbound %s NOT NULL DEFAULT 0,
 			delivery_state %s NOT NULL DEFAULT '',
 			error_message %s,
+			metadata_json %s,
 			created_at %s NOT NULL
-		)`, textPK, varKey, varKey, bigInt, varKey, varKey, textWithDefault("[]"), varKey, varKey, textWithDefault(""), varKey, textWithDefault(""), varKey, varKey, bigInt, bigInt, bigInt, bigInt, varKey, textWithDefault(""), bigInt),
+		)`, textPK, varKey, varKey, bigInt, varKey, varKey, textWithDefault("[]"), varKey, varKey, textWithDefault(""), varKey, textWithDefault(""), varKey, varKey, bigInt, bigInt, bigInt, bigInt, varKey, textWithDefault(""), textWithDefault("{}"), bigInt),
 
 		fmt.Sprintf(`%s idx_messages_conv_seq ON messages (conversation_id, seq)`, idxPrefix),
 		fmt.Sprintf(`%s idx_messages_conv_notify ON messages (conversation_id, notifies_runtime, seq)`, idxPrefix),
