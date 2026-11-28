@@ -82,7 +82,7 @@ func IsNull(s *moelua.State, v moelua.Value) bool {
 	if !v.IsUserdata() {
 		return false
 	}
-	_, ok := s.CheckUserdata(v, NullMetatableName)
+	_, ok := s.CheckUserdata[*jsonNullTag](v, NullMetatableName)
 	return ok
 }
 

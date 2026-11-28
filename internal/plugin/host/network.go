@@ -304,12 +304,11 @@ func (m *WebSocketManager) registerMetatable(s *moelua.State) error {
 	}
 
 	checkWS := func(s *moelua.State, args []moelua.Value, op string) (*wsConn, error) {
-		ud, ok := s.CheckUserdata(luatask.Arg(args, 0), wsMetaName)
+		c, ok := s.CheckUserdata[*wsConn](luatask.Arg(args, 0), wsMetaName)
 		if !ok {
 			return nil, fmt.Errorf("host.ws.%s: expected websocket handle (use ws:%s(...))", op, op)
 		}
-		c, ok := ud.(*wsConn)
-		if !ok || c == nil {
+		if c == nil {
 			return nil, fmt.Errorf("host.ws.%s: invalid websocket handle", op)
 		}
 		return c, nil
@@ -542,10 +541,8 @@ func (m *WebSocketManager) registerMetatable(s *moelua.State) error {
 	}
 
 	syncCloseFn, err := s.TryNewFunc1("host.ws.__close", func(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
-		if ud, ok := s.CheckUserdata(luatask.Arg(args, 0), wsMetaName); ok {
-			if c, ok := ud.(*wsConn); ok && c != nil {
-				c.closeImmediate(websocket.StatusNormalClosure, "")
-			}
+		if c, ok := s.CheckUserdata[*wsConn](luatask.Arg(args, 0), wsMetaName); ok && c != nil {
+			c.closeImmediate(websocket.StatusNormalClosure, "")
 		}
 		return moelua.Nil(), nil
 	})

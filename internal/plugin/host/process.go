@@ -420,12 +420,11 @@ func (m *ProcessManager) registerMetatable(s *moelua.State) error {
 	}
 
 	checkProc := func(s *moelua.State, args []moelua.Value, op string) (*managedProcess, error) {
-		ud, ok := s.CheckUserdata(luatask.Arg(args, 0), processMetaName)
+		p, ok := s.CheckUserdata[*managedProcess](luatask.Arg(args, 0), processMetaName)
 		if !ok {
 			return nil, fmt.Errorf("host.process.%s: expected process handle (use proc:%s(...))", op, op)
 		}
-		p, ok := ud.(*managedProcess)
-		if !ok || p == nil {
+		if p == nil {
 			return nil, fmt.Errorf("host.process.%s: invalid process handle", op)
 		}
 		return p, nil
@@ -694,10 +693,8 @@ func (m *ProcessManager) registerMetatable(s *moelua.State) error {
 			return moelua.Nil(), nil
 		}
 		if key == "pid" {
-			if ud, ok := s.CheckUserdata(luatask.Arg(args, 0), processMetaName); ok {
-				if p, ok := ud.(*managedProcess); ok && p != nil {
-					return moelua.Int(int64(p.pid)), nil
-				}
+			if p, ok := s.CheckUserdata[*managedProcess](luatask.Arg(args, 0), processMetaName); ok && p != nil {
+				return moelua.Int(int64(p.pid)), nil
 			}
 			return moelua.Nil(), nil
 		}
@@ -711,11 +708,9 @@ func (m *ProcessManager) registerMetatable(s *moelua.State) error {
 	}
 
 	closeFn, err := s.TryNewFunc1("host.process.__close", func(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
-		if ud, ok := s.CheckUserdata(luatask.Arg(args, 0), processMetaName); ok {
-			if p, ok := ud.(*managedProcess); ok && p != nil {
-				_ = p.killTree()
-				p.closeStreams()
-			}
+		if p, ok := s.CheckUserdata[*managedProcess](luatask.Arg(args, 0), processMetaName); ok && p != nil {
+			_ = p.killTree()
+			p.closeStreams()
 		}
 		return moelua.Nil(), nil
 	})
@@ -727,10 +722,8 @@ func (m *ProcessManager) registerMetatable(s *moelua.State) error {
 	}
 
 	gcFn, err := s.TryNewFunc1("host.process.__gc", func(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
-		if ud, ok := s.CheckUserdata(luatask.Arg(args, 0), processMetaName); ok {
-			if p, ok := ud.(*managedProcess); ok && p != nil {
-				p.closeStreams()
-			}
+		if p, ok := s.CheckUserdata[*managedProcess](luatask.Arg(args, 0), processMetaName); ok && p != nil {
+			p.closeStreams()
 		}
 		return moelua.Nil(), nil
 	})

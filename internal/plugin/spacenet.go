@@ -138,7 +138,7 @@ func lookupPluginHost(node *spacenet.Node) (*spaceNetPluginHost, error) {
 	if node == nil {
 		return nil, errors.New("plugin: nil spacenet.Node")
 	}
-	h, ok := node.Runtime().Ext(pluginHostExtKey).(*spaceNetPluginHost)
+	h, ok := node.Runtime().Ext[*spaceNetPluginHost](pluginHostExtKey)
 	if !ok || h == nil {
 		return nil, errors.New("plugin: spacenet.Node was not initialized with plugin.SpaceNetContrib()")
 	}
