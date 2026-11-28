@@ -621,8 +621,8 @@ mode = "dangerous_individual"
 		t.Fatalf("expected m-2 updated to sent/pm-2, got %+v err=%v", m2, err)
 	}
 	m1, err := convStore.GetMessage(ctx, "ag-1", "m-1")
-	if err != nil || m1 == nil || len(m1.Attachments) != 1 || m1.Attachments[0].Status != "downloaded" || m1.Attachments[0].SizeBytes != 42 {
-		t.Fatalf("expected att-1 updated to downloaded/42, got %+v err=%v", m1, err)
+	if err != nil || m1 == nil || len(m1.Attachments) != 1 || m1.Attachments[0].Status != "ready" || m1.Attachments[0].SizeBytes != 42 {
+		t.Fatalf("expected att-1 updated and normalized to ready/42, got %+v err=%v", m1, err)
 	}
 	var fireStatus, cancelStatus, newStatus string
 	if err := dstDB.QueryRowContext(ctx, `SELECT status FROM reminders WHERE id = 'rem-fire'`).Scan(&fireStatus); err != nil {
@@ -696,5 +696,85 @@ mode = "dangerous_individual"
 	}
 	if provThread != "thread-v4" {
 		t.Fatalf("0.4 setting regressed: got %q", provThread)
+	}
+}
+
+func TestMigrateV02MissingTimestampsDoNotOverwriteDestinationOnRerun(t *testing.T) {
+	ctx := context.Background()
+	srcDir := t.TempDir()
+	dstDir := t.TempDir()
+
+	legacyCfg := `
+[[agents]]
+id = "ag-v02"
+name = "LegacyV02"
+mode = "session"
+  [[agents.channels]]
+  id = "ch-1"
+  kind = "telegram"
+  [[agents.harnesses]]
+  id = "h-1"
+  kind = "codex"
+`
+	if err := os.WriteFile(filepath.Join(srcDir, "config.toml"), []byte(legacyCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	srcDBPath := filepath.Join(srcDir, "bazaar.sqlite3")
+	srcDB, err := sql.Open("sqlite", srcDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`CREATE TABLE consumer_cursors (session_id TEXT PRIMARY KEY, delivered_through_seq INTEGER)`,
+		`CREATE TABLE inbound_messages (
+			message_id TEXT PRIMARY KEY, seq INTEGER, session_id TEXT, channel_session_id TEXT,
+			channel TEXT, provider_thread_id TEXT, provider_message_id TEXT,
+			received_at_ms INTEGER, provider_time_ms INTEGER, sender TEXT,
+			message_type TEXT, canonical_target TEXT, target_kind TEXT,
+			reply_to_message_id TEXT, body TEXT, mentions_agent INTEGER,
+			notifies_runtime INTEGER, metadata_json TEXT
+		)`,
+		`INSERT INTO consumer_cursors VALUES ('conv-notime', 1)`,
+		`INSERT INTO inbound_messages VALUES ('m-notime', 1, 'conv-notime', 'conv-notime', 'telegram', 'telegram:1:-100:0', 'pm-1', 0, 0, 'alice', 'human', '#Group:conv-notime', 'group', '', 'hello', 1, 1, '{}')`,
+	} {
+		if _, err := srcDB.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = srcDB.Close()
+
+	if _, err := v03.Run(ctx, v03.Options{FromDir: srcDir, ToDir: dstDir, SourceDBPath: srcDBPath}); err != nil {
+		t.Fatalf("initial v0.2 run failed: %v", err)
+	}
+
+	dstDB, err := storage.Open(ctx, storage.Target{
+		Driver: storage.DialectSQLite,
+		DSN:    filepath.Join(dstDir, "node.sqlite3"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dstDB.Close()
+
+	// Record a 0.4 review denial and unfollow decision with a lower timestamp than current wall clock
+	// to prove synthetic v0.2 fallback timestamps never trigger an update on rerun.
+	if _, err := dstDB.ExecContext(ctx, `UPDATE conversations SET review_status = 'denied', following = 0, updated_at = 1000 WHERE id = 'conv-notime'`); err != nil {
+		t.Fatal(err)
+	}
+
+	rep2, err := v03.Run(ctx, v03.Options{FromDir: srcDir, ToDir: dstDir, SourceDBPath: srcDBPath, DBOnly: true})
+	if err != nil {
+		t.Fatalf("rerun v0.2 failed: %v", err)
+	}
+	if rep2.ConversationsUpdated != 0 || rep2.ConversationsSkipped != 1 {
+		t.Fatalf("expected 0 updated / 1 skipped for unchanged timestamp-less v0.2 conversation, got %+v", rep2)
+	}
+	conv, err := conversation.NewStore(dstDB).GetConversation(ctx, "ag-v02", "conv-notime")
+	if err != nil || conv == nil {
+		t.Fatalf("GetConversation: %v", err)
+	}
+	if conv.ReviewStatus != conversation.ReviewDenied || conv.Following || conv.UpdatedAt != 1000 {
+		t.Fatalf("synthetic v0.2 timestamp overwrote 0.4 decision: %+v", conv)
 	}
 }

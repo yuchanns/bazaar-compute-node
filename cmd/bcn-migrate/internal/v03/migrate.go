@@ -576,7 +576,7 @@ func migrateAttachmentFiles(
 		srcFile, found := resolveLegacyAttachmentSource(fromDir, agentID, rawPath)
 		if !found {
 			a.localPath = ""
-			if strings.EqualFold(a.status, "downloaded") {
+			if strings.EqualFold(a.status, "downloaded") || strings.EqualFold(a.status, "ready") {
 				a.status = "missing"
 				if a.errorReason == "" {
 					a.errorReason = "legacy attachment file not found in source directory"
@@ -1482,6 +1482,7 @@ func extractV02(ctx context.Context, src *sql.DB, tables map[string]bool, report
 			if m.conversationID == "" {
 				m.conversationID = firstNonEmpty(m.target, "conv-default")
 			}
+			rawCreatedAt := m.createdAt
 			if m.createdAt <= 0 {
 				m.createdAt = nowMs
 			}
@@ -1499,9 +1500,9 @@ func extractV02(ctx context.Context, src *sql.DB, tables map[string]bool, report
 					kind:            normalizeKind(targetKind, convKey),
 					reviewStatus:    conversation.ReviewApproved,
 					following:       1,
-					lastInboundAt:   m.createdAt,
-					createdAt:       m.createdAt,
-					updatedAt:       m.createdAt,
+					lastInboundAt:   rawCreatedAt,
+					createdAt:       rawCreatedAt,
+					updatedAt:       rawCreatedAt,
 				}
 				convsByID[m.conversationID] = c
 			} else {
@@ -1511,14 +1512,14 @@ func extractV02(ctx context.Context, src *sql.DB, tables map[string]bool, report
 				if m.target != "" && c.target == "" {
 					c.target = m.target
 				}
-				if m.createdAt < c.createdAt {
-					c.createdAt = m.createdAt
+				if rawCreatedAt > 0 && (c.createdAt == 0 || rawCreatedAt < c.createdAt) {
+					c.createdAt = rawCreatedAt
 				}
-				if m.createdAt > c.updatedAt {
-					c.updatedAt = m.createdAt
+				if rawCreatedAt > c.updatedAt {
+					c.updatedAt = rawCreatedAt
 				}
-				if m.createdAt > c.lastInboundAt {
-					c.lastInboundAt = m.createdAt
+				if rawCreatedAt > c.lastInboundAt {
+					c.lastInboundAt = rawCreatedAt
 				}
 			}
 			origSeq := m.seq
@@ -1563,6 +1564,7 @@ func extractV02(ctx context.Context, src *sql.DB, tables map[string]bool, report
 				if m.conversationID == "" {
 					m.conversationID = firstNonEmpty(m.target, "conv-default")
 				}
+				rawCreatedAt := m.createdAt
 				if m.createdAt <= 0 {
 					m.createdAt = nowMs
 				}
@@ -1577,20 +1579,20 @@ func extractV02(ctx context.Context, src *sql.DB, tables map[string]bool, report
 						kind:            normalizeKind("", m.target),
 						reviewStatus:    conversation.ReviewApproved,
 						following:       1,
-						lastOutboundAt:  m.createdAt,
-						createdAt:       m.createdAt,
-						updatedAt:       m.createdAt,
+						lastOutboundAt:  rawCreatedAt,
+						createdAt:       rawCreatedAt,
+						updatedAt:       rawCreatedAt,
 					}
 					convsByID[m.conversationID] = c
 				} else {
-					if m.createdAt < c.createdAt {
-						c.createdAt = m.createdAt
+					if rawCreatedAt > 0 && (c.createdAt == 0 || rawCreatedAt < c.createdAt) {
+						c.createdAt = rawCreatedAt
 					}
-					if m.createdAt > c.updatedAt {
-						c.updatedAt = m.createdAt
+					if rawCreatedAt > c.updatedAt {
+						c.updatedAt = rawCreatedAt
 					}
-					if m.createdAt > c.lastOutboundAt {
-						c.lastOutboundAt = m.createdAt
+					if rawCreatedAt > c.lastOutboundAt {
+						c.lastOutboundAt = rawCreatedAt
 					}
 				}
 				orderCounter++
@@ -1900,15 +1902,16 @@ func writeExtractedData(ctx context.Context, dst *storage.DB, data *extractedDat
 	defer attUpdStmt.Close()
 
 	for _, a := range data.attachments {
+		normStatus := normalizeAttachmentStatus(a.status)
 		var curStatus, curLocalPath, curErrReason string
 		var curSize int64
 		qErr := attSelStmt.QueryRowContext(ctx, a.id).Scan(&curStatus, &curLocalPath, &curSize, &curErrReason)
 		if qErr == nil {
-			if isPendingAttachmentStatus(curStatus) && a.status != "" && a.status != curStatus {
+			if isPendingAttachmentStatus(curStatus) && normStatus != "" && normStatus != curStatus {
 				nextPath := firstNonEmpty(a.localPath, curLocalPath)
 				nextSize := max(curSize, a.sizeBytes)
 				nextErr := firstNonEmpty(a.errorReason, curErrReason)
-				if _, err := attUpdStmt.ExecContext(ctx, a.status, nextPath, nextSize, nextErr, a.id); err != nil {
+				if _, err := attUpdStmt.ExecContext(ctx, normStatus, nextPath, nextSize, nextErr, a.id); err != nil {
 					return fmt.Errorf("migrate-v03: update attachment %s: %w", a.id, err)
 				}
 				report.AttachmentsUpdated++
@@ -1922,7 +1925,7 @@ func writeExtractedData(ctx context.Context, dst *storage.DB, data *extractedDat
 		}
 		if _, err := attInsStmt.ExecContext(ctx,
 			a.id, a.messageID, a.conversationID, a.attachmentID, a.filename, a.contentType,
-			a.sizeBytes, a.localPath, a.status, a.errorReason, a.createdAt,
+			a.sizeBytes, a.localPath, normStatus, a.errorReason, a.createdAt,
 		); err != nil {
 			return fmt.Errorf("migrate-v03: insert attachment %s: %w", a.id, err)
 		}
@@ -2110,6 +2113,18 @@ func isPendingAttachmentStatus(status string) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+func normalizeAttachmentStatus(status string) string {
+	norm := strings.ToLower(strings.TrimSpace(status))
+	switch norm {
+	case "downloaded", "ready":
+		return "ready"
+	case "pending", "downloading", "failed", "missing":
+		return norm
+	default:
+		return strings.TrimSpace(status)
 	}
 }
 
