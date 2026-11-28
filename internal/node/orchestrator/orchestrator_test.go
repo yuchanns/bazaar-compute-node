@@ -1855,3 +1855,94 @@ func TestBCCNodeUpgradeAppliesUpgradeCallTimeoutAndSucceeds(t *testing.T) {
 		t.Fatalf("expected upgrade deadline > DefaultCallTimeout (%v), got %v", ipc.DefaultCallTimeout, gotRemaining)
 	}
 }
+
+func TestApprovingParentGroupWakesPendingChildTopic(t *testing.T) {
+	chSrv := newFakeChannelServer(t)
+	harnSrv := newFakeHarnessServer(t)
+
+	var drainedBodies []string
+	var bodyMu sync.Mutex
+	harnSrv.nextAction = func(turn map[string]any) map[string]any {
+		env, _ := turn["env"].(map[string]any)
+		c := &bcc.Client{Endpoint: env["BCN_IPC_ENDPOINT"].(string), Token: env["BCN_SESSION_TOKEN"].(string)}
+		var chk conversation.CheckResult
+		if err := c.Call(context.Background(), bcc.MethodMessageCheck, map[string]any{}, &chk); err == nil {
+			bodyMu.Lock()
+			for _, m := range chk.Messages {
+				drainedBodies = append(drainedBodies, m.Body)
+			}
+			bodyMu.Unlock()
+		}
+		return map[string]any{"outcome": "completed"}
+	}
+
+	agentID := config.NewAgentID()
+	cfg := config.Config{
+		Version: config.CurrentVersion,
+		Agents: []config.AgentConfig{{
+			ID:        agentID,
+			Name:      "CascadeBot",
+			Mode:      config.ModeSession,
+			Sandbox:   config.SandboxWorkspaceWrite,
+			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
+		}},
+	}
+	orch, _ := newTestOrchestrator(t, cfg, nil)
+
+	// Push an inbound message inside a new forum topic under an unreviewed parent group.
+	chSrv.push(map[string]any{
+		"type":                  "message",
+		"target":                "group:-10088:topic:42",
+		"conversationKey":       "telegram:1:-10088:42",
+		"parentConversationKey": "telegram:1:-10088:0",
+		"parentTarget":          "group:-10088",
+		"parentDisplayName":     "Forum Group",
+		"kind":                  "thread",
+		"displayName":           "Forum Group / Topic 42",
+		"providerMsgId":         "casc-1",
+		"senderId":              "u1",
+		"senderHandle":          "alice",
+		"senderType":            "human",
+		"body":                  "hello from pending topic",
+		"mentionsAgent":         true,
+	})
+
+	waitUntil(t, 4*time.Second, func() bool {
+		all, _ := orch.ConversationStore().ListConversations(t.Context(), agentID, conversation.ReviewPending)
+		return len(all) == 2 // parent group + child topic
+	}, "parent and child pending conversations created")
+
+	time.Sleep(150 * time.Millisecond)
+	if got := len(harnSrv.turnList()); got != 0 {
+		t.Fatalf("expected 0 turns while parent and topic are pending, got %d", got)
+	}
+
+	parentConv, err := orch.ConversationStore().GetConversationByKey(t.Context(), agentID, "ch-1", "telegram:1:-10088:0")
+	if err != nil || parentConv == nil {
+		t.Fatalf("expected auto-created parent group, got %+v (err=%v)", parentConv, err)
+	}
+
+	// Approve ONLY the parent group via reviews.decide -> child topic must cascade to approved AND wake immediately!
+	if _, err := orch.HandleControl(t.Context(), "reviews.decide", map[string]any{
+		"agentId":        agentID,
+		"conversationId": parentConv.ID,
+		"decision":       conversation.ReviewApproved,
+	}); err != nil {
+		t.Fatalf("reviews.decide parent: %v", err)
+	}
+
+	waitUntil(t, 4*time.Second, func() bool {
+		bodyMu.Lock()
+		n := len(drainedBodies)
+		bodyMu.Unlock()
+		return len(harnSrv.turnList()) == 1 && n == 1
+	}, "cascaded child topic woke agent and drained message on parent approval")
+
+	bodyMu.Lock()
+	gotBodies := append([]string(nil), drainedBodies...)
+	bodyMu.Unlock()
+	if len(gotBodies) != 1 || gotBodies[0] != "hello from pending topic" {
+		t.Fatalf("expected cascaded child topic message drained, got %+v", gotBodies)
+	}
+}
