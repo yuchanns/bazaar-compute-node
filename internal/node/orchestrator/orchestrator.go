@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -61,13 +62,22 @@ func New(opts Options) (*Orchestrator, error) {
 		ownWheel = true
 	}
 
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+
+	events := bridge.NewEventBus(opts.DBSource)
+	events.SetLogger(logger)
+
 	o := &Orchestrator{
 		opts:          opts,
+		logger:        logger,
 		wheel:         wheel,
 		ownWheel:      ownWheel,
 		dbSrc:         opts.DBSource,
 		convStore:     conversation.NewStore(opts.DBSource),
-		events:        bridge.NewEventBus(opts.DBSource),
+		events:        events,
 		activity:      NewActivityTracker(),
 		webhookDisp:   host.NewWebhookDispatcher(),
 		kvStore:       storage.NewPluginKVStore(opts.DBSource),
@@ -261,7 +271,13 @@ func (o *Orchestrator) Start(ctx context.Context) error {
 		}
 		o.webhookSrv = srv
 		go func() {
-			_ = srv.ListenAndServe()
+			if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				o.logger.Error("webhook server exited with error",
+					slog.String("source", "orchestrator"),
+					slog.String("addr", addr),
+					slog.String("error", err.Error()),
+				)
+			}
 		}()
 	}
 
@@ -276,7 +292,12 @@ func (o *Orchestrator) Start(ctx context.Context) error {
 	}
 
 	_ = o.opts.ConfigSource.Watch(runCtx, func(updated config.Config) {
-		_ = o.ApplyConfig(runCtx, updated)
+		if err := o.ApplyConfig(runCtx, updated); err != nil {
+			o.logger.Error("live config reload failed",
+				slog.String("source", "orchestrator"),
+				slog.String("error", err.Error()),
+			)
+		}
 	})
 
 	if err := o.remScheduler.Start(runCtx); err != nil {
@@ -758,6 +779,38 @@ func (o *Orchestrator) stopAgentRuntime(ctx context.Context, ar *agentRuntime) {
 	}
 }
 
+func (o *Orchestrator) pluginLogSink(entry host.LogEntry) {
+	lvl := parseSlogLevel(entry.Level)
+	if !o.logger.Enabled(context.Background(), lvl) {
+		return
+	}
+	attrs := make([]slog.Attr, 0, 4)
+	attrs = append(attrs,
+		slog.String("source", "plugin"),
+		slog.String("plugin_id", entry.PluginID),
+	)
+	if entry.InstanceID != "" {
+		attrs = append(attrs, slog.String("instance_id", entry.InstanceID))
+	}
+	if len(entry.Fields) > 0 {
+		attrs = append(attrs, slog.Any("fields", entry.Fields))
+	}
+	o.logger.LogAttrs(context.Background(), lvl, entry.Message, attrs...)
+}
+
+func parseSlogLevel(raw string) slog.Level {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "debug":
+		return slog.LevelDebug
+	case "warn", "warning":
+		return slog.LevelWarn
+	case "error":
+		return slog.LevelError
+	default:
+		return slog.LevelInfo
+	}
+}
+
 func (o *Orchestrator) startHarnessPlugin(ctx context.Context, ar *agentRuntime, cfg config.PluginConfig) (*harness.Adapter, error) {
 	instID := fmt.Sprintf("agent-%s-harness-%s", ar.id, cfg.ID)
 	colStore := o.buildCollectionStore(cfg.PluginID)
@@ -767,6 +820,7 @@ func (o *Orchestrator) startHarnessPlugin(ctx context.Context, ar *agentRuntime,
 		Secrets:         plugin.ExtractWriteOnlySecrets(o.opts.Store, cfg.PluginID, cfg.Options),
 		KVStore:         o.kvStore,
 		CollectionStore: colStore,
+		LogSink:         o.pluginLogSink,
 		TimerWheel:      o.wheel,
 		SpaceNet:        o.spaceNet,
 	})
@@ -790,6 +844,7 @@ func (o *Orchestrator) startChannelPlugin(ctx context.Context, ar *agentRuntime,
 		AttachmentStore: o.attStore,
 		KVStore:         o.kvStore,
 		CollectionStore: colStore,
+		LogSink:         o.pluginLogSink,
 		TimerWheel:      o.wheel,
 		SpaceNet:        o.spaceNet,
 	})
@@ -853,6 +908,12 @@ func (o *Orchestrator) reconcileBridges(ctx context.Context, desired []config.Pl
 		slot, err := o.startBridgePlugin(ctx, bcfg)
 		if err != nil {
 			// Record degraded bridge status rather than aborting the entire node boot.
+			o.logger.Error("bridge plugin failed to start",
+				slog.String("source", "orchestrator"),
+				slog.String("bridge_id", bcfg.ID),
+				slog.String("plugin_id", bcfg.PluginID),
+				slog.String("error", err.Error()),
+			)
 			slot = &bridgeSlot{cfg: bcfg, errMsg: err.Error()}
 		}
 		o.mu.Lock()
@@ -888,6 +949,7 @@ func (o *Orchestrator) startBridgePlugin(ctx context.Context, cfg config.PluginC
 		KVStore:         o.kvStore,
 		CollectionStore: colStore,
 		HostAPIHandler:  o.HandleControl,
+		LogSink:         o.pluginLogSink,
 		TimerWheel:      o.wheel,
 		SpaceNet:        o.spaceNet,
 	})
@@ -984,7 +1046,17 @@ func (o *Orchestrator) handleChannelEvent(ar *agentRuntime, slot *channelSlot, e
 		ar.mu.Unlock()
 
 		rec, err := o.convStore.RecordInbound(ctx, ar.id, slot.cfg.ID, identityID, ev, conversation.ReviewPending)
-		if err != nil || rec == nil || !rec.MessageCreated || rec.Deduplicated {
+		if err != nil {
+			o.logger.Error("failed to persist inbound message",
+				slog.String("source", "orchestrator"),
+				slog.String("agent_id", ar.id),
+				slog.String("channel_id", slot.cfg.ID),
+				slog.String("target", ev.Target),
+				slog.String("error", err.Error()),
+			)
+			return
+		}
+		if rec == nil || !rec.MessageCreated || rec.Deduplicated {
 			return
 		}
 

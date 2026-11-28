@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/yuchanns/bazaar-compute-node/internal/node/bootstrap"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/ipc"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/orchestrator"
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
@@ -164,9 +166,14 @@ func newServiceCommandsWithBackend(
 					bootFile = absBoot
 				}
 			}
+			boot, err := bootstrap.Load(home, bootFile)
+			if err != nil {
+				return err
+			}
 			cfgPath, err := ops.install(service.Spec{
 				BinaryPath: exe,
 				HomeDir:    home,
+				LogDir:     boot.Logging.Dir,
 				EnvFile:    envFile,
 				Bootstrap:  bootFile,
 				Force:      installForce,
@@ -179,6 +186,7 @@ func newServiceCommandsWithBackend(
 				{Key: "Platform", Value: runtime.GOOS},
 				{Key: "Config", Value: cfgPath},
 				{Key: "Home", Value: home},
+				{Key: "Logs", Value: boot.Logging.Dir, Tone: toneMuted},
 				{Key: "Env File", Value: envFile, Tone: toneMuted},
 				{Key: "Next", Value: "bcn service start", Tone: toneBrand},
 			}
@@ -200,14 +208,28 @@ func newServiceCommandsWithBackend(
 			if err != nil {
 				return err
 			}
+			boot, err := bootstrap.Load(home, supBootstrap)
+			if err != nil {
+				fmt.Fprintf(cmd.ErrOrStderr(), "warning: failed to load bootstrap config for supervisor logging, using defaults: %v\n", err)
+				boot = bootstrap.Default(home)
+			}
+			var supOut io.Writer = cmd.OutOrStdout()
+			var supErr io.Writer = cmd.ErrOrStderr()
+			if rotLog, rotErr := openServiceLogWriter(boot.Logging); rotErr == nil {
+				defer func() { _ = rotLog.Close() }()
+				supOut = rotLog
+				supErr = rotLog
+			} else {
+				fmt.Fprintf(cmd.ErrOrStderr(), "warning: failed to open rotating supervisor log, falling back to stdio: %v\n", rotErr)
+			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 			return service.RunSupervisor(ctx, service.SupervisorOptions{
 				HomeDir:   home,
 				EnvFile:   supEnvFile,
 				Bootstrap: supBootstrap,
-				Stdout:    cmd.OutOrStdout(),
-				Stderr:    cmd.ErrOrStderr(),
+				Stdout:    supOut,
+				Stderr:    supErr,
 			})
 		},
 	}

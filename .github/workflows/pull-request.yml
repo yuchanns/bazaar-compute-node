@@ -3,9 +3,11 @@ name: CI
 on:
   push:
     branches:
+      - "main"
       - "0.4"
   pull_request:
     branches:
+      - "main"
       - "0.4"
       - "feat/0.4-*"
 

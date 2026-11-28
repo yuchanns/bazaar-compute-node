@@ -56,6 +56,12 @@ func newRunCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			nodeLogger, logCloser, err := openNodeLogger(boot.Logging)
+			if err != nil {
+				return fmt.Errorf("open node log: %w", err)
+			}
+			defer func() { _ = logCloser.Close() }()
+
 			store := plugin.NewPackageStore(home, plugin.HostNode, HostVersion)
 			cache, err := bootstrap.NewEncryptedCache(home)
 			if err != nil {
@@ -143,6 +149,7 @@ func newRunCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {
 				ConfigSource:         cfgSrc,
 				Wheel:                wheel,
 				WebhookAddr:          strings.TrimSpace(webhookAddr),
+				Logger:               nodeLogger,
 				VersionCheckInterval: time.Hour,
 				QuotaPollInterval:    15 * time.Minute,
 				UpgradeRestartFn:     upgradeRestartFn,
@@ -166,7 +173,7 @@ func newRunCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {
 			}
 
 			ui := newCLIUI(env, cmd.OutOrStdout())
-			printRunSummary(ui, home, orch)
+			printRunSummary(ui, home, boot.Logging.Dir, orch)
 			<-ctx.Done()
 
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -186,13 +193,14 @@ func newRunCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {
 	return cmd
 }
 
-func printRunSummary(ui *cliUI, home string, orch *orchestrator.Orchestrator) {
+func printRunSummary(ui *cliUI, home, logDir string, orch *orchestrator.Orchestrator) {
 	acts := orch.SnapshotActivity(context.Background(), false)
 	bridges := orch.SnapshotBridges()
 
 	kv := []kvRow{
 		{Key: "Version", Value: "bcn " + HostVersion, Tone: toneBrand},
 		{Key: "Home", Value: home},
+		{Key: "Logs", Value: logDir, Tone: toneMuted},
 		{Key: "IPC", Value: orch.IPCEndpoint(), Tone: toneMuted},
 		{Key: "Agents", Value: fmt.Sprintf("%d", len(acts))},
 		{Key: "Bridges", Value: fmt.Sprintf("%d", len(bridges))},
