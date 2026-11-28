@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"slices"
 	"strings"
@@ -1039,46 +1040,84 @@ func scalarEqual(actual, expected any) bool {
 		a, ok := actual.(bool)
 		return ok && a == e
 	default:
-		if ei, eInt := toInt64(expected); eInt {
-			if ai, aInt := toInt64(actual); aInt {
-				return ai == ei
-			}
-		}
-		ef, eNum := toFloat(expected)
-		af, aNum := toFloat(actual)
-		if eNum && aNum {
-			return af == ef
+		if cmpRes, ok := compareExactNumbers(actual, expected); ok {
+			return cmpRes == 0
 		}
 		return false
 	}
 }
 
 func compareField(a, b any) int {
-	if ai, aInt := toInt64(a); aInt {
-		if bi, bInt := toInt64(b); bInt {
-			switch {
-			case ai < bi:
-				return -1
-			case ai > bi:
-				return 1
-			default:
-				return 0
-			}
+	if cmpRes, ok := compareExactNumbers(a, b); ok {
+		return cmpRes
+	}
+	return strings.Compare(fmt.Sprint(a), fmt.Sprint(b))
+}
+
+func compareExactNumbers(a, b any) (int, bool) {
+	ai, aInt := toInt64(a)
+	bi, bInt := toInt64(b)
+	if aInt && bInt {
+		switch {
+		case ai < bi:
+			return -1, true
+		case ai > bi:
+			return 1, true
+		default:
+			return 0, true
 		}
 	}
 	af, aNum := toFloat(a)
 	bf, bNum := toFloat(b)
+	if aInt && bNum {
+		return compareInt64Float64(ai, bf), true
+	}
+	if aNum && bInt {
+		return -compareInt64Float64(bi, af), true
+	}
 	if aNum && bNum {
 		switch {
 		case af < bf:
-			return -1
+			return -1, true
 		case af > bf:
-			return 1
+			return 1, true
 		default:
-			return 0
+			return 0, true
 		}
 	}
-	return strings.Compare(fmt.Sprint(a), fmt.Sprint(b))
+	return 0, false
+}
+
+func compareInt64Float64(i int64, f float64) int {
+	const (
+		minInt64Float = -9223372036854775808.0
+		maxInt64Bound = 9223372036854775808.0
+	)
+	if math.IsNaN(f) {
+		return 0
+	}
+	if f < minInt64Float {
+		return 1
+	}
+	if f >= maxInt64Bound {
+		return -1
+	}
+	tf := math.Trunc(f)
+	ti := int64(tf)
+	if i < ti {
+		return -1
+	}
+	if i > ti {
+		return 1
+	}
+	switch {
+	case f > tf:
+		return -1
+	case f < tf:
+		return 1
+	default:
+		return 0
+	}
 }
 
 func toInt64(v any) (int64, bool) {

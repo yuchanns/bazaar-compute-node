@@ -11,7 +11,9 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -239,10 +241,7 @@ func (s *PluginCollectionStore) Put(ctx context.Context, pluginID, instanceID, c
 		if err != nil {
 			return fmt.Errorf("storage: collection %q index field %q: %w", collection, field, err)
 		}
-		valHash := ""
-		if typ != "number" {
-			valHash = hashIndexText(valText)
-		}
+		valHash := hashIndexText(valText)
 		if db.Dialect == DialectMySQL {
 			if _, err := tx.ExecContext(ctx,
 				db.Rebind(`INSERT INTO plugin_doc_indexes (plugin_id, instance_id, collection, field, val_hash, val_text, val_num, doc_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -478,8 +477,8 @@ func (s *PluginCollectionStore) filterDocIDs(
 		var rows *sql.Rows
 		if typ == "number" {
 			rows, err = db.QueryContext(ctx,
-				`SELECT doc_id FROM plugin_doc_indexes WHERE plugin_id = ? AND instance_id = ? AND collection = ? AND field = ? AND val_num = ?`,
-				pluginID, instanceID, collection, field, valNum.Float64,
+				`SELECT doc_id FROM plugin_doc_indexes WHERE plugin_id = ? AND instance_id = ? AND collection = ? AND field = ? AND val_hash = ? AND val_text = ? AND val_num = ?`,
+				pluginID, instanceID, collection, field, hashIndexText(valText), valText, valNum.Float64,
 			)
 		} else {
 			rows, err = db.QueryContext(ctx,
@@ -543,24 +542,65 @@ func encodeIndexValue(typ string, val any) (string, sql.NullFloat64, error) {
 		}
 		return "false", sql.NullFloat64{}, nil
 	case "number":
-		switch n := val.(type) {
-		case float64:
-			return "", sql.NullFloat64{Float64: n, Valid: true}, nil
-		case int:
-			return "", sql.NullFloat64{Float64: float64(n), Valid: true}, nil
-		case int64:
-			return "", sql.NullFloat64{Float64: float64(n), Valid: true}, nil
-		case json.Number:
-			f, err := n.Float64()
-			if err != nil {
-				return "", sql.NullFloat64{}, err
-			}
-			return "", sql.NullFloat64{Float64: f, Valid: true}, nil
-		default:
-			return "", sql.NullFloat64{}, fmt.Errorf("expected number, got %T", val)
+		text, num, err := encodeNumericIndexValue(val)
+		if err != nil {
+			return "", sql.NullFloat64{}, err
 		}
+		return text, sql.NullFloat64{Float64: num, Valid: true}, nil
 	default:
 		return "", sql.NullFloat64{}, fmt.Errorf("unsupported index type %q", typ)
+	}
+}
+
+func encodeNumericIndexValue(val any) (string, float64, error) {
+	const (
+		minInt64Float = -9223372036854775808.0 // -2^63 (exact in float64)
+		maxInt64Bound = 9223372036854775808.0  // +2^63 (exact in float64)
+		maxUintBound  = 18446744073709551616.0 // +2^64 (exact in float64)
+	)
+	encodeFloat := func(f float64) (string, float64, error) {
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return "", 0, fmt.Errorf("non-finite number %v is not supported", f)
+		}
+		if f == 0 {
+			f = 0 // canonicalize -0.0
+		}
+		if math.Trunc(f) == f {
+			if f >= minInt64Float && f < maxInt64Bound {
+				return strconv.FormatInt(int64(f), 10), f, nil
+			}
+			if f >= maxInt64Bound && f < maxUintBound {
+				return strconv.FormatUint(uint64(f), 10), f, nil
+			}
+		}
+		return strconv.FormatFloat(f, 'g', -1, 64), f, nil
+	}
+	switch n := val.(type) {
+	case int:
+		return strconv.FormatInt(int64(n), 10), float64(n), nil
+	case int64:
+		return strconv.FormatInt(n, 10), float64(n), nil
+	case uint64:
+		return strconv.FormatUint(n, 10), float64(n), nil
+	case float64:
+		return encodeFloat(n)
+	case json.Number:
+		s := strings.TrimSpace(n.String())
+		if !strings.ContainsAny(s, ".eE") {
+			if i, err := strconv.ParseInt(s, 10, 64); err == nil {
+				return strconv.FormatInt(i, 10), float64(i), nil
+			}
+			if u, err := strconv.ParseUint(s, 10, 64); err == nil {
+				return strconv.FormatUint(u, 10), float64(u), nil
+			}
+		}
+		f, err := n.Float64()
+		if err != nil {
+			return "", 0, err
+		}
+		return encodeFloat(f)
+	default:
+		return "", 0, fmt.Errorf("expected number, got %T", val)
 	}
 }
 
@@ -608,17 +648,55 @@ func normalizeJSONValue(v any) any {
 }
 
 func compareJSONVal(a, b any) int {
-	if ai, aInt := asInt64(a); aInt {
-		if bi, bInt := asInt64(b); bInt {
-			return cmp.Compare(ai, bi)
-		}
+	ai, aInt := asInt64(a)
+	bi, bInt := asInt64(b)
+	if aInt && bInt {
+		return cmp.Compare(ai, bi)
 	}
 	af, aOK := asFloat(a)
 	bf, bOK := asFloat(b)
+	if aInt && bOK {
+		return compareInt64Float64(ai, bf)
+	}
+	if aOK && bInt {
+		return -compareInt64Float64(bi, af)
+	}
 	if aOK && bOK {
 		return cmp.Compare(af, bf)
 	}
 	return strings.Compare(fmt.Sprint(a), fmt.Sprint(b))
+}
+
+func compareInt64Float64(i int64, f float64) int {
+	const (
+		minInt64Float = -9223372036854775808.0
+		maxInt64Bound = 9223372036854775808.0
+	)
+	if math.IsNaN(f) {
+		return 0
+	}
+	if f < minInt64Float {
+		return 1
+	}
+	if f >= maxInt64Bound {
+		return -1
+	}
+	tf := math.Trunc(f)
+	ti := int64(tf)
+	if i < ti {
+		return -1
+	}
+	if i > ti {
+		return 1
+	}
+	switch {
+	case f > tf:
+		return -1
+	case f < tf:
+		return 1
+	default:
+		return 0
+	}
 }
 
 func asInt64(v any) (int64, bool) {

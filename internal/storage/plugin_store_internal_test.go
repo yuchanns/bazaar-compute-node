@@ -98,3 +98,64 @@ func TestPluginCollectionStorePreservesInt64Precision(t *testing.T) {
 		}
 	}
 }
+
+func TestPluginCollectionStoreExactNumericIndexEqualityAndOrder(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(ctx, Target{Driver: DialectSQLite, DSN: ":memory:"})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer db.Close()
+
+	const (
+		nA int64 = 9007199254740992 // 2^53 (exact in float64)
+		nB int64 = 9007199254740993 // 2^53 + 1 (rounds to 2^53 in float64)
+	)
+	cols := NewPluginCollectionStore(db, map[string]map[string]string{
+		"nums": {"n": "number"},
+	})
+	if err := cols.Put(ctx, "p1", "i1", "nums", "d1", map[string]any{"id": "d1", "n": nA}); err != nil {
+		t.Fatalf("Put d1: %v", err)
+	}
+	if err := cols.Put(ctx, "p1", "i1", "nums", "d2", map[string]any{"id": "d2", "n": nB}); err != nil {
+		t.Fatalf("Put d2: %v", err)
+	}
+	if err := cols.Put(ctx, "p1", "i1", "nums", "d3", map[string]any{"id": "d3", "n": float64(42.0)}); err != nil {
+		t.Fatalf("Put d3: %v", err)
+	}
+
+	// Exact int64 query must match only d2, never d1.
+	cntB, err := cols.Count(ctx, "p1", "i1", "nums", map[string]any{"n": nB})
+	if err != nil || cntB != 1 {
+		t.Fatalf("Count(n=%d) = %d, err=%v; want 1", nB, cntB, err)
+	}
+	rowsB, err := cols.Query(ctx, "p1", "i1", "nums", host.CollectionQuery{Where: map[string]any{"n": nB}})
+	if err != nil || len(rowsB) != 1 || rowsB[0]["id"] != "d2" {
+		t.Fatalf("Query(n=%d) = %+v, err=%v; want only d2", nB, rowsB, err)
+	}
+
+	// float64(2^53) must match only d1 (exact value 2^53), never d2 (2^53 + 1).
+	cntA, err := cols.Count(ctx, "p1", "i1", "nums", map[string]any{"n": float64(nA)})
+	if err != nil || cntA != 1 {
+		t.Fatalf("Count(n=float64(%d)) = %d, err=%v; want 1", nA, cntA, err)
+	}
+	rowsA, err := cols.Query(ctx, "p1", "i1", "nums", host.CollectionQuery{Where: map[string]any{"n": float64(nA)}})
+	if err != nil || len(rowsA) != 1 || rowsA[0]["id"] != "d1" {
+		t.Fatalf("Query(n=float64(%d)) = %+v, err=%v; want only d1", nA, rowsA, err)
+	}
+
+	// Canonical integer/float representation: int64(42) matches stored float64(42.0).
+	cnt42, err := cols.Count(ctx, "p1", "i1", "nums", map[string]any{"n": int64(42)})
+	if err != nil || cnt42 != 1 {
+		t.Fatalf("Count(n=42) = %d, err=%v; want 1", cnt42, err)
+	}
+
+	// Ordering by numeric field preserves exact int64 ordering above 2^53.
+	ordered, err := cols.Query(ctx, "p1", "i1", "nums", host.CollectionQuery{OrderBy: "n", Desc: true})
+	if err != nil || len(ordered) != 3 {
+		t.Fatalf("ordered query: %+v err=%v", ordered, err)
+	}
+	if ordered[0]["id"] != "d2" || ordered[1]["id"] != "d1" || ordered[2]["id"] != "d3" {
+		t.Fatalf("unexpected desc order: [%v, %v, %v]", ordered[0]["id"], ordered[1]["id"], ordered[2]["id"])
+	}
+}
