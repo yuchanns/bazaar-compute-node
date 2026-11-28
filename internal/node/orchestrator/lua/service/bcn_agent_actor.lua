@@ -279,14 +279,14 @@ local function establish_session(slot_gen)
 			end
 		end
 		if reuse then
-			return cur, nil
+			return cur, nil, true
 		end
 		close_session()
 	end
 
 	local ok, res_or_err = host_call("open_session", agent_id, actor_id, scope_id, slot_gen)
 	if not ok then
-		return nil, tostring(res_or_err or "harness session failed to open")
+		return nil, tostring(res_or_err or "harness session failed to open"), false
 	end
 	binding = {
 		sessionId = res_or_err.sessionId,
@@ -297,7 +297,7 @@ local function establish_session(slot_gen)
 		slotPluginId = res_or_err.slotPluginId or "",
 		expired = false,
 	}
-	return binding, nil
+	return binding, nil, false
 end
 
 local function execute_turn(batch)
@@ -350,6 +350,7 @@ local function execute_turn(batch)
 	end
 
 	local attempted = {}
+	local reconcile_retried = {}
 	local recorded = false
 
 	while slot and slot.slotGen and slot.slotGen > 0 do
@@ -357,9 +358,11 @@ local function execute_turn(batch)
 			release_all_participants()
 			return
 		end
-		attempted[#attempted + 1] = slot.slotGen
+		if not reconcile_retried[slot.slotGen] then
+			attempted[#attempted + 1] = slot.slotGen
+		end
 
-		local b, est_err = establish_session(slot.slotGen)
+		local b, est_err, reused_session = establish_session(slot.slotGen)
 		if stopped then
 			if b then
 				close_session()
@@ -390,6 +393,7 @@ local function execute_turn(batch)
 			slotPluginId = slot.slotPluginId or "",
 			attemptId = nil,
 			running = false,
+			providerStarted = false,
 			finished = false,
 			terminal = nil,
 			participants = {},
@@ -430,6 +434,10 @@ local function execute_turn(batch)
 				turnId = turn_id,
 				harnessId = slot.slotId,
 			})
+
+			-- 0.3 parity (loop.py): a turn becomes steerable as soon as start_turn is launched,
+			-- without requiring harnesses to emit an explicit turn_started event first.
+			cur.running = true
 
 			local start_returned = false
 			spacenet.fork(function()
@@ -555,19 +563,34 @@ local function execute_turn(batch)
 			close_session()
 		end
 
-		local cur_bound = binding and binding.slotGen or 0
-		local alt = host_call("ban_harness", agent_id, actor_id, slot.slotGen, tostring(term.failureReason or ""), cur_bound, attempted)
-		if alt and alt.slotGen and alt.slotGen > 0 then
-			close_session()
-			slot = alt
+		-- 0.3 parity (loop.py): if a reused idle session died just before start_turn began
+		-- (raced ahead of async session_expired delivery), reconcile once by closing and
+		-- reopening the same harness slot (resuming its persisted provider_thread_id) before
+		-- banning or reporting an error.
+		if
+			est_err == nil
+			and reused_session
+			and needs_reconcile
+			and not cur.providerStarted
+			and not reconcile_retried[slot.slotGen]
+			and (reason_lower == "connection_lost" or reason_lower == "unavailable")
+		then
+			reconcile_retried[slot.slotGen] = true
 		else
-			local part_ids = {}
-			for _, it in pairs(cur.participants) do
-				part_ids[#part_ids + 1] = it.itemId
+			local cur_bound = binding and binding.slotGen or 0
+			local alt = host_call("ban_harness", agent_id, actor_id, slot.slotGen, tostring(term.failureReason or ""), cur_bound, attempted)
+			if alt and alt.slotGen and alt.slotGen > 0 then
+				close_session()
+				slot = alt
+			else
+				local part_ids = {}
+				for _, it in pairs(cur.participants) do
+					part_ids[#part_ids + 1] = it.itemId
+				end
+				host_call("report_turn_error", agent_id, actor_id, part_ids, err_msg, needs_reconcile)
+				release_all_participants()
+				return
 			end
-			host_call("report_turn_error", agent_id, actor_id, part_ids, err_msg, needs_reconcile)
-			release_all_participants()
-			return
 		end
 	end
 
@@ -753,6 +776,7 @@ function CMD.harness_event(ev)
 	elseif t == "turn_started" then
 		if active and matches_active_turn(active, ev) and not active.finished then
 			active.running = true
+			active.providerStarted = true
 		end
 	elseif t == "turn_completed" or t == "turn_failed" or t == "turn_cancelled" then
 		if active and matches_active_turn(active, ev) and not active.finished then

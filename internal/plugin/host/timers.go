@@ -130,12 +130,11 @@ func (m *TimerManager) registerMetatable(s *moelua.State) error {
 	}
 
 	checkTimer := func(s *moelua.State, args []moelua.Value, op string) (*luaTimerHandle, error) {
-		ud, ok := s.CheckUserdata(luatask.Arg(args, 0), timerMetaName)
+		h, ok := s.CheckUserdata[*luaTimerHandle](luatask.Arg(args, 0), timerMetaName)
 		if !ok {
 			return nil, fmt.Errorf("host.timers.%s: expected timer handle (use timer:%s(...))", op, op)
 		}
-		h, ok := ud.(*luaTimerHandle)
-		if !ok || h == nil || h.tm == nil {
+		if h == nil || h.tm == nil {
 			return nil, fmt.Errorf("host.timers.%s: invalid timer handle", op)
 		}
 		return h, nil
@@ -268,10 +267,8 @@ func (m *TimerManager) registerMetatable(s *moelua.State) error {
 			return moelua.Nil(), nil
 		}
 		if key == "id" {
-			if ud, ok := s.CheckUserdata(luatask.Arg(args, 0), timerMetaName); ok {
-				if h, ok := ud.(*luaTimerHandle); ok && h != nil && h.tm != nil {
-					return moelua.Int(int64(h.tm.ID())), nil
-				}
+			if h, ok := s.CheckUserdata[*luaTimerHandle](luatask.Arg(args, 0), timerMetaName); ok && h != nil && h.tm != nil {
+				return moelua.Int(int64(h.tm.ID())), nil
 			}
 			return moelua.Nil(), nil
 		}
@@ -285,11 +282,9 @@ func (m *TimerManager) registerMetatable(s *moelua.State) error {
 	}
 
 	closeFn, err := s.TryNewFunc1("host.timers.__close", func(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
-		if ud, ok := s.CheckUserdata(luatask.Arg(args, 0), timerMetaName); ok {
-			if h, ok := ud.(*luaTimerHandle); ok && h != nil && h.tm != nil {
-				h.tm.Cancel()
-				h.mgr.untrack(h.tm.ID())
-			}
+		if h, ok := s.CheckUserdata[*luaTimerHandle](luatask.Arg(args, 0), timerMetaName); ok && h != nil && h.tm != nil {
+			h.tm.Cancel()
+			h.mgr.untrack(h.tm.ID())
 		}
 		return moelua.Nil(), nil
 	})

@@ -228,7 +228,7 @@ func (o *Orchestrator) startKernel() error {
 		return errors.New("orchestrator: spacenet node not initialized")
 	}
 	rt := o.spaceNet.Runtime()
-	if existing := rt.Ext(kernelStateExtKey); existing != nil && existing != o.kernel {
+	if existing, ok := rt.Ext[any](kernelStateExtKey); ok && existing != o.kernel {
 		return errors.New("orchestrator: spacenet.Node is already bound to another Orchestrator")
 	}
 	rt.SetExt(kernelStateExtKey, o.kernel)
@@ -263,7 +263,7 @@ type bcnHostService struct {
 }
 
 func (h *bcnHostService) Init(actor *spnrt.Actor, _ string) error {
-	ks, ok := actor.Node().Ext(kernelStateExtKey).(*kernelState)
+	ks, ok := actor.Node().Ext[*kernelState](kernelStateExtKey)
 	if !ok || ks == nil {
 		return errors.New("orchestrator: missing kernel state on spacenet.Node")
 	}

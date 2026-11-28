@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -386,6 +387,7 @@ private_hosts = ["127.0.0.1"]
 				emit = emit,
 				env = input.env,
 				approvals = {},
+				skipTurnStarted = cfg.skipTurnStarted == true,
 			}
 			emit({ type = "session_started", sessionId = input.sessionId, providerThreadId = out.providerThreadId, model = out.model })
 			return { sessionId = input.sessionId, providerThreadId = out.providerThreadId, model = out.model }
@@ -394,7 +396,9 @@ private_hosts = ["127.0.0.1"]
 		function M.startTurn(sessionId, input)
 			local sess = sessions[sessionId]
 			assert(sess, "session not open")
-			sess.emit({ type = "turn_started", sessionId = sessionId, turnId = input.turnId })
+			if not sess.skipTurnStarted then
+				sess.emit({ type = "turn_started", sessionId = sessionId, turnId = input.turnId })
+			end
 			local res = http.request({
 				url = baseUrl .. "/turn",
 				method = "POST",
@@ -2226,5 +2230,167 @@ func TestSessionExpiredPreserveThreadVsRefresh(t *testing.T) {
 	}
 	if got, _ := opens[2]["resumeSessionId"].(string); got != "" {
 		t.Fatalf("instruction refresh expected empty resumeSessionId, got %q (opens=%+v)", got, opens)
+	}
+}
+
+func TestMidTurnSteerWithoutTurnStartedEvent(t *testing.T) {
+	chSrv := newFakeChannelServer(t)
+	harnSrv := newFakeHarnessServer(t)
+	harnSrv.steerAccepted = true
+
+	turn1Entered := make(chan struct{}, 1)
+	releaseTurn1 := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseTurn1) }) }
+	defer release()
+
+	harnSrv.nextAction = func(turn map[string]any) map[string]any {
+		env, _ := turn["env"].(map[string]any)
+		c := &bcc.Client{Endpoint: env["BCN_IPC_ENDPOINT"].(string), Token: env["BCN_SESSION_TOKEN"].(string)}
+		var chk conversation.CheckResult
+		_ = c.Call(context.Background(), bcc.MethodMessageCheck, map[string]any{}, &chk)
+		select {
+		case turn1Entered <- struct{}{}:
+		default:
+		}
+		<-releaseTurn1
+		return map[string]any{"outcome": "completed"}
+	}
+
+	agentID := config.NewAgentID()
+	cfg := config.Config{
+		Version: config.CurrentVersion,
+		Agents: []config.AgentConfig{{
+			ID:        agentID,
+			Name:      "NoTurnStartedSteerBot",
+			Mode:      config.ModeSession,
+			Sandbox:   config.SandboxWorkspaceWrite,
+			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnSrv.srv.URL, "skipTurnStarted": true}}},
+		}},
+	}
+	orch, _ := newTestOrchestrator(t, cfg, nil)
+
+	if _, err := orch.ConversationStore().RecordInbound(t.Context(), agentID, "ch-1", "bot-1", conversationInbound("dm:steer-ns", "seed-ns", "u1"), conversation.ReviewApproved); err != nil {
+		t.Fatalf("RecordInbound: %v", err)
+	}
+
+	chSrv.push(map[string]any{
+		"type": "message", "target": "dm:steer-ns", "conversationKey": "dm:steer-ns",
+		"kind": "dm", "providerMsgId": "ns-1", "senderId": "u1", "senderHandle": "u1", "senderType": "human",
+		"body": "turn 1 without turn_started", "mentionsAgent": true,
+	})
+	<-turn1Entered
+
+	chSrv.push(map[string]any{
+		"type": "message", "target": "dm:steer-ns", "conversationKey": "dm:steer-ns",
+		"kind": "dm", "providerMsgId": "ns-2", "senderId": "u1", "senderHandle": "u1", "senderType": "human",
+		"body": "mid-turn steer", "mentionsAgent": true,
+	})
+
+	waitUntil(t, 4*time.Second, func() bool {
+		return len(harnSrv.steerList()) >= 1
+	}, "steerTurn called without explicit turn_started event")
+
+	release()
+	waitUntil(t, 4*time.Second, func() bool {
+		events, err := orch.EventBus().Since(t.Context(), 0, 200)
+		if err != nil {
+			return false
+		}
+		for _, ev := range events {
+			if ev.Type == "harness.turn.steer.accepted" {
+				return true
+			}
+		}
+		return false
+	}, "harness.turn.steer.accepted emitted")
+}
+
+func TestReusedDeadSessionReconcilesAndResumesOnceWithoutBan(t *testing.T) {
+	chSrv := newFakeChannelServer(t)
+	harnSrv := newFakeHarnessServer(t)
+
+	var turnCalls atomic.Int32
+	harnSrv.nextAction = func(turn map[string]any) map[string]any {
+		n := turnCalls.Add(1)
+		env, _ := turn["env"].(map[string]any)
+		c := &bcc.Client{Endpoint: env["BCN_IPC_ENDPOINT"].(string), Token: env["BCN_SESSION_TOKEN"].(string)}
+		if n == 1 {
+			var chk conversation.CheckResult
+			_ = c.Call(context.Background(), bcc.MethodMessageCheck, map[string]any{}, &chk)
+			return map[string]any{"outcome": "completed"}
+		}
+		if n == 2 {
+			// Simulate a dead idle session failing startTurn with connection_lost + reconcile=true
+			// BEFORE async session_expired reached the actor (and before turn_started was emitted).
+			return map[string]any{
+				"outcome":       "failed",
+				"error":         "harness process exited before turn started",
+				"failureReason": "connection_lost",
+				"reconcile":     true,
+			}
+		}
+		var chk conversation.CheckResult
+		_ = c.Call(context.Background(), bcc.MethodMessageCheck, map[string]any{}, &chk)
+		return map[string]any{"outcome": "completed"}
+	}
+
+	agentID := config.NewAgentID()
+	cfg := config.Config{
+		Version: config.CurrentVersion,
+		Agents: []config.AgentConfig{{
+			ID:        agentID,
+			Name:      "DeadIdleRetryBot",
+			Mode:      config.ModeSession,
+			Sandbox:   config.SandboxWorkspaceWrite,
+			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnSrv.srv.URL, "skipTurnStarted": true}}},
+		}},
+	}
+	orch, _ := newTestOrchestrator(t, cfg, nil)
+
+	if _, err := orch.ConversationStore().RecordInbound(t.Context(), agentID, "ch-1", "bot-1", conversationInbound("dm:dead-idle", "seed-di", "u1"), conversation.ReviewApproved); err != nil {
+		t.Fatalf("RecordInbound: %v", err)
+	}
+
+	push := func(id, body string) {
+		chSrv.push(map[string]any{
+			"type": "message", "target": "dm:dead-idle", "conversationKey": "dm:dead-idle",
+			"kind": "dm", "providerMsgId": id, "senderId": "u1", "senderHandle": "u1", "senderType": "human",
+			"body": body, "mentionsAgent": true,
+		})
+	}
+
+	push("di-1", "turn 1")
+	waitUntil(t, 4*time.Second, func() bool {
+		return len(harnSrv.turnList()) >= 1
+	}, "turn 1 completed")
+
+	// Turn 2 hits the stale dead session (call #2 fails connection_lost + reconcile) and MUST
+	// transparently reopen on the same harness resuming providerThreadId (call #3 succeeds)
+	// without banning the harness or reporting an error to the user.
+	push("di-2", "turn 2 after silent idle death")
+	waitUntil(t, 5*time.Second, func() bool {
+		return len(harnSrv.turnList()) >= 3
+	}, "turn 2 retried on reopened session")
+
+	harnSrv.mu.Lock()
+	opens := append([]map[string]any(nil), harnSrv.opens...)
+	harnSrv.mu.Unlock()
+	if len(opens) != 2 {
+		t.Fatalf("expected 2 openSession calls (initial + silent reconcile reopen), got %d: %+v", len(opens), opens)
+	}
+	if got, _ := opens[1]["resumeSessionId"].(string); got != "prov-thread-1" {
+		t.Fatalf("expected reopened session to resume prov-thread-1, got %q", got)
+	}
+	events, err := orch.EventBus().Since(t.Context(), 0, 200)
+	if err != nil {
+		t.Fatalf("EventBus.Since: %v", err)
+	}
+	for _, ev := range events {
+		if ev.Type == "harness.pool.banned" || ev.Type == "harness.error_feedback.sent" {
+			t.Fatalf("unexpected ban/error event after silent dead-session recovery: %+v", ev)
+		}
 	}
 }
