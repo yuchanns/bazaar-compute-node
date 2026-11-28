@@ -19,6 +19,7 @@ import (
 	"github.com/yuchanns/spacenet/runtime/contrib"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/node/harness"
+	"github.com/yuchanns/bazaar-compute-node/internal/storage"
 	"github.com/yuchanns/bazaar-compute-node/internal/timerwheel"
 )
 
@@ -94,14 +95,50 @@ type kernelState struct {
 	readyOnce sync.Once
 	readyCh   chan struct{}
 
-	seq      atomic.Uint64
-	items    sync.Map // uint64 -> wakeupItem
-	slots    sync.Map // uint64 -> *harnessSlot
-	timers   sync.Map // uint64 -> *kernelTimer
-	attempts sync.Map // uint64 -> *turnAttempt
+	seq         atomic.Uint64
+	items       sync.Map // uint64 -> wakeupItem
+	slots       sync.Map // uint64 -> *harnessSlot
+	timers      sync.Map // uint64 -> *kernelTimer
+	attempts    sync.Map // uint64 -> *turnAttempt
+	actorRoutes sync.Map // actorSessionKey -> map[string]any
 
 	activeMu       sync.RWMutex
 	activeAttempts map[actorSessionKey]*turnAttempt
+}
+
+func (k *kernelState) setActorRoute(agentID, actorID string, meta map[string]any) {
+	if len(meta) == 0 {
+		return
+	}
+	k.actorRoutes.Store(actorSessionKey{agentID: agentID, actorID: actorID}, storage.CloneMeta(meta))
+}
+
+func (k *kernelState) actorRoute(agentID, actorID string) map[string]any {
+	if raw, ok := k.actorRoutes.Load(actorSessionKey{agentID: agentID, actorID: actorID}); ok {
+		if m, ok := raw.(map[string]any); ok {
+			return storage.CloneMeta(m)
+		}
+	}
+	return nil
+}
+
+func (k *kernelState) actorCtx(base context.Context, agentID, actorID string) context.Context {
+	if base == nil {
+		base = context.Background()
+	}
+	if meta := k.actorRoute(agentID, actorID); len(meta) > 0 {
+		return storage.WithRouteMeta(base, meta)
+	}
+	return base
+}
+
+func (k *kernelState) clearAgentRoutes(agentID string) {
+	k.actorRoutes.Range(func(key, _ any) bool {
+		if ask, ok := key.(actorSessionKey); ok && ask.agentID == agentID {
+			k.actorRoutes.Delete(key)
+		}
+		return true
+	})
 }
 
 func newKernelState(o *Orchestrator) *kernelState {
@@ -467,7 +504,7 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 		if len(items) == 0 {
 			return []any{map[string]any{"skip": true}, prevUpgrade}
 		}
-		ctx := ar.ctx
+		ctx := h.kernel.actorCtx(ar.ctx, agentID, actorID)
 		text, unreadMsgs, nextUpgrade, err := ar.buildTurnNotice(ctx, scopeID, prevUpgrade)
 		if err != nil || text == "" {
 			return []any{map[string]any{"skip": true}, nextUpgrade}
@@ -546,7 +583,7 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 		if ar == nil || slot == nil {
 			return []any{false, "harness slot unavailable"}
 		}
-		ctx, cancel := h.opCtx(ar.ctx)
+		ctx, cancel := h.opCtx(h.kernel.actorCtx(ar.ctx, agentID, actorID))
 		defer cancel()
 		res, err := ar.openHarnessSession(ctx, actorID, scopeID, source, slot)
 		if err != nil {
@@ -566,8 +603,9 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 		turnID := asString(argAt(args, 1))
 		sessionID := asString(argAt(args, 2))
 		clientMsgID := asString(argAt(args, 3))
+		actorID := asString(argAt(args, 4))
 		if ar := o.lookupAgent(agentID); ar != nil {
-			_ = ar.recordRuntimeAttempt(ar.ctx, turnID, sessionID, clientMsgID)
+			_ = ar.recordRuntimeAttempt(h.kernel.actorCtx(ar.ctx, agentID, actorID), turnID, sessionID, clientMsgID)
 		}
 		return []any{true}
 
@@ -586,6 +624,7 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 		if ar != nil && ar.ctx != nil {
 			baseCtx = ar.ctx
 		}
+		baseCtx = h.kernel.actorCtx(baseCtx, agentID, actorID)
 		var (
 			turnCtx    context.Context
 			turnCancel context.CancelFunc
@@ -698,7 +737,7 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 			return []any{false, 0, nil, prevUpgrade}
 		}
 		ta := h.kernel.getActiveAttempt(agentID, actorID)
-		ctx := ar.ctx
+		ctx := h.kernel.actorCtx(ar.ctx, agentID, actorID)
 		if ta != nil && ta.ctx != nil {
 			ctx = ta.ctx
 		}
@@ -722,7 +761,7 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 		if accepted {
 			evName = "harness.turn.steer.accepted"
 		}
-		_, _ = o.events.Publish(context.Background(), evName, agentID, actorID, pluginID, map[string]any{
+		_, _ = o.events.Publish(h.kernel.actorCtx(context.Background(), agentID, actorID), evName, agentID, actorID, pluginID, map[string]any{
 			"sessionId": sessionID,
 			"turnId":    turnID,
 			"count":     int(count),
@@ -769,7 +808,7 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 			closeCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			_ = slot.adapter.CloseSession(closeCtx, sessionID)
 			cancel()
-			_, _ = o.events.Publish(context.Background(), "harness.session.stopped", agentID, actorID, pluginID, map[string]any{
+			_, _ = o.events.Publish(h.kernel.actorCtx(context.Background(), agentID, actorID), "harness.session.stopped", agentID, actorID, pluginID, map[string]any{
 				"sessionId": sessionID,
 				"harnessId": slotID,
 			})
@@ -788,7 +827,7 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 			slot.bannedUntil = time.Time{}
 			ar.mu.Unlock()
 			if wasBanned {
-				_, _ = o.events.Publish(context.Background(), "harness.pool.released", agentID, actorID, slot.cfg.PluginID, map[string]any{
+				_, _ = o.events.Publish(h.kernel.actorCtx(context.Background(), agentID, actorID), "harness.pool.released", agentID, actorID, slot.cfg.PluginID, map[string]any{
 					"harnessId": slot.cfg.ID,
 				})
 			}
@@ -829,7 +868,7 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 		if alt != nil {
 			altID = alt.cfg.ID
 		}
-		_, _ = o.events.Publish(context.Background(), "harness.pool.banned", agentID, actorID, slot.cfg.PluginID, map[string]any{
+		_, _ = o.events.Publish(h.kernel.actorCtx(context.Background(), agentID, actorID), "harness.pool.banned", agentID, actorID, slot.cfg.PluginID, map[string]any{
 			"harnessId":     slot.cfg.ID,
 			"banUntilMs":    banUntil.UnixMilli(),
 			"failureReason": failureReason,
@@ -857,7 +896,7 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 		actorID := asString(argAt(args, 1))
 		harnessID := asString(argAt(args, 2))
 		if ar := o.lookupAgent(agentID); ar != nil {
-			ar.saveProviderThreadID(context.Background(), actorID, harnessID, "")
+			ar.saveProviderThreadID(h.kernel.actorCtx(context.Background(), agentID, actorID), actorID, harnessID, "")
 		}
 		return []any{true}
 
@@ -889,7 +928,7 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 		actorID := asString(argAt(args, 2))
 		pluginID := asString(argAt(args, 3))
 		payload := toStringMap(argAt(args, 4))
-		_, _ = o.events.Publish(context.Background(), evName, agentID, actorID, pluginID, payload)
+		_, _ = o.events.Publish(h.kernel.actorCtx(context.Background(), agentID, actorID), evName, agentID, actorID, pluginID, payload)
 		return []any{true}
 
 	default:
@@ -939,6 +978,9 @@ func (o *Orchestrator) supervisorSend(cmd string, args ...any) {
 func (o *Orchestrator) wakeActor(ctx context.Context, agentID, actorID, scopeID string, item wakeupItem) bool {
 	if o.kernel == nil {
 		return false
+	}
+	if len(item.routeMeta) > 0 {
+		o.kernel.setActorRoute(agentID, actorID, item.routeMeta)
 	}
 	itemID := o.kernel.storeItem(item)
 	workLabel := strings.TrimSpace(item.conversation.DisplayName)
@@ -1013,6 +1055,9 @@ func (o *Orchestrator) stopAgentActors(ctx context.Context, agentID string) {
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
 	_, _ = o.supervisorCall(sctx, "stop_agent", agentID)
+	if o.kernel != nil {
+		o.kernel.clearAgentRoutes(agentID)
+	}
 }
 
 func (o *Orchestrator) notifySessionExpired(agentID string, slotGen uint64, sessionID string, preserveThread bool) {

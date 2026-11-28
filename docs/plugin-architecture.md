@@ -162,10 +162,10 @@ sequenceDiagram
 
 | Plugin Kind | Go Adapter Package | Core Exports | Host Integration |
 | --- | --- | --- | --- |
-| `channel` | `internal/node/channel` | `connect`, `send`, `disconnect`, + optional capabilities | Streams `InboundEvent`s into `ConversationStore` and `Orchestrator`; sends outbound replies and generic `InteractionPrompt` cards. |
+| `channel` | `internal/node/channel` | `connect`, `send`, `disconnect`, + optional capabilities | Streams `InboundEvent`s (including optional `meta` for multi-tenant routing) into `ConversationStore` and `Orchestrator`; sends outbound replies and generic `InteractionPrompt` cards. |
 | `harness` | `internal/node/harness` | `openSession`, `startTurn`, `cancelTurn`, `closeSession`, + optional capabilities | Bound to per-conversation SpaceNet agent actors (`bcn_agent_actor.lua`); receives `bcc` IPC credentials via `input.env`; reports unified turn, tool, usage, approval, and quota events. |
 | `bridge` | `internal/node/bridge` | `start`, `stop` | Runs node-wide with scoped `bazaar.api.call` access (`node.*`, `agents.*`, `events.*`, `reviews.*`, `plugins.*`) backed by `EventBus` and orchestrator control methods. |
-| `config-source` | `internal/node/bootstrap` | `load`, `watch`, optional `save` | Supplies live-reloaded `config.toml` documents with revision monotonicity and AES-256-GCM fallback caching (`~/.bcn/cache/`). |
-| `db-resolver` | `internal/node/bootstrap` | `init`, `resolve`, optional `onConfigChange` | Dynamically resolves `(driver, dsn, cacheKey, pool)` targets and pushes cache-key invalidations on credential/topology rotation. |
 
+> Custom configuration sources, external/multi-tenant databases, compile-time embedded Lua plugins (`//go:embed`), and custom Go-backed Lua modules are integrated in Go via the root `package bcn` SDK (`WithConfigSource`, `WithDBSource`, `WithPluginFS`, `WithHostModule`), keeping the core runtime free of bundled SQL drivers and ORM dependencies.
+>
 > Server-host plugin kinds (`theme`, `auth`, `extension`, `relay`) share the same manifest schema, archive verifier, and permission model (`HostKind = "server"`).

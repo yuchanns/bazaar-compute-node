@@ -226,13 +226,15 @@ func migrateDatabase(
 	report *Report,
 	reviewReplies map[string]string,
 ) error {
-	target := storage.Target{
-		Driver:   storage.DialectSQLite,
-		DSN:      filepath.Join(toDir, "node.sqlite3"),
-		CacheKey: "migrate-dst",
-	}
+	var target storage.Target
 	if opts.TargetDB != nil {
 		target = *opts.TargetDB
+	} else {
+		var err error
+		target, err = SQLiteTarget(filepath.Join(toDir, "node.sqlite3"))
+		if err != nil {
+			return err
+		}
 	}
 	// Refuse any SQLite destination that aliases the migration source (including symlink aliases)
 	// BEFORE opening read-write or running migrations, preserving guaranteed 0.3 rollback safety.
@@ -676,8 +678,8 @@ func safePathSegment(s string) string {
 }
 
 func ensureDistinctSQLiteTarget(srcDBPath string, target storage.Target) error {
-	driver := strings.ToLower(strings.TrimSpace(string(target.Driver)))
-	if driver != "" && driver != string(storage.DialectSQLite) && driver != "sqlite3" {
+	driver := strings.ToLower(strings.TrimSpace(target.DriverName))
+	if driver != "" && driver != "sqlite" && driver != "sqlite3" {
 		return nil
 	}
 	dsn := strings.TrimSpace(target.DSN)

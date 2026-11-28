@@ -23,12 +23,16 @@ const (
 // WakeFunc notifies the orchestrator when a reminder fires and persists its system message.
 type WakeFunc func(ctx context.Context, agentID, convID string, msg conversation.Message)
 
+// RouteEnumerator lists active multi-tenant route metadata maps for background reminder scans.
+type RouteEnumerator func(ctx context.Context) ([]map[string]any, error)
+
 // Scheduler materializes due durable reminders using one global frontier timer on timerwheel.Wheel
 // (mirroring 0.3 ReminderScheduler).
 type Scheduler struct {
-	store *Store
-	wheel *timerwheel.Wheel
-	wake  WakeFunc
+	store           *Store
+	wheel           *timerwheel.Wheel
+	wake            WakeFunc
+	routeEnumerator RouteEnumerator
 
 	mu       sync.Mutex
 	running  bool
@@ -50,6 +54,32 @@ func NewScheduler(store *Store, wheel *timerwheel.Wheel, wake WakeFunc) *Schedul
 		store.SetPoke(s.Poke)
 	}
 	return s
+}
+
+// SetRouteEnumerator configures an optional multi-tenant route enumerator used during startup
+// recovery, due materialization, and frontier computation.
+func (s *Scheduler) SetRouteEnumerator(fn RouteEnumerator) {
+	s.mu.Lock()
+	s.routeEnumerator = fn
+	s.mu.Unlock()
+}
+
+func (s *Scheduler) routeContexts(ctx context.Context) ([]context.Context, bool, error) {
+	s.mu.Lock()
+	enum := s.routeEnumerator
+	s.mu.Unlock()
+	if enum == nil {
+		return []context.Context{ctx}, false, nil
+	}
+	routes, err := enum(ctx)
+	if err != nil {
+		return nil, true, err
+	}
+	out := make([]context.Context, 0, len(routes))
+	for _, meta := range routes {
+		out = append(out, storage.WithRouteMeta(ctx, meta))
+	}
+	return out, true, nil
 }
 
 // Poke wakes the frontier wait loop immediately after a reminder is scheduled, snoozed, updated, or canceled.
@@ -125,15 +155,21 @@ func (s *Scheduler) recoverPendingNotifications(ctx context.Context) {
 	if s.wake == nil || s.store == nil || s.store.convStore == nil {
 		return
 	}
-	owners, err := s.store.convStore.ListUnreadOwners(ctx, "")
+	ctxs, _, err := s.routeContexts(ctx)
 	if err != nil {
 		return
 	}
-	for _, owner := range owners {
-		if ctx.Err() != nil {
-			return
+	for _, rctx := range ctxs {
+		owners, err := s.store.convStore.ListUnreadOwners(rctx, "")
+		if err != nil {
+			continue
 		}
-		s.wake(ctx, owner.AgentID, owner.ConversationID, owner.TriggerMessage)
+		for _, owner := range owners {
+			if ctx.Err() != nil {
+				return
+			}
+			s.wake(rctx, owner.AgentID, owner.ConversationID, owner.TriggerMessage)
+		}
 	}
 }
 
@@ -176,18 +212,31 @@ func (s *Scheduler) loop(ctx context.Context, done chan struct{}) {
 			return
 		}
 		if err := s.MaterializeDue(ctx); err != nil {
+			if errors.Is(err, storage.ErrRouteRequired) {
+				s.sleepOrPoke(ctx, wallClockRecheck)
+				continue
+			}
 			s.sleepOrPoke(ctx, cycleRetryDelay)
 			continue
 		}
 		if ctx.Err() != nil {
 			return
 		}
-		frontier, err := s.store.nextScheduled(ctx)
+		frontierAt, hasRoutes, err := s.earliestFrontier(ctx)
 		if err != nil {
+			if errors.Is(err, storage.ErrRouteRequired) {
+				s.sleepOrPoke(ctx, wallClockRecheck)
+				continue
+			}
 			s.sleepOrPoke(ctx, cycleRetryDelay)
 			continue
 		}
-		if frontier == nil || frontier.FireAt <= 0 {
+		if frontierAt <= 0 {
+			if hasRoutes {
+				// Periodically re-enumerate dynamically added routes in addition to immediate Poke wakeups.
+				s.sleepOrPoke(ctx, wallClockRecheck)
+				continue
+			}
 			select {
 			case <-ctx.Done():
 				return
@@ -195,12 +244,42 @@ func (s *Scheduler) loop(ctx context.Context, done chan struct{}) {
 				continue
 			}
 		}
-		remainingMs := frontier.FireAt - s.store.nowMs()
+		remainingMs := frontierAt - s.store.nowMs()
 		if remainingMs <= 0 {
 			continue
 		}
 		s.sleepOrPoke(ctx, clampWaitDelay(remainingMs))
 	}
+}
+
+func (s *Scheduler) earliestFrontier(ctx context.Context) (int64, bool, error) {
+	ctxs, hasEnum, err := s.routeContexts(ctx)
+	if err != nil {
+		return 0, hasEnum, err
+	}
+	var earliest int64
+	var firstErr error
+	for _, rctx := range ctxs {
+		frontier, err := s.store.nextScheduled(rctx)
+		if err != nil {
+			if errors.Is(err, storage.ErrRouteRequired) && !hasEnum {
+				return 0, false, err
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if frontier != nil && frontier.FireAt > 0 {
+			if earliest == 0 || frontier.FireAt < earliest {
+				earliest = frontier.FireAt
+			}
+		}
+	}
+	if earliest == 0 && firstErr != nil {
+		return 0, hasEnum, firstErr
+	}
+	return earliest, hasEnum, nil
 }
 
 // clampWaitDelay applies the wall-clock recheck cap in milliseconds BEFORE converting to
@@ -242,6 +321,25 @@ func (s *Scheduler) sleepOrPoke(ctx context.Context, d time.Duration) {
 
 // MaterializeDue fires all reminders currently due (<= nowMs) in bounded batches and notifies wake.
 func (s *Scheduler) MaterializeDue(ctx context.Context) error {
+	ctxs, hasEnum, err := s.routeContexts(ctx)
+	if err != nil {
+		return err
+	}
+	var firstErr error
+	for _, rctx := range ctxs {
+		if err := s.materializeDueForContext(rctx); err != nil {
+			if errors.Is(err, storage.ErrRouteRequired) && !hasEnum {
+				return err
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
+}
+
+func (s *Scheduler) materializeDueForContext(ctx context.Context) error {
 	type firedEvent struct {
 		agentID string
 		convID  string

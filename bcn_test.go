@@ -1,0 +1,565 @@
+package bcn_test
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"fmt"
+	"io"
+	"log/slog"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/fstest"
+	"time"
+
+	"github.com/yuchanns/spacenet"
+
+	bcn "github.com/yuchanns/bazaar-compute-node"
+	"github.com/yuchanns/bazaar-compute-node/internal/node/bcc"
+	"github.com/yuchanns/bazaar-compute-node/internal/node/conversation"
+	"github.com/yuchanns/bazaar-compute-node/internal/storage/sqlitetest"
+)
+
+type multiTenantSQLiteSource struct {
+	mu      sync.Mutex
+	dbs     map[string]*bcn.DB
+	closes  atomic.Int32
+	scopes  map[bcn.DBScope]int
+	dir     string
+}
+
+func newMultiTenantSQLiteSource(t *testing.T, tenants ...string) *multiTenantSQLiteSource {
+	t.Helper()
+	dir := t.TempDir()
+	src := &multiTenantSQLiteSource{
+		dbs:    make(map[string]*bcn.DB, len(tenants)),
+		scopes: make(map[bcn.DBScope]int),
+		dir:    dir,
+	}
+	for _, tenant := range tenants {
+		stDB, err := sqlitetest.Open(t.Context(), filepath.Join(dir, tenant+".sqlite3"))
+		if err != nil {
+			t.Fatalf("open tenant %s db: %v", tenant, err)
+		}
+		// Wrap the already-migrated *sql.DB with bcn.NewSQLiteDialect().
+		pubDB := bcn.NewDB(stDB.SQL, bcn.NewSQLiteDialect())
+		if err := pubDB.Migrate(t.Context()); err != nil {
+			t.Fatalf("migrate tenant %s db: %v", tenant, err)
+		}
+		src.dbs[tenant] = pubDB
+	}
+	return src
+}
+
+func (s *multiTenantSQLiteSource) DB(ctx context.Context) (*bcn.DB, error) {
+	meta := bcn.RouteMetaFromContext(ctx)
+	tenant, _ := meta["tenant"].(string)
+	if tenant == "" {
+		return nil, bcn.ErrRouteRequired
+	}
+	s.mu.Lock()
+	s.scopes[bcn.DBScopeFromContext(ctx)]++
+	db := s.dbs[tenant]
+	s.mu.Unlock()
+	if db == nil {
+		return nil, fmt.Errorf("unknown tenant %q", tenant)
+	}
+	return db, nil
+}
+
+func (s *multiTenantSQLiteSource) Close() error {
+	s.closes.Add(1)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var firstErr error
+	for _, db := range s.dbs {
+		if err := db.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", desc)
+}
+
+func TestSDKMultiTenantEmbeddedChannelAndZeroExecHarness(t *testing.T) {
+	ctx := t.Context()
+	home := t.TempDir()
+	dbSrc := newMultiTenantSQLiteSource(t, "alpha", "beta")
+
+	// In-process message bus for the embedded Lua channel.
+	inboundCh := make(chan map[string]any, 8)
+	type outboundRecord struct {
+		target string
+		body   string
+		tenant string
+	}
+	var outMu sync.Mutex
+	var outbound []outboundRecord
+
+	// Store per-session env captured by the zero-exec embedded Lua harness.
+	var sessMu sync.Mutex
+	sessionEnv := make(map[string]map[string]string)
+
+	embeddedPlugins := fstest.MapFS{
+		"plugins/app-channel/plugin.toml": {Data: []byte(`
+id = "app-channel"
+name = "In-Process App Channel"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+`)},
+		"plugins/app-channel/index.lua": {Data: []byte(`
+local task = require("bazaar.task")
+local bus = require("app.bus")
+local M = {}
+
+function M.connect(_ctx, _opts, emit)
+	emit({ type = "connected", identity = { id = "app-bot", name = "AppBot" } })
+	task.fork(function()
+		while true do
+			local ok, ev = pcall(bus.recv)
+			if not ok or not ev then
+				return
+			end
+			emit(ev)
+		end
+	end)
+	return {}
+end
+
+function M.send(req)
+	local id = bus.deliver(req)
+	return { status = "sent", ids = { id } }
+end
+
+function M.disconnect()
+	return {}
+end
+
+return M
+`)},
+		"plugins/app-agent/plugin.toml": {Data: []byte(`
+id = "app-agent"
+name = "Zero-Exec In-Process Agent SDK Harness"
+kind = "harness"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+`)},
+		"plugins/app-agent/index.lua": {Data: []byte(`
+local task = require("bazaar.task")
+local agent = require("app.agent")
+local M = {}
+local emitters = {}
+
+function M.openSession(_ctx, _opts, req, emit)
+	local sid = req.sessionId
+	emitters[sid] = emit
+	agent.register(sid, req.env or {})
+	return { sessionId = sid, providerThreadId = "sdk-thread-" .. sid }
+end
+
+function M.startTurn(sid, input)
+	local emit = emitters[sid]
+	task.fork(function()
+		if emit then
+			emit({ type = "turn_started", sessionId = sid, turnId = input.turnId })
+		end
+		local ok, err = pcall(agent.runTurn, sid, input.turnId, input.inputText or "")
+		if emit then
+			if ok then
+				emit({ type = "turn_completed", sessionId = sid, turnId = input.turnId })
+			else
+				emit({ type = "turn_failed", sessionId = sid, turnId = input.turnId, error = tostring(err) })
+			end
+		end
+	end)
+	return { accepted = true }
+end
+
+function M.cancelTurn(_sid, _turnId)
+	return {}
+end
+
+function M.closeSession(sid)
+	emitters[sid] = nil
+	return {}
+end
+
+return M
+`)},
+	}
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	agentID := bcn.NewAgentID()
+	cfg := bcn.Config{
+		Version: bcn.ConfigVersion,
+		Agents: []bcn.AgentConfig{{
+			ID:      agentID,
+			Name:    "sdk_agent",
+			Mode:    bcn.ModeDangerousIndividual,
+			Sandbox: bcn.SandboxDangerFullAccess,
+			Channels: []bcn.PluginConfig{{
+				ID:       "ch-1",
+				PluginID: "app-channel",
+			}},
+			Harnesses: []bcn.PluginConfig{{
+				ID:       "harn-1",
+				PluginID: "app-agent",
+			}},
+		}},
+	}
+
+	node, err := bcn.New(
+		bcn.WithHomeDir(home),
+		bcn.WithHostVersion("0.4.0"),
+		bcn.WithLogger(logger),
+		bcn.WithConfigSource(bcn.StaticConfigSource(cfg)),
+		bcn.WithDBSource(dbSrc),
+		bcn.WithRouteEnumerator(func(context.Context) ([]map[string]any, error) {
+			return []map[string]any{{"tenant": "alpha"}, {"tenant": "beta"}}, nil
+		}),
+		bcn.WithPluginFS(embeddedPlugins),
+		bcn.WithHostModule("app.bus", bcn.HostModule{
+			AllowedPlugins: []string{"app-channel"},
+			Sync: map[string]bcn.HostSyncFunc{
+				"deliver": func(_ context.Context, _ bcn.PluginInfo, args []any) (any, error) {
+					req, _ := args[0].(map[string]any)
+					meta, _ := req["meta"].(map[string]any)
+					tenant, _ := meta["tenant"].(string)
+					outMu.Lock()
+					outbound = append(outbound, outboundRecord{
+						target: fmt.Sprint(req["target"]),
+						body:   fmt.Sprint(req["body"]),
+						tenant: tenant,
+					})
+					id := fmt.Sprintf("out-%d", len(outbound))
+					outMu.Unlock()
+					return id, nil
+				},
+			},
+			Async: map[string]bcn.HostAsyncFunc{
+				"recv": func(callCtx context.Context, _ bcn.PluginInfo, _ []any) (any, error) {
+					select {
+					case ev := <-inboundCh:
+						return ev, nil
+					case <-callCtx.Done():
+						return nil, callCtx.Err()
+					}
+				},
+			},
+		}),
+		bcn.WithHostModule("app.agent", bcn.HostModule{
+			AllowedPlugins: []string{"app-agent"},
+			Sync: map[string]bcn.HostSyncFunc{
+				"register": func(_ context.Context, _ bcn.PluginInfo, args []any) (any, error) {
+					sid, _ := args[0].(string)
+					rawEnv, _ := args[1].(map[string]any)
+					envMap := make(map[string]string, len(rawEnv))
+					for k, v := range rawEnv {
+						if s, ok := v.(string); ok {
+							envMap[k] = s
+						}
+					}
+					sessMu.Lock()
+					sessionEnv[sid] = envMap
+					sessMu.Unlock()
+					return true, nil
+				},
+			},
+			Async: map[string]bcn.HostAsyncFunc{
+				"runTurn": func(callCtx context.Context, _ bcn.PluginInfo, args []any) (any, error) {
+					sid, _ := args[0].(string)
+					sessMu.Lock()
+					envMap := sessionEnv[sid]
+					sessMu.Unlock()
+					client := &bcc.Client{
+						Endpoint: envMap["BCN_IPC_ENDPOINT"],
+						Token:    envMap["BCN_SESSION_TOKEN"],
+					}
+					var chk conversation.CheckResult
+					if err := client.Call(callCtx, bcc.MethodMessageCheck, map[string]any{}, &chk); err != nil {
+						return nil, fmt.Errorf("bcc check: %w", err)
+					}
+					for _, m := range chk.Messages {
+						var sendRes bcc.MessageSendResult
+						if err := client.Call(callCtx, bcc.MethodMessageSend, bcc.MessageSendParams{
+							Target: m.Target,
+							Body:   "echo:" + m.Body,
+						}, &sendRes); err != nil {
+							return nil, fmt.Errorf("bcc send: %w", err)
+						}
+					}
+					return true, nil
+				},
+			},
+		}),
+		bcn.WithVersionCheckInterval(-1),
+		bcn.WithQuotaPollInterval(-1),
+	)
+	if err != nil {
+		t.Fatalf("bcn.New: %v", err)
+	}
+
+	if err := node.Start(ctx); err != nil {
+		t.Fatalf("node.Start (multi-tenant ErrRouteRequired at boot): %v", err)
+	}
+
+	// Emit inbound messages for TWO distinct tenants sharing the SAME conversationKey!
+	for _, tc := range []struct {
+		tenant string
+		body   string
+		msgID  string
+	}{
+		{"alpha", "hello alpha tenant", "p-alpha-1"},
+		{"beta", "hello beta tenant", "p-beta-1"},
+	} {
+		inboundCh <- map[string]any{
+			"type":            "message",
+			"target":          "dm:shared-user",
+			"conversationKey": "app:dm:shared-user",
+			"kind":            "dm",
+			"providerMsgId":   tc.msgID,
+			"senderId":        "u-shared",
+			"senderHandle":    "shared_user",
+			"senderName":      "Shared User",
+			"senderType":      "human",
+			"body":            tc.body,
+			"meta":            map[string]any{"tenant": tc.tenant},
+		}
+	}
+
+	// Approve both tenant conversations via HandleControl with tenant-scoped RouteMeta.
+	for _, tenant := range []string{"alpha", "beta"} {
+		tCtx := bcn.WithRouteMeta(ctx, map[string]any{"tenant": tenant})
+		var convID string
+		waitUntil(t, 5*time.Second, "pending conversation for "+tenant, func() bool {
+			res, err := node.HandleControl(tCtx, "reviews.list", map[string]any{"status": "pending"})
+			if err != nil {
+				return false
+			}
+			m, _ := res.(map[string]any)
+			list, _ := m["reviews"].([]conversation.Conversation)
+			if len(list) == 1 {
+				convID = list[0].ID
+				return true
+			}
+			return false
+		})
+		if _, err := node.HandleControl(tCtx, "reviews.decide", map[string]any{
+			"agentId":        agentID,
+			"conversationId": convID,
+			"decision":       "approved",
+		}); err != nil {
+			t.Fatalf("approve %s: %v", tenant, err)
+		}
+	}
+
+	// Wait for BOTH tenants' outbound replies through the embedded channel plugin.
+	waitUntil(t, 10*time.Second, "both tenant replies", func() bool {
+		outMu.Lock()
+		defer outMu.Unlock()
+		return len(outbound) == 2
+	})
+
+	outMu.Lock()
+	gotByTenant := make(map[string]outboundRecord, len(outbound))
+	for _, rec := range outbound {
+		gotByTenant[rec.tenant] = rec
+	}
+	outMu.Unlock()
+
+	if gotByTenant["alpha"].body != "echo:hello alpha tenant" {
+		t.Fatalf("unexpected alpha reply: %+v", gotByTenant["alpha"])
+	}
+	if gotByTenant["beta"].body != "echo:hello beta tenant" {
+		t.Fatalf("unexpected beta reply: %+v", gotByTenant["beta"])
+	}
+
+	// Verify strict physical database isolation between tenant alpha and tenant beta.
+	assertBodies := func(tenant string, wantSub, forbidSub string) {
+		t.Helper()
+		rows, err := dbSrc.dbs[tenant].SQL.QueryContext(ctx, `SELECT body FROM messages`)
+		if err != nil {
+			t.Fatalf("query %s messages: %v", tenant, err)
+		}
+		defer rows.Close()
+		var bodies []string
+		for rows.Next() {
+			var b string
+			if err := rows.Scan(&b); err != nil {
+				t.Fatal(err)
+			}
+			bodies = append(bodies, b)
+		}
+		joined := strings.Join(bodies, "\n")
+		if !strings.Contains(joined, wantSub) {
+			t.Fatalf("tenant %s db missing expected body %q (got: %q)", tenant, wantSub, joined)
+		}
+		if strings.Contains(joined, forbidSub) {
+			t.Fatalf("CROSS-TENANT DATA LEAK in %s db: found %q in %q", tenant, forbidSub, joined)
+		}
+	}
+	assertBodies("alpha", "echo:hello alpha tenant", "beta")
+	assertBodies("beta", "echo:hello beta tenant", "alpha")
+
+	// Verify DBScope was propagated into DBSource.DB(ctx).
+	dbSrc.mu.Lock()
+	convHits := dbSrc.scopes[bcn.DBScopeConversation]
+	dbSrc.mu.Unlock()
+	if convHits == 0 {
+		t.Fatal("expected DBScopeConversation calls in DBSource")
+	}
+
+	// Node.Close must stop everything and call DBSource.Close exactly once.
+	if err := node.Close(); err != nil {
+		t.Fatalf("node.Close: %v", err)
+	}
+	if err := node.Close(); err != nil {
+		t.Fatalf("second node.Close should be idempotent: %v", err)
+	}
+	if got := dbSrc.closes.Load(); got != 1 {
+		t.Fatalf("expected DBSource.Close called once, got %d", got)
+	}
+}
+
+type migrateSpyDialect struct {
+	bcn.Dialect
+	migrates atomic.Int32
+}
+
+func (d *migrateSpyDialect) Migrate(ctx context.Context, db *sql.DB) error {
+	d.migrates.Add(1)
+	return d.Dialect.Migrate(ctx, db)
+}
+
+func TestSDKValidationAutoMigrateFalseAndCustomSpaceNet(t *testing.T) {
+	ctx := t.Context()
+	home := t.TempDir()
+	stDB, err := sqlitetest.Open(ctx, filepath.Join(home, "sdk.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	spy := &migrateSpyDialect{Dialect: bcn.NewSQLiteDialect()}
+	pubDB := bcn.NewDB(stDB.SQL, spy)
+
+	// Missing required options fail fast.
+	if _, err := bcn.New(); err == nil {
+		t.Fatal("expected error when HomeDir is missing")
+	}
+	if _, err := bcn.New(bcn.WithHomeDir(home)); err == nil {
+		t.Fatal("expected error when ConfigSource is missing")
+	}
+	if _, err := bcn.New(bcn.WithHomeDir(home), bcn.WithConfigSource(bcn.StaticConfigSource(bcn.DefaultConfig()))); err == nil {
+		t.Fatal("expected error when DBSource is missing")
+	}
+
+	// Reserved bazaar.* HostModule name rejected.
+	if _, err := bcn.New(
+		bcn.WithHomeDir(home),
+		bcn.WithConfigSource(bcn.StaticConfigSource(bcn.DefaultConfig())),
+		bcn.WithDBSource(pubDB),
+		bcn.WithHostModule("bazaar.forbidden", bcn.HostModule{}),
+	); err == nil {
+		t.Fatal("expected reserved bazaar.* host module name to fail")
+	}
+
+	// Unauthorized embedded plugin rejected at bcn.New time.
+	unauthFS := fstest.MapFS{
+		"plugin.toml": {Data: []byte(`
+id = "bad-bridge"
+name = "Bad Bridge"
+kind = "bridge"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+`)},
+		"index.lua": {Data: []byte(`
+local priv = require("app.secret")
+local M = {}
+function M.start() return priv.read() end
+function M.stop() end
+return M
+`)},
+	}
+	if _, err := bcn.New(
+		bcn.WithHomeDir(home),
+		bcn.WithConfigSource(bcn.StaticConfigSource(bcn.DefaultConfig())),
+		bcn.WithDBSource(pubDB),
+		bcn.WithHostModule("app.secret", bcn.HostModule{
+			AllowedPlugins: []string{"other-plugin"},
+			Sync: map[string]bcn.HostSyncFunc{
+				"read": func(context.Context, bcn.PluginInfo, []any) (any, error) { return "secret", nil },
+			},
+		}),
+		bcn.WithPluginFS(unauthFS),
+	); err == nil {
+		t.Fatal("expected unauthorized embedded plugin to fail static verification in bcn.New")
+	}
+
+	// Custom SpaceNet + WithAutoMigrate(false).
+	contribs, err := bcn.SpaceNetContribs()
+	if err != nil {
+		t.Fatalf("SpaceNetContribs: %v", err)
+	}
+	snOpts := []spacenet.Option{
+		spacenet.WithDisableOSFS(),
+		spacenet.WithLogOutput(io.Discard),
+	}
+	for _, c := range contribs {
+		snOpts = append(snOpts, spacenet.WithContrib(c))
+	}
+	snNode, err := spacenet.New(snOpts...)
+	if err != nil {
+		t.Fatalf("spacenet.New: %v", err)
+	}
+	defer snNode.Close()
+
+	node, err := bcn.New(
+		bcn.WithHomeDir(home),
+		bcn.WithConfigSource(bcn.StaticConfigSource(bcn.DefaultConfig())),
+		bcn.WithDBSource(pubDB),
+		bcn.WithAutoMigrate(false),
+		bcn.WithSpaceNet(snNode),
+		bcn.WithVersionCheckInterval(-1),
+		bcn.WithQuotaPollInterval(-1),
+	)
+	if err != nil {
+		t.Fatalf("bcn.New with custom SpaceNet: %v", err)
+	}
+	if err := node.Start(ctx); err != nil {
+		t.Fatalf("node.Start: %v", err)
+	}
+	if got := spy.migrates.Load(); got != 0 {
+		t.Fatalf("WithAutoMigrate(false) must skip Dialect.Migrate, got %d calls", got)
+	}
+	if node.SpaceNet() != snNode {
+		t.Fatal("expected node.SpaceNet() to return caller-provided SpaceNet node")
+	}
+	if err := node.Close(); err != nil {
+		t.Fatalf("node.Close: %v", err)
+	}
+}

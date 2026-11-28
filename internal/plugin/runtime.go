@@ -51,6 +51,7 @@ type InstanceConfig struct {
 	KVStore         host.KVStore
 	CollectionStore host.CollectionStore
 	HostAPIHandler  host.HostAPIHandler
+	HostModules     map[string]HostModule
 	LogSink         host.LogSink
 	TimerWheel      *timerwheel.Wheel
 	SpaceNet        *spacenet.Node
@@ -109,11 +110,21 @@ func (i *Instance) closeResources() {
 }
 
 // StartInstance compiles, verifies, wires policy-gated host.* primitives, loads the Lua module,
-// and starts the resident coroutine event loop for an approved plugin receipt.
+// and starts the resident coroutine event loop for an approved plugin receipt (or registered embedded FS plugin).
 func StartInstance(ctx context.Context, store *PackageStore, id string, cfg InstanceConfig) (*Instance, error) {
 	if store == nil {
 		return nil, errors.New("plugin: nil PackageStore")
 	}
+	if arc, rec, ok := store.EmbeddedArchive(id); ok {
+		if !rec.Enabled {
+			return nil, fmt.Errorf("%w: %s", ErrPluginDisabled, id)
+		}
+		if !arc.Manifest.Kind.UsesCode() {
+			return nil, ErrThemeNotRunnable
+		}
+		return startArchiveInstance(ctx, arc, rec.ApprovedPermissions, rec.Overrides, cfg)
+	}
+
 	rec, ok, err := store.Get(id)
 	if err != nil {
 		return nil, err
@@ -128,18 +139,21 @@ func StartInstance(ctx context.Context, store *PackageStore, id string, cfg Inst
 		return nil, fmt.Errorf("%w: %s (status=%s)", ErrNotApproved, id, rec.Status)
 	}
 
-	insp, err := store.InspectArchive(ctx, store.PackagePath(id), rec.SHA256)
+	arc, err := InspectArchiveFile(store.PackagePath(id), store.HostKind, store.HostVersion, store.Limits)
 	if err != nil {
 		return nil, fmt.Errorf("plugin: verify installed archive %q: %w", id, err)
 	}
-	if diff := AddedPermissions(rec.ApprovedPermissions, insp.Archive.Manifest.Permissions); !diff.IsEmpty() {
+	if rec.SHA256 != "" && !strings.EqualFold(arc.SHA256, strings.TrimSpace(rec.SHA256)) {
+		return nil, fmt.Errorf("plugin: verify installed archive %q: %w: got %s, want %s", id, ErrDigestMismatch, arc.SHA256, rec.SHA256)
+	}
+	if diff := AddedPermissions(rec.ApprovedPermissions, arc.Manifest.Permissions); !diff.IsEmpty() {
 		return nil, fmt.Errorf("%w: %s has unapproved permissions", ErrNotApproved, id)
 	}
-	if !insp.Archive.Manifest.Kind.UsesCode() {
+	if !arc.Manifest.Kind.UsesCode() {
 		return nil, ErrThemeNotRunnable
 	}
 
-	return startArchiveInstance(ctx, insp.Archive, rec.ApprovedPermissions, rec.Overrides, cfg)
+	return startArchiveInstance(ctx, arc, rec.ApprovedPermissions, rec.Overrides, cfg)
 }
 
 func startArchiveInstance(
@@ -156,7 +170,21 @@ func startArchiveInstance(
 		return nil, ErrThemeNotRunnable
 	}
 
-	mod, err := CompileAndVerifyArchive(ctx, arc)
+	instID := cfg.InstanceID
+	if instID == "" {
+		instID = arc.Manifest.ID
+	}
+	info := PluginInfo{
+		ID:         arc.Manifest.ID,
+		Kind:       arc.Manifest.Kind,
+		InstanceID: instID,
+	}
+	permittedMods, allowedModNames, err := AuthorizedHostModules(cfg.HostModules, info)
+	if err != nil {
+		return nil, err
+	}
+
+	mod, err := CompileAndVerifyArchiveWithModules(ctx, arc, allowedModNames)
 	if err != nil {
 		return nil, err
 	}
@@ -177,10 +205,6 @@ func startArchiveInstance(
 	if memLimit <= 0 {
 		memLimit = DefaultMemoryLimit
 	}
-	instID := cfg.InstanceID
-	if instID == "" {
-		instID = arc.Manifest.ID
-	}
 
 	parent := ctx
 	if parent == nil {
@@ -190,15 +214,17 @@ func startArchiveInstance(
 
 	launchToken := snHost.nextToken()
 	spec := &pluginLaunchSpec{
-		arc:       arc,
-		mod:       mod,
-		approved:  approved,
-		overrides: overrides,
-		cfg:       cfg,
-		memLimit:  memLimit,
-		instID:    instID,
-		instCtx:   instCtx,
-		cancel:    cancel,
+		arc:         arc,
+		mod:         mod,
+		approved:    approved,
+		overrides:   overrides,
+		cfg:         cfg,
+		hostModules: permittedMods,
+		pluginInfo:  info,
+		memLimit:    memLimit,
+		instID:      instID,
+		instCtx:     instCtx,
+		cancel:      cancel,
 	}
 	snHost.pending.Store(launchToken, spec)
 

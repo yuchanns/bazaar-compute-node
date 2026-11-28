@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/yuchanns/bazaar-compute-node/internal/storage"
 )
 
 // Request is a single line-delimited JSON-RPC request over local IPC.
@@ -47,6 +49,7 @@ type SessionClaims struct {
 	WorkspaceDir   string
 	Mode           string
 	IsAdmin        bool
+	RouteMeta      map[string]any
 }
 
 // Handler executes an authenticated IPC method.
@@ -112,6 +115,7 @@ func (s *Server) IssueToken(claims SessionClaims) string {
 	var b [24]byte
 	_, _ = rand.Read(b[:])
 	tok := hex.EncodeToString(b[:])
+	claims.RouteMeta = storage.CloneMeta(claims.RouteMeta)
 	s.mu.Lock()
 	s.tokens[tok] = claims
 	s.mu.Unlock()
@@ -203,6 +207,9 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	if len(claims.RouteMeta) > 0 {
+		reqCtx = storage.WithRouteMeta(reqCtx, claims.RouteMeta)
+	}
 
 	res, err := handler(reqCtx, claims, req.Params)
 	if err != nil {

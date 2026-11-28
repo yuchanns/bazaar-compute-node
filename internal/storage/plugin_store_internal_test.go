@@ -6,16 +6,29 @@ import (
 	"sync"
 	"testing"
 
+	_ "modernc.org/sqlite"
+
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin/host"
 )
 
-func TestPluginCollectionStoreReclaimsDocLocks(t *testing.T) {
-	ctx := context.Background()
-	db, err := Open(ctx, Target{Driver: DialectSQLite, DSN: ":memory:"})
+func openInternalTestSQLite(t *testing.T) *DB {
+	t.Helper()
+	db, err := Open(context.Background(), Target{
+		DriverName:   "sqlite",
+		DSN:          "file:" + t.Name() + "?mode=memory&cache=shared",
+		Dialect:      NewSQLiteDialect(),
+		MaxOpenConns: 1,
+	})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Close()
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+func TestPluginCollectionStoreReclaimsDocLocks(t *testing.T) {
+	ctx := context.Background()
+	db := openInternalTestSQLite(t)
 
 	cols := NewPluginCollectionStore(db, map[string]map[string]string{
 		"items": {"tag": "string"},
@@ -47,11 +60,7 @@ func TestPluginCollectionStoreReclaimsDocLocks(t *testing.T) {
 
 func TestPluginCollectionStorePreservesInt64Precision(t *testing.T) {
 	ctx := context.Background()
-	db, err := Open(ctx, Target{Driver: DialectSQLite, DSN: ":memory:"})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	defer db.Close()
+	db := openInternalTestSQLite(t)
 
 	const wantA int64 = 9007199254740993 // 2^53 + 1 (cannot be represented exactly in float64)
 	const wantB int64 = 9007199254740995 // 2^53 + 3
@@ -101,11 +110,7 @@ func TestPluginCollectionStorePreservesInt64Precision(t *testing.T) {
 
 func TestPluginCollectionStoreExactNumericIndexEqualityAndOrder(t *testing.T) {
 	ctx := context.Background()
-	db, err := Open(ctx, Target{Driver: DialectSQLite, DSN: ":memory:"})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	defer db.Close()
+	db := openInternalTestSQLite(t)
 
 	const (
 		nA int64 = 9007199254740992 // 2^53 (exact in float64)

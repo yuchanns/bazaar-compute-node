@@ -3,6 +3,7 @@ package storage_test
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,16 +14,14 @@ import (
 
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin/host"
 	"github.com/yuchanns/bazaar-compute-node/internal/storage"
+	"github.com/yuchanns/bazaar-compute-node/internal/storage/sqlitetest"
 )
 
 func TestSQLiteRelativeDSN(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
 
-	db, err := storage.Open(context.Background(), storage.Target{
-		Driver: storage.DialectSQLite,
-		DSN:    filepath.Join("rel", "data", "node.sqlite3"),
-	})
+	db, err := sqlitetest.Open(context.Background(), filepath.Join("rel", "data", "node.sqlite3"))
 	if err != nil {
 		t.Fatalf("open relative sqlite DSN failed: %v", err)
 	}
@@ -34,12 +33,107 @@ func TestSQLiteRelativeDSN(t *testing.T) {
 	}
 }
 
-func TestRebindPostgresPlaceholders(t *testing.T) {
-	pg := &storage.DB{Dialect: storage.DialectPostgres}
+func TestDialectSyntaxHelpers(t *testing.T) {
+	pg := &storage.DB{Dialect: storage.NewPostgresDialect()}
 	got := pg.Rebind(`SELECT * FROM plugin_kv WHERE k = '?' AND plugin_id = ? AND instance_id = ?`)
 	want := `SELECT * FROM plugin_kv WHERE k = '?' AND plugin_id = $1 AND instance_id = $2`
 	if got != want {
-		t.Fatalf("got %q, want %q", got, want)
+		t.Fatalf("postgres rebind: got %q, want %q", got, want)
+	}
+	if !pg.SupportsForUpdate() {
+		t.Fatal("expected postgres SupportsForUpdate=true")
+	}
+	if pg.LowerExpr("m.body") != "LOWER(m.body)" {
+		t.Fatalf("unexpected postgres LowerExpr: %q", pg.LowerExpr("m.body"))
+	}
+	pgUpsert := pg.UpsertSQL("settings", []string{"agent_id", "k", "v"}, []string{"agent_id", "k"}, []string{"v"})
+	if !strings.Contains(pgUpsert, "ON CONFLICT(agent_id, k) DO UPDATE SET v = excluded.v") {
+		t.Fatalf("unexpected postgres upsert: %s", pgUpsert)
+	}
+
+	my := &storage.DB{Dialect: storage.NewMySQLDialect()}
+	if !my.SupportsForUpdate() {
+		t.Fatal("expected mysql SupportsForUpdate=true")
+	}
+	myUpsert := my.UpsertSQL("settings", []string{"agent_id", "k", "v"}, []string{"agent_id", "k"}, []string{"v"})
+	if !strings.Contains(myUpsert, "ON DUPLICATE KEY UPDATE v = VALUES(v)") {
+		t.Fatalf("unexpected mysql upsert: %s", myUpsert)
+	}
+
+	sq := storage.NewSQLiteDialect()
+	if sq.SupportsForUpdate() {
+		t.Fatal("expected sqlite SupportsForUpdate=false")
+	}
+	if sq.LowerExpr("m.body") != "unicode_lower(m.body)" {
+		t.Fatalf("unexpected sqlite LowerExpr: %q", sq.LowerExpr("m.body"))
+	}
+	sqBuiltin := &storage.SQLiteDialect{UseBuiltinLower: true}
+	if sqBuiltin.LowerExpr("m.body") != "LOWER(m.body)" {
+		t.Fatalf("unexpected sqlite UseBuiltinLower LowerExpr: %q", sqBuiltin.LowerExpr("m.body"))
+	}
+	wrapped := storage.NoMigrate(sq)
+	if _, ok := wrapped.(storage.TextSearchDialect); !ok {
+		t.Fatal("NoMigrate must preserve optional TextSearchDialect capability")
+	}
+	if err := wrapped.Migrate(context.Background(), nil); err != nil {
+		t.Fatalf("NoMigrate.Migrate should be no-op, got %v", err)
+	}
+}
+
+func TestRouteMetaAndDBScopeContext(t *testing.T) {
+	base := context.Background()
+	if got := storage.RouteMetaFromContext(base); got != nil {
+		t.Fatalf("expected nil route meta on base ctx, got %#v", got)
+	}
+	if got := storage.DBScopeFromContext(base); got != "" {
+		t.Fatalf("expected empty db scope on base ctx, got %q", got)
+	}
+
+	orig := map[string]any{"tenant": "acme", "nested": map[string]any{"region": "us"}}
+	ctx := storage.WithDBScope(storage.WithRouteMeta(base, orig), storage.DBScopeConversation)
+	// Mutating caller map after WithRouteMeta must not affect context snapshot.
+	orig["tenant"] = "mutated"
+	orig["nested"].(map[string]any)["region"] = "eu"
+
+	got := storage.RouteMetaFromContext(ctx)
+	if got["tenant"] != "acme" || got["nested"].(map[string]any)["region"] != "us" {
+		t.Fatalf("route meta was not defensively cloned: %#v", got)
+	}
+	if scope := storage.DBScopeFromContext(ctx); scope != storage.DBScopeConversation {
+		t.Fatalf("got scope %q, want %q", scope, storage.DBScopeConversation)
+	}
+	key1 := storage.RouteKeyFromMeta(map[string]any{"b": 2, "a": 1})
+	key2 := storage.RouteKeyFromMeta(map[string]any{"a": 1, "b": 2})
+	if key1 == "" || key1 != key2 {
+		t.Fatalf("expected deterministic canonical RouteKeyFromMeta, got %q vs %q", key1, key2)
+	}
+}
+
+func TestSQLiteFTS5TrigramPredicate(t *testing.T) {
+	ctx := context.Background()
+	db, err := sqlitetest.Open(ctx, filepath.Join(t.TempDir(), "fts5.sqlite3"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer db.Close()
+
+	ts, ok := db.Dialect.(storage.TextSearchDialect)
+	if !ok {
+		t.Fatal("expected SQLiteDialect to implement TextSearchDialect")
+	}
+	clause, args, handled := ts.TextSearchPredicate("m", "body", []string{"deploy", "go"})
+	if !handled {
+		t.Fatal("expected SQLiteDialect FTS5 trigram TextSearchPredicate to handle >=3-rune fragments")
+	}
+	if !strings.Contains(clause, "messages_fts MATCH ?") || !strings.Contains(clause, "unicode_lower(m.body) LIKE ?") {
+		t.Fatalf("unexpected FTS5 predicate clause: %s", clause)
+	}
+	if len(args) != 3 {
+		t.Fatalf("expected 3 args (1 FTS + 2 LIKE), got %d: %#v", len(args), args)
+	}
+	// Short-only fragments (<3 runes) must fall back cleanly to LIKE.
+	if _, _, shortHandled := ts.TextSearchPredicate("m", "body", []string{"go", "ci"}); shortHandled {
+		t.Fatal("expected short-only fragments (<3 runes) to fall back to standard LIKE")
 	}
 }
 
@@ -51,20 +145,31 @@ func TestSQLiteMigrationsPluginKVCollectionsAndPoolInvalidation(t *testing.T) {
 
 	var current atomic.Int32
 	current.Store(1)
+	var seenScope atomic.Value
 
-	resolver := resolverFunc(func(_ context.Context, _ storage.ResolveRequest) (storage.Target, error) {
-		if current.Load() == 1 {
-			return storage.Target{Driver: storage.DialectSQLite, DSN: dbPath1, CacheKey: "primary"}, nil
+	resolver := storage.ResolverFunc(func(rctx context.Context) (storage.Target, error) {
+		seenScope.Store(storage.DBScopeFromContext(rctx))
+		dsn := dbPath1
+		if current.Load() != 1 {
+			dsn = dbPath2
 		}
-		return storage.Target{Driver: storage.DialectSQLite, DSN: dbPath2, CacheKey: "primary"}, nil
+		target, err := sqlitetest.Target(dsn)
+		if err != nil {
+			return storage.Target{}, err
+		}
+		target.CacheKey = "primary"
+		return target, nil
 	})
 
 	pm := storage.NewPoolManager(resolver, 4)
 	defer pm.Close()
 
-	db1, err := pm.DB(ctx, storage.ResolveRequest{Scope: "node"})
+	db1, err := pm.DB(storage.WithDBScope(ctx, storage.DBScopeNode))
 	if err != nil {
 		t.Fatalf("open db1: %v", err)
+	}
+	if got, _ := seenScope.Load().(storage.DBScope); got != storage.DBScopeNode {
+		t.Fatalf("expected DBScopeNode in resolver ctx, got %q", got)
 	}
 	// Migrations must be idempotent.
 	if err := db1.Migrate(ctx); err != nil {
@@ -145,7 +250,7 @@ func TestSQLiteMigrationsPluginKVCollectionsAndPoolInvalidation(t *testing.T) {
 	// Test pool invalidation & hot swap to rotated DSN!
 	current.Store(2)
 	pm.Invalidate("primary")
-	db2, err := pm.DB(ctx, storage.ResolveRequest{Scope: "node"})
+	db2, err := pm.DB(ctx)
 	if err != nil {
 		t.Fatalf("open rotated db2: %v", err)
 	}
@@ -204,12 +309,15 @@ func TestSQLiteMigrationsPluginKVCollectionsAndPoolInvalidation(t *testing.T) {
 			t.Fatalf("round %d: doc exists=%v but indexed count=%d (orphan/missing index)", round, exists, cnt)
 		}
 	}
-}
 
-type resolverFunc func(ctx context.Context, req storage.ResolveRequest) (storage.Target, error)
-
-func (f resolverFunc) Resolve(ctx context.Context, req storage.ResolveRequest) (storage.Target, error) {
-	return f(ctx, req)
+	// ErrRouteRequired propagation through PoolManager.
+	pmErr := storage.NewPoolManager(storage.ResolverFunc(func(context.Context) (storage.Target, error) {
+		return storage.Target{}, storage.ErrRouteRequired
+	}), 2)
+	defer pmErr.Close()
+	if _, err := pmErr.DB(ctx); !errors.Is(err, storage.ErrRouteRequired) {
+		t.Fatalf("expected ErrRouteRequired, got %v", err)
+	}
 }
 
 func TestSQLiteInMemoryPoolsAreIsolated(t *testing.T) {
@@ -217,19 +325,13 @@ func TestSQLiteInMemoryPoolsAreIsolated(t *testing.T) {
 	tmp := t.TempDir()
 	t.Chdir(tmp)
 
-	db1, err := storage.Open(ctx, storage.Target{
-		Driver: storage.DialectSQLite,
-		DSN:    ":memory:",
-	})
+	db1, err := sqlitetest.Open(ctx, ":memory:")
 	if err != nil {
 		t.Fatalf("open db1: %v", err)
 	}
 	defer db1.Close()
 
-	db2, err := storage.Open(ctx, storage.Target{
-		Driver: storage.DialectSQLite,
-		DSN:    ":memory:",
-	})
+	db2, err := sqlitetest.Open(ctx, ":memory:")
 	if err != nil {
 		t.Fatalf("open db2: %v", err)
 	}
@@ -321,13 +423,10 @@ func TestMigrateUpgradesExistingTablesWithMissingColumns(t *testing.T) {
 	}
 	rawDB.Close()
 
-	// Opening via storage.Open invokes Migrate and must upgrade existing tables in place.
-	db, err := storage.Open(ctx, storage.Target{
-		Driver: storage.DialectSQLite,
-		DSN:    dbPath,
-	})
+	// Opening via sqlitetest.Open invokes Migrate and must upgrade existing tables in place.
+	db, err := sqlitetest.Open(ctx, dbPath)
 	if err != nil {
-		t.Fatalf("storage.Open upgrade failed: %v", err)
+		t.Fatalf("sqlitetest.Open upgrade failed: %v", err)
 	}
 	defer db.Close()
 

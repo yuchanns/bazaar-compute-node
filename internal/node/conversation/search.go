@@ -112,15 +112,11 @@ func (s *Store) SearchMessages(ctx context.Context, req SearchRequest) (*SearchR
 		where = append(where, `c.review_status = ?`)
 		args = append(args, reviewFilter)
 	}
-	lowerFunc := "LOWER"
-	if db.Dialect == storage.DialectSQLite {
-		lowerFunc = "unicode_lower"
-	}
 	if sender == "self" {
 		where = append(where, `m.is_outbound = 1`)
 	} else if sender != "" {
 		tok := strings.TrimPrefix(sender, "@")
-		where = append(where, `m.is_outbound = 0 AND (`+lowerFunc+`(m.sender_handle) = ? OR m.sender_id = ?)`)
+		where = append(where, `m.is_outbound = 0 AND (`+db.LowerExpr("m.sender_handle")+` = ? OR m.sender_id = ?)`)
 		args = append(args, strings.ToLower(tok), tok)
 	}
 	if req.AfterMs != nil {
@@ -136,9 +132,22 @@ func (s *Store) SearchMessages(ctx context.Context, req SearchRequest) (*SearchR
 	corpusWhere := slices.Clone(where)
 	corpusArgs := slices.Clone(args)
 
-	for _, frag := range fragments {
-		where = append(where, lowerFunc+`(m.body) LIKE ? ESCAPE '!'`)
-		args = append(args, "%"+escapeLike(strings.ToLower(frag))+"%")
+	if len(fragments) > 0 {
+		handled := false
+		if ts, ok := db.Dialect.(storage.TextSearchDialect); ok {
+			if clause, tsArgs, okTS := ts.TextSearchPredicate("m", "body", fragments); okTS && strings.TrimSpace(clause) != "" {
+				where = append(where, "("+clause+")")
+				args = append(args, tsArgs...)
+				handled = true
+			}
+		}
+		if !handled {
+			lowerBody := db.LowerExpr("m.body")
+			for _, frag := range fragments {
+				where = append(where, lowerBody+` LIKE ? ESCAPE '!'`)
+				args = append(args, "%"+escapeLike(strings.ToLower(frag))+"%")
+			}
+		}
 	}
 
 	// Terms eligible for BM25 relevance ranking (matches 0.3: len >= 3; otherwise fall back to time).

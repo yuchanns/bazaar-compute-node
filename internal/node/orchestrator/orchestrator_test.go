@@ -25,7 +25,7 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/node/templates"
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin/host"
-	"github.com/yuchanns/bazaar-compute-node/internal/storage"
+	"github.com/yuchanns/bazaar-compute-node/internal/storage/sqlitetest"
 	"github.com/yuchanns/bazaar-compute-node/internal/upgrade"
 )
 
@@ -517,12 +517,9 @@ func waitUntil(t *testing.T, timeout time.Duration, cond func() bool, msg string
 func newTestOrchestrator(t *testing.T, cfg config.Config, mutateOpts func(*orchestrator.Options)) (*orchestrator.Orchestrator, *plugin.PackageStore) {
 	t.Helper()
 	home := t.TempDir()
-	db, err := storage.Open(t.Context(), storage.Target{
-		Driver: storage.DialectSQLite,
-		DSN:    ":memory:",
-	})
+	db, err := sqlitetest.Open(t.Context(), ":memory:")
 	if err != nil {
-		t.Fatalf("storage.Open: %v", err)
+		t.Fatalf("sqlitetest.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
 
@@ -1311,7 +1308,7 @@ func TestHotReloadPreservesSecretsAndReconcilesLive(t *testing.T) {
 	harn2 := newFakeHarnessServer(t)
 
 	home := t.TempDir()
-	db, err := storage.Open(t.Context(), storage.Target{Driver: storage.DialectSQLite, DSN: ":memory:"})
+	db, err := sqlitetest.Open(t.Context(), ":memory:")
 	if err != nil {
 		t.Fatalf("storage.Open: %v", err)
 	}
@@ -1730,7 +1727,7 @@ func TestStartupUnreadRecoveryMaterializesPendingAttachments(t *testing.T) {
 	}
 
 	home := t.TempDir()
-	db, err := storage.Open(t.Context(), storage.Target{Driver: storage.DialectSQLite, DSN: ":memory:"})
+	db, err := sqlitetest.Open(t.Context(), ":memory:")
 	if err != nil {
 		t.Fatalf("storage.Open: %v", err)
 	}
@@ -2444,7 +2441,7 @@ function M.stop() end
 return M
 `)
 
-	db, err := storage.Open(t.Context(), storage.Target{Driver: storage.DialectSQLite, DSN: ":memory:"})
+	db, err := sqlitetest.Open(t.Context(), ":memory:")
 	if err != nil {
 		t.Fatalf("storage.Open: %v", err)
 	}

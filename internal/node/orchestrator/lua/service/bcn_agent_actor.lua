@@ -380,7 +380,7 @@ local function execute_turn(batch)
 		end
 
 		if not recorded then
-			host_call("record_runtime_attempt", agent_id, turn_id, session_id, client_msg_id)
+			host_call("record_runtime_attempt", agent_id, turn_id, session_id, client_msg_id, actor_id)
 			recorded = true
 		end
 

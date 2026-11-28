@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"database/sql"
 	"os"
 	"path/filepath"
@@ -11,9 +10,6 @@ import (
 
 	"github.com/yuchanns/bazaar-compute-node/internal/node/bootstrap"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/config"
-	"github.com/yuchanns/bazaar-compute-node/internal/node/conversation"
-	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
-	"github.com/yuchanns/bazaar-compute-node/internal/storage"
 )
 
 func TestMigrateV03UsesBootstrapConfigSourcePath(t *testing.T) {
@@ -122,109 +118,38 @@ mode = "session"
 	}
 }
 
-func TestMigrateV03PluginConfigSourceRequiresDBOnlyAndResolvesChannelsFromPlugin(t *testing.T) {
-	ctx := context.Background()
+func TestMigrateV03RejectsRemovedPluginBootstrap(t *testing.T) {
 	srcDir := t.TempDir()
 	dstDir := t.TempDir()
-	zips := t.TempDir()
 
-	srcDB, err := sql.Open("sqlite", filepath.Join(srcDir, "bcn.sqlite3"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, stmt := range []string{
-		`CREATE TABLE channel_sessions (id TEXT PRIMARY KEY, channel TEXT, provider_thread_id TEXT, target_kind TEXT, following INTEGER, created_at_ms INTEGER, updated_at_ms INTEGER, agent_id TEXT, target_display_name TEXT, review TEXT)`,
-		`CREATE TABLE messages (message_id TEXT PRIMARY KEY, seq INTEGER, direction TEXT, agent_id TEXT, thread_id TEXT, channel_session_id TEXT, channel TEXT, provider_thread_id TEXT, provider_message_id TEXT, received_at_ms INTEGER, created_at_ms INTEGER, provider_time_ms INTEGER, sender TEXT, message_type TEXT, target TEXT, target_kind TEXT, reply_to_message_id TEXT, body TEXT, mentions_agent INTEGER)`,
-		`INSERT INTO channel_sessions VALUES ('th-1', 'mock-ch', 'dm:u1', 'dm', 1, 1000, 2000, 'ag-1', 'Alice', 'approved')`,
-		`INSERT INTO messages VALUES ('m-1', 1, 'inbound', 'ag-1', 'th-1', 'th-1', 'mock-ch', 'dm:u1', 'pm-1', 1500, 1500, 1500, 'alice', 'human', 'dm:u1', 'dm', '', 'hello', 1)`,
-	} {
-		if _, err := srcDB.Exec(stmt); err != nil {
-			t.Fatal(err)
-		}
-	}
-	_ = srcDB.Close()
 	if err := os.WriteFile(filepath.Join(srcDir, "config.toml"), []byte("[[agents]]\nid = \"ag-1\"\nname = \"Legacy\"\n[[agents.channels]]\nid = \"ch-old\"\nkind = \"mock-ch\"\n[[agents.harnesses]]\nid = \"h-old\"\nkind = \"runner\"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	store := plugin.NewPackageStore(dstDir, plugin.HostNode, HostVersion)
-	arc, err := plugin.PackArchive(map[string][]byte{
-		"plugin.toml": []byte(`
-id = "mock-cfg-src"
-name = "Mock Config Source"
-kind = "config-source"
-version = "0.4.0"
-api_version = 1
-min_host_version = "0.4.0"
-main = "index.lua"
-`),
-		"index.lua": []byte(`
-			return {
-				load = function()
-					return {
-						revision = 3,
-						document = 'version = 1\nrevision = 3\n[[agents]]\nid = "ag-1"\nname = "RemoteBot"\nmode = "session"\n[[agents.channels]]\nid = "ch-remote"\nplugin = "channel-chat"\n[[agents.harnesses]]\nid = "h-remote"\nplugin = "harness-runner"\n'
-					}
-				end,
-				save = function() return { revision = 4, document = '' } end,
-				watch = function() end,
-			}
-		`),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	zipPath := filepath.Join(zips, "mock-cfg-src.zip")
-	if err := os.WriteFile(zipPath, arc, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	insp, err := store.InspectArchive(ctx, zipPath, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.Install(ctx, plugin.InstallOptions{
-		ArchivePath: zipPath,
-		Source:      "local:" + zipPath,
-		ApproveHash: insp.ApprovalHash,
-	}); err != nil {
-		t.Fatal(err)
-	}
-
 	bootPath := filepath.Join(dstDir, "bootstrap.toml")
-	dstDBPath := filepath.Join(dstDir, "node.sqlite3")
-	bootContent := "[config_source]\ntype = \"plugin\"\nplugin = \"mock-cfg-src\"\n\n[db_resolver]\ntype = \"sqlite\"\ndsn = " + quoteTOMLString(dstDBPath) + "\n"
-	if err := os.WriteFile(bootPath, []byte(bootContent), 0o600); err != nil {
+	if err := os.WriteFile(bootPath, []byte("[config_source]\ntype = \"plugin\"\nplugin = \"mock-cfg-src\"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-
 	var out1, errOut1 bytes.Buffer
 	cmd1 := NewRootCmd(bytes.NewReader(nil), &out1, &errOut1)
 	cmd1.SetArgs([]string{"--home", dstDir, "--from", srcDir, "--bootstrap", bootPath})
-	err = cmd1.Execute()
-	if err == nil || !strings.Contains(err.Error(), "--db-only") {
-		t.Fatalf("expected bcn-migrate without --db-only to fail requiring --db-only, got err=%v", err)
+	err := cmd1.Execute()
+	if err == nil || !strings.Contains(err.Error(), "bcn.WithConfigSource") {
+		t.Fatalf("expected plugin config_source bootstrap to fail with Go SDK guidance, got err=%v", err)
 	}
 	if _, statErr := os.Stat(filepath.Join(dstDir, "config.toml")); !os.IsNotExist(statErr) {
-		t.Fatal("unused local config.toml must not be created when bootstrap uses a plugin config source")
+		t.Fatal("destination config.toml must not be created when bootstrap validation fails")
 	}
 
+	if err := os.WriteFile(bootPath, []byte("[db_resolver]\ntype = \"plugin\"\nplugin = \"mock-db\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	var out2, errOut2 bytes.Buffer
 	cmd2 := NewRootCmd(bytes.NewReader(nil), &out2, &errOut2)
-	cmd2.SetArgs([]string{"--home", dstDir, "--from", srcDir, "--bootstrap", bootPath, "--db-only", "--plugin-map", "mock-ch=channel-chat"})
-	if err := cmd2.Execute(); err != nil {
-		t.Fatalf("bcn-migrate --db-only with plugin config-source failed: %v (stderr=%s)", err, errOut2.String())
-	}
-	dstDB, err := storage.Open(ctx, storage.Target{Driver: storage.DialectSQLite, DSN: dstDBPath})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer dstDB.Close()
-	conv, err := conversation.NewStore(dstDB).GetConversation(ctx, "ag-1", "th-1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if conv.ChannelID != "ch-remote" {
-		t.Fatalf("expected conversation ChannelID resolved from active plugin config-source (ch-remote), got %q", conv.ChannelID)
+	cmd2.SetArgs([]string{"--home", dstDir, "--from", srcDir, "--bootstrap", bootPath, "--db-only"})
+	err = cmd2.Execute()
+	if err == nil || !strings.Contains(err.Error(), "bcn.WithDBSource") {
+		t.Fatalf("expected plugin db_resolver bootstrap to fail with Go SDK guidance, got err=%v", err)
 	}
 }
 

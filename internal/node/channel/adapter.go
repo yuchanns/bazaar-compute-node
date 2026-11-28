@@ -61,15 +61,17 @@ type InboundEvent struct {
 	ActionID              string              `json:"actionId,omitempty"`
 	ResponderID           string              `json:"responderId,omitempty"`
 	Error                 string              `json:"error,omitempty"`
+	Meta                  map[string]any      `json:"meta,omitempty"`
 }
 
 // SendRequest is passed to a channel plugin's send() export.
 type SendRequest struct {
-	Target          string   `json:"target"`
-	Body            string   `json:"body"`
-	ReplyToID       string   `json:"replyToId,omitempty"`
-	AttachmentIDs   []string `json:"attachmentIds,omitempty"`
-	AttachmentPaths []string `json:"attachmentPaths,omitempty"`
+	Target          string         `json:"target"`
+	Body            string         `json:"body"`
+	ReplyToID       string         `json:"replyToId,omitempty"`
+	AttachmentIDs   []string       `json:"attachmentIds,omitempty"`
+	AttachmentPaths []string       `json:"attachmentPaths,omitempty"`
+	Meta            map[string]any `json:"meta,omitempty"`
 }
 
 // SendResult is returned by a channel plugin's send() export.
@@ -109,6 +111,7 @@ type InteractionPrompt struct {
 	Body           string              `json:"body"`
 	Actions        []InteractionAction `json:"actions"`
 	TimeoutMs      int64               `json:"timeoutMs,omitempty"`
+	Meta           map[string]any      `json:"meta,omitempty"`
 }
 
 // DMResolveContact provides optional known-sender context alongside a dm:@handle query.

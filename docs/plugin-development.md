@@ -52,7 +52,7 @@ write_only = true
 
 Field constraints:
 - `id`: matches `^[a-z0-9][a-z0-9-]{1,62}$` (2–63 lowercase ASCII letters, digits, or hyphens).
-- `kind`: for Node (`bcn`), one of `"channel"`, `"harness"`, `"bridge"`, `"config-source"`, `"db-resolver"`.
+- `kind`: for Node (`bcn`), one of `"channel"`, `"harness"`, `"bridge"`.
 - `version` / `min_host_version`: strict SemVer (`MAJOR.MINOR.PATCH[-prerelease][+build]`).
 - `api_version`: currently `1`.
 - `main`: required for all Lua plugin kinds; clean relative `.lua` path inside `plugin.zip` (typically `"index.lua"`).
@@ -102,13 +102,11 @@ Plugins execute inside isolated Lua 5.5.1 VMs powered by [`moelua`](https://gith
 
 The manifest validator rejects permissions that do not belong to a plugin's domain:
 
-| Kind | `network` / `private_hosts` | `attachments` | `webhook` | `exec` | `fs_read` | `host_api` | `cache` |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `channel` | Allowed | Allowed | Allowed | Forbidden | Forbidden | Forbidden | Forbidden |
-| `harness` | Allowed | Forbidden | Forbidden | Allowed | Allowed | Forbidden | Forbidden |
-| `bridge` | Allowed | Forbidden | Forbidden | Forbidden | Forbidden | Allowed | Forbidden |
-| `config-source` | Allowed | Forbidden | Forbidden | Forbidden | Forbidden | Forbidden | Allowed |
-| `db-resolver` | Allowed | Forbidden | Forbidden | Forbidden | Forbidden | Forbidden | Allowed |
+| Kind | `network` / `private_hosts` | `attachments` | `webhook` | `exec` | `fs_read` | `host_api` |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `channel` | Allowed | Allowed | Allowed | Forbidden | Forbidden | Forbidden |
+| `harness` | Allowed | Forbidden | Forbidden | Allowed | Allowed | Forbidden |
+| `bridge` | Allowed | Forbidden | Forbidden | Forbidden | Forbidden | Allowed |
 
 > **Network allowlist rules (`permissions.network`)**: Use exact hostnames (`api.telegram.org`) or single-level wildcards (`*.feishu.cn`). Private, loopback, and link-local IPs are blocked by default against DNS rebinding and SSRF unless explicitly approved via `permissions.private_hosts` or local `receipts.json` overrides.
 
@@ -277,15 +275,14 @@ A bridge plugin synchronizes node state, events, and remote control commands wit
 
 ---
 
-## 6. Infrastructure Plugins (`config-source` & `db-resolver`)
+## 6. Embedding BCN as a Go SDK (`package bcn`)
 
-Advanced deployments can replace local `config.toml` or SQLite via `~/.bcn/bootstrap.toml` without modifying `bcn`:
+Rather than configuring infrastructure plugins via `bootstrap.toml`, services that need custom configuration backends, external or multi-tenant databases, compile-time embedded plugins, or custom Go-backed Lua modules embed the root Go package `github.com/yuchanns/bazaar-compute-node`:
 
-- **`kind = "config-source"`**:
-  - Exports: `load(ctx, config)` → `{ document = "<toml>", revision = N }`, `watch(ctx, config, emit)` (calling `emit({ document, revision })` on updates), and optional `save(ctx, config, req)` when capability `"save"` is declared.
-  - Declaring `cache = true` under `[permissions]` enables the host's AES-256-GCM encrypted fallback cache (`~/.bcn/cache/`).
-- **`kind = "db-resolver"`**:
-  - Exports: `init(ctx, config, emit)` (calling `emit({ invalidate = { "cacheKey" } })` on credential/topology rotation), `resolve(ctx, req)` → `{ driver = "sqlite" | "postgres" | "mysql", dsn = "...", cacheKey = "...", pool = { maxOpenConns, maxIdleConns, connMaxLifetimeSec } }`, and optional `onConfigChange` when capability `"on_config_change"` is declared.
+- **Zero bundled SQL drivers in core**: supply any `*sql.DB` pool and `bcn.Dialect` (built-in zero-driver `SQLiteDialect`, `PostgresDialect`, `MySQLDialect`, `NoMigrate(d)`, or a custom `Dialect` / `TextSearchDialect`) via `bcn.WithDBSource`.
+- **Multi-tenant routing**: channels may attach arbitrary routing metadata to `emit({ type = "message", ..., meta = { tenant = "acme" } })`. BCN propagates `RouteMeta` across conversation storage, SpaceNet actors, `bcc` IPC sessions, and outbound `send(req)` (`req.meta`), allowing `DBSource.DB(ctx)` to route per tenant via `bcn.RouteMetaFromContext(ctx)` and `bcn.DBScopeFromContext(ctx)` (returning `bcn.ErrRouteRequired` when no route is bound).
+- **Compile-time embedded plugins (`bcn.WithPluginFS`)**: pass one or more `//go:embed` `fs.FS` trees containing `plugin.toml` + `.lua` files. Embedded plugins undergo full manifest validation, static verification, and Lua sandboxing without disk installation.
+- **Custom host Lua modules (`bcn.WithHostModule`)**: expose Go functions to authorized Lua plugins via `require("<module>")` (non-`bazaar.*` namespace), supporting both synchronous (`Sync`) and coroutine-suspending asynchronous (`Async`) bindings with per-plugin `Allow` access control.
 
 ---
 

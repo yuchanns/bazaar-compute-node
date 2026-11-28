@@ -2,14 +2,9 @@ package bootstrap
 
 import (
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
-	"crypto/rand"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -22,8 +17,6 @@ import (
 	"github.com/BurntSushi/toml"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/node/config"
-	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
-	"github.com/yuchanns/bazaar-compute-node/internal/storage"
 	"github.com/yuchanns/bazaar-compute-node/internal/timerwheel"
 )
 
@@ -35,7 +28,7 @@ const (
 )
 
 // Bootstrap holds the minimal startup settings read from ~/.bcn/bootstrap.toml.
-// Ordinary single-node users need not create bootstrap.toml at all.
+// Ordinary single-node CLI users need not create bootstrap.toml at all.
 type Bootstrap struct {
 	LogLevel     string          `toml:"log_level"`
 	Logging      LoggingConfig   `toml:"logging"`
@@ -133,7 +126,7 @@ func ParseByteSize(raw string) (int64, error) {
 	return int64(bytes), nil
 }
 
-// ComponentConfig selects a built-in implementation or an installed infra plugin.
+// ComponentConfig configures local file config.toml or SQLite database path in bootstrap.toml.
 type ComponentConfig struct {
 	Type    string         `toml:"type"`
 	Plugin  string         `toml:"plugin,omitempty"`
@@ -165,6 +158,8 @@ func Default(homeDir string) Bootstrap {
 }
 
 // Load reads <home>/bootstrap.toml if present, falling back to zero-config local defaults.
+// Standalone CLI bootstrap supports local file config.toml and SQLite only; custom config
+// sources, external databases, and dynamic routing are configured via the Go SDK (package bcn).
 func Load(homeDir, overridePath string) (Bootstrap, error) {
 	def := Default(homeDir)
 	p := strings.TrimSpace(overridePath)
@@ -233,18 +228,38 @@ func Load(homeDir, overridePath string) (Bootstrap, error) {
 		}
 		cfg.Logging.Dir = filepath.Clean(cfg.Logging.Dir)
 	}
+
+	cfg.ConfigSource.Type = strings.ToLower(strings.TrimSpace(cfg.ConfigSource.Type))
 	if cfg.ConfigSource.Type == "" {
 		cfg.ConfigSource.Type = "file"
 	}
-	if cfg.ConfigSource.Type == "file" && cfg.ConfigSource.Path == "" {
-		cfg.ConfigSource.Path = def.ConfigSource.Path
+	switch cfg.ConfigSource.Type {
+	case "file":
+		if strings.TrimSpace(cfg.ConfigSource.Path) == "" {
+			cfg.ConfigSource.Path = def.ConfigSource.Path
+		}
+	case "plugin":
+		return Bootstrap{}, errors.New(`bootstrap: config_source type "plugin" is no longer supported; embed bazaar-compute-node as a Go SDK via bcn.WithConfigSource instead`)
+	default:
+		return Bootstrap{}, fmt.Errorf("bootstrap: unsupported config_source type %q (standalone CLI supports \"file\"; use Go SDK bcn.WithConfigSource for custom sources)", cfg.ConfigSource.Type)
 	}
+
+	cfg.DBResolver.Type = strings.ToLower(strings.TrimSpace(cfg.DBResolver.Type))
 	if cfg.DBResolver.Type == "" {
 		cfg.DBResolver.Type = "sqlite"
 	}
-	if cfg.DBResolver.Type == "sqlite" && cfg.DBResolver.DSN == "" {
-		cfg.DBResolver.DSN = def.DBResolver.DSN
+	switch cfg.DBResolver.Type {
+	case "sqlite", "sqlite3":
+		cfg.DBResolver.Type = "sqlite"
+		if strings.TrimSpace(cfg.DBResolver.DSN) == "" {
+			cfg.DBResolver.DSN = def.DBResolver.DSN
+		}
+	case "plugin":
+		return Bootstrap{}, errors.New(`bootstrap: db_resolver type "plugin" is no longer supported; embed bazaar-compute-node as a Go SDK via bcn.WithDBSource instead`)
+	default:
+		return Bootstrap{}, fmt.Errorf("bootstrap: unsupported db_resolver type %q (standalone CLI supports \"sqlite\"; use Go SDK bcn.WithDBSource for custom databases or dynamic routing)", cfg.DBResolver.Type)
 	}
+
 	return cfg, nil
 }
 
@@ -263,7 +278,7 @@ func expandHomeDir(p string) string {
 	return p
 }
 
-// ConfigSource abstracts built-in file config.toml and plugin-provided config-source implementations.
+// ConfigSource abstracts Node business configuration loading, live change watching, and saving.
 type ConfigSource interface {
 	Load(ctx context.Context) (config.Config, error)
 	Watch(ctx context.Context, onChange func(config.Config)) error
@@ -376,475 +391,4 @@ func (f *FileConfigSource) Close() error {
 		cancel()
 	}
 	return nil
-}
-
-// PluginConfigSource wraps a moelua config-source plugin with local encrypted cache fallback.
-type PluginConfigSource struct {
-	inst           *plugin.Instance
-	options        map[string]any
-	cache          *EncryptedCache
-	cacheMu        sync.Mutex
-	cachedRevision int64
-	watchCancel    context.CancelFunc
-}
-
-// NewPluginConfigSource launches a config-source plugin instance.
-func NewPluginConfigSource(ctx context.Context, store *plugin.PackageStore, pluginID string, options map[string]any, cache *EncryptedCache) (*PluginConfigSource, error) {
-	return NewPluginConfigSourceWithWheel(ctx, store, pluginID, options, cache, nil)
-}
-
-// NewPluginConfigSourceWithWheel launches a config-source plugin instance sharing the host TimerWheel.
-func NewPluginConfigSourceWithWheel(ctx context.Context, store *plugin.PackageStore, pluginID string, options map[string]any, cache *EncryptedCache, wheel *timerwheel.Wheel) (*PluginConfigSource, error) {
-	inst, err := plugin.StartInstance(ctx, store, pluginID, plugin.InstanceConfig{
-		InstanceID: "bootstrap-config-source-" + pluginID,
-		Secrets:    plugin.ExtractWriteOnlySecrets(store, pluginID, options),
-		TimerWheel: wheel,
-	})
-	if err != nil {
-		return nil, err
-	}
-	return &PluginConfigSource{inst: inst, options: options, cache: cache}, nil
-}
-
-// acceptAndCache updates the revision high-water mark and fallback cache atomically under cacheMu.
-// Returns false if rev is strictly older than an already-accepted revision.
-func (p *PluginConfigSource) acceptAndCache(rev int64, raw []byte) bool {
-	p.cacheMu.Lock()
-	defer p.cacheMu.Unlock()
-	if rev > 0 && p.cachedRevision > 0 && rev < p.cachedRevision {
-		return false
-	}
-	if rev > p.cachedRevision {
-		p.cachedRevision = rev
-	}
-	if p.cache != nil && len(raw) > 0 {
-		_ = p.cache.Write("config-source", raw)
-	}
-	return true
-}
-
-func (p *PluginConfigSource) Load(ctx context.Context) (config.Config, error) {
-	raw, err := p.inst.Call(ctx, "load", map[string]any{}, p.options)
-	if err != nil {
-		if p.cache != nil {
-			if cached, cacheErr := p.cache.Read("config-source"); cacheErr == nil {
-				cfg, parseErr := config.ParseTOML(cached)
-				if parseErr == nil {
-					p.cacheMu.Lock()
-					if cfg.Revision > p.cachedRevision {
-						p.cachedRevision = cfg.Revision
-					}
-					p.cacheMu.Unlock()
-				}
-				return cfg, parseErr
-			}
-		}
-		return config.Config{}, fmt.Errorf("bootstrap: config-source load: %w", err)
-	}
-	cfg, rawBytes, err := decodeConfigResult(raw)
-	if err != nil {
-		return config.Config{}, err
-	}
-	p.acceptAndCache(cfg.Revision, rawBytes)
-	return cfg, nil
-}
-
-func (p *PluginConfigSource) Watch(ctx context.Context, onChange func(config.Config)) error {
-	if p.watchCancel != nil {
-		p.watchCancel()
-	}
-	dispatchCtx, cancel := context.WithCancel(ctx)
-	p.watchCancel = cancel
-
-	var qMu sync.Mutex
-	qCond := sync.NewCond(&qMu)
-	var queue []config.Config
-	closed := false
-
-	stopWake := context.AfterFunc(dispatchCtx, func() {
-		qMu.Lock()
-		closed = true
-		qCond.Broadcast()
-		qMu.Unlock()
-	})
-
-	go func() {
-		defer stopWake()
-		for {
-			qMu.Lock()
-			for len(queue) == 0 && !closed {
-				qCond.Wait()
-			}
-			if closed {
-				qMu.Unlock()
-				return
-			}
-			cfg := queue[0]
-			queue[0] = config.Config{}
-			queue = queue[1:]
-			if len(queue) == 0 {
-				queue = nil
-			}
-			qMu.Unlock()
-			if onChange != nil {
-				onChange(cfg)
-			}
-		}
-	}()
-
-	_, err := p.inst.CallWithCallback(ctx, "watch", func(ev any) {
-		cfg, rawBytes, decErr := decodeConfigResult(ev)
-		if decErr != nil {
-			return
-		}
-		if !p.acceptAndCache(cfg.Revision, rawBytes) {
-			return
-		}
-		qMu.Lock()
-		if !closed {
-			queue = append(queue, cfg)
-			qCond.Signal()
-		}
-		qMu.Unlock()
-	}, map[string]any{}, p.options)
-	if err != nil {
-		cancel()
-		return err
-	}
-	return nil
-}
-
-func (p *PluginConfigSource) Save(ctx context.Context, cfg config.Config, expectedRevision int64) (config.Config, error) {
-	migrated, err := config.Migrate(cfg)
-	if err != nil {
-		return config.Config{}, err
-	}
-	if err := migrated.Validate(); err != nil {
-		return config.Config{}, err
-	}
-	doc, err := config.EncodeTOML(migrated)
-	if err != nil {
-		return config.Config{}, err
-	}
-	res, err := p.inst.Call(ctx, "save", map[string]any{}, p.options, map[string]any{
-		"expectedRevision": expectedRevision,
-		"document":         string(doc),
-	})
-	if err != nil {
-		return config.Config{}, err
-	}
-	saved, encoded, err := decodeConfigResult(res)
-	if err != nil {
-		migrated.Revision = expectedRevision + 1
-		saved = migrated
-		encoded, _ = config.EncodeTOML(saved)
-	}
-	p.acceptAndCache(saved.Revision, encoded)
-	return saved, nil
-}
-
-func (p *PluginConfigSource) Close() error {
-	if p.watchCancel != nil {
-		p.watchCancel()
-	}
-	return p.inst.Stop()
-}
-
-func decodeConfigResult(raw any) (config.Config, []byte, error) {
-	m, ok := raw.(map[string]any)
-	if !ok {
-		return config.Config{}, nil, errors.New("bootstrap: config-source returned non-object result")
-	}
-	docStr, ok := m["document"].(string)
-	if !ok {
-		return config.Config{}, nil, errors.New("bootstrap: config-source result missing document string")
-	}
-	cfg, err := config.ParseTOML([]byte(docStr))
-	if err != nil {
-		return config.Config{}, nil, err
-	}
-	switch rev := m["revision"].(type) {
-	case int64:
-		if rev > 0 {
-			cfg.Revision = rev
-		}
-	case float64:
-		if rev > 0 {
-			cfg.Revision = int64(rev)
-		}
-	}
-	encoded, err := config.EncodeTOML(cfg)
-	if err != nil {
-		return config.Config{}, nil, err
-	}
-	return cfg, encoded, nil
-}
-
-// PluginDBResolver wraps a moelua db-resolver plugin and forwards invalidation notifications to PoolManager.
-type PluginDBResolver struct {
-	inst        *plugin.Instance
-	options     map[string]any
-	watchCancel context.CancelFunc
-}
-
-// NewPluginDBResolver starts a db-resolver plugin and runs its init hook with watchEmit.
-func NewPluginDBResolver(ctx context.Context, store *plugin.PackageStore, pluginID string, options map[string]any, onInvalidate func(keys []string)) (*PluginDBResolver, error) {
-	return NewPluginDBResolverWithWheel(ctx, store, pluginID, options, nil, onInvalidate)
-}
-
-// NewPluginDBResolverWithWheel starts a db-resolver plugin sharing the host TimerWheel.
-func NewPluginDBResolverWithWheel(ctx context.Context, store *plugin.PackageStore, pluginID string, options map[string]any, wheel *timerwheel.Wheel, onInvalidate func(keys []string)) (*PluginDBResolver, error) {
-	inst, err := plugin.StartInstance(ctx, store, pluginID, plugin.InstanceConfig{
-		InstanceID: "bootstrap-db-resolver-" + pluginID,
-		Secrets:    plugin.ExtractWriteOnlySecrets(store, pluginID, options),
-		TimerWheel: wheel,
-	})
-	if err != nil {
-		return nil, err
-	}
-	dispatchCtx, cancel := context.WithCancel(context.Background())
-
-	var qMu sync.Mutex
-	qCond := sync.NewCond(&qMu)
-	var queue [][]string
-	closed := false
-
-	stopWake := context.AfterFunc(dispatchCtx, func() {
-		qMu.Lock()
-		closed = true
-		qCond.Broadcast()
-		qMu.Unlock()
-	})
-
-	go func() {
-		defer stopWake()
-		for {
-			qMu.Lock()
-			for len(queue) == 0 && !closed {
-				qCond.Wait()
-			}
-			if closed {
-				qMu.Unlock()
-				return
-			}
-			keys := queue[0]
-			queue[0] = nil
-			queue = queue[1:]
-			if len(queue) == 0 {
-				queue = nil
-			}
-			qMu.Unlock()
-			if onInvalidate != nil {
-				onInvalidate(keys)
-			}
-		}
-	}()
-
-	r := &PluginDBResolver{inst: inst, options: options, watchCancel: cancel}
-	if _, err := inst.CallWithCallback(ctx, "init", func(ev any) {
-		if onInvalidate == nil {
-			return
-		}
-		m, ok := ev.(map[string]any)
-		if !ok {
-			return
-		}
-		var keys []string
-		switch inv := m["invalidate"].(type) {
-		case string:
-			if inv != "" {
-				keys = []string{inv}
-			}
-		case []any:
-			for _, item := range inv {
-				if s, ok := item.(string); ok && s != "" {
-					keys = append(keys, s)
-				}
-			}
-		}
-		if len(keys) > 0 {
-			qMu.Lock()
-			if !closed {
-				queue = append(queue, keys)
-				qCond.Signal()
-			}
-			qMu.Unlock()
-		}
-	}, map[string]any{}, options); err != nil {
-		cancel()
-		_ = inst.Stop()
-		return nil, fmt.Errorf("bootstrap: db-resolver init: %w", err)
-	}
-	return r, nil
-}
-
-func (r *PluginDBResolver) Resolve(ctx context.Context, req storage.ResolveRequest) (storage.Target, error) {
-	raw, err := r.inst.Call(ctx, "resolve", map[string]any{}, map[string]any{
-		"scope": req.Scope,
-		"role":  req.Role,
-		"meta":  req.Meta,
-	})
-	if err != nil {
-		return storage.Target{}, err
-	}
-	b, err := json.Marshal(raw)
-	if err != nil {
-		return storage.Target{}, err
-	}
-	var wire struct {
-		Driver   string `json:"driver"`
-		DSN      string `json:"dsn"`
-		CacheKey string `json:"cacheKey"`
-		Pool     struct {
-			MaxOpenConns       int `json:"maxOpenConns"`
-			MaxIdleConns       int `json:"maxIdleConns"`
-			ConnMaxLifetimeSec int `json:"connMaxLifetimeSec"`
-		} `json:"pool"`
-	}
-	if err := json.Unmarshal(b, &wire); err != nil {
-		return storage.Target{}, err
-	}
-	return storage.Target{
-		Driver:          storage.Dialect(strings.ToLower(wire.Driver)),
-		DSN:             wire.DSN,
-		CacheKey:        wire.CacheKey,
-		MaxOpenConns:    wire.Pool.MaxOpenConns,
-		MaxIdleConns:    wire.Pool.MaxIdleConns,
-		ConnMaxLifetime: time.Duration(wire.Pool.ConnMaxLifetimeSec) * time.Second,
-	}, nil
-}
-
-func (r *PluginDBResolver) Close() error {
-	if r.watchCancel != nil {
-		r.watchCancel()
-	}
-	return r.inst.Stop()
-}
-
-// BuildStaticResolver builds a storage.StaticResolver for built-in sqlite / postgres / mysql bootstrap configs.
-func BuildStaticResolver(cfg ComponentConfig) (storage.Resolver, error) {
-	switch strings.ToLower(cfg.Type) {
-	case "sqlite", "":
-		return storage.StaticResolver{Target: storage.Target{Driver: storage.DialectSQLite, DSN: cfg.DSN, CacheKey: "default"}}, nil
-	case "postgres", "postgresql":
-		return storage.StaticResolver{Target: storage.Target{Driver: storage.DialectPostgres, DSN: cfg.DSN, CacheKey: "default"}}, nil
-	case "mysql":
-		return storage.StaticResolver{Target: storage.Target{Driver: storage.DialectMySQL, DSN: cfg.DSN, CacheKey: "default"}}, nil
-	default:
-		return nil, fmt.Errorf("bootstrap: unsupported static db_resolver type %q", cfg.Type)
-	}
-}
-
-// EncryptedCache stores encrypted fallback blobs under ~/.bcn/cache/ using AES-256-GCM.
-type EncryptedCache struct {
-	mu  sync.RWMutex
-	dir string
-	key [32]byte
-}
-
-// NewEncryptedCache initializes an EncryptedCache under <home>/cache.
-func NewEncryptedCache(homeDir string) (*EncryptedCache, error) {
-	dir := filepath.Join(homeDir, "cache")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, err
-	}
-	keyPath := filepath.Join(dir, ".key")
-	rawKey, err := os.ReadFile(keyPath)
-	if errors.Is(err, os.ErrNotExist) {
-		rawKey = make([]byte, 32)
-		if _, err := io.ReadFull(rand.Reader, rawKey); err != nil {
-			return nil, err
-		}
-		if err := os.WriteFile(keyPath, rawKey, 0o600); err != nil {
-			return nil, err
-		}
-	} else if err != nil {
-		return nil, err
-	}
-	sum := sha256.Sum256(rawKey)
-	return &EncryptedCache{dir: dir, key: sum}, nil
-}
-
-func (c *EncryptedCache) Write(name string, plaintext []byte) error {
-	block, err := aes.NewCipher(c.key[:])
-	if err != nil {
-		return err
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return err
-	}
-	nonce := make([]byte, gcm.NonceSize())
-	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-		return err
-	}
-	sealed := gcm.Seal(nonce, nonce, plaintext, nil)
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	safe := sanitizeCacheName(name)
-	dst := filepath.Join(c.dir, safe+".enc")
-	tmp, err := os.CreateTemp(c.dir, "."+safe+"-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(sealed); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, dst); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
-}
-
-func (c *EncryptedCache) Read(name string) ([]byte, error) {
-	c.mu.RLock()
-	raw, err := os.ReadFile(filepath.Join(c.dir, sanitizeCacheName(name)+".enc"))
-	c.mu.RUnlock()
-	if err != nil {
-		return nil, err
-	}
-	block, err := aes.NewCipher(c.key[:])
-	if err != nil {
-		return nil, err
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
-	}
-	if len(raw) < gcm.NonceSize() {
-		return nil, errors.New("bootstrap: corrupt encrypted cache")
-	}
-	nonce, ct := raw[:gcm.NonceSize()], raw[gcm.NonceSize():]
-	return gcm.Open(nil, nonce, ct, nil)
-}
-
-func sanitizeCacheName(name string) string {
-	return strings.Map(func(r rune) rune {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
-			return r
-		}
-		return '_'
-	}, name)
 }

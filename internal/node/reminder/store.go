@@ -171,7 +171,7 @@ func (s *Store) db(ctx context.Context) (*storage.DB, error) {
 	if s == nil || s.dbSrc == nil {
 		return nil, errors.New("reminder: nil DBSource")
 	}
-	return s.dbSrc.DB(ctx)
+	return s.dbSrc.DB(storage.WithDBScope(ctx, storage.DBScopeReminder))
 }
 
 const reminderSelectCols = `id, agent_id, conversation_id, target, anchor_message_id, anchor_sender_id,

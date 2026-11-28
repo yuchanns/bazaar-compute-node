@@ -8,7 +8,7 @@ import (
 )
 
 func TestMySQLMigrationsAvoidTextLiteralDefaults(t *testing.T) {
-	stmts := coreStatements(DialectMySQL)
+	stmts := coreStatements(dialectKindMySQL)
 	for i, stmt := range stmts {
 		upper := strings.ToUpper(stmt)
 		if strings.Contains(upper, "TEXT NOT NULL DEFAULT") || strings.Contains(upper, "TEXT DEFAULT") {
@@ -16,7 +16,7 @@ func TestMySQLMigrationsAvoidTextLiteralDefaults(t *testing.T) {
 		}
 	}
 	for _, upg := range coreColumnUpgrades {
-		for j, stmt := range columnUpgradeStatements(DialectMySQL, upg) {
+		for j, stmt := range columnUpgradeStatements(dialectKindMySQL, upg) {
 			upper := strings.ToUpper(stmt)
 			if strings.Contains(upper, "TEXT NOT NULL DEFAULT") || strings.Contains(upper, "TEXT DEFAULT") {
 				t.Fatalf("MySQL column upgrade %s.%s statement %d uses unsupported literal DEFAULT on TEXT column:\n%s", upg.table, upg.column, j+1, stmt)
@@ -27,7 +27,7 @@ func TestMySQLMigrationsAvoidTextLiteralDefaults(t *testing.T) {
 
 func TestMySQLCompositeKeysWithinInnoDBLimit(t *testing.T) {
 	const maxInnoDBKeyBytes = 3072
-	stmts := coreStatements(DialectMySQL)
+	stmts := coreStatements(dialectKindMySQL)
 
 	reTable := regexp.MustCompile(`(?is)CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+(\w+)\s*\((.*)\)`)
 	reCol := regexp.MustCompile(`(?i)^\s*(\w+)\s+(VARCHAR\((\d+)\)|BIGINT|DOUBLE\s+PRECISION|TEXT)`)
@@ -100,7 +100,7 @@ func TestMySQLCompositeKeysWithinInnoDBLimit(t *testing.T) {
 }
 
 func TestMySQLIdentityColumnsUseCaseSensitiveCollation(t *testing.T) {
-	stmts := coreStatements(DialectMySQL)
+	stmts := coreStatements(dialectKindMySQL)
 	reVarchar := regexp.MustCompile(`(?i)VARCHAR\(\d+\)(?:\s+CHARACTER\s+SET\s+utf8mb4\s+COLLATE\s+utf8mb4_bin)?`)
 	matchedAny := false
 	for i, stmt := range stmts {
@@ -117,7 +117,7 @@ func TestMySQLIdentityColumnsUseCaseSensitiveCollation(t *testing.T) {
 }
 
 func TestMySQLDocIndexesPreserveUnboundedValTextWithHashLookup(t *testing.T) {
-	stmts := coreStatements(DialectMySQL)
+	stmts := coreStatements(dialectKindMySQL)
 	foundTable := false
 	foundIndex := false
 	for _, stmt := range stmts {

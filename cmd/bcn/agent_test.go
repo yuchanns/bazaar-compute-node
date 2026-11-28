@@ -14,7 +14,6 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/node/harness"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/orchestrator"
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
-	"github.com/yuchanns/bazaar-compute-node/internal/storage"
 )
 
 func TestAgentCommandsHonorBootstrapConfigSource(t *testing.T) {
@@ -377,10 +376,7 @@ func TestAgentReviewOneAndTwoArgParity(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	db, err := storage.Open(t.Context(), storage.Target{
-		Driver: storage.DialectSQLite,
-		DSN:    filepath.Join(home, "node.sqlite3"),
-	})
+	db, err := openStorageSQLite(t.Context(), filepath.Join(home, "node.sqlite3"))
 	if err != nil {
 		t.Fatal(err)
 	}

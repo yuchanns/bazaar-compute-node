@@ -13,15 +13,12 @@ import (
 
 	"github.com/yuchanns/bazaar-compute-node/internal/node/channel"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/conversation"
-	"github.com/yuchanns/bazaar-compute-node/internal/storage"
+	"github.com/yuchanns/bazaar-compute-node/internal/storage/sqlitetest"
 )
 
 func newTestStore(t *testing.T) (*conversation.Store, *atomic.Int64) {
 	t.Helper()
-	db, err := storage.Open(context.Background(), storage.Target{
-		Driver: storage.DialectSQLite,
-		DSN:    filepath.Join(t.TempDir(), "test.sqlite3"),
-	})
+	db, err := sqlitetest.Open(context.Background(), filepath.Join(t.TempDir(), "test.sqlite3"))
 	if err != nil {
 		t.Fatalf("open test sqlite: %v", err)
 	}
@@ -1614,10 +1611,7 @@ func TestSearchUnicodeCaseInsensitiveOnSQLite(t *testing.T) {
 
 func TestCheckMessagesRollsBackAtomicallyOnMidLoopError(t *testing.T) {
 	ctx := context.Background()
-	db, err := storage.Open(ctx, storage.Target{
-		Driver: storage.DialectSQLite,
-		DSN:    filepath.Join(t.TempDir(), "atomic-check.sqlite3"),
-	})
+	db, err := sqlitetest.Open(ctx, filepath.Join(t.TempDir(), "atomic-check.sqlite3"))
 	if err != nil {
 		t.Fatal(err)
 	}

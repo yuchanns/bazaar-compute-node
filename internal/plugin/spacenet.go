@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -146,15 +147,17 @@ func lookupPluginHost(node *spacenet.Node) (*spaceNetPluginHost, error) {
 }
 
 type pluginLaunchSpec struct {
-	arc       *Archive
-	mod       *CompiledModule
-	approved  Permissions
-	overrides PermissionOverrides
-	cfg       InstanceConfig
-	memLimit  int64
-	instID    string
-	instCtx   context.Context
-	cancel    context.CancelFunc
+	arc         *Archive
+	mod         *CompiledModule
+	approved    Permissions
+	overrides   PermissionOverrides
+	cfg         InstanceConfig
+	hostModules map[string]HostModule
+	pluginInfo  PluginInfo
+	memLimit    int64
+	instID      string
+	instCtx     context.Context
+	cancel      context.CancelFunc
 
 	// Populated synchronously by pluginActorService.Init on success.
 	inst *Instance
@@ -219,6 +222,10 @@ func (s *pluginActorService) Init(actor *spnrt.Actor, launchToken string) error 
 			return nil, err
 		}
 		if IsBuiltinHostModule(modSpec) {
+			msg, _ := st.TryString(fmt.Sprintf("\n\thost module %q is not permitted for this plugin", modSpec))
+			return []moelua.Value{msg}, nil
+		}
+		if _, knownCustom := spec.cfg.HostModules[modSpec]; knownCustom {
 			msg, _ := st.TryString(fmt.Sprintf("\n\thost module %q is not permitted for this plugin", modSpec))
 			return []moelua.Value{msg}, nil
 		}
@@ -366,6 +373,19 @@ func (s *pluginActorService) Init(actor *spnrt.Actor, launchToken string) error 
 	if len(policy.AllowedHostAPI) > 0 {
 		if err := host.RegisterHostAPIModule(loop, spec.instCtx, policy.AllowedHostAPI, spec.cfg.HostAPIHandler); err != nil {
 			return err
+		}
+	}
+
+	if len(spec.hostModules) > 0 {
+		modNames := make([]string, 0, len(spec.hostModules))
+		for name := range spec.hostModules {
+			modNames = append(modNames, name)
+		}
+		slices.Sort(modNames)
+		for _, name := range modNames {
+			if err := registerHostModule(loop, state, spec.pluginInfo, name, spec.hostModules[name]); err != nil {
+				return err
+			}
 		}
 	}
 

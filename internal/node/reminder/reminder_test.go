@@ -17,16 +17,13 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/node/conversation"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/ipc"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/reminder"
-	"github.com/yuchanns/bazaar-compute-node/internal/storage"
+	"github.com/yuchanns/bazaar-compute-node/internal/storage/sqlitetest"
 	"github.com/yuchanns/bazaar-compute-node/internal/timerwheel"
 )
 
 func setupReminderEnv(t *testing.T, initialMs int64) (*conversation.Store, *reminder.Store, *atomic.Int64) {
 	t.Helper()
-	db, err := storage.Open(context.Background(), storage.Target{
-		Driver: storage.DialectSQLite,
-		DSN:    filepath.Join(t.TempDir(), "rem.sqlite3"),
-	})
+	db, err := sqlitetest.Open(context.Background(), filepath.Join(t.TempDir(), "rem.sqlite3"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -367,10 +364,7 @@ func TestLordHowe30MinDSTOverlapSelectsFold0(t *testing.T) {
 
 func TestMaterializeDueCommitsTransitionAndSystemMessageAtomically(t *testing.T) {
 	ctx := context.Background()
-	db, err := storage.Open(ctx, storage.Target{
-		Driver: storage.DialectSQLite,
-		DSN:    filepath.Join(t.TempDir(), "atomic-rem.sqlite3"),
-	})
+	db, err := sqlitetest.Open(ctx, filepath.Join(t.TempDir(), "atomic-rem.sqlite3"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -451,10 +445,7 @@ func TestMaterializeDueCommitsTransitionAndSystemMessageAtomically(t *testing.T)
 
 func TestSchedulerStartRecoversPersistedUnreadReminderWake(t *testing.T) {
 	ctx := context.Background()
-	db, err := storage.Open(ctx, storage.Target{
-		Driver: storage.DialectSQLite,
-		DSN:    filepath.Join(t.TempDir(), "recover-rem.sqlite3"),
-	})
+	db, err := sqlitetest.Open(ctx, filepath.Join(t.TempDir(), "recover-rem.sqlite3"))
 	if err != nil {
 		t.Fatal(err)
 	}

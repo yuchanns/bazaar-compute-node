@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"io"
 	"os"
@@ -13,7 +12,6 @@ import (
 
 	"github.com/yuchanns/bazaar-compute-node/cmd/bcn-migrate/internal/v03"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/bootstrap"
-	"github.com/yuchanns/bazaar-compute-node/internal/node/config"
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
 	"github.com/yuchanns/bazaar-compute-node/internal/storage"
 	"github.com/yuchanns/bazaar-compute-node/internal/upgrade"
@@ -21,8 +19,7 @@ import (
 
 const defaultHostVersion = "0.4.0"
 
-// HostVersion is the target 0.4 semver version reported when loading destination
-// config-source or db-resolver plugins during migration.
+// HostVersion is the target 0.4 semver version reported when inspecting destination plugins during migration.
 var HostVersion = defaultHostVersion
 
 func init() {
@@ -102,24 +99,11 @@ func NewRootCmd(in io.Reader, out, errOut io.Writer) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			var targetConfigPath string
-			var targetConfig *config.Config
-			if boot.ConfigSource.Type == "plugin" {
-				if !dbOnly {
-					return fmt.Errorf("bcn-migrate: destination bootstrap uses config_source plugin %q; local config.toml migration is unsupported because the node reads configuration from the plugin — re-run with --db-only and manage agents through the configured config-source plugin", boot.ConfigSource.Plugin)
-				}
-				loadedCfg, err := loadPluginTargetConfig(cmd.Context(), toDir, boot)
-				if err != nil {
-					return fmt.Errorf("bcn-migrate: load destination config from plugin %q: %w", boot.ConfigSource.Plugin, err)
-				}
-				targetConfig = &loadedCfg
-			} else {
-				targetConfigPath = boot.ConfigSource.Path
-			}
+			targetConfigPath := boot.ConfigSource.Path
 
 			var targetDB *storage.Target
 			if !dryRun {
-				resolved, err := resolveMigrateTargetDB(cmd.Context(), toDir, boot)
+				resolved, err := v03.SQLiteTarget(boot.DBResolver.DSN)
 				if err != nil {
 					return err
 				}
@@ -136,7 +120,6 @@ func NewRootCmd(in io.Reader, out, errOut io.Writer) *cobra.Command {
 				TargetDB:         targetDB,
 				TargetConfigPath: targetConfigPath,
 				BootstrapPath:    bootstrapPath,
-				TargetConfig:     targetConfig,
 				AgentID:          agentID,
 				DryRun:           dryRun,
 				DBOnly:           dbOnly,
@@ -248,38 +231,4 @@ func loadInstalledPlugins(toDir string) []v03.InstalledPlugin {
 		out = append(out, ip)
 	}
 	return out
-}
-
-func loadPluginTargetConfig(ctx context.Context, toDir string, boot bootstrap.Bootstrap) (config.Config, error) {
-	if boot.ConfigSource.Plugin == "" {
-		return config.Config{}, fmt.Errorf("config_source.plugin is required when config_source.type = \"plugin\"")
-	}
-	store := plugin.NewPackageStore(toDir, plugin.HostNode, HostVersion)
-	cache, err := bootstrap.NewEncryptedCache(toDir)
-	if err != nil {
-		return config.Config{}, err
-	}
-	src, err := bootstrap.NewPluginConfigSource(ctx, store, boot.ConfigSource.Plugin, boot.ConfigSource.Options, cache)
-	if err != nil {
-		return config.Config{}, err
-	}
-	defer src.Close()
-	return src.Load(ctx)
-}
-
-func resolveMigrateTargetDB(ctx context.Context, toDir string, boot bootstrap.Bootstrap) (storage.Target, error) {
-	if boot.DBResolver.Type == "plugin" && boot.DBResolver.Plugin != "" {
-		store := plugin.NewPackageStore(toDir, plugin.HostNode, HostVersion)
-		pr, err := bootstrap.NewPluginDBResolver(ctx, store, boot.DBResolver.Plugin, boot.DBResolver.Options, nil)
-		if err != nil {
-			return storage.Target{}, err
-		}
-		defer pr.Close()
-		return pr.Resolve(ctx, storage.ResolveRequest{Scope: "node", Role: "primary"})
-	}
-	res, err := bootstrap.BuildStaticResolver(boot.DBResolver)
-	if err != nil {
-		return storage.Target{}, err
-	}
-	return res.Resolve(ctx, storage.ResolveRequest{Scope: "node", Role: "primary"})
 }

@@ -34,15 +34,13 @@ const (
 type Kind string
 
 const (
-	KindChannel      Kind = "channel"
-	KindHarness      Kind = "harness"
-	KindBridge       Kind = "bridge"
-	KindConfigSource Kind = "config-source"
-	KindDBResolver   Kind = "db-resolver"
-	KindTheme        Kind = "theme"
-	KindAuth         Kind = "auth"
-	KindExtension    Kind = "extension"
-	KindRelay        Kind = "relay"
+	KindChannel   Kind = "channel"
+	KindHarness   Kind = "harness"
+	KindBridge    Kind = "bridge"
+	KindTheme     Kind = "theme"
+	KindAuth      Kind = "auth"
+	KindExtension Kind = "extension"
+	KindRelay     Kind = "relay"
 )
 
 var (
@@ -203,17 +201,17 @@ func (k Kind) ValidForHost(hostKind HostKind) bool {
 	switch hostKind {
 	case HostNode:
 		switch k {
-		case KindChannel, KindHarness, KindBridge, KindConfigSource, KindDBResolver:
+		case KindChannel, KindHarness, KindBridge:
 			return true
 		}
 	case HostServer:
 		switch k {
-		case KindTheme, KindAuth, KindExtension, KindRelay, KindConfigSource, KindDBResolver:
+		case KindTheme, KindAuth, KindExtension, KindRelay:
 			return true
 		}
 	case HostAny:
 		switch k {
-		case KindChannel, KindHarness, KindBridge, KindConfigSource, KindDBResolver,
+		case KindChannel, KindHarness, KindBridge,
 			KindTheme, KindAuth, KindExtension, KindRelay:
 			return true
 		}
@@ -267,14 +265,6 @@ func allowedCapabilities(k Kind) map[string]bool {
 		}
 	case KindBridge:
 		return map[string]bool{}
-	case KindConfigSource:
-		return map[string]bool{
-			"save": true,
-		}
-	case KindDBResolver:
-		return map[string]bool{
-			"on_config_change": true,
-		}
 	case KindAuth:
 		return map[string]bool{
 			"oidc":   true,
@@ -367,22 +357,6 @@ func (m *Manifest) validatePermissions() error {
 		}
 		if p.Cache {
 			return errors.New("plugin: bridge plugins cannot request infra cache permission")
-		}
-	case KindConfigSource, KindDBResolver:
-		if len(p.Exec) > 0 {
-			return fmt.Errorf("plugin: %s plugins cannot request exec permission", m.Kind)
-		}
-		if len(p.FSRead) > 0 {
-			return fmt.Errorf("plugin: %s plugins cannot request fs_read permission", m.Kind)
-		}
-		if p.Webhook {
-			return fmt.Errorf("plugin: %s plugins cannot request webhook permission", m.Kind)
-		}
-		if p.Attachments {
-			return fmt.Errorf("plugin: %s plugins cannot request attachments permission", m.Kind)
-		}
-		if len(p.HostAPI) > 0 {
-			return fmt.Errorf("plugin: %s plugins cannot request host_api permission", m.Kind)
 		}
 	case KindAuth, KindRelay:
 		if len(p.Exec) > 0 || len(p.FSRead) > 0 || p.Webhook || p.Attachments || len(p.HostAPI) > 0 {
@@ -553,9 +527,6 @@ func (m *Manifest) validateCollections() error {
 	}
 	if m.Kind == KindTheme {
 		return errors.New("plugin: theme plugins must not declare collections")
-	}
-	if m.Kind == KindConfigSource || m.Kind == KindDBResolver {
-		return fmt.Errorf("plugin: %s plugins cannot declare database collections", m.Kind)
 	}
 	for colName, spec := range m.Collections {
 		if !collectionNamePattern.MatchString(colName) {

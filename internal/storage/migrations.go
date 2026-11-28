@@ -8,6 +8,14 @@ import (
 	"strings"
 )
 
+type dialectKind string
+
+const (
+	dialectKindSQLite   dialectKind = "sqlite"
+	dialectKindPostgres dialectKind = "postgres"
+	dialectKindMySQL    dialectKind = "mysql"
+)
+
 type columnUpgrade struct {
 	table      string
 	column     string
@@ -21,31 +29,32 @@ var coreColumnUpgrades = []columnUpgrade{
 	{table: "messages", column: "metadata_json", defaultVal: "{}"},
 }
 
-// Migrate runs idempotent DDL migrations for Node Core tables and generic plugin storage tables
-// across SQLite, PostgreSQL, and MySQL.
-func (d *DB) Migrate(ctx context.Context) error {
-	stmts := coreStatements(d.Dialect)
+func migrateWithKind(ctx context.Context, db *sql.DB, kind dialectKind) error {
+	if db == nil {
+		return errors.New("storage: nil *sql.DB")
+	}
+	stmts := coreStatements(kind)
 	for i, stmt := range stmts {
-		if _, err := d.SQL.ExecContext(ctx, stmt); err != nil {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
 			// MySQL lacks IF NOT EXISTS on CREATE INDEX in some older versions; ignore duplicate key index error cleanly.
-			if d.Dialect == DialectMySQL && strings.Contains(strings.ToLower(err.Error()), "duplicate key name") {
+			if kind == dialectKindMySQL && strings.Contains(strings.ToLower(err.Error()), "duplicate key name") {
 				continue
 			}
 			return fmt.Errorf("migration statement %d failed: %w", i+1, err)
 		}
 	}
 	for _, upg := range coreColumnUpgrades {
-		if err := d.ensureColumn(ctx, upg); err != nil {
+		if err := ensureColumnWithKind(ctx, db, kind, upg); err != nil {
 			return fmt.Errorf("migration column upgrade %s.%s failed: %w", upg.table, upg.column, err)
 		}
 	}
 	return nil
 }
 
-func (d *DB) hasColumn(ctx context.Context, table, column string) (bool, error) {
-	switch d.Dialect {
-	case DialectSQLite:
-		rows, err := d.SQL.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
+func hasColumnWithKind(ctx context.Context, db *sql.DB, kind dialectKind, table, column string) (bool, error) {
+	switch kind {
+	case dialectKindSQLite:
+		rows, err := db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
 		if err != nil {
 			return false, err
 		}
@@ -67,9 +76,9 @@ func (d *DB) hasColumn(ctx context.Context, table, column string) (bool, error) 
 			}
 		}
 		return false, rows.Err()
-	case DialectPostgres:
+	case dialectKindPostgres:
 		var one int
-		err := d.SQL.QueryRowContext(ctx,
+		err := db.QueryRowContext(ctx,
 			`SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 AND column_name = $2 LIMIT 1`,
 			table, column,
 		).Scan(&one)
@@ -77,9 +86,9 @@ func (d *DB) hasColumn(ctx context.Context, table, column string) (bool, error) 
 			return false, nil
 		}
 		return err == nil, err
-	case DialectMySQL:
+	case dialectKindMySQL:
 		var one int
-		err := d.SQL.QueryRowContext(ctx,
+		err := db.QueryRowContext(ctx,
 			`SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ? LIMIT 1`,
 			table, column,
 		).Scan(&one)
@@ -88,13 +97,13 @@ func (d *DB) hasColumn(ctx context.Context, table, column string) (bool, error) 
 		}
 		return err == nil, err
 	default:
-		return false, fmt.Errorf("unsupported dialect %q", d.Dialect)
+		return false, fmt.Errorf("unsupported dialect %q", kind)
 	}
 }
 
-func columnUpgradeStatements(dialect Dialect, u columnUpgrade) []string {
+func columnUpgradeStatements(kind dialectKind, u columnUpgrade) []string {
 	escapedDefault := strings.ReplaceAll(u.defaultVal, "'", "''")
-	if dialect == DialectMySQL {
+	if kind == dialectKindMySQL {
 		// MySQL forbids literal defaults on TEXT columns and rejects adding NOT NULL TEXT
 		// without a default to a populated table under strict SQL modes.
 		return []string{
@@ -108,17 +117,17 @@ func columnUpgradeStatements(dialect Dialect, u columnUpgrade) []string {
 	}
 }
 
-func (d *DB) ensureColumn(ctx context.Context, u columnUpgrade) error {
-	exists, err := d.hasColumn(ctx, u.table, u.column)
+func ensureColumnWithKind(ctx context.Context, db *sql.DB, kind dialectKind, u columnUpgrade) error {
+	exists, err := hasColumnWithKind(ctx, db, kind, u.table, u.column)
 	if err != nil {
 		return err
 	}
 	if exists {
 		return nil
 	}
-	stmts := columnUpgradeStatements(d.Dialect, u)
+	stmts := columnUpgradeStatements(kind, u)
 	for i, stmt := range stmts {
-		if _, err := d.SQL.ExecContext(ctx, stmt); err != nil {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
 			low := strings.ToLower(err.Error())
 			if i == 0 && (strings.Contains(low, "duplicate column") || strings.Contains(low, "already exists")) {
 				continue
@@ -129,17 +138,17 @@ func (d *DB) ensureColumn(ctx context.Context, u columnUpgrade) error {
 	return nil
 }
 
-func coreStatements(dialect Dialect) []string {
+func coreStatements(kind dialectKind) []string {
 	autoInc := "INTEGER PRIMARY KEY AUTOINCREMENT"
 	textPK := "TEXT PRIMARY KEY"
 	varKey := "TEXT"
 	shortKey := "TEXT"
 	medKey := "TEXT"
 	bigInt := "INTEGER"
-	if dialect == DialectPostgres {
+	if kind == dialectKindPostgres {
 		autoInc = "BIGSERIAL PRIMARY KEY"
 		bigInt = "BIGINT"
-	} else if dialect == DialectMySQL {
+	} else if kind == dialectKindMySQL {
 		const binCollate = "CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
 		autoInc = "BIGINT AUTO_INCREMENT PRIMARY KEY"
 		textPK = "VARCHAR(191) " + binCollate + " PRIMARY KEY"
@@ -152,19 +161,19 @@ func coreStatements(dialect Dialect) []string {
 	}
 
 	idxPrefix := "CREATE INDEX IF NOT EXISTS"
-	if dialect == DialectMySQL {
+	if kind == dialectKindMySQL {
 		idxPrefix = "CREATE INDEX"
 	}
 
 	// MySQL forbids literal defaults on TEXT columns; all INSERT statements bind these columns explicitly.
 	textWithDefault := func(def string) string {
-		if dialect == DialectMySQL {
+		if kind == dialectKindMySQL {
 			return "TEXT NOT NULL"
 		}
 		return fmt.Sprintf("TEXT NOT NULL DEFAULT '%s'", def)
 	}
 	binText := "TEXT NOT NULL DEFAULT ''"
-	if dialect == DialectMySQL {
+	if kind == dialectKindMySQL {
 		binText = "TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL"
 	}
 

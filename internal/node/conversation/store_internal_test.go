@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/node/channel"
-	"github.com/yuchanns/bazaar-compute-node/internal/storage"
+	"github.com/yuchanns/bazaar-compute-node/internal/storage/sqlitetest"
 )
 
 func TestStoreReclaimsKeyLocks(t *testing.T) {
@@ -37,10 +37,7 @@ func TestStoreReclaimsKeyLocks(t *testing.T) {
 
 func TestCheckOneConversationTxSkipsRevokedReview(t *testing.T) {
 	ctx := context.Background()
-	db, err := storage.Open(ctx, storage.Target{
-		Driver: storage.DialectSQLite,
-		DSN:    filepath.Join(t.TempDir(), "revoked.sqlite3"),
-	})
+	db, err := sqlitetest.Open(ctx, filepath.Join(t.TempDir(), "revoked.sqlite3"))
 	if err != nil {
 		t.Fatal(err)
 	}

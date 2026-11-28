@@ -119,32 +119,22 @@ func (b *EventBus) Publish(ctx context.Context, eventType, agentID, actorID, plu
 
 	var seq int64
 	if b.dbSrc != nil {
-		db, err := b.dbSrc.DB(ctx)
+		dbCtx := storage.WithDBScope(ctx, storage.DBScopeAudit)
+		db, err := b.dbSrc.DB(dbCtx)
 		if err != nil {
-			return AuditEvent{}, err
-		}
-		if db.Dialect == storage.DialectPostgres {
-			if err := db.QueryRowContext(ctx,
-				`INSERT INTO audit_events (run_id, event_type, agent_id, actor_id, plugin_id, payload_json, created_at)
-				 VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING seq`,
-				b.runID, eventType, agentID, actorID, pluginID, payloadJSON, nowMs,
-			).Scan(&seq); err != nil {
-				return AuditEvent{}, fmt.Errorf("bridge: insert audit event returning seq: %w", err)
+			if !errors.Is(err, storage.ErrRouteRequired) {
+				return AuditEvent{}, err
 			}
 		} else {
-			res, err := db.ExecContext(ctx,
+			seq, err = db.InsertReturningID(dbCtx, db.SQL,
 				`INSERT INTO audit_events (run_id, event_type, agent_id, actor_id, plugin_id, payload_json, created_at)
 				 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+				"seq",
 				b.runID, eventType, agentID, actorID, pluginID, payloadJSON, nowMs,
 			)
 			if err != nil {
-				return AuditEvent{}, err
+				return AuditEvent{}, fmt.Errorf("bridge: insert audit event: %w", err)
 			}
-			id, err := res.LastInsertId()
-			if err != nil {
-				return AuditEvent{}, fmt.Errorf("bridge: retrieve audit event seq: %w", err)
-			}
-			seq = id
 		}
 	}
 
@@ -177,14 +167,15 @@ func (b *EventBus) Since(ctx context.Context, afterSeq int64, limit int) ([]Audi
 	if b.dbSrc == nil {
 		return nil, nil
 	}
-	db, err := b.dbSrc.DB(ctx)
+	dbCtx := storage.WithDBScope(ctx, storage.DBScopeAudit)
+	db, err := b.dbSrc.DB(dbCtx)
 	if err != nil {
 		return nil, err
 	}
 	if limit <= 0 {
 		limit = 200
 	}
-	rows, err := db.QueryContext(ctx,
+	rows, err := db.QueryContext(dbCtx,
 		`SELECT seq, run_id, event_type, agent_id, actor_id, plugin_id, payload_json, created_at
 		 FROM audit_events WHERE seq > ? ORDER BY seq ASC LIMIT ?`,
 		afterSeq, limit,

@@ -115,7 +115,15 @@ func (s *Store) db(ctx context.Context) (*storage.DB, error) {
 	if s == nil || s.dbSrc == nil {
 		return nil, errors.New("conversation: nil DBSource")
 	}
-	return s.dbSrc.DB(ctx)
+	return s.dbSrc.DB(storage.WithDBScope(ctx, storage.DBScopeConversation))
+}
+
+func inboundLockKey(ctx context.Context, agentID, channelID, key string) string {
+	routeKey := storage.RouteKeyFromMeta(storage.RouteMetaFromContext(ctx))
+	if routeKey == "" {
+		return "inbound:" + agentID + ":" + channelID + ":" + key
+	}
+	return "inbound:" + routeKey + ":" + agentID + ":" + channelID + ":" + key
 }
 
 type queryRunner interface {
@@ -612,19 +620,13 @@ func (s *Store) SetSetting(ctx context.Context, agentID, key, value string) erro
 		return err
 	}
 	now := s.nowMs()
-	if db.Dialect == storage.DialectMySQL {
-		_, err = execSQL(ctx, db, db.SQL,
-			`INSERT INTO settings (agent_id, k, v, updated_at) VALUES (?, ?, ?, ?)
-			 ON DUPLICATE KEY UPDATE v = VALUES(v), updated_at = VALUES(updated_at)`,
-			agentID, key, value, now,
-		)
-		return err
-	}
-	_, err = execSQL(ctx, db, db.SQL,
-		`INSERT INTO settings (agent_id, k, v, updated_at) VALUES (?, ?, ?, ?)
-		 ON CONFLICT(agent_id, k) DO UPDATE SET v = excluded.v, updated_at = excluded.updated_at`,
-		agentID, key, value, now,
+	query := db.UpsertSQL(
+		"settings",
+		[]string{"agent_id", "k", "v", "updated_at"},
+		[]string{"agent_id", "k"},
+		[]string{"v", "updated_at"},
 	)
+	_, err = execSQL(ctx, db, db.SQL, query, agentID, key, value, now)
 	return err
 }
 
@@ -649,7 +651,7 @@ func requireApproved(c Conversation, rawTarget string) error {
 }
 
 func (s *Store) nextSeqTx(ctx context.Context, db *storage.DB, tx *sql.Tx, convID string) (int64, error) {
-	if db.Dialect != storage.DialectSQLite {
+	if db.SupportsForUpdate() {
 		// Serialize sequence allocation across pooled PostgreSQL/MySQL connections by row-locking the parent conversation.
 		var ignored int64
 		if err := queryRowSQL(ctx, db, tx,

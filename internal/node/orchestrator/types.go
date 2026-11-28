@@ -41,13 +41,15 @@ const (
 
 // Options configures a Node Orchestrator instance.
 type Options struct {
-	HomeDir       string
-	HostVersion   string
-	BCCBinaryPath string
-	Store         *plugin.PackageStore
-	PoolManager   *storage.PoolManager
-	DBSource      storage.DBSource
-	ConfigSource  bootstrap.ConfigSource
+	HomeDir         string
+	HostVersion     string
+	BCCBinaryPath   string
+	Store           *plugin.PackageStore
+	DBSource        storage.DBSource
+	AutoMigrate     *bool
+	RouteEnumerator func(ctx context.Context) ([]map[string]any, error)
+	ConfigSource    bootstrap.ConfigSource
+	HostModules     map[string]plugin.HostModule
 	Wheel           *timerwheel.Wheel
 	SpaceNet        *spacenet.Node
 	SpaceNetOptions []spacenet.Option
@@ -158,6 +160,8 @@ type wakeupItem struct {
 	channelID    string
 	channelSlot  *channelSlot
 	wakeID       string
+	routeMeta    map[string]any
+	routeKey     string
 }
 
 type pendingApproval struct {

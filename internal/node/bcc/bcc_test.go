@@ -14,7 +14,7 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/node/config"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/conversation"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/ipc"
-	"github.com/yuchanns/bazaar-compute-node/internal/storage"
+	"github.com/yuchanns/bazaar-compute-node/internal/storage/sqlitetest"
 )
 
 type stubTransport struct {
@@ -39,10 +39,7 @@ func TestBCCEndToEndCLIAndIPCParity(t *testing.T) {
 	home := t.TempDir()
 	ws := t.TempDir()
 
-	db, err := storage.Open(ctx, storage.Target{
-		Driver: storage.DialectSQLite,
-		DSN:    filepath.Join(home, "node.sqlite3"),
-	})
+	db, err := sqlitetest.Open(ctx, filepath.Join(home, "node.sqlite3"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,10 +190,7 @@ func TestDispatcherDrainWaitsForInFlightHandler(t *testing.T) {
 	home := t.TempDir()
 	ws := t.TempDir()
 
-	db, err := storage.Open(ctx, storage.Target{
-		Driver: storage.DialectSQLite,
-		DSN:    filepath.Join(home, "node.sqlite3"),
-	})
+	db, err := sqlitetest.Open(ctx, filepath.Join(home, "node.sqlite3"))
 	if err != nil {
 		t.Fatal(err)
 	}

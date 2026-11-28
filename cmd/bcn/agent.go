@@ -46,18 +46,10 @@ func newAgentCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command 
 	return agentCmd
 }
 
-func openOfflineConfigSource(ctx context.Context, home, bootstrapPath string) (bootstrap.ConfigSource, error) {
+func openOfflineConfigSource(_ context.Context, home, bootstrapPath string) (bootstrap.ConfigSource, error) {
 	boot, err := bootstrap.Load(home, bootstrapPath)
 	if err != nil {
 		return nil, err
-	}
-	if boot.ConfigSource.Type == "plugin" && boot.ConfigSource.Plugin != "" {
-		store := plugin.NewPackageStore(home, plugin.HostNode, HostVersion)
-		cache, err := bootstrap.NewEncryptedCache(home)
-		if err != nil {
-			return nil, err
-		}
-		return bootstrap.NewPluginConfigSource(ctx, store, boot.ConfigSource.Plugin, boot.ConfigSource.Options, cache)
 	}
 	return &bootstrap.FileConfigSource{Store: &config.FileStore{Path: boot.ConfigSource.Path}}, nil
 }
@@ -918,28 +910,7 @@ func newAgentReviewCmd(env CLIEnv, resolveHome func() (string, error), bootstrap
 		if err != nil {
 			return nil, err
 		}
-		if boot.DBResolver.Type == "plugin" && boot.DBResolver.Plugin != "" {
-			store := plugin.NewPackageStore(home, plugin.HostNode, HostVersion)
-			pr, err := bootstrap.NewPluginDBResolver(ctx, store, boot.DBResolver.Plugin, boot.DBResolver.Options, nil)
-			if err != nil {
-				return nil, err
-			}
-			defer pr.Close()
-			target, err := pr.Resolve(ctx, storage.ResolveRequest{Scope: "node", Role: "primary"})
-			if err != nil {
-				return nil, err
-			}
-			return storage.Open(ctx, target)
-		}
-		res, err := bootstrap.BuildStaticResolver(boot.DBResolver)
-		if err != nil {
-			return nil, err
-		}
-		target, err := res.Resolve(ctx, storage.ResolveRequest{Scope: "node", Role: "primary"})
-		if err != nil {
-			return nil, err
-		}
-		return storage.Open(ctx, target)
+		return openStorageSQLite(ctx, boot.DBResolver.DSN)
 	}
 
 	resolveAgentID := func(ctx context.Context, selector string) (string, error) {

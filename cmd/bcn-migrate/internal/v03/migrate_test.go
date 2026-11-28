@@ -13,7 +13,6 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/cmd/bcn-migrate/internal/v03"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/config"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/conversation"
-	"github.com/yuchanns/bazaar-compute-node/internal/storage"
 )
 
 func TestMigrateV03ParityPreservesAddressesEnvOptionsSettingsAndSkipsWorkspaceCopyByDefault(t *testing.T) {
@@ -212,10 +211,7 @@ package = "bazaar-contrib-agents"
 
 	// Verify destination SQLite DB: exact provider_thread_id preserved (ZERO address translation),
 	// denied review status preserved, trailing-outbound cursor advanced, provider_thread setting migrated.
-	dstDB, err := storage.Open(ctx, storage.Target{
-		Driver: storage.DialectSQLite,
-		DSN:    filepath.Join(dstDir, "node.sqlite3"),
-	})
+	dstDB, err := v03.OpenSQLite(ctx, filepath.Join(dstDir, "node.sqlite3"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -383,10 +379,7 @@ package = "bazaar-contrib-agents"
 		t.Fatalf("expected nested session.config.sandbox.policy='danger-full-access' preserved, got %+v", cfg.Agents)
 	}
 
-	dstDB, err := storage.Open(ctx, storage.Target{
-		Driver: storage.DialectSQLite,
-		DSN:    filepath.Join(dstDir, "node.sqlite3"),
-	})
+	dstDB, err := v03.OpenSQLite(ctx, filepath.Join(dstDir, "node.sqlite3"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -567,10 +560,7 @@ mode = "dangerous_individual"
 		t.Fatalf("expected 2 updated settings (review.reply + provider_thread), got %+v", rep2)
 	}
 
-	dstDB, err := storage.Open(ctx, storage.Target{
-		Driver: storage.DialectSQLite,
-		DSN:    filepath.Join(dstDir, "node.sqlite3"),
-	})
+	dstDB, err := v03.OpenSQLite(ctx, filepath.Join(dstDir, "node.sqlite3"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -748,10 +738,7 @@ mode = "session"
 		t.Fatalf("initial v0.2 run failed: %v", err)
 	}
 
-	dstDB, err := storage.Open(ctx, storage.Target{
-		Driver: storage.DialectSQLite,
-		DSN:    filepath.Join(dstDir, "node.sqlite3"),
-	})
+	dstDB, err := v03.OpenSQLite(ctx, filepath.Join(dstDir, "node.sqlite3"))
 	if err != nil {
 		t.Fatal(err)
 	}

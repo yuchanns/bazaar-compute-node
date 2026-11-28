@@ -510,8 +510,8 @@ func (s *Store) tryOpenDM(ctx context.Context, in SendInput, attSpecs []Attachme
 		return nil, nil
 	}
 
-	// Serialize concurrent first-time DM opens for the same (agent, channel, conversation_key).
-	unlockOpen := s.lockKey("inbound:" + in.AgentID + ":" + known.ChannelID + ":" + convKey)
+	// Serialize concurrent first-time DM opens for the same (route, agent, channel, conversation_key).
+	unlockOpen := s.lockKey(inboundLockKey(ctx, in.AgentID, known.ChannelID, convKey))
 	unlocked := false
 	releaseOpen := func() {
 		if !unlocked {
@@ -878,23 +878,13 @@ func (s *Store) saveDraftQ(ctx context.Context, db *storage.DB, q queryRunner, d
 			attJSON = string(raw)
 		}
 	}
-	if db.Dialect == storage.DialectMySQL {
-		_, err := execSQL(ctx, db, q,
-			`INSERT INTO drafts (agent_id, conversation_id, target, body, reply_to_id, attachments_json, snapshot_seq, updated_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-			 ON DUPLICATE KEY UPDATE
-			   target = VALUES(target), body = VALUES(body), reply_to_id = VALUES(reply_to_id),
-			   attachments_json = VALUES(attachments_json), snapshot_seq = VALUES(snapshot_seq), updated_at = VALUES(updated_at)`,
-			d.AgentID, d.ConversationID, d.Target, d.Body, d.ReplyToID, attJSON, d.SnapshotSeq, d.UpdatedAt,
-		)
-		return err
-	}
-	_, err := execSQL(ctx, db, q,
-		`INSERT INTO drafts (agent_id, conversation_id, target, body, reply_to_id, attachments_json, snapshot_seq, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(agent_id, conversation_id) DO UPDATE SET
-		   target = excluded.target, body = excluded.body, reply_to_id = excluded.reply_to_id,
-		   attachments_json = excluded.attachments_json, snapshot_seq = excluded.snapshot_seq, updated_at = excluded.updated_at`,
+	query := db.UpsertSQL(
+		"drafts",
+		[]string{"agent_id", "conversation_id", "target", "body", "reply_to_id", "attachments_json", "snapshot_seq", "updated_at"},
+		[]string{"agent_id", "conversation_id"},
+		[]string{"target", "body", "reply_to_id", "attachments_json", "snapshot_seq", "updated_at"},
+	)
+	_, err := execSQL(ctx, db, q, query,
 		d.AgentID, d.ConversationID, d.Target, d.Body, d.ReplyToID, attJSON, d.SnapshotSeq, d.UpdatedAt,
 	)
 	return err

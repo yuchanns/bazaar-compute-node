@@ -153,6 +153,9 @@ func New(opts Options) (*Orchestrator, error) {
 		o.remStore.SetClock(func() int64 { return opts.NowFunc().UnixMilli() })
 	}
 	o.remScheduler = reminder.NewScheduler(o.remStore, o.wheel, o.handleReminderWake)
+	if opts.RouteEnumerator != nil {
+		o.remScheduler.SetRouteEnumerator(opts.RouteEnumerator)
+	}
 
 	quotaInterval := opts.QuotaPollInterval
 	if quotaInterval == 0 {
@@ -230,18 +233,26 @@ func (o *Orchestrator) EventBus() *bridge.EventBus { return o.events }
 // SpaceNet exposes the orchestrator's shared SpaceNet actor runtime.
 func (o *Orchestrator) SpaceNet() *spacenet.Node { return o.spaceNet }
 
+func (o *Orchestrator) autoMigrate() bool {
+	return o.opts.AutoMigrate == nil || *o.opts.AutoMigrate
+}
+
 // Start runs schema migration, starts IPC/webhooks/config watcher/schedulers,
 // reconciles initial agents & bridges, and recovers unread messages.
 func (o *Orchestrator) Start(ctx context.Context) error {
 	if err := o.wheel.Start(); err != nil {
 		return fmt.Errorf("orchestrator: start timerwheel: %w", err)
 	}
-	db, err := o.dbSrc.DB(ctx)
+	dbCtx := storage.WithDBScope(ctx, storage.DBScopeNode)
+	db, err := o.dbSrc.DB(dbCtx)
 	if err != nil {
-		return fmt.Errorf("orchestrator: open db: %w", err)
-	}
-	if err := db.Migrate(ctx); err != nil {
-		return fmt.Errorf("orchestrator: migrate db: %w", err)
+		if !errors.Is(err, storage.ErrRouteRequired) {
+			return fmt.Errorf("orchestrator: open db: %w", err)
+		}
+	} else if o.autoMigrate() {
+		if err := db.Migrate(dbCtx); err != nil {
+			return fmt.Errorf("orchestrator: migrate db: %w", err)
+		}
 	}
 
 	shimDir, err := o.ensureBCCShim()
@@ -820,6 +831,7 @@ func (o *Orchestrator) startHarnessPlugin(ctx context.Context, ar *agentRuntime,
 		Secrets:         plugin.ExtractWriteOnlySecrets(o.opts.Store, cfg.PluginID, cfg.Options),
 		KVStore:         o.kvStore,
 		CollectionStore: colStore,
+		HostModules:     o.opts.HostModules,
 		LogSink:         o.pluginLogSink,
 		TimerWheel:      o.wheel,
 		SpaceNet:        o.spaceNet,
@@ -844,6 +856,7 @@ func (o *Orchestrator) startChannelPlugin(ctx context.Context, ar *agentRuntime,
 		AttachmentStore: o.attStore,
 		KVStore:         o.kvStore,
 		CollectionStore: colStore,
+		HostModules:     o.opts.HostModules,
 		LogSink:         o.pluginLogSink,
 		TimerWheel:      o.wheel,
 		SpaceNet:        o.spaceNet,
@@ -949,6 +962,7 @@ func (o *Orchestrator) startBridgePlugin(ctx context.Context, cfg config.PluginC
 		KVStore:         o.kvStore,
 		CollectionStore: colStore,
 		HostAPIHandler:  o.HandleControl,
+		HostModules:     o.opts.HostModules,
 		LogSink:         o.pluginLogSink,
 		TimerWheel:      o.wheel,
 		SpaceNet:        o.spaceNet,
@@ -972,16 +986,28 @@ func (o *Orchestrator) buildCollectionStore(pluginID string) host.CollectionStor
 	if o.opts.Store == nil {
 		return nil
 	}
-	rec, ok, err := o.opts.Store.Get(pluginID)
-	if err != nil || !ok {
+	var arc *plugin.Archive
+	if emb, _, ok := o.opts.Store.EmbeddedArchive(pluginID); ok {
+		arc = emb
+	} else {
+		rec, ok, err := o.opts.Store.Get(pluginID)
+		if err != nil || !ok {
+			return nil
+		}
+		loaded, err := plugin.InspectArchiveFile(o.opts.Store.PackagePath(pluginID), o.opts.Store.HostKind, o.opts.Store.HostVersion, o.opts.Store.Limits)
+		if err != nil || loaded == nil {
+			return nil
+		}
+		if rec.SHA256 != "" && !strings.EqualFold(loaded.SHA256, strings.TrimSpace(rec.SHA256)) {
+			return nil
+		}
+		arc = loaded
+	}
+	if arc == nil || arc.Manifest == nil || len(arc.Manifest.Collections) == 0 {
 		return nil
 	}
-	insp, err := o.opts.Store.InspectArchive(context.Background(), o.opts.Store.PackagePath(pluginID), rec.SHA256)
-	if err != nil || insp == nil || insp.Archive == nil || insp.Archive.Manifest == nil || len(insp.Archive.Manifest.Collections) == 0 {
-		return nil
-	}
-	schemas := make(map[string]map[string]string, len(insp.Archive.Manifest.Collections))
-	for name, spec := range insp.Archive.Manifest.Collections {
+	schemas := make(map[string]map[string]string, len(arc.Manifest.Collections))
+	for name, spec := range arc.Manifest.Collections {
 		schemas[name] = spec.Indexes
 	}
 	return storage.NewPluginCollectionStore(o.dbSrc, schemas)
@@ -996,7 +1022,8 @@ func (o *Orchestrator) handleChannelEvent(ar *agentRuntime, slot *channelSlot, e
 	if slot.draining.Load() && ev.Type != "interaction_response" {
 		return
 	}
-	ctx := ar.ctx
+	routeMeta := storage.CloneMeta(ev.Meta)
+	ctx := storage.WithRouteMeta(ar.ctx, routeMeta)
 	switch ev.Type {
 	case "connected":
 		ar.mu.Lock()
@@ -1006,7 +1033,7 @@ func (o *Orchestrator) handleChannelEvent(ar *agentRuntime, slot *channelSlot, e
 		}
 		ar.mu.Unlock()
 		o.activity.ObserveChannelConnected(ar.id, slot.cfg.ID, ev.Identity)
-		_, _ = o.events.Publish(context.Background(), "channel.connected", ar.id, "", slot.cfg.PluginID, map[string]any{
+		_, _ = o.events.Publish(ctx, "channel.connected", ar.id, "", slot.cfg.PluginID, map[string]any{
 			"channelId": slot.cfg.ID,
 			"identity":  ev.Identity,
 		})
@@ -1019,7 +1046,7 @@ func (o *Orchestrator) handleChannelEvent(ar *agentRuntime, slot *channelSlot, e
 
 	case "disconnected", "error":
 		o.activity.ObserveChannelFailed(ar.id, slot.cfg.ID, "channel."+ev.Type, ev.Error)
-		_, _ = o.events.Publish(context.Background(), "channel."+ev.Type, ar.id, "", slot.cfg.PluginID, map[string]any{
+		_, _ = o.events.Publish(ctx, "channel."+ev.Type, ar.id, "", slot.cfg.PluginID, map[string]any{
 			"channelId": slot.cfg.ID,
 			"error":     ev.Error,
 		})
@@ -1029,7 +1056,7 @@ func (o *Orchestrator) handleChannelEvent(ar *agentRuntime, slot *channelSlot, e
 
 	case "message":
 		o.activity.ObserveChannelMessage(ar.id, slot.cfg.ID)
-		_, _ = o.events.Publish(context.Background(), "channel.received", ar.id, "", slot.cfg.PluginID, map[string]any{
+		_, _ = o.events.Publish(ctx, "channel.received", ar.id, "", slot.cfg.PluginID, map[string]any{
 			"channelId":     slot.cfg.ID,
 			"target":        ev.Target,
 			"senderId":      ev.SenderID,
@@ -1193,6 +1220,7 @@ func (o *Orchestrator) sendReviewReplyWithRetry(ctx context.Context, ar *agentRu
 			Target:    target,
 			Body:      body,
 			ReplyToID: replyToID,
+			Meta:      storage.RouteMetaFromContext(ctx),
 		})
 		cancel()
 		if err == nil {
@@ -1295,6 +1323,20 @@ func (o *Orchestrator) recoverUnreadForAgent(ctx context.Context, ar *agentRunti
 	if ar == nil {
 		return
 	}
+	if o.opts.RouteEnumerator != nil && len(storage.RouteMetaFromContext(ctx)) == 0 {
+		routes, err := o.opts.RouteEnumerator(ctx)
+		if err != nil {
+			return
+		}
+		for _, meta := range routes {
+			o.recoverUnreadForAgentRoute(storage.WithRouteMeta(ctx, meta), ar)
+		}
+		return
+	}
+	o.recoverUnreadForAgentRoute(ctx, ar)
+}
+
+func (o *Orchestrator) recoverUnreadForAgentRoute(ctx context.Context, ar *agentRuntime) {
 	owners, err := o.convStore.ListUnreadOwners(ctx, ar.id)
 	if err != nil {
 		return
@@ -1471,7 +1513,7 @@ func (o *Orchestrator) handleIPCMessageSend(ctx context.Context, claims ipc.Sess
 		return nil, &ipc.RPCError{Code: "COMMAND_FAILED", Message: err.Error()}
 	}
 	if outcome != nil && outcome.Status != "freshness_hold" {
-		_, _ = o.events.Publish(context.Background(), "message.sent", claims.AgentID, claims.ActorID, "", map[string]any{
+		_, _ = o.events.Publish(ctx, "message.sent", claims.AgentID, claims.ActorID, "", map[string]any{
 			"target":    outcome.Target,
 			"status":    outcome.Status,
 			"messageId": outcome.MessageID,
@@ -1488,6 +1530,11 @@ func (t *orchestratorTransport) Send(ctx context.Context, channelID string, req 
 	if ad == nil {
 		return channel.SendResult{Status: "failed", Error: fmt.Sprintf("channel %q is not connected", channelID)},
 			fmt.Errorf("channel %q is not connected", channelID)
+	}
+	if len(req.Meta) == 0 {
+		if meta := storage.RouteMetaFromContext(ctx); len(meta) > 0 {
+			req.Meta = meta
+		}
 	}
 	// Stream any workspace attachments through DiskAttachmentStore so Lua channel plugins upload via opaque attachmentIds!
 	if len(req.AttachmentPaths) > 0 && t.orch.attStore != nil {
@@ -1768,6 +1815,9 @@ func (o *Orchestrator) HandleControl(ctx context.Context, method string, params 
 			o.mu.RUnlock()
 			if runCtx == nil {
 				runCtx = context.Background()
+			}
+			if meta := storage.RouteMetaFromContext(ctx); len(meta) > 0 {
+				runCtx = storage.WithRouteMeta(runCtx, meta)
 			}
 			go o.recoverUnreadForConversation(runCtx, conv.AgentID, conv.ID)
 		}

@@ -707,10 +707,7 @@ func (s *Store) FindKnownSender(ctx context.Context, agentID, token string) (*Kn
 	if err != nil {
 		return nil, err
 	}
-	lowerFunc := "LOWER"
-	if db.Dialect == storage.DialectSQLite {
-		lowerFunc = "unicode_lower"
-	}
+	lowerHandle := db.LowerExpr("m.sender_handle")
 	queries := []struct {
 		sql  string
 		args []any
@@ -719,7 +716,7 @@ func (s *Store) FindKnownSender(ctx context.Context, agentID, token string) (*Kn
 			sql: `SELECT c.channel_id, c.channel_identity, m.sender_id, m.sender_handle, m.sender_name, m.sender_type
 			      FROM messages m JOIN conversations c ON c.id = m.conversation_id
 			      WHERE m.agent_id = ? AND m.is_outbound = 0 AND m.sender_type != 'system'
-			        AND ` + lowerFunc + `(m.sender_handle) = ?
+			        AND ` + lowerHandle + ` = ?
 			      ORDER BY m.created_at DESC, m.seq DESC LIMIT 1`,
 			args: []any{agentID, strings.ToLower(tok)},
 		},
