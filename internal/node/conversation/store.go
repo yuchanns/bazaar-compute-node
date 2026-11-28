@@ -75,12 +75,6 @@ func (s *Store) lockKey(key string) func() {
 	}
 }
 
-func (s *Store) activeLockCount() int {
-	s.locksMu.Lock()
-	defer s.locksMu.Unlock()
-	return len(s.locks)
-}
-
 // lockKeys locks keys in sorted order to avoid deadlocks when spanning multiple conversations.
 func (s *Store) lockKeys(keys []string) func() {
 	sorted := slices.Clone(keys)

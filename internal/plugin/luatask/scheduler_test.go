@@ -18,28 +18,44 @@ import (
 
 func newTestLoop(t *testing.T, opts Options) *Loop {
 	t.Helper()
-	state := moelua.New(moelua.WithLibs(moelua.LibSafe|moelua.LibPackageSafe), moelua.WithJIT())
-	loop, err := New(state, opts)
+	return newTestLoopWithStateOpts(t, opts, moelua.WithLibs(moelua.LibSafe|moelua.LibPackageSafe), moelua.WithJIT())
+}
+
+func newTestLoopWithStateOpts(t *testing.T, opts Options, stateOpts ...moelua.Option) *Loop {
+	t.Helper()
+	var loopPtr atomic.Pointer[Loop]
+	c := contrib.New("luatask_test", contrib.WithService("luatask_test", func() spnrt.ServiceHandler {
+		return &testActorSvc{
+			stateOpts:    stateOpts,
+			opts:         opts,
+			initTestHost: true,
+			onReady: func(l *Loop) {
+				loopPtr.Store(l)
+			},
+		}
+	}))
+	sn, err := spacenet.New(
+		spacenet.WithDisableOSFS(),
+		spacenet.WithLogOutput(io.Discard),
+		spacenet.WithThreads(2),
+		spacenet.WithContrib(c),
+	)
 	if err != nil {
-		state.Close()
-		t.Fatalf("luatask.New: %v", err)
+		t.Fatalf("spacenet.New: %v", err)
 	}
-	if err := loop.RegisterTaskModule(); err != nil {
+	if _, err := sn.Launch("luatask_test", ""); err != nil {
+		_ = sn.Close()
+		t.Fatalf("spacenet.Launch: %v", err)
+	}
+	loop := loopPtr.Load()
+	if loop == nil {
+		_ = sn.Close()
+		t.Fatal("expected Loop initialized synchronously by Init")
+	}
+	t.Cleanup(func() {
 		loop.Terminate()
-		t.Fatalf("RegisterTaskModule: %v", err)
-	}
-	testTbl, err := state.TryNewTable(0, 4)
-	if err != nil {
-		loop.Terminate()
-		t.Fatalf("TryNewTable: %v", err)
-	}
-	pin := state.Pin(testTbl.Value())
-	if err := state.TrySetGlobal("testHost", testTbl.Value()); err != nil {
-		pin.Release()
-		loop.Terminate()
-		t.Fatalf("TrySetGlobal: %v", err)
-	}
-	pin.Release()
+		_ = sn.Close()
+	})
 	return loop
 }
 
@@ -353,18 +369,12 @@ func TestConvertCyclicTableRejected(t *testing.T) {
 }
 
 func TestMemoryLimitWrapsErrMemoryLimit(t *testing.T) {
-	state := moelua.New(moelua.WithLibs(moelua.LibSafe), moelua.WithMemoryLimit(1<<20))
-	loop, err := New(state, Options{})
-	if err != nil {
-		state.Close()
-		t.Fatalf("New: %v", err)
-	}
-	t.Cleanup(loop.Terminate)
+	loop := newTestLoopWithStateOpts(t, Options{}, moelua.WithLibs(moelua.LibSafe), moelua.WithMemoryLimit(1<<20))
 	if err := loop.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 
-	_, err = runLuaTask(t, loop, `
+	_, err := runLuaTask(t, loop, `
 		local s = "x"
 		for i = 1, 30 do
 			s = s .. s
@@ -619,32 +629,51 @@ func TestSchedulerCanceledChannelWaitersDoNotLoseOrInjectMessages(t *testing.T) 
 }
 
 type testActorSvc struct {
-	onReady   func(*Loop)
-	onIdle    func()
-	onWake    func() error
-	state     *moelua.State
-	loop      *Loop
-	closeOnce sync.Once
+	stateOpts    []moelua.Option
+	opts         Options
+	initTestHost bool
+	autoStart    bool
+	onReady      func(*Loop)
+	state        *moelua.State
+	loop         *Loop
+	closeOnce    sync.Once
 }
 
 func (s *testActorSvc) Init(actor *spnrt.Actor, _ string) error {
-	st := moelua.New(moelua.WithLibs(moelua.LibSafe|moelua.LibPackageSafe), moelua.WithJIT())
+	stateOpts := s.stateOpts
+	if len(stateOpts) == 0 {
+		stateOpts = []moelua.Option{moelua.WithLibs(moelua.LibSafe | moelua.LibPackageSafe), moelua.WithJIT()}
+	}
+	st := moelua.New(stateOpts...)
 	s.state = st
-	loop, err := NewActor(actor, st, Options{
-		OnIdle: s.onIdle,
-		OnWake: s.onWake,
-	})
+	loop, err := New(actor, st, s.opts)
 	if err != nil {
 		return err
 	}
 	if err := loop.RegisterTaskModule(); err != nil {
 		return err
 	}
-	s.loop = loop
-	if err := loop.Start(); err != nil {
-		return err
+	if s.initTestHost {
+		testTbl, err := st.TryNewTable(0, 4)
+		if err != nil {
+			return err
+		}
+		pin := st.Pin(testTbl.Value())
+		err = st.TrySetGlobal("testHost", testTbl.Value())
+		pin.Release()
+		if err != nil {
+			return err
+		}
 	}
-	s.onReady(loop)
+	s.loop = loop
+	if s.autoStart {
+		if err := loop.Start(); err != nil {
+			return err
+		}
+	}
+	if s.onReady != nil {
+		s.onReady(loop)
+	}
 	return nil
 }
 
@@ -674,8 +703,7 @@ func (s *testActorSvc) Close(_ *spnrt.Actor) {
 
 func TestActorLoopLifecycleAndAsyncOps(t *testing.T) {
 	var (
-		loopMu    sync.Mutex
-		loop      *Loop
+		loopPtr   atomic.Pointer[Loop]
 		idleCount atomic.Int32
 		wakeCount atomic.Int32
 		closedLua atomic.Bool
@@ -684,21 +712,22 @@ func TestActorLoopLifecycleAndAsyncOps(t *testing.T) {
 
 	c := contrib.New("luatask_test", contrib.WithService("luatask_test", func() spnrt.ServiceHandler {
 		return &testActorSvc{
+			autoStart: true,
+			opts: Options{
+				OnIdle: func() {
+					idleCount.Add(1)
+					select {
+					case idleCh <- struct{}{}:
+					default:
+					}
+				},
+				OnWake: func() error {
+					wakeCount.Add(1)
+					return nil
+				},
+			},
 			onReady: func(l *Loop) {
-				loopMu.Lock()
-				loop = l
-				loopMu.Unlock()
-			},
-			onIdle: func() {
-				idleCount.Add(1)
-				select {
-				case idleCh <- struct{}{}:
-				default:
-				}
-			},
-			onWake: func() error {
-				wakeCount.Add(1)
-				return nil
+				loopPtr.Store(l)
 			},
 		}
 	}))
@@ -718,9 +747,7 @@ func TestActorLoopLifecycleAndAsyncOps(t *testing.T) {
 		t.Fatalf("Launch: %v", err)
 	}
 
-	loopMu.Lock()
-	l := loop
-	loopMu.Unlock()
+	l := loopPtr.Load()
 	if l == nil {
 		t.Fatal("expected Loop initialized synchronously by Init")
 	}

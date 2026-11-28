@@ -1489,18 +1489,10 @@ func (o *Orchestrator) registerNodeIPC() {
 }
 
 func (o *Orchestrator) performNodeUpgrade(ctx context.Context, targetVersion string) (map[string]any, error) {
-	o.upgradeMu.Lock()
-	if o.upgrading {
-		o.upgradeMu.Unlock()
+	if !o.upgrading.CompareAndSwap(false, true) {
 		return nil, &ipc.RPCError{Code: "UPGRADE_IN_PROGRESS", Message: "a host upgrade is already in progress"}
 	}
-	o.upgrading = true
-	o.upgradeMu.Unlock()
-	defer func() {
-		o.upgradeMu.Lock()
-		o.upgrading = false
-		o.upgradeMu.Unlock()
-	}()
+	defer o.upgrading.Store(false)
 
 	target := strings.TrimSpace(targetVersion)
 	if target == "" {

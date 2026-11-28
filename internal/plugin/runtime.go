@@ -80,8 +80,6 @@ type Instance struct {
 	closed        atomic.Bool
 	resourcesOnce sync.Once
 	closeOnce     sync.Once
-	stopErr       error
-	stopErrMu     sync.Mutex
 	onError       func(error)
 }
 
@@ -141,12 +139,10 @@ func StartInstance(ctx context.Context, store *PackageStore, id string, cfg Inst
 		return nil, ErrThemeNotRunnable
 	}
 
-	return StartArchiveInstance(ctx, insp.Archive, rec.ApprovedPermissions, rec.Overrides, cfg)
+	return startArchiveInstance(ctx, insp.Archive, rec.ApprovedPermissions, rec.Overrides, cfg)
 }
 
-// StartArchiveInstance launches a sandboxed SpaceNet plugin actor directly from a verified
-// Archive and explicit approved permissions (used by StartInstance and direct unit tests).
-func StartArchiveInstance(
+func startArchiveInstance(
 	ctx context.Context,
 	arc *Archive,
 	approved Permissions,
@@ -364,19 +360,12 @@ func (i *Instance) Stop() error {
 		i.closeResources()
 		i.loop.Terminate()
 	})
-	i.stopErrMu.Lock()
-	defer i.stopErrMu.Unlock()
-	return i.stopErr
+	return nil
 }
 
 // Interrupt halts runaway Lua execution and wakes the event loop with cause.
 func (i *Instance) Interrupt(cause any) {
 	i.loop.Interrupt(cause)
-}
-
-// LoopError waits for a stopped/failed loop's terminal error via Stop.
-func (i *Instance) LoopError() error {
-	return i.loop.Stop()
 }
 
 // Redact replaces any registered instance secret substrings in s with [REDACTED].

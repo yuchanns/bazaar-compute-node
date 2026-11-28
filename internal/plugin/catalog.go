@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -444,16 +445,12 @@ func (c *CatalogClient) CheckUpdates(ctx context.Context, store *PackageStore) (
 	var (
 		wg       sync.WaitGroup
 		sem      = make(chan struct{}, inspectConcurrency)
-		errMu    sync.Mutex
-		fatalErr error
+		fatalErr atomic.Pointer[error]
 	)
 	recordFatal := func(err error) {
-		errMu.Lock()
-		if fatalErr == nil {
-			fatalErr = err
+		if err != nil && fatalErr.CompareAndSwap(nil, &err) {
 			cancel()
 		}
-		errMu.Unlock()
 	}
 
 	for i, r := range receipts {
@@ -475,8 +472,8 @@ func (c *CatalogClient) CheckUpdates(ctx context.Context, store *PackageStore) (
 	}
 	wg.Wait()
 
-	if fatalErr != nil {
-		return nil, fatalErr
+	if errPtr := fatalErr.Load(); errPtr != nil {
+		return nil, *errPtr
 	}
 	return out, nil
 }
@@ -715,16 +712,12 @@ func (c *CatalogClient) inspectRepositories(ctx context.Context, repos []githubR
 	var (
 		wg       sync.WaitGroup
 		sem      = make(chan struct{}, inspectConcurrency)
-		errMu    sync.Mutex
-		fatalErr error
+		fatalErr atomic.Pointer[error]
 	)
 	recordFatal := func(err error) {
-		errMu.Lock()
-		if fatalErr == nil {
-			fatalErr = err
+		if err != nil && fatalErr.CompareAndSwap(nil, &err) {
 			cancel()
 		}
-		errMu.Unlock()
 	}
 
 	for i, repo := range repos {
@@ -750,8 +743,8 @@ func (c *CatalogClient) inspectRepositories(ctx context.Context, repos []githubR
 	}
 	wg.Wait()
 
-	if fatalErr != nil {
-		return nil, fatalErr
+	if errPtr := fatalErr.Load(); errPtr != nil {
+		return nil, *errPtr
 	}
 	out := make([]CatalogEntry, 0, len(repos))
 	for _, item := range results {

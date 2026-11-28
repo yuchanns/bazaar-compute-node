@@ -36,7 +36,7 @@ const (
 type ProcessManager struct {
 	loop          *luatask.Loop
 	base          context.Context
-	wheel         *timerwheel.Wheel
+	wheel         atomic.Pointer[timerwheel.Wheel]
 	allowedExec   []string
 	execOverrides map[string]string
 	workspaceDir  string
@@ -307,8 +307,7 @@ type managedProcess struct {
 	tree          *processTreeHandle
 
 	done chan struct{}
-	mu   sync.Mutex
-	exit *processExitInfo
+	exit atomic.Pointer[processExitInfo]
 }
 
 type processExitInfo struct {
@@ -370,9 +369,7 @@ func NewProcessManager(loop *luatask.Loop, ctx context.Context, policy Policy) *
 
 // SetTimerWheel configures the shared hierarchical TimerWheel used for exec timeouts.
 func (m *ProcessManager) SetTimerWheel(wheel *timerwheel.Wheel) {
-	m.mu.Lock()
-	m.wheel = wheel
-	m.mu.Unlock()
+	m.wheel.Store(wheel)
 }
 
 // RegisterModule registers the lazy "bazaar.process" module into package.preload.
@@ -579,9 +576,7 @@ func (m *ProcessManager) registerMetatable(s *moelua.State) error {
 		// Fast path if process has already exited.
 		select {
 		case <-p.done:
-			p.mu.Lock()
-			info := p.exit
-			p.mu.Unlock()
+			info := p.exit.Load()
 			v, convErr := luatask.FromGo(s, info)
 			return 0, []moelua.Value{v}, convErr
 		default:
@@ -598,9 +593,7 @@ func (m *ProcessManager) registerMetatable(s *moelua.State) error {
 		go func() {
 			select {
 			case <-p.done:
-				p.mu.Lock()
-				info := p.exit
-				p.mu.Unlock()
+				info := p.exit.Load()
 				luatask.ResolveValue(resolve, func(s *moelua.State) (moelua.Value, error) {
 					return luatask.FromGo(s, info)
 				})
@@ -1002,8 +995,7 @@ func (m *ProcessManager) startManagedProcess(spec processSpawnSpec) (*managedPro
 	m.procs[proc] = struct{}{}
 	m.mu.Unlock()
 
-	holdDone := m.loop.Hold()
-	go proc.supervise(holdDone)
+	go proc.supervise()
 	return proc, nil
 }
 
@@ -1093,9 +1085,7 @@ func (m *ProcessManager) luaExecStart(s *moelua.State, args []moelua.Value) (int
 		}
 		go func() {
 			defer close(watchDone)
-			m.mu.Lock()
-			wheel := m.wheel
-			m.mu.Unlock()
+			wheel := m.wheel.Load()
 			if wheel != nil {
 				if tm, err := wheel.Create(timeout); err == nil {
 					defer tm.Cancel()
@@ -1129,9 +1119,7 @@ func (m *ProcessManager) luaExecStart(s *moelua.State, args []moelua.Value) (int
 		close(stopWatch)
 		<-watchDone
 
-		proc.mu.Lock()
-		info := proc.exit
-		proc.mu.Unlock()
+		info := proc.exit.Load()
 		if info == nil {
 			info = &processExitInfo{Code: -1}
 		}
@@ -1169,7 +1157,7 @@ func splitCompleteUTF8(b []byte) (complete, remainder []byte) {
 	return b, nil
 }
 
-func (p *managedProcess) supervise(holdDone func(func(*moelua.State))) {
+func (p *managedProcess) supervise() {
 	waitErr := p.cmd.Wait()
 	p.closeStdin()
 	_ = signalProcessTree(p.cmd, p.tree, "SIGKILL")
@@ -1188,16 +1176,13 @@ func (p *managedProcess) supervise(holdDone func(func(*moelua.State))) {
 		}
 	}
 
-	p.mu.Lock()
-	p.exit = info
-	p.mu.Unlock()
+	p.exit.Store(info)
 
 	p.mgr.mu.Lock()
 	delete(p.mgr.procs, p)
 	p.mgr.mu.Unlock()
 
 	close(p.done)
-	holdDone(nil)
 }
 
 func (p *managedProcess) writeStdin(ctx context.Context, data []byte) (int, error) {

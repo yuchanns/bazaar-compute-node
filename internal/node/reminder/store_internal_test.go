@@ -28,7 +28,10 @@ func TestStoreReclaimsConvLocks(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if got := s.activeLockCount(); got != 0 {
+	s.locksMu.Lock()
+	got := len(s.locks)
+	s.locksMu.Unlock()
+	if got != 0 {
 		t.Fatalf("expected all conversation locks reclaimed after release, got %d retained", got)
 	}
 }

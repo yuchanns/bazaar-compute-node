@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/timerwheel"
@@ -11,6 +12,11 @@ import (
 )
 
 const defaultVersionCheckTimeout = 15 * time.Second
+
+type versionCheckState struct {
+	available     string
+	lastCheckedAt time.Time
+}
 
 // VersionWatcher polls GOPROXY (or an injected check function) on the shared TimerWheel
 // so agents can announce newer bcn releases once per session without hitting GitHub rate limits.
@@ -20,9 +26,7 @@ type VersionWatcher struct {
 	interval       time.Duration
 	checkFn        func(ctx context.Context) (*upgrade.Result, error)
 
-	mu            sync.RWMutex
-	available     string
-	lastCheckedAt time.Time
+	state atomic.Pointer[versionCheckState]
 
 	runMu  sync.Mutex
 	cancel context.CancelFunc
@@ -56,9 +60,10 @@ func (w *VersionWatcher) AvailableVersion() string {
 	if w == nil {
 		return ""
 	}
-	w.mu.RLock()
-	defer w.mu.RUnlock()
-	return w.available
+	if st := w.state.Load(); st != nil {
+		return st.available
+	}
+	return ""
 }
 
 // LastCheckedAt returns the timestamp of the last completed version check (zero if never run).
@@ -66,9 +71,10 @@ func (w *VersionWatcher) LastCheckedAt() time.Time {
 	if w == nil {
 		return time.Time{}
 	}
-	w.mu.RLock()
-	defer w.mu.RUnlock()
-	return w.lastCheckedAt
+	if st := w.state.Load(); st != nil {
+		return st.lastCheckedAt
+	}
+	return time.Time{}
 }
 
 // Start launches the periodic version-check loop on the shared TimerWheel when interval > 0.
@@ -130,10 +136,10 @@ func (w *VersionWatcher) CheckNow(ctx context.Context) (string, error) {
 			avail = latest
 		}
 	}
-	w.mu.Lock()
-	w.available = avail
-	w.lastCheckedAt = time.Now().UTC()
-	w.mu.Unlock()
+	w.state.Store(&versionCheckState{
+		available:     avail,
+		lastCheckedAt: time.Now().UTC(),
+	})
 	return avail, nil
 }
 

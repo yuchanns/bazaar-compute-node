@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -215,7 +216,7 @@ type WebSocketManager struct {
 	loop  *luatask.Loop
 	guard *NetworkGuard
 	base  context.Context
-	wheel *timerwheel.Wheel
+	wheel atomic.Pointer[timerwheel.Wheel]
 
 	mu     sync.Mutex
 	conns  map[*wsConn]struct{}
@@ -224,9 +225,7 @@ type WebSocketManager struct {
 
 // SetTimerWheel attaches a shared hierarchical TimerWheel for WebSocket ping heartbeats and recv timeouts.
 func (m *WebSocketManager) SetTimerWheel(w *timerwheel.Wheel) {
-	m.mu.Lock()
-	m.wheel = w
-	m.mu.Unlock()
+	m.wheel.Store(w)
 }
 
 type wsFrame struct {
@@ -394,9 +393,7 @@ func (m *WebSocketManager) registerMetatable(s *moelua.State) error {
 			}
 
 			if timeout > 0 {
-				c.mgr.mu.Lock()
-				wheel := c.mgr.wheel
-				c.mgr.mu.Unlock()
+				wheel := c.mgr.wheel.Load()
 				if wheel != nil {
 					if tm, err := wheel.Create(timeout); err == nil {
 						defer tm.Cancel()
@@ -748,9 +745,7 @@ func (m *WebSocketManager) luaConnectStart(s *moelua.State, args []moelua.Value)
 }
 
 func (c *wsConn) pingLoop() {
-	c.mgr.mu.Lock()
-	wheel := c.mgr.wheel
-	c.mgr.mu.Unlock()
+	wheel := c.mgr.wheel.Load()
 
 	for {
 		if wheel != nil {

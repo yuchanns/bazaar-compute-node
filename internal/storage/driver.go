@@ -253,8 +253,9 @@ type PoolManager struct {
 	maxPools   int
 	drainDelay time.Duration
 
+	wheel atomic.Pointer[timerwheel.Wheel]
+
 	mu      sync.Mutex
-	wheel   *timerwheel.Wheel
 	pools   map[string]*poolEntry
 	closed  bool
 	closeCh chan struct{}
@@ -284,9 +285,7 @@ func NewPoolManager(resolver Resolver, maxPools int) *PoolManager {
 
 // SetTimerWheel configures the shared hierarchical TimerWheel used for connection pool drain delays.
 func (m *PoolManager) SetTimerWheel(wheel *timerwheel.Wheel) {
-	m.mu.Lock()
-	m.wheel = wheel
-	m.mu.Unlock()
+	m.wheel.Store(wheel)
 }
 
 // DB resolves req and returns a cached or freshly opened *DB pool.
@@ -453,10 +452,8 @@ func (m *PoolManager) drainClose(db *DB) {
 	if db == nil {
 		return
 	}
-	m.mu.Lock()
-	wheel := m.wheel
+	wheel := m.wheel.Load()
 	delay := m.drainDelay
-	m.mu.Unlock()
 
 	m.drains.Go(func() {
 		if delay > 0 {

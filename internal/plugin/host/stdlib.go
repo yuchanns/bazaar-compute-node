@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yuchanns/moelua"
@@ -45,8 +46,7 @@ type LogSink func(entry LogEntry)
 
 // Redactor replaces known secret strings with "[REDACTED]" before logging.
 type Redactor struct {
-	mu      sync.RWMutex
-	secrets []string
+	secrets atomic.Pointer[[]string]
 }
 
 // NewRedactor creates a Redactor initialized with any known secrets.
@@ -58,22 +58,30 @@ func NewRedactor(initial ...string) *Redactor {
 	return r
 }
 
-// Add registers a non-empty secret value for redaction using copy-on-write so
-// concurrent RedactString callers can safely iterate their snapshot after RUnlock.
+// Add registers a non-empty secret value for redaction using lock-free copy-on-write CAS
+// so concurrent RedactString callers iterate immutable snapshots without taking any lock.
 func (r *Redactor) Add(secret string) {
 	if r == nil || len(secret) < 4 {
 		return
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if !slices.Contains(r.secrets, secret) {
-		next := make([]string, len(r.secrets)+1)
-		copy(next, r.secrets)
-		next[len(r.secrets)] = secret
+	for {
+		curPtr := r.secrets.Load()
+		var cur []string
+		if curPtr != nil {
+			cur = *curPtr
+		}
+		if slices.Contains(cur, secret) {
+			return
+		}
+		next := make([]string, len(cur)+1)
+		copy(next, cur)
+		next[len(cur)] = secret
 		slices.SortFunc(next, func(a, b string) int {
 			return len(b) - len(a) // Longest secrets first.
 		})
-		r.secrets = next
+		if r.secrets.CompareAndSwap(curPtr, &next) {
+			return
+		}
 	}
 }
 
@@ -82,11 +90,12 @@ func (r *Redactor) RedactString(s string) string {
 	if r == nil || s == "" {
 		return s
 	}
-	r.mu.RLock()
-	secrets := r.secrets
-	r.mu.RUnlock()
+	curPtr := r.secrets.Load()
+	if curPtr == nil {
+		return s
+	}
 	out := s
-	for _, sec := range secrets {
+	for _, sec := range *curPtr {
 		out = strings.ReplaceAll(out, sec, "[REDACTED]")
 	}
 	return out
@@ -620,7 +629,7 @@ func (e KVEntry) MarshalLua(s *moelua.State) (moelua.Value, error) {
 	return tbl.Value(), nil
 }
 
-// MemoryKVStore is an in-memory KVStore implementation for tests and Phase 1 bring-up.
+// MemoryKVStore is an in-memory KVStore fallback used when no persistent SQL store is attached.
 type MemoryKVStore struct {
 	mu   sync.RWMutex
 	data map[string]memKVItem
@@ -869,7 +878,7 @@ type CollectionStore interface {
 	Count(ctx context.Context, pluginID, instanceID, collection string, where map[string]any) (int64, error)
 }
 
-// MemoryCollectionStore is an in-memory CollectionStore for Phase 1 & tests.
+// MemoryCollectionStore is an in-memory CollectionStore fallback used when no persistent SQL store is attached.
 type MemoryCollectionStore struct {
 	mu   sync.RWMutex
 	docs map[string]map[string]json.RawMessage

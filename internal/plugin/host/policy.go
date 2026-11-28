@@ -8,7 +8,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -120,8 +120,7 @@ type NetworkGuard struct {
 	enabled bool
 	dialer  *net.Dialer
 
-	trMu sync.Mutex
-	tr   *http.Transport
+	tr atomic.Pointer[http.Transport]
 }
 
 // NewNetworkGuard builds a NetworkGuard from Policy.
@@ -249,17 +248,18 @@ func isRestrictedIP(ip netip.Addr) bool {
 }
 
 func (g *NetworkGuard) transport() *http.Transport {
-	g.trMu.Lock()
-	defer g.trMu.Unlock()
-	if g.tr == nil {
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		// Disable inherited ProxyFromEnvironment so every request connects directly
-		// through DialContext and cannot bypass destination-IP SSRF or host checks.
-		tr.Proxy = nil
-		tr.DialContext = g.DialContext
-		g.tr = tr
+	if tr := g.tr.Load(); tr != nil {
+		return tr
 	}
-	return g.tr
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	// Disable inherited ProxyFromEnvironment so every request connects directly
+	// through DialContext and cannot bypass destination-IP SSRF or host checks.
+	tr.Proxy = nil
+	tr.DialContext = g.DialContext
+	if g.tr.CompareAndSwap(nil, tr) {
+		return tr
+	}
+	return g.tr.Load()
 }
 
 // CloseIdleConnections closes idle keep-alive sockets held by this guard's shared HTTP transport.
@@ -267,10 +267,7 @@ func (g *NetworkGuard) CloseIdleConnections() {
 	if g == nil {
 		return
 	}
-	g.trMu.Lock()
-	tr := g.tr
-	g.trMu.Unlock()
-	if tr != nil {
+	if tr := g.tr.Load(); tr != nil {
 		tr.CloseIdleConnections()
 	}
 }
