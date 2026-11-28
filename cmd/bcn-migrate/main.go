@@ -165,15 +165,15 @@ func NewRootCmd(in io.Reader, out, errOut io.Writer) *cobra.Command {
 			if rep.BootstrapCreated != "" {
 				fmt.Fprintf(w, "  Bootstrap:     %s\n", rep.BootstrapCreated)
 			}
-			fmt.Fprintf(w, "  Conversations: %d imported (%d skipped)\n", rep.ConversationsCreated, rep.ConversationsSkipped)
-			fmt.Fprintf(w, "  Messages:      %d imported (%d skipped, %d legacy handoffs dropped)\n", rep.MessagesCreated, rep.MessagesSkipped, rep.HandoffsDropped)
-			fmt.Fprintf(w, "  Attachments:   %d imported (%d skipped)\n", rep.AttachmentsCreated, rep.AttachmentsSkipped)
-			fmt.Fprintf(w, "  Reminders:     %d imported (%d skipped)\n", rep.RemindersCreated, rep.RemindersSkipped)
+			fmt.Fprintf(w, "  Conversations: %s\n", formatImportCounts(rep.ConversationsCreated, rep.ConversationsUpdated, rep.ConversationsSkipped, ""))
+			fmt.Fprintf(w, "  Messages:      %s\n", formatImportCounts(rep.MessagesCreated, rep.MessagesUpdated, rep.MessagesSkipped, fmt.Sprintf("%d legacy handoffs dropped", rep.HandoffsDropped)))
+			fmt.Fprintf(w, "  Attachments:   %s\n", formatImportCounts(rep.AttachmentsCreated, rep.AttachmentsUpdated, rep.AttachmentsSkipped, ""))
+			fmt.Fprintf(w, "  Reminders:     %s\n", formatImportCounts(rep.RemindersCreated, rep.RemindersUpdated, rep.RemindersSkipped, ""))
 			if rep.AttemptsCreated > 0 || rep.AttemptsSkipped > 0 {
 				fmt.Fprintf(w, "  Attempts:      %d imported (%d skipped)\n", rep.AttemptsCreated, rep.AttemptsSkipped)
 			}
-			if rep.SettingsCreated > 0 || rep.SettingsSkipped > 0 {
-				fmt.Fprintf(w, "  Settings:      %d imported (%d skipped)\n", rep.SettingsCreated, rep.SettingsSkipped)
+			if rep.SettingsCreated > 0 || rep.SettingsUpdated > 0 || rep.SettingsSkipped > 0 {
+				fmt.Fprintf(w, "  Settings:      %s\n", formatImportCounts(rep.SettingsCreated, rep.SettingsUpdated, rep.SettingsSkipped, ""))
 			}
 			fmt.Fprintf(w, "  Agents:        %d migrated (%d skipped)\n", rep.AgentsMigrated, rep.AgentsSkipped)
 			if rep.BridgesMigrated > 0 || rep.BridgesSkipped > 0 {
@@ -207,6 +207,20 @@ func NewRootCmd(in io.Reader, out, errOut io.Writer) *cobra.Command {
 	cmd.Flags().StringArrayVar(&pluginMaps, "plugin-map", nil, "Optional legacy plugin name remap OLD=NEW (repeatable)")
 	cmd.Flags().StringArrayVar(&channelMaps, "channel-map", nil, "Optional legacy DB channel name -> 0.4 channel instance ID remap OLD=INSTANCE_ID (repeatable)")
 	return cmd
+}
+
+func formatImportCounts(created, updated, skipped int, extra string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%d imported", created)
+	if updated > 0 {
+		fmt.Fprintf(&b, ", %d updated", updated)
+	}
+	if extra != "" {
+		fmt.Fprintf(&b, " (%d skipped, %s)", skipped, extra)
+	} else {
+		fmt.Fprintf(&b, " (%d skipped)", skipped)
+	}
+	return b.String()
 }
 
 func loadInstalledPlugins(toDir string) []v03.InstalledPlugin {
