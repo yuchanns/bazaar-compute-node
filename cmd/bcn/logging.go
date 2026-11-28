@@ -76,7 +76,15 @@ func openRotatingFileWriter(cfg bootstrap.LoggingConfig, filename string) (*dail
 		EnsureFolder: true,
 		Cleaner:      newRetentionCleaner(retentionDays),
 	}
-	return &dailyFileWriter{fw: fw}, nil
+	// Eagerly open the initial log file so unwritable directories fail fast instead of
+	// silently dropping records on the first lazy write.
+	if err := fw.Rotate(); err != nil {
+		return nil, fmt.Errorf("logging: open %s: %w", fw.Filename, err)
+	}
+	return &dailyFileWriter{
+		fw:     fw,
+		curDay: time.Now().Local().Format("2006-01-02"),
+	}, nil
 }
 
 func isRotatedArchiveName(name, prefix, ext string) bool {
@@ -123,7 +131,7 @@ func newRetentionCleaner(retentionDays int) func(filename string, maxBackups int
 
 		// archives preserves phuslu/log's oldest-first order; never prune the newest active archive.
 		for _, info := range archives[:len(archives)-1] {
-			if info.ModTime().Before(cutoff) || info.Size() == 0 {
+			if info.ModTime().Before(cutoff) {
 				_ = os.Remove(filepath.Join(dir, info.Name()))
 			}
 		}

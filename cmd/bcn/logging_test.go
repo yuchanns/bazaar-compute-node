@@ -209,3 +209,24 @@ func TestOpenServiceLogWriterRotatesSameSecondAndPreservesLaunchdOutputs(t *test
 		t.Fatalf("expected same-second size rotations + daily rotation to produce at least 3 distinct archives, got %d: %v", len(files), files)
 	}
 }
+
+func TestOpenNodeLoggerFailsFastWhenDestinationUnwritable(t *testing.T) {
+	// Point Dir at a regular file so eager initialization fails across all OSes.
+	notADir := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(notADir, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := openNodeLogger(bootstrap.LoggingConfig{Dir: notADir}); err == nil {
+		t.Fatal("expected openNodeLogger to fail fast when log dir is not writable/directory")
+	}
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		roDir := filepath.Join(t.TempDir(), "readonly-logs")
+		if err := os.MkdirAll(roDir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(roDir, 0o700) })
+		if _, _, err := openNodeLogger(bootstrap.LoggingConfig{Dir: roDir}); err == nil {
+			t.Fatal("expected openNodeLogger to fail fast when existing log dir is read-only")
+		}
+	}
+}
