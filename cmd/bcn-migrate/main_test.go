@@ -400,3 +400,69 @@ mode = "session"
 		t.Fatalf("expected sidecar config.04.toml created: %v", err)
 	}
 }
+
+func TestMigrateV03CLIReportsUpdatedCountsOnIncrementalDBOnly(t *testing.T) {
+	homeDir := t.TempDir()
+	legacyCfg := `
+[[agents]]
+id = "ag-inc"
+name = "IncAgent"
+mode = "session"
+  [[agents.channels]]
+  id = "ch-1"
+  kind = "telegram"
+  [[agents.harnesses]]
+  id = "h-1"
+  kind = "codex"
+`
+	if err := os.WriteFile(filepath.Join(homeDir, "config.toml"), []byte(legacyCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srcDBPath := filepath.Join(homeDir, "bcn.sqlite3")
+	execSrc := func(stmts ...string) {
+		t.Helper()
+		db, err := sql.Open("sqlite", srcDBPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		for _, s := range stmts {
+			if _, err := db.Exec(s); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	execSrc(
+		`CREATE TABLE channel_sessions (id TEXT PRIMARY KEY, channel TEXT, provider_thread_id TEXT, target_kind TEXT, following INTEGER, created_at_ms INTEGER, updated_at_ms INTEGER, agent_id TEXT, target_display_name TEXT, review TEXT)`,
+		`CREATE TABLE consumer_cursors (thread_id TEXT PRIMARY KEY, delivered_through_seq INTEGER, updated_at_ms INTEGER)`,
+		`CREATE TABLE messages (message_id TEXT PRIMARY KEY, seq INTEGER, direction TEXT, agent_id TEXT, thread_id TEXT, channel_session_id TEXT, channel TEXT, provider_thread_id TEXT, provider_message_id TEXT, received_at_ms INTEGER, created_at_ms INTEGER, provider_time_ms INTEGER, sender TEXT, message_type TEXT, target TEXT, target_kind TEXT, reply_to_message_id TEXT, body TEXT, mentions_agent INTEGER)`,
+		`INSERT INTO channel_sessions VALUES ('th-1', 'telegram', 'dm:u1', 'dm', 1, 1000, 1500, 'ag-inc', 'Alice', 'approved')`,
+		`INSERT INTO consumer_cursors VALUES ('th-1', 1, 1500)`,
+		`INSERT INTO messages VALUES ('m-1', 1, 'inbound', 'ag-inc', 'th-1', 'th-1', 'telegram', 'dm:u1', 'pm-1', 1500, 1500, 1500, 'alice', 'human', 'dm:u1', 'dm', '', 'hi', 1)`,
+	)
+
+	var out1, errOut1 bytes.Buffer
+	cmd1 := NewRootCmd(bytes.NewReader(nil), &out1, &errOut1)
+	cmd1.SetArgs([]string{"--home", homeDir})
+	if err := cmd1.Execute(); err != nil {
+		t.Fatalf("initial migrate failed: %v (stderr=%s)", err, errOut1.String())
+	}
+	if strings.Contains(out1.String(), "updated") {
+		t.Fatalf("initial migrate should not print updated count:\n%s", out1.String())
+	}
+
+	execSrc(
+		`INSERT INTO messages VALUES ('m-2', 2, 'inbound', 'ag-inc', 'th-1', 'th-1', 'telegram', 'dm:u1', 'pm-2', 2500, 2500, 2500, 'alice', 'human', 'dm:u1', 'dm', '', 'second', 1)`,
+		`UPDATE consumer_cursors SET delivered_through_seq = 2, updated_at_ms = 2600 WHERE thread_id = 'th-1'`,
+	)
+
+	var out2, errOut2 bytes.Buffer
+	cmd2 := NewRootCmd(bytes.NewReader(nil), &out2, &errOut2)
+	cmd2.SetArgs([]string{"--home", homeDir, "--db-only"})
+	if err := cmd2.Execute(); err != nil {
+		t.Fatalf("incremental --db-only failed: %v (stderr=%s)", err, errOut2.String())
+	}
+	if !strings.Contains(out2.String(), "Conversations: 0 imported, 1 updated (0 skipped)") {
+		t.Fatalf("expected updated conversation count in CLI output, got:\n%s", out2.String())
+	}
+}

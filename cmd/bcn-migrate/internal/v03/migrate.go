@@ -64,18 +64,23 @@ type Report struct {
 	BootstrapCreated      string   `json:"bootstrapCreated,omitempty"`
 	DryRun                bool     `json:"dryRun"`
 	ConversationsCreated  int      `json:"conversationsCreated"`
+	ConversationsUpdated  int      `json:"conversationsUpdated"`
 	ConversationsSkipped  int      `json:"conversationsSkipped"`
 	MessagesCreated       int      `json:"messagesCreated"`
+	MessagesUpdated       int      `json:"messagesUpdated"`
 	MessagesSkipped       int      `json:"messagesSkipped"`
 	HandoffsDropped       int      `json:"handoffsDropped"`
 	AttachmentsCreated    int      `json:"attachmentsCreated"`
+	AttachmentsUpdated    int      `json:"attachmentsUpdated"`
 	AttachmentsSkipped    int      `json:"attachmentsSkipped"`
 	AttachmentFilesCopied int      `json:"attachmentFilesCopied"`
 	RemindersCreated      int      `json:"remindersCreated"`
+	RemindersUpdated      int      `json:"remindersUpdated"`
 	RemindersSkipped      int      `json:"remindersSkipped"`
 	AttemptsCreated       int      `json:"attemptsCreated"`
 	AttemptsSkipped       int      `json:"attemptsSkipped"`
 	SettingsCreated       int      `json:"settingsCreated"`
+	SettingsUpdated       int      `json:"settingsUpdated"`
 	SettingsSkipped       int      `json:"settingsSkipped"`
 	AgentsMigrated        int      `json:"agentsMigrated"`
 	AgentsSkipped         int      `json:"agentsSkipped"`
@@ -340,20 +345,20 @@ func extractSettingsAndThreads(
 	data *extractedData,
 	reviewReplies map[string]string,
 ) {
-	nowMs := time.Now().UTC().UnixMilli()
-	seenKey := make(map[string]bool)
+	seenIdx := make(map[string]int)
 	addSetting := func(agentID, k, v string, updatedAt int64) {
 		if agentID == "" || k == "" {
 			return
 		}
-		if updatedAt <= 0 {
-			updatedAt = nowMs
-		}
 		slot := agentID + "\x00" + k
-		if seenKey[slot] {
+		if idx, ok := seenIdx[slot]; ok {
+			if updatedAt > data.settings[idx].updatedAt {
+				data.settings[idx].value = v
+				data.settings[idx].updatedAt = updatedAt
+			}
 			return
 		}
-		seenKey[slot] = true
+		seenIdx[slot] = len(data.settings)
 		data.settings = append(data.settings, settingRow{
 			agentID:   agentID,
 			key:       k,
@@ -571,7 +576,7 @@ func migrateAttachmentFiles(
 		srcFile, found := resolveLegacyAttachmentSource(fromDir, agentID, rawPath)
 		if !found {
 			a.localPath = ""
-			if strings.EqualFold(a.status, "downloaded") {
+			if strings.EqualFold(a.status, "downloaded") || strings.EqualFold(a.status, "ready") {
 				a.status = "missing"
 				if a.errorReason == "" {
 					a.errorReason = "legacy attachment file not found in source directory"
@@ -942,10 +947,11 @@ func extractV03(ctx context.Context, src *sql.DB, tables map[string]bool, report
 					agID = "default"
 				}
 				if created == 0 {
-					created = firstPositive(cs.createdAtMs, nowMs)
+					created = cs.createdAtMs
 				}
+				updated = max(updated, cs.updatedAtMs)
 				if updated == 0 {
-					updated = firstPositive(cs.updatedAtMs, created)
+					updated = created
 				}
 				kind := normalizeKind(cs.targetKind, cs.providerKey)
 				target := cs.providerKey
@@ -1044,6 +1050,7 @@ func extractV03(ctx context.Context, src *sql.DB, tables map[string]bool, report
 		if m.conversationID == "" {
 			m.conversationID = firstNonEmpty(csID, m.target, "conv-default")
 		}
+		rawCreatedAt := m.createdAt
 		if m.createdAt <= 0 {
 			m.createdAt = nowMs
 		}
@@ -1100,8 +1107,8 @@ func extractV03(ctx context.Context, src *sql.DB, tables map[string]bool, report
 				deliveredSeq:    cursors[m.conversationID],
 				lastInboundAt:   cs.lastInboundAt,
 				lastOutboundAt:  cs.lastOutboundAt,
-				createdAt:       m.createdAt,
-				updatedAt:       m.createdAt,
+				createdAt:       firstPositive(cs.createdAtMs, rawCreatedAt),
+				updatedAt:       max(cs.updatedAtMs, rawCreatedAt),
 			}
 			convsByID[m.conversationID] = c
 		} else {
@@ -1117,15 +1124,15 @@ func extractV03(ctx context.Context, src *sql.DB, tables map[string]bool, report
 			if c.providerTarget == "" {
 				c.providerTarget = firstNonEmpty(provThreadID, c.conversationKey)
 			}
-			if m.createdAt > c.updatedAt {
-				c.updatedAt = m.createdAt
+			if rawCreatedAt > c.updatedAt {
+				c.updatedAt = rawCreatedAt
 			}
 		}
-		if m.isOutbound == 0 && m.createdAt > c.lastInboundAt {
-			c.lastInboundAt = m.createdAt
+		if m.isOutbound == 0 && rawCreatedAt > c.lastInboundAt {
+			c.lastInboundAt = rawCreatedAt
 		}
-		if m.isOutbound == 1 && m.createdAt > c.lastOutboundAt {
-			c.lastOutboundAt = m.createdAt
+		if m.isOutbound == 1 && rawCreatedAt > c.lastOutboundAt {
+			c.lastOutboundAt = rawCreatedAt
 		}
 		if m.seq > c.latestSeq {
 			c.latestSeq = m.seq
@@ -1157,8 +1164,8 @@ func extractV03(ctx context.Context, src *sql.DB, tables map[string]bool, report
 		if cs.providerKey != "" && seenProviderKeys[agID+"\x00"+cs.channel+"\x00"+cs.providerKey] {
 			continue
 		}
-		created := firstPositive(cs.createdAtMs, nowMs)
-		updated := firstPositive(cs.updatedAtMs, created)
+		created := cs.createdAtMs
+		updated := max(cs.updatedAtMs, created)
 		kind := normalizeKind(cs.targetKind, cs.providerKey)
 		target := cs.providerKey
 		if cs.targetHandle != "" && kind == conversation.KindDM {
@@ -1231,7 +1238,7 @@ func extractV03(ctx context.Context, src *sql.DB, tables map[string]bool, report
 	}
 
 	// Extract reminders and runtime_attempts.
-	out.reminders = extractReminders(ctx, src, tables, convsByID, msgSenderByID, msgTargetByID, nowMs)
+	out.reminders = extractReminders(ctx, src, tables, convsByID, msgSenderByID, msgTargetByID)
 	out.attempts = extractRuntimeAttempts(ctx, src, tables, convsByID)
 
 	return out, nil
@@ -1244,7 +1251,6 @@ func extractReminders(
 	convsByID map[string]*convRow,
 	msgSenderByID map[string]string,
 	msgTargetByID map[string]string,
-	nowMs int64,
 ) []remRow {
 	if !tables["reminders"] {
 		return nil
@@ -1340,9 +1346,6 @@ func extractReminders(
 		}
 		if r.revision <= 0 {
 			r.revision = 1
-		}
-		if r.createdAt <= 0 {
-			r.createdAt = nowMs
 		}
 		if r.updatedAt <= 0 {
 			r.updatedAt = r.createdAt
@@ -1479,6 +1482,7 @@ func extractV02(ctx context.Context, src *sql.DB, tables map[string]bool, report
 			if m.conversationID == "" {
 				m.conversationID = firstNonEmpty(m.target, "conv-default")
 			}
+			rawCreatedAt := m.createdAt
 			if m.createdAt <= 0 {
 				m.createdAt = nowMs
 			}
@@ -1496,9 +1500,9 @@ func extractV02(ctx context.Context, src *sql.DB, tables map[string]bool, report
 					kind:            normalizeKind(targetKind, convKey),
 					reviewStatus:    conversation.ReviewApproved,
 					following:       1,
-					lastInboundAt:   m.createdAt,
-					createdAt:       m.createdAt,
-					updatedAt:       m.createdAt,
+					lastInboundAt:   rawCreatedAt,
+					createdAt:       rawCreatedAt,
+					updatedAt:       rawCreatedAt,
 				}
 				convsByID[m.conversationID] = c
 			} else {
@@ -1508,14 +1512,14 @@ func extractV02(ctx context.Context, src *sql.DB, tables map[string]bool, report
 				if m.target != "" && c.target == "" {
 					c.target = m.target
 				}
-				if m.createdAt < c.createdAt {
-					c.createdAt = m.createdAt
+				if rawCreatedAt > 0 && (c.createdAt == 0 || rawCreatedAt < c.createdAt) {
+					c.createdAt = rawCreatedAt
 				}
-				if m.createdAt > c.updatedAt {
-					c.updatedAt = m.createdAt
+				if rawCreatedAt > c.updatedAt {
+					c.updatedAt = rawCreatedAt
 				}
-				if m.createdAt > c.lastInboundAt {
-					c.lastInboundAt = m.createdAt
+				if rawCreatedAt > c.lastInboundAt {
+					c.lastInboundAt = rawCreatedAt
 				}
 			}
 			origSeq := m.seq
@@ -1560,6 +1564,7 @@ func extractV02(ctx context.Context, src *sql.DB, tables map[string]bool, report
 				if m.conversationID == "" {
 					m.conversationID = firstNonEmpty(m.target, "conv-default")
 				}
+				rawCreatedAt := m.createdAt
 				if m.createdAt <= 0 {
 					m.createdAt = nowMs
 				}
@@ -1574,20 +1579,20 @@ func extractV02(ctx context.Context, src *sql.DB, tables map[string]bool, report
 						kind:            normalizeKind("", m.target),
 						reviewStatus:    conversation.ReviewApproved,
 						following:       1,
-						lastOutboundAt:  m.createdAt,
-						createdAt:       m.createdAt,
-						updatedAt:       m.createdAt,
+						lastOutboundAt:  rawCreatedAt,
+						createdAt:       rawCreatedAt,
+						updatedAt:       rawCreatedAt,
 					}
 					convsByID[m.conversationID] = c
 				} else {
-					if m.createdAt < c.createdAt {
-						c.createdAt = m.createdAt
+					if rawCreatedAt > 0 && (c.createdAt == 0 || rawCreatedAt < c.createdAt) {
+						c.createdAt = rawCreatedAt
 					}
-					if m.createdAt > c.updatedAt {
-						c.updatedAt = m.createdAt
+					if rawCreatedAt > c.updatedAt {
+						c.updatedAt = rawCreatedAt
 					}
-					if m.createdAt > c.lastOutboundAt {
-						c.lastOutboundAt = m.createdAt
+					if rawCreatedAt > c.lastOutboundAt {
+						c.lastOutboundAt = rawCreatedAt
 					}
 				}
 				orderCounter++
@@ -1679,29 +1684,31 @@ func extractV02(ctx context.Context, src *sql.DB, tables map[string]bool, report
 		}
 	}
 
-	out.reminders = extractReminders(ctx, src, tables, convsByID, msgSenderByID, msgTargetByID, nowMs)
+	out.reminders = extractReminders(ctx, src, tables, convsByID, msgSenderByID, msgTargetByID)
 	out.attempts = extractRuntimeAttempts(ctx, src, tables, convsByID)
 
 	return out, nil
 }
 
 func writeExtractedData(ctx context.Context, dst *storage.DB, data *extractedData, report *Report) error {
+	nowMs := time.Now().UTC().UnixMilli()
 	tx, err := dst.SQL.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 
-	existsInTx := func(table, col, id string) (bool, error) {
-		var one int
-		err := tx.QueryRowContext(ctx, dst.Rebind(fmt.Sprintf(`SELECT 1 FROM %s WHERE %s = ?`, table, col)), id).Scan(&one)
-		if errors.Is(err, sql.ErrNoRows) {
-			return false, nil
-		}
-		return err == nil, err
+	convSelStmt, err := tx.PrepareContext(ctx, dst.Rebind(
+		`SELECT target, display_name, target_handle, target_handle_key, channel_identity,
+		        review_status, following, delivered_seq, latest_seq,
+		        last_inbound_at, last_outbound_at, updated_at
+		 FROM conversations WHERE id = ?`))
+	if err != nil {
+		return err
 	}
+	defer convSelStmt.Close()
 
-	convStmt, err := tx.PrepareContext(ctx, dst.Rebind(
+	convInsStmt, err := tx.PrepareContext(ctx, dst.Rebind(
 		`INSERT INTO conversations (
 			id, agent_id, channel_id, target, conversation_key, provider_target,
 			parent_conversation_id, kind, display_name, target_handle, target_handle_key,
@@ -1711,29 +1718,108 @@ func writeExtractedData(ctx context.Context, dst *storage.DB, data *extractedDat
 	if err != nil {
 		return err
 	}
-	defer convStmt.Close()
+	defer convInsStmt.Close()
+
+	convUpdStmt, err := tx.PrepareContext(ctx, dst.Rebind(
+		`UPDATE conversations
+		 SET target = ?, display_name = ?, target_handle = ?, target_handle_key = ?,
+		     channel_identity = ?, review_status = ?, following = ?,
+		     delivered_seq = ?, latest_seq = ?, last_inbound_at = ?, last_outbound_at = ?,
+		     updated_at = ?
+		 WHERE id = ?`))
+	if err != nil {
+		return err
+	}
+	defer convUpdStmt.Close()
 
 	for _, c := range data.conversations {
-		ex, err := existsInTx("conversations", "id", c.id)
-		if err != nil {
-			return err
-		}
-		if ex {
-			report.ConversationsSkipped++
+		var cur convRow
+		qErr := convSelStmt.QueryRowContext(ctx, c.id).Scan(
+			&cur.target, &cur.displayName, &cur.targetHandle, &cur.targetHandleKey,
+			&cur.channelIdentity, &cur.reviewStatus, &cur.following,
+			&cur.deliveredSeq, &cur.latestSeq, &cur.lastInboundAt, &cur.lastOutboundAt,
+			&cur.updatedAt,
+		)
+		if qErr == nil {
+			nextTarget := cur.target
+			nextDisplayName := cur.displayName
+			nextHandle := cur.targetHandle
+			nextHandleKey := cur.targetHandleKey
+			nextIdentity := cur.channelIdentity
+			nextReview := cur.reviewStatus
+			nextFollowing := cur.following
+
+			if c.updatedAt > cur.updatedAt {
+				nextTarget = firstNonEmpty(c.target, cur.target)
+				nextDisplayName = firstNonEmpty(c.displayName, cur.displayName)
+				nextHandle = firstNonEmpty(c.targetHandle, cur.targetHandle)
+				nextHandleKey = firstNonEmpty(c.targetHandleKey, cur.targetHandleKey)
+				nextIdentity = firstNonEmpty(c.channelIdentity, cur.channelIdentity)
+				if c.reviewStatus != "" {
+					nextReview = c.reviewStatus
+				}
+				nextFollowing = c.following
+			}
+
+			nextDelivered := max(cur.deliveredSeq, c.deliveredSeq)
+			nextLatest := max(cur.latestSeq, c.latestSeq, nextDelivered)
+			nextLastIn := max(cur.lastInboundAt, c.lastInboundAt)
+			nextLastOut := max(cur.lastOutboundAt, c.lastOutboundAt)
+			nextUpdated := max(cur.updatedAt, c.updatedAt)
+
+			changed := nextTarget != cur.target ||
+				nextDisplayName != cur.displayName ||
+				nextHandle != cur.targetHandle ||
+				nextHandleKey != cur.targetHandleKey ||
+				nextIdentity != cur.channelIdentity ||
+				nextReview != cur.reviewStatus ||
+				nextFollowing != cur.following ||
+				nextDelivered != cur.deliveredSeq ||
+				nextLatest != cur.latestSeq ||
+				nextLastIn != cur.lastInboundAt ||
+				nextLastOut != cur.lastOutboundAt ||
+				nextUpdated != cur.updatedAt
+
+			if !changed {
+				report.ConversationsSkipped++
+				continue
+			}
+			if _, err := convUpdStmt.ExecContext(ctx,
+				nextTarget, nextDisplayName, nextHandle, nextHandleKey,
+				nextIdentity, nextReview, nextFollowing,
+				nextDelivered, nextLatest, nextLastIn, nextLastOut,
+				nextUpdated, c.id,
+			); err != nil {
+				return fmt.Errorf("migrate-v03: update conversation %s: %w", c.id, err)
+			}
+			report.ConversationsUpdated++
 			continue
 		}
-		if _, err := convStmt.ExecContext(ctx,
+		if !errors.Is(qErr, sql.ErrNoRows) {
+			return qErr
+		}
+		insCreated := firstPositive(c.createdAt, nowMs)
+		insUpdated := firstPositive(c.updatedAt, insCreated)
+		if _, err := convInsStmt.ExecContext(ctx,
 			c.id, c.agentID, c.channelID, c.target, c.conversationKey, c.providerTarget,
 			c.parentConversationID, c.kind, c.displayName, c.targetHandle, c.targetHandleKey,
 			c.channelIdentity, c.reviewStatus, c.following, c.deliveredSeq, c.latestSeq,
-			c.lastInboundAt, c.lastOutboundAt, c.createdAt, c.updatedAt,
+			c.lastInboundAt, c.lastOutboundAt, insCreated, insUpdated,
 		); err != nil {
 			return fmt.Errorf("migrate-v03: insert conversation %s: %w", c.id, err)
 		}
 		report.ConversationsCreated++
 	}
 
-	msgStmt, err := tx.PrepareContext(ctx, dst.Rebind(
+	msgSelStmt, err := tx.PrepareContext(ctx, dst.Rebind(
+		`SELECT is_outbound, delivery_state, provider_msg_id, provider_msg_ids_json, error_message
+		 FROM messages WHERE id = ?`))
+	if err != nil {
+		return err
+	}
+	defer msgSelStmt.Close()
+
+	msgInsStmt, err := tx.PrepareContext(ctx, dst.Rebind(
 		`INSERT INTO messages (
 			id, conversation_id, agent_id, seq, target, provider_msg_id, provider_msg_ids_json,
 			sender_id, sender_handle, sender_name, sender_type, body, reply_to_id,
@@ -1743,18 +1829,42 @@ func writeExtractedData(ctx context.Context, dst *storage.DB, data *extractedDat
 	if err != nil {
 		return err
 	}
-	defer msgStmt.Close()
+	defer msgInsStmt.Close()
+
+	msgUpdStmt, err := tx.PrepareContext(ctx, dst.Rebind(
+		`UPDATE messages
+		 SET delivery_state = ?, provider_msg_id = ?, provider_msg_ids_json = ?, error_message = ?
+		 WHERE id = ?`))
+	if err != nil {
+		return err
+	}
+	defer msgUpdStmt.Close()
 
 	for _, m := range data.messages {
-		ex, err := existsInTx("messages", "id", m.id)
-		if err != nil {
-			return err
-		}
-		if ex {
+		var curOutbound int
+		var curState, curProvID, curProvIDs, curErrMsg string
+		qErr := msgSelStmt.QueryRowContext(ctx, m.id).Scan(&curOutbound, &curState, &curProvID, &curProvIDs, &curErrMsg)
+		if qErr == nil {
+			if m.isOutbound == 1 && curOutbound == 1 && isPendingDeliveryState(curState) && m.deliveryState != "" && m.deliveryState != curState {
+				nextProvID := firstNonEmpty(m.providerMsgID, curProvID)
+				nextProvIDs := m.providerMsgIDsJSON
+				if nextProvIDs == "" || nextProvIDs == "[]" {
+					nextProvIDs = curProvIDs
+				}
+				nextErr := firstNonEmpty(m.errorMessage, curErrMsg)
+				if _, err := msgUpdStmt.ExecContext(ctx, m.deliveryState, nextProvID, nextProvIDs, nextErr, m.id); err != nil {
+					return fmt.Errorf("migrate-v03: update message %s: %w", m.id, err)
+				}
+				report.MessagesUpdated++
+				continue
+			}
 			report.MessagesSkipped++
 			continue
 		}
-		if _, err := msgStmt.ExecContext(ctx,
+		if !errors.Is(qErr, sql.ErrNoRows) {
+			return qErr
+		}
+		if _, err := msgInsStmt.ExecContext(ctx,
 			m.id, m.conversationID, m.agentID, m.seq, m.target, m.providerMsgID, m.providerMsgIDsJSON,
 			m.senderID, m.senderHandle, m.senderName, m.senderType, m.body, m.replyToID,
 			m.editOfID, m.editVersion, m.mentionsAgent, m.notifiesRuntime, m.isOutbound,
@@ -1765,7 +1875,14 @@ func writeExtractedData(ctx context.Context, dst *storage.DB, data *extractedDat
 		report.MessagesCreated++
 	}
 
-	attStmt, err := tx.PrepareContext(ctx, dst.Rebind(
+	attSelStmt, err := tx.PrepareContext(ctx, dst.Rebind(
+		`SELECT status, local_path, size_bytes, error_reason FROM message_attachments WHERE id = ?`))
+	if err != nil {
+		return err
+	}
+	defer attSelStmt.Close()
+
+	attInsStmt, err := tx.PrepareContext(ctx, dst.Rebind(
 		`INSERT INTO message_attachments (
 			id, message_id, conversation_id, attachment_id, filename, content_type,
 			size_bytes, sha256, local_path, status, error_reason, created_at
@@ -1773,27 +1890,58 @@ func writeExtractedData(ctx context.Context, dst *storage.DB, data *extractedDat
 	if err != nil {
 		return err
 	}
-	defer attStmt.Close()
+	defer attInsStmt.Close()
+
+	attUpdStmt, err := tx.PrepareContext(ctx, dst.Rebind(
+		`UPDATE message_attachments
+		 SET status = ?, local_path = ?, size_bytes = ?, error_reason = ?
+		 WHERE id = ?`))
+	if err != nil {
+		return err
+	}
+	defer attUpdStmt.Close()
 
 	for _, a := range data.attachments {
-		ex, err := existsInTx("message_attachments", "id", a.id)
-		if err != nil {
-			return err
-		}
-		if ex {
+		normStatus := normalizeAttachmentStatus(a.status)
+		var curStatus, curLocalPath, curErrReason string
+		var curSize int64
+		qErr := attSelStmt.QueryRowContext(ctx, a.id).Scan(&curStatus, &curLocalPath, &curSize, &curErrReason)
+		if qErr == nil {
+			if isPendingAttachmentStatus(curStatus) && normStatus != "" && normStatus != curStatus {
+				nextPath := firstNonEmpty(a.localPath, curLocalPath)
+				nextSize := max(curSize, a.sizeBytes)
+				nextErr := firstNonEmpty(a.errorReason, curErrReason)
+				if _, err := attUpdStmt.ExecContext(ctx, normStatus, nextPath, nextSize, nextErr, a.id); err != nil {
+					return fmt.Errorf("migrate-v03: update attachment %s: %w", a.id, err)
+				}
+				report.AttachmentsUpdated++
+				continue
+			}
 			report.AttachmentsSkipped++
 			continue
 		}
-		if _, err := attStmt.ExecContext(ctx,
+		if !errors.Is(qErr, sql.ErrNoRows) {
+			return qErr
+		}
+		if _, err := attInsStmt.ExecContext(ctx,
 			a.id, a.messageID, a.conversationID, a.attachmentID, a.filename, a.contentType,
-			a.sizeBytes, a.localPath, a.status, a.errorReason, a.createdAt,
+			a.sizeBytes, a.localPath, normStatus, a.errorReason, a.createdAt,
 		); err != nil {
 			return fmt.Errorf("migrate-v03: insert attachment %s: %w", a.id, err)
 		}
 		report.AttachmentsCreated++
 	}
 
-	remStmt, err := tx.PrepareContext(ctx, dst.Rebind(
+	remSelStmt, err := tx.PrepareContext(ctx, dst.Rebind(
+		`SELECT target, title, status, fire_at, repeat_rule, tz, revision,
+		        last_occurrence_no, fired_at, canceled_at, updated_at
+		 FROM reminders WHERE id = ?`))
+	if err != nil {
+		return err
+	}
+	defer remSelStmt.Close()
+
+	remInsStmt, err := tx.PrepareContext(ctx, dst.Rebind(
 		`INSERT INTO reminders (
 			id, agent_id, conversation_id, target, anchor_message_id, anchor_sender_id,
 			title, status, fire_at, repeat_rule, tz, revision, last_occurrence_no,
@@ -1802,74 +1950,182 @@ func writeExtractedData(ctx context.Context, dst *storage.DB, data *extractedDat
 	if err != nil {
 		return err
 	}
-	defer remStmt.Close()
+	defer remInsStmt.Close()
+
+	remUpdStmt, err := tx.PrepareContext(ctx, dst.Rebind(
+		`UPDATE reminders
+		 SET target = ?, title = ?, status = ?, fire_at = ?, repeat_rule = ?, tz = ?,
+		     revision = ?, last_occurrence_no = ?, fired_at = ?, canceled_at = ?, updated_at = ?
+		 WHERE id = ?`))
+	if err != nil {
+		return err
+	}
+	defer remUpdStmt.Close()
 
 	for _, r := range data.reminders {
-		ex, err := existsInTx("reminders", "id", r.id)
-		if err != nil {
-			return err
-		}
-		if ex {
-			report.RemindersSkipped++
+		var cur remRow
+		qErr := remSelStmt.QueryRowContext(ctx, r.id).Scan(
+			&cur.target, &cur.title, &cur.status, &cur.fireAt, &cur.repeatRule, &cur.tz,
+			&cur.revision, &cur.lastOccurrenceNo, &cur.firedAt, &cur.canceledAt, &cur.updatedAt,
+		)
+		if qErr == nil {
+			sourceNewer := r.revision > cur.revision ||
+				(r.revision == cur.revision && (r.lastOccurrenceNo > cur.lastOccurrenceNo ||
+					(r.lastOccurrenceNo == cur.lastOccurrenceNo && (r.updatedAt > cur.updatedAt ||
+						(r.updatedAt == cur.updatedAt && cur.status == "scheduled" && r.status != "scheduled")))))
+			if !sourceNewer {
+				report.RemindersSkipped++
+				continue
+			}
+			nextTarget := firstNonEmpty(r.target, cur.target)
+			nextUpdated := max(cur.updatedAt, r.updatedAt)
+			changed := nextTarget != cur.target ||
+				r.title != cur.title ||
+				r.status != cur.status ||
+				r.fireAt != cur.fireAt ||
+				r.repeatRule != cur.repeatRule ||
+				r.tz != cur.tz ||
+				r.revision != cur.revision ||
+				r.lastOccurrenceNo != cur.lastOccurrenceNo ||
+				r.firedAt != cur.firedAt ||
+				r.canceledAt != cur.canceledAt ||
+				nextUpdated != cur.updatedAt
+			if !changed {
+				report.RemindersSkipped++
+				continue
+			}
+			if _, err := remUpdStmt.ExecContext(ctx,
+				nextTarget, r.title, r.status, r.fireAt, r.repeatRule, r.tz,
+				r.revision, r.lastOccurrenceNo, r.firedAt, r.canceledAt, nextUpdated, r.id,
+			); err != nil {
+				return fmt.Errorf("migrate-v03: update reminder %s: %w", r.id, err)
+			}
+			report.RemindersUpdated++
 			continue
 		}
-		if _, err := remStmt.ExecContext(ctx,
+		if !errors.Is(qErr, sql.ErrNoRows) {
+			return qErr
+		}
+		insCreated := firstPositive(r.createdAt, nowMs)
+		insUpdated := firstPositive(r.updatedAt, insCreated)
+		if _, err := remInsStmt.ExecContext(ctx,
 			r.id, r.agentID, r.conversationID, r.target, r.anchorMessageID, r.anchorSenderID,
 			r.title, r.status, r.fireAt, r.repeatRule, r.tz, r.revision, r.lastOccurrenceNo,
-			r.firedAt, r.canceledAt, r.createdAt, r.updatedAt,
+			r.firedAt, r.canceledAt, insCreated, insUpdated,
 		); err != nil {
 			return fmt.Errorf("migrate-v03: insert reminder %s: %w", r.id, err)
 		}
 		report.RemindersCreated++
 	}
 
-	attpStmt, err := tx.PrepareContext(ctx, dst.Rebind(
+	attpSelStmt, err := tx.PrepareContext(ctx, dst.Rebind(
+		`SELECT 1 FROM runtime_attempts WHERE turn_id = ?`))
+	if err != nil {
+		return err
+	}
+	defer attpSelStmt.Close()
+
+	attpInsStmt, err := tx.PrepareContext(ctx, dst.Rebind(
 		`INSERT INTO runtime_attempts (turn_id, agent_id, session_id, client_message_id, started_at)
 		 VALUES (?, ?, ?, ?, ?)`))
 	if err != nil {
 		return err
 	}
-	defer attpStmt.Close()
+	defer attpInsStmt.Close()
 
 	for _, a := range data.attempts {
-		ex, err := existsInTx("runtime_attempts", "turn_id", a.turnID)
-		if err != nil {
-			return err
-		}
-		if ex {
+		var one int
+		qErr := attpSelStmt.QueryRowContext(ctx, a.turnID).Scan(&one)
+		if qErr == nil {
 			report.AttemptsSkipped++
 			continue
 		}
-		if _, err := attpStmt.ExecContext(ctx, a.turnID, a.agentID, a.sessionID, a.clientMessageID, a.startedAt); err != nil {
+		if !errors.Is(qErr, sql.ErrNoRows) {
+			return qErr
+		}
+		if _, err := attpInsStmt.ExecContext(ctx, a.turnID, a.agentID, a.sessionID, a.clientMessageID, a.startedAt); err != nil {
 			return fmt.Errorf("migrate-v03: insert runtime attempt %s: %w", a.turnID, err)
 		}
 		report.AttemptsCreated++
 	}
 
-	setStmt, err := tx.PrepareContext(ctx, dst.Rebind(
+	setSelStmt, err := tx.PrepareContext(ctx, dst.Rebind(
+		`SELECT v, updated_at FROM settings WHERE agent_id = ? AND k = ?`))
+	if err != nil {
+		return err
+	}
+	defer setSelStmt.Close()
+
+	setInsStmt, err := tx.PrepareContext(ctx, dst.Rebind(
 		`INSERT INTO settings (agent_id, k, v, updated_at) VALUES (?, ?, ?, ?)`))
 	if err != nil {
 		return err
 	}
-	defer setStmt.Close()
+	defer setInsStmt.Close()
+
+	setUpdStmt, err := tx.PrepareContext(ctx, dst.Rebind(
+		`UPDATE settings SET v = ?, updated_at = ? WHERE agent_id = ? AND k = ?`))
+	if err != nil {
+		return err
+	}
+	defer setUpdStmt.Close()
 
 	for _, s := range data.settings {
-		var one int
-		qErr := tx.QueryRowContext(ctx, dst.Rebind(`SELECT 1 FROM settings WHERE agent_id = ? AND k = ?`), s.agentID, s.key).Scan(&one)
+		var curVal string
+		var curUpd int64
+		qErr := setSelStmt.QueryRowContext(ctx, s.agentID, s.key).Scan(&curVal, &curUpd)
 		if qErr == nil {
+			if s.updatedAt > curUpd && s.value != curVal {
+				if _, err := setUpdStmt.ExecContext(ctx, s.value, s.updatedAt, s.agentID, s.key); err != nil {
+					return fmt.Errorf("migrate-v03: update setting %s/%s: %w", s.agentID, s.key, err)
+				}
+				report.SettingsUpdated++
+				continue
+			}
 			report.SettingsSkipped++
 			continue
 		}
 		if !errors.Is(qErr, sql.ErrNoRows) {
 			return qErr
 		}
-		if _, err := setStmt.ExecContext(ctx, s.agentID, s.key, s.value, s.updatedAt); err != nil {
+		insUpdated := firstPositive(s.updatedAt, nowMs)
+		if _, err := setInsStmt.ExecContext(ctx, s.agentID, s.key, s.value, insUpdated); err != nil {
 			return fmt.Errorf("migrate-v03: insert setting %s/%s: %w", s.agentID, s.key, err)
 		}
 		report.SettingsCreated++
 	}
 
 	return tx.Commit()
+}
+
+func isPendingDeliveryState(state string) bool {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "", "queued", "pending", "sending":
+		return true
+	default:
+		return false
+	}
+}
+
+func isPendingAttachmentStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "", "pending", "downloading":
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeAttachmentStatus(status string) string {
+	norm := strings.ToLower(strings.TrimSpace(status))
+	switch norm {
+	case "downloaded", "ready":
+		return "ready"
+	case "pending", "downloading", "failed", "missing":
+		return norm
+	default:
+		return strings.TrimSpace(status)
+	}
 }
 
 func resolveDestConfigPath(toDir, srcCfgPath, targetConfigPath string) (string, bool) {
