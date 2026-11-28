@@ -1401,8 +1401,13 @@ func RegisterHostAPIModule(loop *luatask.Loop, ctx context.Context, grantedScope
 					luatask.ResolveErr(resolve, err)
 					return
 				}
+				normalized, err := normalizeHostAPIResult(res)
+				if err != nil {
+					luatask.ResolveErr(resolve, fmt.Errorf("bazaar.api.call: encode result: %w", err))
+					return
+				}
 				luatask.ResolveValue(resolve, func(s *moelua.State) (moelua.Value, error) {
-					return luatask.FromGo(s, res)
+					return luatask.FromGo(s, normalized)
 				})
 			}()
 			return opID, nil
@@ -1411,4 +1416,49 @@ func RegisterHostAPIModule(loop *luatask.Loop, ctx context.Context, grantedScope
 		}
 		return []moelua.Value{tbl.Value()}, nil
 	}))
+}
+
+// normalizeHostAPIResult converts arbitrary Go structs and typed slices returned by
+// HostAPIHandler into JSON-normalized primitives ([]any / map[string]any / int64 / float64)
+// so luatask.FromGo can marshal them into Lua without losing 64-bit integer precision.
+func normalizeHostAPIResult(res any) (any, error) {
+	if res == nil {
+		return nil, nil
+	}
+	raw, err := json.Marshal(res)
+	if err != nil {
+		return nil, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var decoded any
+	if err := dec.Decode(&decoded); err != nil {
+		return nil, err
+	}
+	return normalizeJSONNumbers(decoded), nil
+}
+
+func normalizeJSONNumbers(v any) any {
+	switch x := v.(type) {
+	case json.Number:
+		if i, err := x.Int64(); err == nil {
+			return i
+		}
+		if f, err := x.Float64(); err == nil {
+			return f
+		}
+		return x.String()
+	case []any:
+		for i, elem := range x {
+			x[i] = normalizeJSONNumbers(elem)
+		}
+		return x
+	case map[string]any:
+		for k, val := range x {
+			x[k] = normalizeJSONNumbers(val)
+		}
+		return x
+	default:
+		return v
+	}
 }

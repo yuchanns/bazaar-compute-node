@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -790,5 +791,62 @@ func TestWebSocketCosocketRecvTimeoutAndToBeClosed(t *testing.T) {
 	res := outRaw.(map[string]any)
 	if res["timedOut"] != true || res["reply1"] != "echo:ping" || res["reply2Len"] != int64(8) || res["kind2"] != "binary" || res["closedAfterScope"] != true {
 		t.Fatalf("unexpected cosocket ws result: %+v", res)
+	}
+}
+
+func TestHostAPICallNormalizesTypedStructsAndSlices(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	type item struct {
+		ID   string `json:"id"`
+		Seq  int64  `json:"seq"`
+		Rate float64 `json:"rate"`
+	}
+	inst := startInlinePlugin(t, `{
+		"id": "br-hostapi-typed",
+		"name": "HostAPI Typed Bridge",
+		"kind": "bridge",
+		"version": "0.4.0",
+		"apiVersion": 1,
+		"minHostVersion": "0.4.0",
+		"main": "index.lua",
+		"permissions": {
+			"hostApi": ["events.*", "node.*"]
+		}
+	}`, `
+		local api = require("bazaar.api")
+		return {
+			start = function()
+				local res = api.call("events.since", { afterSeq = 0 })
+				local first = res.events[1]
+				return {
+					count = #res.events,
+					id = first.id,
+					seq = first.seq,
+					isInt = math.type(first.seq) == "integer",
+					rate = first.rate,
+				}
+			end,
+			stop = function() end,
+		}
+	`, plugin.PermissionOverrides{}, plugin.InstanceConfig{
+		HostAPIHandler: func(_ context.Context, method string, _ map[string]any) (any, error) {
+			if method != "events.since" {
+				return nil, fmt.Errorf("unexpected method %s", method)
+			}
+			return map[string]any{
+				"events": []item{{ID: "ev-1", Seq: 9007199254740993, Rate: 1.5}},
+			}, nil
+		},
+	})
+
+	outRaw, err := inst.Call(ctx, "start")
+	if err != nil {
+		t.Fatalf("bazaar.api.call with typed slice failed: %v", err)
+	}
+	res := outRaw.(map[string]any)
+	if res["count"] != int64(1) || res["id"] != "ev-1" || res["seq"] != int64(9007199254740993) || res["isInt"] != true || res["rate"] != 1.5 {
+		t.Fatalf("unexpected normalized hostApi result: %+v", res)
 	}
 }

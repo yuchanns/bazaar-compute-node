@@ -37,7 +37,7 @@ const (
 
 var (
 	semverTagRe     = regexp.MustCompile(`^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$`)
-	pseudoVersionRe = regexp.MustCompile(`(?:\.0\.|-)\d{14}-[0-9a-f]{12}$`)
+	pseudoVersionRe = regexp.MustCompile(`(?:[-.]0\.|-)\d{14}-[0-9a-f]{12}$`)
 )
 
 var (
