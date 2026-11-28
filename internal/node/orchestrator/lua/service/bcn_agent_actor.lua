@@ -274,7 +274,7 @@ local function establish_session(slot_gen)
 		local stopping = host_call("is_slot_stopping", agent_id, cur.slotGen)
 		local reuse = (cur.slotGen == slot_gen) and (not stopping)
 		if reuse and cur.expired then
-			if not has_background_job() then
+			if cur.processDead or not has_background_job() then
 				reuse = false
 			end
 		end
@@ -767,10 +767,17 @@ function CMD.matches_binding(slot_gen, session_id)
 	return binding ~= nil and binding.slotGen == slot_gen and binding.sessionId == session_id
 end
 
-function CMD.expire_slot_binding(slot_gen)
+function CMD.expire_slot_binding(slot_gen, preserve_thread, expected_session_id)
 	if binding and binding.slotGen == slot_gen then
+		if expected_session_id and expected_session_id ~= "" and binding.sessionId ~= expected_session_id then
+			return false
+		end
 		binding.expired = true
-		host_send("clear_provider_thread", agent_id, actor_id, binding.slotId)
+		if preserve_thread == true then
+			binding.processDead = true
+		else
+			host_send("clear_provider_thread", agent_id, actor_id, binding.slotId)
+		end
 		return true
 	end
 	return false

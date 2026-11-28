@@ -101,6 +101,23 @@ func (e Event) ResolvedProviderThreadID() string {
 	return ""
 }
 
+// PreserveProviderThread reports whether a session_expired event is due to an
+// unexpected process exit or transport drop (so the next turn should reopen the
+// subprocess and resume the saved provider thread) rather than an instruction or
+// skill refresh (which must clear the provider thread and start fresh).
+func (e Event) PreserveProviderThread() bool {
+	if v, ok := e.Metadata["preserveThread"].(bool); ok {
+		return v
+	}
+	if reason, ok := e.Metadata["reason"].(string); ok {
+		switch strings.ToLower(strings.TrimSpace(reason)) {
+		case "process_exited", "connection_lost", "transport":
+			return true
+		}
+	}
+	return false
+}
+
 // InspectModel describes one selectable model exposed by a harness plugin.
 // Supports decoding both bare strings ("model-id") and structured objects.
 type InspectModel struct {

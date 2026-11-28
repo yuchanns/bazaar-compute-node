@@ -432,7 +432,11 @@ private_hosts = ["127.0.0.1"]
 				task.sleep(act.sleepMs)
 			end
 			if act.expireSession then
-				sess.emit({ type = "session_expired", sessionId = sessionId })
+				local ev = { type = "session_expired", sessionId = sessionId }
+				if act.preserveThread then
+					ev.metadata = { reason = "process_exited", preserveThread = true }
+				end
+				sess.emit(ev)
 			end
 			if act.outcome == "failed" then
 				sess.emit({
@@ -2117,4 +2121,110 @@ func TestSpaceNetKernelServicesAndAgentActorLifecycle(t *testing.T) {
 	waitUntil(t, 4*time.Second, func() bool {
 		return len(harnSrv.turnList()) >= 3
 	}, "newly added live agent recovered and executed unread turn")
+}
+
+func TestSessionExpiredPreserveThreadVsRefresh(t *testing.T) {
+	chSrv := newFakeChannelServer(t)
+	harnSrv := newFakeHarnessServer(t)
+
+	// Make hasBackgroundJob fail to prove processDead bypasses the fail-safe bg check on crash recovery.
+	harnSrv.failBgJob = true
+
+	var turnIdx int
+	harnSrv.nextAction = func(turn map[string]any) map[string]any {
+		turnIdx++
+		env, _ := turn["env"].(map[string]any)
+		c := &bcc.Client{Endpoint: env["BCN_IPC_ENDPOINT"].(string), Token: env["BCN_SESSION_TOKEN"].(string)}
+		var chk conversation.CheckResult
+		_ = c.Call(context.Background(), bcc.MethodMessageCheck, map[string]any{}, &chk)
+		switch turnIdx {
+		case 1:
+			// Simulate unexpected process exit after turn 1 -> must preserve provider thread for resume.
+			return map[string]any{"outcome": "completed", "expireSession": true, "preserveThread": true}
+		case 2:
+			// Simulate instruction refresh after turn 2 -> must clear provider thread (when bg check allows).
+			return map[string]any{"outcome": "completed", "expireSession": true, "preserveThread": false}
+		default:
+			return map[string]any{"outcome": "completed"}
+		}
+	}
+
+	agentID := config.NewAgentID()
+	cfg := config.Config{
+		Version: config.CurrentVersion,
+		Agents: []config.AgentConfig{{
+			ID:        agentID,
+			Name:      "RecoveryBot",
+			Mode:      config.ModeSession,
+			Sandbox:   config.SandboxWorkspaceWrite,
+			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
+		}},
+	}
+	orch, _ := newTestOrchestrator(t, cfg, nil)
+
+	if _, err := orch.ConversationStore().RecordInbound(t.Context(), agentID, "ch-1", "bot-1", conversationInbound("dm:rec-1", "rec-seed", "u1"), conversation.ReviewApproved); err != nil {
+		t.Fatalf("RecordInbound: %v", err)
+	}
+
+	push := func(id, body string) {
+		chSrv.push(map[string]any{
+			"type":            "message",
+			"target":          "dm:rec-1",
+			"conversationKey": "dm:rec-1",
+			"kind":            "dm",
+			"providerMsgId":   id,
+			"senderId":        "u1",
+			"senderHandle":    "alice",
+			"senderType":      "human",
+			"body":            body,
+			"mentionsAgent":   true,
+		})
+	}
+
+	// Turn 1: initial openSession (no resumeSessionId) -> emits session_expired(preserveThread=true).
+	push("rec-m1", "turn 1")
+	waitUntil(t, 4*time.Second, func() bool {
+		return len(harnSrv.turnList()) >= 1
+	}, "turn 1 completed")
+	// Give supervisor/actor a moment to process session_expired.
+	time.Sleep(150 * time.Millisecond)
+
+	// Turn 2: must reopen a NEW local session AND pass resumeSessionId matching turn 1's provider thread,
+	// even though hasBackgroundJob fails. Then emits session_expired(preserveThread=false).
+	push("rec-m2", "turn 2")
+	waitUntil(t, 4*time.Second, func() bool {
+		return len(harnSrv.turnList()) >= 2
+	}, "turn 2 completed after crash recovery")
+	time.Sleep(150 * time.Millisecond)
+
+	// Allow bg check to return false so instruction refresh triggers a fresh session on turn 3.
+	harnSrv.mu.Lock()
+	harnSrv.failBgJob = false
+	harnSrv.hasBgJob = false
+	harnSrv.mu.Unlock()
+
+	// Turn 3: must reopen with EMPTY resumeSessionId because turn 2 expired due to instruction refresh.
+	push("rec-m3", "turn 3")
+	waitUntil(t, 4*time.Second, func() bool {
+		return len(harnSrv.turnList()) >= 3
+	}, "turn 3 completed after instruction refresh")
+
+	harnSrv.mu.Lock()
+	opens := append([]map[string]any(nil), harnSrv.opens...)
+	harnSrv.mu.Unlock()
+	if len(opens) != 3 {
+		t.Fatalf("expected 3 openSession calls (initial, crash resume, refresh fresh), got %d: %+v", len(opens), opens)
+	}
+	firstThread, _ := opens[0]["sessionId"].(string)
+	if firstThread == "" {
+		t.Fatalf("expected non-empty first sessionId: %+v", opens[0])
+	}
+	const wantResume = "prov-thread-1"
+	if got, _ := opens[1]["resumeSessionId"].(string); got != wantResume {
+		t.Fatalf("crash recovery expected resumeSessionId=%q, got %q (opens=%+v)", wantResume, got, opens)
+	}
+	if got, _ := opens[2]["resumeSessionId"].(string); got != "" {
+		t.Fatalf("instruction refresh expected empty resumeSessionId, got %q (opens=%+v)", got, opens)
+	}
 }

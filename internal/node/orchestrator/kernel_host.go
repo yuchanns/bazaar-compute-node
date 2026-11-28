@@ -587,7 +587,15 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 		if ar != nil && ar.ctx != nil {
 			baseCtx = ar.ctx
 		}
-		turnCtx, turnCancel := context.WithTimeout(baseCtx, o.turnTimeout())
+		var (
+			turnCtx    context.Context
+			turnCancel context.CancelFunc
+		)
+		if timeout := o.turnTimeout(); timeout > 0 {
+			turnCtx, turnCancel = context.WithTimeout(baseCtx, timeout)
+		} else {
+			turnCtx, turnCancel = context.WithCancel(baseCtx)
+		}
 		primary, _ := h.kernel.loadItem(primaryItemID)
 		attemptID := h.kernel.nextID()
 		ta := &turnAttempt{
@@ -1015,8 +1023,8 @@ func (o *Orchestrator) stopAgentActors(ctx context.Context, agentID string) {
 	_, _ = o.supervisorCall(sctx, "stop_agent", agentID)
 }
 
-func (o *Orchestrator) notifySessionExpired(agentID string, slotGen uint64, sessionID string) {
-	o.supervisorSend("session_expired", agentID, int64(slotGen), sessionID)
+func (o *Orchestrator) notifySessionExpired(agentID string, slotGen uint64, sessionID string, preserveThread bool) {
+	o.supervisorSend("session_expired", agentID, int64(slotGen), sessionID, preserveThread)
 }
 
 func (o *Orchestrator) sendActorHarnessEvent(actorHandle uint32, ev map[string]any) {
