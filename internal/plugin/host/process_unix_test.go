@@ -498,3 +498,107 @@ sys.stdout.flush()
 	}
 	t.Fatalf("reparented setsid child process %d survived parent exit", detachedPID)
 }
+
+func TestProcessWriteStdinCanceledWhenPipeFull(t *testing.T) {
+	ctx := t.Context()
+	wsDir := t.TempDir()
+	gateFile := wsDir + "/go.gate"
+
+	manifest := `{
+		"id": "h-proc-stdin-cancel",
+		"name": "Stdin Cancel Harness",
+		"kind": "harness",
+		"version": "0.4.0",
+		"apiVersion": 1,
+		"minHostVersion": "0.4.0",
+		"main": "index.lua",
+		"permissions": {
+			"exec": ["sh"]
+		}
+	}`
+	code := `
+		local process = require("bazaar.process")
+		local proc = nil
+		local M = {}
+		function M.startChild(gate)
+			proc = process.spawn({
+				command = "sh",
+				args = { "-c", "while [ ! -f \"$1\" ]; do sleep 0.02; done; cat", "_", gate },
+				stderr = "discard",
+			})
+			return proc.pid
+		end
+		function M.writeBig()
+			proc:writeStdin(string.rep("A", 2 * 1024 * 1024))
+			return "ok"
+		end
+		function M.writeTailAndDrain()
+			proc:writeStdin("\nTAIL\n")
+			proc:closeStdin()
+			local total = 0
+			local tail = ""
+			while true do
+				local chunk = proc:readStdout()
+				if not chunk then break end
+				total = total + #chunk
+				tail = tail .. chunk
+				if #tail > 64 then
+					tail = tail:sub(-64)
+				end
+			end
+			local info = proc:wait()
+			return { total = total, tail = tail, code = info.code }
+		end
+		function M.openSession() end
+		function M.startTurn() end
+		function M.cancelTurn() end
+		function M.closeSession()
+			if proc then proc:kill() end
+		end
+		return M
+	`
+	inst := startInlinePlugin(t, manifest, code, plugin.PermissionOverrides{}, plugin.InstanceConfig{
+		WorkspaceDir: wsDir,
+	})
+
+	if _, err := inst.Call(ctx, "startChild", gateFile); err != nil {
+		t.Fatalf("startChild failed: %v", err)
+	}
+
+	cancelCtx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := inst.Call(cancelCtx, "writeBig")
+	if err == nil {
+		t.Fatal("expected writeBig to fail when canceled with full stdin pipe")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("canceled writeStdin took too long to unblock: %v", elapsed)
+	}
+
+	// Unblock child reading; remaining bytes from the canceled 2 MiB write MUST NOT be delivered,
+	// and a subsequent writeStdin MUST succeed without hanging behind the abandoned write.
+	if err := os.WriteFile(gateFile, []byte("go"), 0o600); err != nil {
+		t.Fatalf("write gate file: %v", err)
+	}
+
+	drainCtx, drainCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer drainCancel()
+	raw, err := inst.Call(drainCtx, "writeTailAndDrain")
+	if err != nil {
+		t.Fatalf("writeTailAndDrain failed: %v", err)
+	}
+	res := raw.(map[string]any)
+	total := res["total"].(int64)
+	tail := res["tail"].(string)
+	codeVal := res["code"].(int64)
+	if codeVal != 0 {
+		t.Fatalf("expected exit code 0, got %d", codeVal)
+	}
+	if !strings.HasSuffix(tail, "\nTAIL\n") {
+		t.Fatalf("expected subsequent writeStdin tail to arrive intact, got suffix %q", tail)
+	}
+	if total >= 2*1024*1024 {
+		t.Fatalf("canceled 2 MiB writeStdin delivered full payload after cancellation: total=%d bytes", total)
+	}
+}

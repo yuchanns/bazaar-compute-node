@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -317,4 +318,30 @@ func exitSignalName(exitErr *exec.ExitError) string {
 		return ws.Signal().String()
 	}
 	return ""
+}
+
+func beginPipeWriteInterrupt(ctx context.Context, f *os.File) func() {
+	if f == nil {
+		return func() {}
+	}
+	_ = f.SetWriteDeadline(time.Time{})
+	if ctx == nil {
+		return func() {}
+	}
+	var mu sync.Mutex
+	done := false
+	stop := context.AfterFunc(ctx, func() {
+		mu.Lock()
+		if !done {
+			_ = f.SetWriteDeadline(time.Now())
+		}
+		mu.Unlock()
+	})
+	return func() {
+		stop()
+		mu.Lock()
+		done = true
+		_ = f.SetWriteDeadline(time.Time{})
+		mu.Unlock()
+	}
 }

@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"math"
 	"os"
@@ -297,14 +296,15 @@ func stripTrailingCR(b []byte) string {
 }
 
 type managedProcess struct {
-	mgr    *ProcessManager
-	cmd    *exec.Cmd
-	pid    int
-	stdin  io.WriteCloser
-	stdinM sync.Mutex
-	stdout *utf8PipeStream
-	stderr *utf8PipeStream
-	tree   *processTreeHandle
+	mgr           *ProcessManager
+	cmd           *exec.Cmd
+	pid           int
+	stdin         *os.File
+	stdinM        sync.Mutex
+	stdinWriteSem chan struct{}
+	stdout        *utf8PipeStream
+	stderr        *utf8PipeStream
+	tree          *processTreeHandle
 
 	done chan struct{}
 	mu   sync.Mutex
@@ -555,16 +555,13 @@ func (m *ProcessManager) registerMetatable(s *moelua.State) error {
 		if err != nil {
 			return 0, errors.New("host.process.writeStdin: string payload is required")
 		}
+		callCtx := p.mgr.loop.CurrentCallContext()
+		if callCtx != nil && callCtx.Err() != nil {
+			return 0, callCtx.Err()
+		}
 		opID, resolve := p.mgr.loop.NewAsyncOp()
 		go func() {
-			p.stdinM.Lock()
-			w := p.stdin
-			p.stdinM.Unlock()
-			if w == nil {
-				luatask.ResolveErr(resolve, errors.New("host.process.writeStdin: stdin is closed"))
-				return
-			}
-			if _, err := w.Write(data); err != nil {
+			if _, err := p.writeStdin(callCtx, data); err != nil {
 				luatask.ResolveErr(resolve, err)
 				return
 			}
@@ -919,14 +916,20 @@ func (m *ProcessManager) startManagedProcess(spec processSpawnSpec) (*managedPro
 	}
 	configureProcessTree(cmd)
 
-	stdinPipe, err := cmd.StdinPipe()
+	stdinR, stdinW, err := os.Pipe()
 	if err != nil {
 		return nil, err
 	}
+	cmd.Stdin = stdinR
 
 	var stdoutR, stdoutW, stderrR, stderrW *os.File
 	closePipes := func() {
-		_ = stdinPipe.Close()
+		if stdinR != nil {
+			_ = stdinR.Close()
+		}
+		if stdinW != nil {
+			_ = stdinW.Close()
+		}
 		if stdoutR != nil {
 			_ = stdoutR.Close()
 		}
@@ -964,6 +967,8 @@ func (m *ProcessManager) startManagedProcess(spec processSpawnSpec) (*managedPro
 		closePipes()
 		return nil, fmt.Errorf("host.process.spawn: start %q: %w", spec.Command, err)
 	}
+	_ = stdinR.Close()
+	stdinR = nil
 	if stdoutW != nil {
 		_ = stdoutW.Close()
 		stdoutW = nil
@@ -982,14 +987,15 @@ func (m *ProcessManager) startManagedProcess(spec processSpawnSpec) (*managedPro
 	}
 
 	proc := &managedProcess{
-		mgr:    m,
-		cmd:    cmd,
-		pid:    cmd.Process.Pid,
-		stdin:  stdinPipe,
-		stdout: newUTF8PipeStream(stdoutR),
-		stderr: newUTF8PipeStream(stderrR),
-		tree:   tree,
-		done:   make(chan struct{}),
+		mgr:           m,
+		cmd:           cmd,
+		pid:           cmd.Process.Pid,
+		stdin:         stdinW,
+		stdinWriteSem: make(chan struct{}, 1),
+		stdout:        newUTF8PipeStream(stdoutR),
+		stderr:        newUTF8PipeStream(stderrR),
+		tree:          tree,
+		done:          make(chan struct{}),
 	}
 
 	m.mu.Lock()
@@ -1054,12 +1060,7 @@ func (m *ProcessManager) luaExecStart(s *moelua.State, args []moelua.Value) (int
 		if spec.HasStdinData {
 			go func() {
 				defer proc.closeStdin()
-				proc.stdinM.Lock()
-				w := proc.stdin
-				proc.stdinM.Unlock()
-				if w != nil {
-					_, _ = w.Write([]byte(spec.StdinData))
-				}
+				_, _ = proc.writeStdin(callCtx, []byte(spec.StdinData))
 			}()
 		} else {
 			proc.closeStdin()
@@ -1177,6 +1178,7 @@ func splitCompleteUTF8(b []byte) (complete, remainder []byte) {
 
 func (p *managedProcess) supervise(holdDone func(func(*moelua.State))) {
 	waitErr := p.cmd.Wait()
+	p.closeStdin()
 	_ = signalProcessTree(p.cmd, p.tree, "SIGKILL")
 	p.tree.Close()
 
@@ -1203,6 +1205,91 @@ func (p *managedProcess) supervise(holdDone func(func(*moelua.State))) {
 
 	close(p.done)
 	holdDone(nil)
+}
+
+func (p *managedProcess) writeStdin(ctx context.Context, data []byte) (int, error) {
+	if ctx == nil {
+		ctx = p.mgr.base
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	var baseDone <-chan struct{}
+	if p.mgr != nil && p.mgr.base != nil {
+		if err := p.mgr.base.Err(); err != nil {
+			return 0, err
+		}
+		baseDone = p.mgr.base.Done()
+	}
+
+	select {
+	case p.stdinWriteSem <- struct{}{}:
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	case <-baseDone:
+		return 0, p.mgr.base.Err()
+	}
+	defer func() { <-p.stdinWriteSem }()
+
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if p.mgr != nil && p.mgr.base != nil {
+		if err := p.mgr.base.Err(); err != nil {
+			return 0, err
+		}
+	}
+
+	p.stdinM.Lock()
+	w := p.stdin
+	p.stdinM.Unlock()
+	if w == nil {
+		return 0, errors.New("host.process.writeStdin: stdin is closed")
+	}
+	if len(data) == 0 {
+		return 0, nil
+	}
+
+	writeCtx := ctx
+	var cancelWrite context.CancelFunc
+	var stopBase func() bool
+	if p.mgr != nil && p.mgr.base != nil && p.mgr.base != ctx {
+		writeCtx, cancelWrite = context.WithCancel(ctx)
+		stopBase = context.AfterFunc(p.mgr.base, cancelWrite)
+	}
+	defer func() {
+		if stopBase != nil {
+			stopBase()
+		}
+		if cancelWrite != nil {
+			cancelWrite()
+		}
+	}()
+
+	cleanup := beginPipeWriteInterrupt(writeCtx, w)
+	n, err := w.Write(data)
+	cleanup()
+	if err == nil {
+		return n, nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		if n > 0 {
+			return n, fmt.Errorf("host.process.writeStdin: canceled after writing %d/%d bytes: %w", n, len(data), ctxErr)
+		}
+		return 0, ctxErr
+	}
+	if p.mgr != nil && p.mgr.base != nil {
+		if baseErr := p.mgr.base.Err(); baseErr != nil {
+			if n > 0 {
+				return n, fmt.Errorf("host.process.writeStdin: closed after writing %d/%d bytes: %w", n, len(data), baseErr)
+			}
+			return 0, baseErr
+		}
+	}
+	return n, err
 }
 
 func (p *managedProcess) closeStdin() {

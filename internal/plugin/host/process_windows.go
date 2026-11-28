@@ -5,9 +5,11 @@ package host
 import (
 	"context"
 	"errors"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -177,4 +179,44 @@ func hasDetachedChildren(_ context.Context, rootPID int) bool {
 		}
 	}
 	return false
+}
+
+func beginPipeWriteInterrupt(ctx context.Context, f *os.File) func() {
+	if ctx == nil || f == nil {
+		return func() {}
+	}
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		select {
+		case <-ctx.Done():
+		case <-done:
+			return
+		}
+		cancelFileIO(f)
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				cancelFileIO(f)
+			}
+		}
+	})
+	return func() {
+		close(done)
+		wg.Wait()
+	}
+}
+
+func cancelFileIO(f *os.File) {
+	rc, err := f.SyscallConn()
+	if err != nil {
+		return
+	}
+	_ = rc.Control(func(fd uintptr) {
+		_ = windows.CancelIoEx(windows.Handle(fd), nil)
+	})
 }
