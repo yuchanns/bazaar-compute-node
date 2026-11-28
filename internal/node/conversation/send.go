@@ -14,11 +14,23 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 	"uuid"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/node/channel"
 	"github.com/yuchanns/bazaar-compute-node/internal/storage"
 )
+
+const deliveryCommitTimeout = 10 * time.Second
+
+// deliveryCommitContext decouples local outbound persistence and draft cleanup from caller/IPC
+// deadline cancellation once the external channel provider has already accepted delivery.
+func deliveryCommitContext(parent context.Context) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	return context.WithTimeout(context.WithoutCancel(parent), deliveryCommitTimeout)
+}
 
 // ChannelTransport abstracts channel delivery and dm:@handle resolution so conversation
 // stays decoupled from the orchestrator runtime.
@@ -411,10 +423,14 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 		state, cmdErr := classifySendOutcome(sendRes, sendErr)
 
 		// Persist outbound message whenever it reached the peer (sent, queued, partial, or returned provider IDs).
+		// Use a separately bounded non-canceled commit context so request deadline expiry after provider
+		// acceptance never drops local history, provider IDs, or draft cleanup.
 		var persisted *Message
 		if reachedPeer(state, sendRes.IDs) {
 			reached = append(reached, p.displayTarget)
-			msg, perr := s.persistOutbound(ctx, db, p.conv, p.displayTarget, in.AgentName, p.draft, p.replyToLocalID, state, sendRes, in.CreatedAtMs)
+			commitCtx, cancelCommit := deliveryCommitContext(ctx)
+			msg, perr := s.persistOutbound(commitCtx, db, p.conv, p.displayTarget, in.AgentName, p.draft, p.replyToLocalID, state, sendRes, in.CreatedAtMs)
+			cancelCommit()
 			if perr != nil {
 				return nil, perr
 			}
@@ -441,7 +457,9 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 		}
 	}
 	if allConfirmed && firstFailure == nil {
-		_ = s.deleteDraftQ(ctx, db, db.SQL, in.AgentID, draftKey)
+		commitCtx, cancelCommit := deliveryCommitContext(ctx)
+		_ = s.deleteDraftQ(commitCtx, db, db.SQL, in.AgentID, draftKey)
+		cancelCommit()
 	}
 
 	if firstFailure != nil {
@@ -542,8 +560,13 @@ func (s *Store) tryOpenDM(ctx context.Context, in SendInput, attSpecs []Attachme
 		return &SendOutcome{Status: state, Target: raw}, nil
 	}
 
-	// Delivery reached the peer — now persist the auto-approved DM conversation and outbound message atomically.
-	db, err := s.db(ctx)
+	// Delivery reached the peer — now persist the auto-approved DM conversation and outbound message
+	// atomically under a separately bounded non-canceled context so caller timeout after provider
+	// acceptance never loses the new conversation or outbound receipt.
+	commitCtx, cancelCommit := deliveryCommitContext(ctx)
+	defer cancelCommit()
+
+	db, err := s.db(commitCtx)
 	if err != nil {
 		return nil, err
 	}
@@ -571,21 +594,21 @@ func (s *Store) tryOpenDM(ctx context.Context, in SendInput, attSpecs []Attachme
 	}
 	conv.Target = DisplayTarget(KindDM, conv.ID, conv.DisplayName, conv.TargetHandle, true)
 
-	tx, err := db.SQL.BeginTx(ctx, nil)
+	tx, err := db.SQL.BeginTx(commitCtx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := s.insertConversationTx(ctx, db, tx, conv); err != nil {
+	if err := s.insertConversationTx(commitCtx, db, tx, conv); err != nil {
 		return nil, err
 	}
-	displayTarget, err := s.displayTargetQ(ctx, db, tx, conv)
+	displayTarget, err := s.displayTargetQ(commitCtx, db, tx, conv)
 	if err != nil {
 		return nil, err
 	}
 	if displayTarget != conv.Target {
 		conv.Target = displayTarget
-		if _, err := execSQL(ctx, db, tx, `UPDATE conversations SET target = ? WHERE id = ?`, conv.Target, conv.ID); err != nil {
+		if _, err := execSQL(commitCtx, db, tx, `UPDATE conversations SET target = ? WHERE id = ?`, conv.Target, conv.ID); err != nil {
 			return nil, err
 		}
 	}
@@ -598,7 +621,7 @@ func (s *Store) tryOpenDM(ctx context.Context, in SendInput, attSpecs []Attachme
 		Attachments:    attSpecs,
 		UpdatedAt:      nowMs,
 	}
-	msg, err := s.persistOutboundTx(ctx, db, tx, conv, displayTarget, in.AgentName, draft, "", state, sendRes, in.CreatedAtMs)
+	msg, err := s.persistOutboundTx(commitCtx, db, tx, conv, displayTarget, in.AgentName, draft, "", state, sendRes, in.CreatedAtMs)
 	if err != nil {
 		return nil, err
 	}

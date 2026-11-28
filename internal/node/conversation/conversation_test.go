@@ -1621,3 +1621,88 @@ func TestValidateAttachmentsRejectsDirectoryBeforeOpen(t *testing.T) {
 		t.Fatalf("expected INVALID_ATTACHMENTS for directory, got %v", err)
 	}
 }
+
+func TestSendMessagePersistsDeliveredMessageAfterContextCanceled(t *testing.T) {
+	ctx := context.Background()
+	st, _ := newTestStore(t)
+
+	// 1. Existing conversation send: caller context cancels right after provider accepts delivery.
+	rec, err := st.RecordInbound(ctx, "ag-1", "tg-1", "bot1", channel.InboundEvent{
+		ConversationKey: "telegram:1:9970",
+		Kind:            conversation.KindDM,
+		ProviderMsgID:   "cancel-in-1",
+		SenderID:        "9970",
+		SenderHandle:    "cancel_user",
+		Body:            "please reply",
+	}, conversation.ReviewApproved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CheckMessages(ctx, "ag-1", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	reqCtx1, cancel1 := context.WithCancel(ctx)
+	tr1 := &fakeTransport{
+		sendFn: func(context.Context, string, channel.SendRequest) (channel.SendResult, error) {
+			cancel1()
+			return channel.SendResult{Status: "sent", IDs: []string{"prov-cancel-1"}}, nil
+		},
+	}
+	out1, err := st.SendMessage(reqCtx1, conversation.SendInput{
+		AgentID:   "ag-1",
+		AgentName: "bot",
+		RawTarget: rec.Conversation.Target,
+		Body:      "delivered right as deadline hit",
+	}, tr1)
+	if err != nil || out1 == nil || out1.MessageID == "" {
+		t.Fatalf("expected delivered message to persist despite canceled caller ctx, got out=%+v err=%v", out1, err)
+	}
+	hist1, err := st.ReadHistory(ctx, "ag-1", "", rec.Conversation.Target, "", 10, conversation.ReviewApproved)
+	if err != nil || len(hist1.Messages) != 2 || hist1.Messages[1].ProviderMsgID != "prov-cancel-1" {
+		t.Fatalf("expected persisted outbound message in history, got %+v err=%v", hist1, err)
+	}
+	// Draft must also have been deleted so --send-draft cannot resend the delivered message.
+	if _, err := st.SendMessage(ctx, conversation.SendInput{
+		AgentID:   "ag-1",
+		AgentName: "bot",
+		RawTarget: rec.Conversation.Target,
+		SendDraft: true,
+	}, tr1); err == nil {
+		t.Fatal("expected draft to be cleared after confirmed send with canceled caller ctx")
+	}
+
+	// 2. First-time dm:@handle open (tryOpenDM): caller context cancels right after provider accepts delivery.
+	if _, err := st.RecordInbound(ctx, "ag-1", "tg-1", "bot1", channel.InboundEvent{
+		ConversationKey: "telegram:1:-1009971:0",
+		Kind:            conversation.KindGroup,
+		ProviderMsgID:   "cancel-grp-1",
+		SenderID:        "9971",
+		SenderHandle:    "cancel_dm_peer",
+		SenderName:      "Cancel Peer",
+		Body:            "hi in group",
+		MentionsAgent:   true,
+	}, conversation.ReviewApproved); err != nil {
+		t.Fatal(err)
+	}
+	reqCtx2, cancel2 := context.WithCancel(ctx)
+	tr2 := &fakeTransport{
+		sendFn: func(context.Context, string, channel.SendRequest) (channel.SendResult, error) {
+			cancel2()
+			return channel.SendResult{Status: "sent", IDs: []string{"prov-cancel-dm-1"}}, nil
+		},
+	}
+	out2, err := st.SendMessage(reqCtx2, conversation.SendInput{
+		AgentID:   "ag-1",
+		AgentName: "bot",
+		RawTarget: "dm:@cancel_dm_peer",
+		Body:      "first dm delivered at deadline",
+	}, tr2)
+	if err != nil || out2 == nil || out2.MessageID == "" {
+		t.Fatalf("expected tryOpenDM to persist conversation+message despite canceled caller ctx, got out=%+v err=%v", out2, err)
+	}
+	conv2, err := st.GetConversationByKey(ctx, "ag-1", "tg-1", "dm-key:9971")
+	if err != nil || conv2 == nil {
+		t.Fatalf("expected newly opened DM conversation to be committed, got %+v err=%v", conv2, err)
+	}
+}
