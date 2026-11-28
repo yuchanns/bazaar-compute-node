@@ -274,7 +274,9 @@ func (s *Store) RecordInbound(
 
 	// 5. Update existing conversation state for this genuinely new inbound message.
 	convDirty := false
+	promotedPendingToApproved := false
 	if !convCreated {
+		hadParent := conv.ParentConversationID != ""
 		if rawTarget != "" && conv.ProviderTarget != rawTarget {
 			conv.ProviderTarget = rawTarget
 			convDirty = true
@@ -303,6 +305,15 @@ func (s *Store) RecordInbound(
 			conv.Following = true
 			convDirty = true
 		}
+		// One-time inheritance for an untouched unlinked pending child (e.g. migrated from 0.3)
+		// when first linked to an already-approved parent. Already-linked children that are still
+		// pending (such as explicitly denied children reopened by an earlier message) must NOT be
+		// auto-approved so explicit denials always require re-review.
+		if !hadParent && parentConv != nil && parentConv.ReviewStatus == ReviewApproved && conv.ReviewStatus == ReviewPending {
+			conv.ReviewStatus = ReviewApproved
+			convDirty = true
+			promotedPendingToApproved = true
+		}
 		// 0.3 parity: a denied conversation that writes again re-enters pending review.
 		if conv.ReviewStatus == ReviewDenied && !ev.Silent {
 			conv.ReviewStatus = ReviewPending
@@ -312,6 +323,14 @@ func (s *Store) RecordInbound(
 			conv.Target = proj
 			convDirty = true
 		}
+	}
+	promotedActivated := 0
+	if promotedPendingToApproved {
+		n, err := s.activatePendingInboundTx(ctx, db, tx, *conv)
+		if err != nil {
+			return nil, err
+		}
+		promotedActivated = n
 	}
 
 	// 6. Resolve inbound reply_to_id and edit_of_id to local host message UUIDs.
@@ -441,6 +460,7 @@ func (s *Store) RecordInbound(
 		ConversationCreated: convCreated,
 		MessageCreated:      true,
 		NotifiesRuntime:     notifiesRuntime,
+		ActivatedCount:      promotedActivated,
 		ShouldReviewReply:   notificationRequested && conv.ReviewStatus != ReviewApproved,
 		Deduplicated:        false,
 	}, nil
@@ -535,33 +555,97 @@ func (s *Store) RecordSystemMessageWithTx(
 // When transitioning into `approved`, activates buffered unread inbound messages whose
 // metadata["notification_requested"] is true and matches DM/following/@mention rules
 // (mirroring 0.3 CollaborationService.review_contact + activate_pending_inbound).
-// Returns the updated conversation, whether status changed, and how many pending messages were activated.
+// Approving a parent group/channel conversation also cascades `approved` to any existing
+// `pending` child topics/threads (preserving explicitly `denied` children) and activates
+// their buffered unread messages atomically in the same transaction.
+// Returns the updated conversation, whether status changed (on the conversation or any cascaded child),
+// and how many pending messages were activated.
 func (s *Store) SetReviewStatus(ctx context.Context, agentID, convID, decision string) (*Conversation, bool, int, error) {
 	norm, err := NormalizeReviewStatus(decision)
 	if err != nil {
 		return nil, false, 0, err
 	}
-	unlock := s.lockKey("conv:" + convID)
-	defer unlock()
 
 	db, err := s.db(ctx)
 	if err != nil {
 		return nil, false, 0, err
 	}
+
+	var wantLockKeys []string
+	if norm == ReviewApproved {
+		childIDs, cerr := s.listPendingChildIDsQ(ctx, db, db.SQL, agentID, convID)
+		if cerr != nil {
+			return nil, false, 0, cerr
+		}
+		wantLockKeys = make([]string, 0, len(childIDs)+1)
+		wantLockKeys = append(wantLockKeys, "conv:"+convID)
+		for _, cid := range childIDs {
+			wantLockKeys = append(wantLockKeys, "conv:"+cid)
+		}
+	} else {
+		wantLockKeys = []string{"conv:" + convID}
+	}
+
+	for {
+		slices.Sort(wantLockKeys)
+		wantLockKeys = slices.Compact(wantLockKeys)
+		unlock := s.lockKeys(wantLockKeys)
+
+		conv, changed, activated, missingKeys, err := s.setReviewStatusLocked(ctx, db, agentID, convID, norm, wantLockKeys)
+		unlock()
+		if err != nil {
+			return nil, false, 0, err
+		}
+		if len(missingKeys) > 0 {
+			wantLockKeys = append(wantLockKeys, missingKeys...)
+			continue
+		}
+		return conv, changed, activated, nil
+	}
+}
+
+func (s *Store) setReviewStatusLocked(
+	ctx context.Context,
+	db *storage.DB,
+	agentID, convID, norm string,
+	lockedKeys []string,
+) (*Conversation, bool, int, []string, error) {
 	tx, err := db.SQL.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, false, 0, err
+		return nil, false, 0, nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	conv, err := s.getConversationQ(ctx, db, tx, agentID, convID)
 	if err != nil {
-		return nil, false, 0, err
+		return nil, false, 0, nil, err
 	}
 	if conv == nil {
-		return nil, false, 0, &CommandError{Code: "TARGET_NOT_FOUND", Message: fmt.Sprintf("conversation not found: %s", convID)}
+		return nil, false, 0, nil, &CommandError{Code: "TARGET_NOT_FOUND", Message: fmt.Sprintf("conversation not found: %s", convID)}
 	}
+
 	prev := conv.ReviewStatus
+	transitioningToApproved := prev != ReviewApproved && norm == ReviewApproved
+
+	var pendingChildren []Conversation
+	if transitioningToApproved {
+		pendingChildren, err = s.listPendingChildrenQ(ctx, db, tx, conv.AgentID, conv.ID)
+		if err != nil {
+			return nil, false, 0, nil, err
+		}
+		var missing []string
+		for _, child := range pendingChildren {
+			k := "conv:" + child.ID
+			if !slices.Contains(lockedKeys, k) {
+				missing = append(missing, k)
+			}
+		}
+		if len(missing) > 0 {
+			// Roll back and re-acquire the expanded sorted lock set without holding any locks.
+			return nil, false, 0, missing, nil
+		}
+	}
+
 	changed := prev != norm
 	nowMs := s.nowMs()
 	if nowMs > conv.UpdatedAt {
@@ -572,20 +656,95 @@ func (s *Store) SetReviewStatus(ctx context.Context, agentID, convID, decision s
 		`UPDATE conversations SET review_status = ?, updated_at = ? WHERE id = ?`,
 		conv.ReviewStatus, conv.UpdatedAt, conv.ID,
 	); err != nil {
-		return nil, false, 0, err
+		return nil, false, 0, nil, err
 	}
 
 	activated := 0
 	if prev != ReviewApproved && norm == ReviewApproved {
 		activated, err = s.activatePendingInboundTx(ctx, db, tx, *conv)
 		if err != nil {
-			return nil, false, 0, err
+			return nil, false, 0, nil, err
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return nil, false, 0, err
+
+	for _, child := range pendingChildren {
+		childUpdatedAt := child.UpdatedAt
+		if nowMs > childUpdatedAt {
+			childUpdatedAt = nowMs
+		}
+		child.ReviewStatus = ReviewApproved
+		child.UpdatedAt = childUpdatedAt
+		if _, err := execSQL(ctx, db, tx,
+			`UPDATE conversations SET review_status = ?, updated_at = ? WHERE id = ?`,
+			child.ReviewStatus, child.UpdatedAt, child.ID,
+		); err != nil {
+			return nil, false, 0, nil, err
+		}
+		n, err := s.activatePendingInboundTx(ctx, db, tx, child)
+		if err != nil {
+			return nil, false, 0, nil, err
+		}
+		activated += n
+		changed = true
 	}
-	return conv, changed, activated, nil
+
+	if err := tx.Commit(); err != nil {
+		return nil, false, 0, nil, err
+	}
+	return conv, changed, activated, nil, nil
+}
+
+func (s *Store) listPendingChildIDsQ(ctx context.Context, db *storage.DB, q queryRunner, agentID, parentID string) ([]string, error) {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if agentID != "" {
+		rows, err = querySQL(ctx, db, q,
+			`SELECT id FROM conversations WHERE agent_id = ? AND parent_conversation_id = ? AND review_status = ? ORDER BY id ASC`,
+			agentID, parentID, ReviewPending,
+		)
+	} else {
+		rows, err = querySQL(ctx, db, q,
+			`SELECT id FROM conversations WHERE parent_conversation_id = ? AND review_status = ? ORDER BY id ASC`,
+			parentID, ReviewPending,
+		)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func (s *Store) listPendingChildrenQ(ctx context.Context, db *storage.DB, q queryRunner, agentID, parentID string) ([]Conversation, error) {
+	rows, err := querySQL(ctx, db, q,
+		`SELECT `+conversationSelectCols+` FROM conversations
+		 WHERE agent_id = ? AND parent_conversation_id = ? AND review_status = ?
+		 ORDER BY id ASC`,
+		agentID, parentID, ReviewPending,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Conversation
+	for rows.Next() {
+		c, scanErr := scanConversation(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) activatePendingInboundTx(ctx context.Context, db *storage.DB, tx *sql.Tx, conv Conversation) (int, error) {

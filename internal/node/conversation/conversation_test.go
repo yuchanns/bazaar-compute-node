@@ -298,10 +298,143 @@ func TestParentGroupAutoCreationAndReviewInheritance(t *testing.T) {
 		t.Fatalf("expected pending topic under pending parent, got %q", r1.Conversation.ReviewStatus)
 	}
 
-	// Approve parent group -> newly seen topic 99 inherits approved status!
-	if _, _, _, err := st.SetReviewStatus(ctx, "ag-1", r1.Conversation.ParentConversationID, conversation.ReviewApproved); err != nil {
+	// Add an explicitly denied sibling topic 43 under the same pending parent.
+	rDenied, err := st.RecordInbound(ctx, "ag-1", "tg-1", "bot1", channel.InboundEvent{
+		ConversationKey:       "telegram:1:-10055:43",
+		ParentConversationKey: "telegram:1:-10055",
+		ParentDisplayName:     "Forum Group",
+		Kind:                  conversation.KindThread,
+		DisplayName:           "Forum Group / Topic 43",
+		ProviderMsgID:         "tm-denied",
+		SenderID:              "u2",
+		SenderHandle:          "bob",
+		Body:                  "noisy topic",
+		MentionsAgent:         true,
+	}, conversation.ReviewPending)
+	if err != nil {
 		t.Fatal(err)
 	}
+	if _, _, _, err := st.SetReviewStatus(ctx, "ag-1", rDenied.Conversation.ID, conversation.ReviewDenied); err != nil {
+		t.Fatal(err)
+	}
+
+	// Approve parent group -> cascades approval to pending topic 42 (activating its buffered message),
+	// preserves explicitly denied topic 43, and newly seen topic 99 inherits approved status!
+	_, changed, activated, err := st.SetReviewStatus(ctx, "ag-1", r1.Conversation.ParentConversationID, conversation.ReviewApproved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed || activated != 1 {
+		t.Fatalf("expected parent approval to change and activate topic 42's 1 message, got changed=%v activated=%d", changed, activated)
+	}
+
+	t42, err := st.GetConversation(ctx, "ag-1", r1.Conversation.ID)
+	if err != nil || t42 == nil || t42.ReviewStatus != conversation.ReviewApproved {
+		t.Fatalf("expected pending topic 42 cascaded to approved, got %+v (err=%v)", t42, err)
+	}
+	t43, err := st.GetConversation(ctx, "ag-1", rDenied.Conversation.ID)
+	if err != nil || t43 == nil || t43.ReviewStatus != conversation.ReviewDenied {
+		t.Fatalf("expected explicitly denied topic 43 to stay denied, got %+v (err=%v)", t43, err)
+	}
+
+	// Verify topic 42's buffered message is now unread and drained by CheckMessages (and topic 43 is NOT).
+	chk, err := st.CheckMessages(ctx, "ag-1", "")
+	if err != nil {
+		t.Fatalf("CheckMessages: %v", err)
+	}
+	if len(chk.Messages) != 1 || chk.Messages[0].ID != r1.Message.ID {
+		t.Fatalf("expected topic 42's buffered message activated on parent approval, got %+v", chk.Messages)
+	}
+
+	// An explicitly denied child that writes again under an approved parent re-enters pending (NOT auto-approved).
+	rDeniedAgain, err := st.RecordInbound(ctx, "ag-1", "tg-1", "bot1", channel.InboundEvent{
+		ConversationKey:       "telegram:1:-10055:43",
+		ParentConversationKey: "telegram:1:-10055",
+		ParentDisplayName:     "Forum Group",
+		Kind:                  conversation.KindThread,
+		DisplayName:           "Forum Group / Topic 43",
+		ProviderMsgID:         "tm-denied-2",
+		SenderID:              "u2",
+		SenderHandle:          "bob",
+		Body:                  "retry after deny",
+		MentionsAgent:         true,
+	}, conversation.ReviewPending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rDeniedAgain.Conversation.ReviewStatus != conversation.ReviewPending || rDeniedAgain.NotifiesRuntime {
+		t.Fatalf("expected denied topic 43 writing again to re-enter pending (not auto-approved), got review=%q notifies=%v",
+			rDeniedAgain.Conversation.ReviewStatus, rDeniedAgain.NotifiesRuntime)
+	}
+	// A second message on reopened topic 43 must STILL stay pending (never bypassing explicit denial).
+	rDeniedSecond, err := st.RecordInbound(ctx, "ag-1", "tg-1", "bot1", channel.InboundEvent{
+		ConversationKey:       "telegram:1:-10055:43",
+		ParentConversationKey: "telegram:1:-10055",
+		ParentDisplayName:     "Forum Group",
+		Kind:                  conversation.KindThread,
+		DisplayName:           "Forum Group / Topic 43",
+		ProviderMsgID:         "tm-denied-3",
+		SenderID:              "u2",
+		SenderHandle:          "bob",
+		Body:                  "second retry after deny",
+		MentionsAgent:         true,
+	}, conversation.ReviewPending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rDeniedSecond.Conversation.ReviewStatus != conversation.ReviewPending || rDeniedSecond.NotifiesRuntime {
+		t.Fatalf("expected second message on previously denied topic 43 to stay pending, got review=%q notifies=%v",
+			rDeniedSecond.Conversation.ReviewStatus, rDeniedSecond.NotifiesRuntime)
+	}
+	// Re-approving an already-approved parent must NOT auto-approve reopened topic 43.
+	if _, reChanged, reAct, err := st.SetReviewStatus(ctx, "ag-1", r1.Conversation.ParentConversationID, conversation.ReviewApproved); err != nil {
+		t.Fatal(err)
+	} else if reChanged || reAct != 0 {
+		t.Fatalf("expected re-approving already-approved parent to be a no-op, got changed=%v activated=%d", reChanged, reAct)
+	}
+	t43After, err := st.GetConversation(ctx, "ag-1", rDenied.Conversation.ID)
+	if err != nil || t43After == nil || t43After.ReviewStatus != conversation.ReviewPending {
+		t.Fatalf("expected reopened topic 43 to remain pending after parent re-approve, got %+v (err=%v)", t43After, err)
+	}
+
+	// A pre-existing untouched unlinked pending child (e.g. migrated from 0.3) under an approved parent
+	// inherits approved on first link — even via a silent backfill event — and reports ActivatedCount!
+	rExistingPending, err := st.RecordInbound(ctx, "ag-1", "tg-1", "bot1", channel.InboundEvent{
+		ConversationKey: "telegram:1:-10055:77",
+		Kind:            conversation.KindThread,
+		DisplayName:     "Forum Group / Topic 77",
+		ProviderMsgID:   "tm-mig-1",
+		SenderID:        "u1",
+		SenderHandle:    "alice",
+		Body:            "migrated pending buffered",
+		MentionsAgent:   true,
+	}, conversation.ReviewPending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rExistingPending.Conversation.ReviewStatus != conversation.ReviewPending {
+		t.Fatalf("expected standalone migrated topic 77 pending, got %q", rExistingPending.Conversation.ReviewStatus)
+	}
+	rExistingPromoted, err := st.RecordInbound(ctx, "ag-1", "tg-1", "bot1", channel.InboundEvent{
+		ConversationKey:       "telegram:1:-10055:77",
+		ParentConversationKey: "telegram:1:-10055",
+		ParentDisplayName:     "Forum Group",
+		Kind:                  conversation.KindThread,
+		DisplayName:           "Forum Group / Topic 77",
+		ProviderMsgID:         "tm-mig-silent",
+		SenderID:              "u1",
+		SenderHandle:          "alice",
+		Body:                  "silent quoted backfill",
+		Silent:                true,
+	}, conversation.ReviewPending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rExistingPromoted.Conversation.ReviewStatus != conversation.ReviewApproved || rExistingPromoted.NotifiesRuntime || rExistingPromoted.ActivatedCount != 1 {
+		t.Fatalf("expected silent event linking migrated pending topic 77 to promote and activate 1 buffered msg, got review=%q notifies=%v activated=%d",
+			rExistingPromoted.Conversation.ReviewStatus, rExistingPromoted.NotifiesRuntime, rExistingPromoted.ActivatedCount)
+	}
+
 	r2, err := st.RecordInbound(ctx, "ag-1", "tg-1", "bot1", channel.InboundEvent{
 		ConversationKey:       "telegram:1:-10055:99",
 		ParentConversationKey: "telegram:1:-10055",

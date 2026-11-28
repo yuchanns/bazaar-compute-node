@@ -995,6 +995,8 @@ func (o *Orchestrator) handleChannelEvent(ar *agentRuntime, slot *channelSlot, e
 
 		if rec.NotifiesRuntime {
 			ar.wakeMessage(ctx, rec.Conversation, rec.Message, slot.cfg.ID, "")
+		} else if rec.ActivatedCount > 0 {
+			o.recoverUnreadForConversation(ctx, ar.id, rec.Conversation.ID)
 		}
 	}
 }
@@ -1230,12 +1232,12 @@ func (o *Orchestrator) recoverUnreadForConversation(ctx context.Context, agentID
 		return
 	}
 	for _, owner := range owners {
-		if owner.ConversationID != convID {
+		conv, err := o.convStore.GetConversation(ctx, agentID, owner.ConversationID)
+		if err != nil || conv == nil {
 			continue
 		}
-		conv, err := o.convStore.GetConversation(ctx, agentID, convID)
-		if err != nil || conv == nil {
-			return
+		if conv.ID != convID && conv.ParentConversationID != convID {
+			continue
 		}
 		o.materializePendingUnreadAttachments(ctx, ar, owner.ConversationID)
 		ar.wakeMessage(ctx, *conv, owner.TriggerMessage, conv.ChannelID, uuid.NewV7().String())
