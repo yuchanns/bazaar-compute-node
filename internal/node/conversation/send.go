@@ -64,8 +64,10 @@ func ValidateAttachments(workspaceDir string, paths []string) ([]AttachmentSpec,
 			rel = rel2
 		}
 
-		// Walk every path segment under wsAbs with Lstat to forbid symlinks inside workspace.
+		// Walk every path segment under wsAbs with Lstat to forbid symlinks inside workspace
+		// and verify the final component is a regular file BEFORE calling os.Open (avoids blocking on FIFOs).
 		cur := wsAbs
+		var lastInfo os.FileInfo
 		for _, part := range strings.Split(rel, string(filepath.Separator)) {
 			if part == "" || part == "." {
 				continue
@@ -78,6 +80,10 @@ func ValidateAttachments(workspaceDir string, paths []string) ([]AttachmentSpec,
 			if info.Mode()&os.ModeSymlink != 0 {
 				return nil, &CommandError{Code: "INVALID_ATTACHMENTS", Message: "attachment path cannot contain symbolic links"}
 			}
+			lastInfo = info
+		}
+		if lastInfo == nil || !lastInfo.Mode().IsRegular() {
+			return nil, &CommandError{Code: "INVALID_ATTACHMENTS", Message: "attachment path must identify a regular file"}
 		}
 
 		resolved, err := filepath.EvalSymlinks(cur)
@@ -92,6 +98,12 @@ func ValidateAttachments(workspaceDir string, paths []string) ([]AttachmentSpec,
 			return nil, &CommandError{Code: "INVALID_ATTACHMENTS", Message: "attachment paths must not contain duplicates"}
 		}
 		seen[resolved] = struct{}{}
+
+		if resolvedInfo, rerr := os.Lstat(resolved); rerr != nil {
+			return nil, &CommandError{Code: "INVALID_ATTACHMENTS", Message: fmt.Sprintf("attachment path is not readable: %s", raw)}
+		} else if !resolvedInfo.Mode().IsRegular() {
+			return nil, &CommandError{Code: "INVALID_ATTACHMENTS", Message: "attachment path must identify a regular file"}
+		}
 
 		f, err := os.Open(resolved)
 		if err != nil {

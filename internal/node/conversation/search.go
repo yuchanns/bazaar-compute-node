@@ -131,6 +131,11 @@ func (s *Store) SearchMessages(ctx context.Context, req SearchRequest) (*SearchR
 		where = append(where, `m.created_at <= ?`)
 		args = append(args, *req.BeforeMs)
 	}
+	// Preserve authorized corpus scope (target/sender/time/review filters WITHOUT query fragments)
+	// so BM25 IDF and average document length reflect the full scoped corpus, matching 0.3.
+	corpusWhere := slices.Clone(where)
+	corpusArgs := slices.Clone(args)
+
 	for _, frag := range fragments {
 		where = append(where, lowerFunc+`(m.body) LIKE ? ESCAPE '!'`)
 		args = append(args, "%"+escapeLike(strings.ToLower(frag))+"%")
@@ -193,7 +198,14 @@ func (s *Store) SearchMessages(ctx context.Context, req SearchRequest) (*SearchR
 			cands = cands[:req.Limit]
 		}
 	} else {
-		// Relevance sort: load matched candidate rows, score with 0.3 BM25 formula, then slice [offset:offset+limit].
+		// Relevance sort: compute BM25 corpus statistics (N, avgLen, df) across the full scoped
+		// corpus BEFORE query-fragment filtering so rare terms outweigh common terms (0.3 parity),
+		// then load and score matched candidates.
+		corpusStats, err := computeCorpusBM25Stats(ctx, db, corpusWhere, corpusArgs, terms)
+		if err != nil {
+			return nil, err
+		}
+
 		rows, err := querySQL(ctx, db, db.SQL,
 			baseSelect+` ORDER BY m.created_at DESC, m.seq DESC`,
 			args...,
@@ -215,7 +227,7 @@ func (s *Store) SearchMessages(ctx context.Context, req SearchRequest) (*SearchR
 		}
 		rows.Close()
 
-		scoreBM25(cands, terms)
+		scoreBM25(cands, terms, corpusStats)
 		slices.SortFunc(cands, func(a, b searchCandidate) int {
 			if c := cmp.Compare(b.score, a.score); c != 0 {
 				return c
@@ -323,30 +335,88 @@ func scanSearchCandidate(scanner interface{ Scan(...any) error }) (searchCandida
 	return out, nil
 }
 
-func scoreBM25(cands []searchCandidate, terms []string) {
-	n := len(cands)
-	if n == 0 || len(terms) == 0 {
-		return
+type bm25CorpusStats struct {
+	docCount int
+	avgLen   float64
+	docFreq  []int
+}
+
+func computeCorpusBM25Stats(
+	ctx context.Context,
+	db *storage.DB,
+	corpusWhere []string,
+	corpusArgs []any,
+	terms []string,
+) (bm25CorpusStats, error) {
+	stats := bm25CorpusStats{
+		docFreq: make([]int, len(terms)),
 	}
+	if len(terms) == 0 {
+		return stats, nil
+	}
+	rows, err := querySQL(ctx, db, db.SQL,
+		`SELECT m.body FROM messages m JOIN conversations c ON c.id = m.conversation_id WHERE `+strings.Join(corpusWhere, " AND "),
+		corpusArgs...,
+	)
+	if err != nil {
+		return stats, err
+	}
+	defer rows.Close()
+
 	var totalLen float64
-	lowerBodies := make([]string, n)
-	docFreq := make([]int, len(terms))
-	for i := range cands {
-		b := strings.ToLower(cands[i].msg.Body)
-		lowerBodies[i] = b
-		totalLen += float64(len([]rune(b)))
+	for rows.Next() {
+		var body string
+		if err := rows.Scan(&body); err != nil {
+			return stats, err
+		}
+		stats.docCount++
+		low := strings.ToLower(body)
+		totalLen += float64(len([]rune(low)))
 		for ti, term := range terms {
-			if strings.Contains(b, term) {
-				docFreq[ti]++
+			if strings.Contains(low, term) {
+				stats.docFreq[ti]++
 			}
 		}
 	}
-	avgLen := totalLen / float64(n)
-	if avgLen <= 0 {
-		avgLen = 1
+	if err := rows.Err(); err != nil {
+		return stats, err
+	}
+	if stats.docCount > 0 {
+		stats.avgLen = totalLen / float64(stats.docCount)
+	}
+	if stats.avgLen <= 0 {
+		stats.avgLen = 1
+	}
+	return stats, nil
+}
+
+func scoreBM25(cands []searchCandidate, terms []string, stats bm25CorpusStats) {
+	if len(cands) == 0 || len(terms) == 0 {
+		return
+	}
+	n := stats.docCount
+	avgLen := stats.avgLen
+	docFreq := stats.docFreq
+	if n <= 0 || len(docFreq) != len(terms) {
+		n = len(cands)
+		docFreq = make([]int, len(terms))
+		var totalLen float64
+		for i := range cands {
+			b := strings.ToLower(cands[i].msg.Body)
+			totalLen += float64(len([]rune(b)))
+			for ti, term := range terms {
+				if strings.Contains(b, term) {
+					docFreq[ti]++
+				}
+			}
+		}
+		avgLen = totalLen / float64(n)
+		if avgLen <= 0 {
+			avgLen = 1
+		}
 	}
 	for i := range cands {
-		b := lowerBodies[i]
+		b := strings.ToLower(cands[i].msg.Body)
 		docLen := float64(len([]rune(b)))
 		var sum float64
 		for ti, term := range terms {

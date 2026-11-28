@@ -749,7 +749,7 @@ func TestSearchMessagesFiltersRelevancePaginationAndUnicodeSnippets(t *testing.T
 		body   string
 		ts     int64
 	}{
-		{"s1", "alice", "moelua benchmark baseline run", 10_000},
+		{"s1", "alice", "moelua benchmark baseline run with extra background notes and padding", 10_000},
 		{"s2", "bob", "moelua moelua moelua benchmark release v0.1.3 İstanbul 中文测试", 20_000},
 		{"s3", "alice", "unrelated chat", 30_000},
 	}
@@ -1545,5 +1545,79 @@ func TestCheckMessagesRollsBackAtomicallyOnMidLoopError(t *testing.T) {
 	}
 	if len(res.Messages) != 2 {
 		t.Fatalf("expected both unread messages preserved after atomic rollback, got %d (%+v)", len(res.Messages), res.Messages)
+	}
+}
+
+func TestSearchBM25UsesCorpusDocumentFrequencies(t *testing.T) {
+	ctx := context.Background()
+	st, _ := newTestStore(t)
+
+	// Populate 10 background messages containing the common term "commonword" (no "rareterm").
+	for i := range 10 {
+		if _, err := st.RecordInbound(ctx, "ag-1", "tg-1", "bot1", channel.InboundEvent{
+			ConversationKey: "telegram:1:9950",
+			Kind:            conversation.KindDM,
+			ProviderMsgID:   fmt.Sprintf("bg-%d", i),
+			SenderID:        "9950",
+			SenderHandle:    "bm25_user",
+			Body:            "commonword filler context",
+		}, conversation.ReviewApproved); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Older message emphasizes rareterm (2x rareterm, 1x commonword).
+	rareHeavy, err := st.RecordInbound(ctx, "ag-1", "tg-1", "bot1", channel.InboundEvent{
+		ConversationKey: "telegram:1:9950",
+		Kind:            conversation.KindDM,
+		ProviderMsgID:   "bm25-rare",
+		SenderID:        "9950",
+		SenderHandle:    "bm25_user",
+		Body:            "commonword rareterm rareterm",
+	}, conversation.ReviewApproved)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Newer equal-length message emphasizes commonword (2x commonword, 1x rareterm).
+	commonHeavy, err := st.RecordInbound(ctx, "ag-1", "tg-1", "bot1", channel.InboundEvent{
+		ConversationKey: "telegram:1:9950",
+		Kind:            conversation.KindDM,
+		ProviderMsgID:   "bm25-common",
+		SenderID:        "9950",
+		SenderHandle:    "bm25_user",
+		Body:            "commonword commonword rareterm",
+	}, conversation.ReviewApproved)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := st.SearchMessages(ctx, conversation.SearchRequest{
+		AgentID: "ag-1",
+		Query:   "commonword rareterm",
+		Sort:    "relevance",
+	})
+	if err != nil {
+		t.Fatalf("bm25 search failed: %v", err)
+	}
+	if len(res.Hits) != 2 {
+		t.Fatalf("expected 2 hits, got %d", len(res.Hits))
+	}
+	if res.Hits[0].MessageID != rareHeavy.Message.ID || res.Hits[1].MessageID != commonHeavy.Message.ID {
+		t.Fatalf("expected rareterm-heavy older message (%s) ranked ahead of commonword-heavy newer message (%s), got [%s, %s]",
+			rareHeavy.Message.ID, commonHeavy.Message.ID, res.Hits[0].MessageID, res.Hits[1].MessageID)
+	}
+}
+
+func TestValidateAttachmentsRejectsDirectoryBeforeOpen(t *testing.T) {
+	ws := t.TempDir()
+	subDir := filepath.Join(ws, "subdir")
+	if err := os.Mkdir(subDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, err := conversation.ValidateAttachments(ws, []string{subDir})
+	var cmdErr *conversation.CommandError
+	if !errors.As(err, &cmdErr) || cmdErr.Code != "INVALID_ATTACHMENTS" {
+		t.Fatalf("expected INVALID_ATTACHMENTS for directory, got %v", err)
 	}
 }

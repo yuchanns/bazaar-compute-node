@@ -101,7 +101,7 @@ func (s *Store) CheckMessages(ctx context.Context, agentID, scopeConvID string) 
 
 func (s *Store) checkOneConversationTx(ctx context.Context, db *storage.DB, tx *sql.Tx, conv Conversation) ([]Message, []Message, int64, error) {
 	freshConv, err := s.getConversationQ(ctx, db, tx, conv.AgentID, conv.ID)
-	if err != nil || freshConv == nil {
+	if err != nil || freshConv == nil || freshConv.ReviewStatus != ReviewApproved {
 		return nil, nil, 0, err
 	}
 	displayTarget, err := s.displayTargetQ(ctx, db, tx, *freshConv)
