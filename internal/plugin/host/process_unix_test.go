@@ -19,18 +19,17 @@ func TestProcessSpawnApprovalAndZeroOrphanTreeKill(t *testing.T) {
 	ctx := context.Background()
 	wsDir := t.TempDir()
 
-	manifest := `{
-		"id": "h-proc",
-		"name": "Proc Harness",
-		"kind": "harness",
-		"version": "0.4.0",
-		"apiVersion": 1,
-		"minHostVersion": "0.4.0",
-		"main": "index.lua",
-		"permissions": {
-			"exec": ["sh"]
-		}
-	}`
+	manifest := `
+id = "h-proc"
+name = "Proc Harness"
+kind = "harness"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+exec = ["sh"]
+`
 	code := `
 		local process = require("bazaar.process")
 		local active = nil
@@ -93,18 +92,17 @@ func TestProcessDetachedDescendantKilledWhenParentExits(t *testing.T) {
 	ctx := context.Background()
 	wsDir := t.TempDir()
 
-	manifest := `{
-		"id": "h-proc-detach",
-		"name": "Detach Harness",
-		"kind": "harness",
-		"version": "0.4.0",
-		"apiVersion": 1,
-		"minHostVersion": "0.4.0",
-		"main": "index.lua",
-		"permissions": {
-			"exec": ["sh"]
-		}
-	}`
+	manifest := `
+id = "h-proc-detach"
+name = "Detach Harness"
+kind = "harness"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+exec = ["sh"]
+`
 	code := `
 		local process = require("bazaar.process")
 		local M = {}
@@ -150,18 +148,17 @@ func TestProcessExitNotBlockedByInheritedPipeHelper(t *testing.T) {
 	ctx := context.Background()
 	wsDir := t.TempDir()
 
-	manifest := `{
-		"id": "h-proc-pipe",
-		"name": "Inherited Pipe Harness",
-		"kind": "harness",
-		"version": "0.4.0",
-		"apiVersion": 1,
-		"minHostVersion": "0.4.0",
-		"main": "index.lua",
-		"permissions": {
-			"exec": ["sh"]
-		}
-	}`
+	manifest := `
+id = "h-proc-pipe"
+name = "Inherited Pipe Harness"
+kind = "harness"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+exec = ["sh"]
+`
 	code := `
 		local process = require("bazaar.process")
 		local M = {}
@@ -247,18 +244,17 @@ func TestProcessExecBoundedDrainOnSeparatePgrpHelper(t *testing.T) {
 	ctx := context.Background()
 	wsDir := t.TempDir()
 
-	manifest := `{
-		"id": "h-proc-pgrp-drain",
-		"name": "Bounded Drain Harness",
-		"kind": "harness",
-		"version": "0.4.0",
-		"apiVersion": 1,
-		"minHostVersion": "0.4.0",
-		"main": "index.lua",
-		"permissions": {
-			"exec": ["python3"]
-		}
-	}`
+	manifest := `
+id = "h-proc-pgrp-drain"
+name = "Bounded Drain Harness"
+kind = "harness"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+exec = ["python3"]
+`
 	// Parent spawns a child in a new session (separate process group) with BCN_PROC_TREE stripped
 	// so it escapes containment and holds stdout open after parent exits.
 	helperScript := `import os, subprocess, sys
@@ -361,18 +357,17 @@ func TestProcessSetsidChildKilledOnStopWhileParentAlive(t *testing.T) {
 	ctx := context.Background()
 	wsDir := t.TempDir()
 
-	manifest := `{
-		"id": "h-proc-setsid",
-		"name": "Setsid Child Harness",
-		"kind": "harness",
-		"version": "0.4.0",
-		"apiVersion": 1,
-		"minHostVersion": "0.4.0",
-		"main": "index.lua",
-		"permissions": {
-			"exec": ["python3"]
-		}
-	}`
+	manifest := `
+id = "h-proc-setsid"
+name = "Setsid Child Harness"
+kind = "harness"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+exec = ["python3"]
+`
 	script := `import subprocess, sys, time
 p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
 sys.stdout.write(str(p.pid) + "\n")
@@ -434,18 +429,17 @@ func TestProcessSetsidChildKilledAfterParentExits(t *testing.T) {
 	ctx := context.Background()
 	wsDir := t.TempDir()
 
-	manifest := `{
-		"id": "h-proc-setsid-exit",
-		"name": "Setsid Parent Exit Harness",
-		"kind": "harness",
-		"version": "0.4.0",
-		"apiVersion": 1,
-		"minHostVersion": "0.4.0",
-		"main": "index.lua",
-		"permissions": {
-			"exec": ["python3"]
-		}
-	}`
+	manifest := `
+id = "h-proc-setsid-exit"
+name = "Setsid Parent Exit Harness"
+kind = "harness"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+exec = ["python3"]
+`
 	script := `import subprocess, sys
 p = subprocess.Popen(
     [sys.executable, "-c", "import time; time.sleep(60)"],
@@ -504,18 +498,17 @@ func TestProcessWriteStdinCanceledWhenPipeFull(t *testing.T) {
 	wsDir := t.TempDir()
 	gateFile := wsDir + "/go.gate"
 
-	manifest := `{
-		"id": "h-proc-stdin-cancel",
-		"name": "Stdin Cancel Harness",
-		"kind": "harness",
-		"version": "0.4.0",
-		"apiVersion": 1,
-		"minHostVersion": "0.4.0",
-		"main": "index.lua",
-		"permissions": {
-			"exec": ["sh"]
-		}
-	}`
+	manifest := `
+id = "h-proc-stdin-cancel"
+name = "Stdin Cancel Harness"
+kind = "harness"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+exec = ["sh"]
+`
 	code := `
 		local process = require("bazaar.process")
 		local proc = nil

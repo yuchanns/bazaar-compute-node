@@ -56,7 +56,7 @@ New conversations wait for approval before waking an agent (`bcn agent review li
 
 | Guide / 文档 | Overview / 说明 |
 | --- | --- |
-| **[Plugin Development Guide](docs/plugin-development.md)** ([中文](docs/plugin-development.zh-CN.md)) | Agent-ready reference for authoring, packaging, validating, and publishing Bazaar Compute plugins (`plugin.json`, `moelua` sandbox API, capabilities, permissions, and GitHub Releases). / 面向开发者与 AI 助手的插件开发参考（`plugin.json`、`moelua` 沙箱接口、能力与权限契约、打包校验与 GitHub Release 发布）。 |
+| **[Plugin Development Guide](docs/plugin-development.md)** ([中文](docs/plugin-development.zh-CN.md)) | Agent-ready reference for authoring, packaging, validating, and publishing Bazaar Compute plugins (`plugin.toml`, `moelua` sandbox API, capabilities, permissions, and GitHub Releases). / 面向开发者与 AI 助手的插件开发参考（`plugin.toml`、`moelua` 沙箱接口、能力与权限契约、打包校验与 GitHub Release 发布）。 |
 | **[Plugin Architecture Specification](docs/plugin-architecture.md)** | Deep architectural specification for the MoeLua + SpaceNet plugin runtime, fail-closed permission model, network guard, storage isolation, and domain contracts. / MoeLua + SpaceNet 插件运行时、安全沙箱、权限审批模型、网络隔离、存储与领域契约架构规范。 |
 | **[Migrating from 0.3](cmd/bcn-migrate/README.md)** | In-place migration tool (`bcn-migrate`) for moving an existing 0.3 home directory to 0.4. / 将现有 0.3 目录平滑迁移至 0.4 的独立工具说明（`bcn-migrate`）。 |
 
@@ -66,7 +66,7 @@ The Plugin Development Guide is written so terminal coding agents (Claude Code, 
 
 插件开发指南按自包含契约编写，可直接交给终端 AI 编程助手（Claude Code、Codex、Antigravity、Cursor 等）按步骤完成开发与验证：
 
-> Read https://github.com/yuchanns/bazaar-compute-node/blob/HEAD/docs/plugin-development.md and build a Bazaar Compute plugin for `<describe your channel, harness, or bridge>`. Follow the exact `plugin.json` manifest, `moelua` sandbox contract, and packaging checklist, validate the resulting `plugin.zip` with `bcn plugin inspect --dry-run`, and prepare a GitHub Release tagged `v0.1.0` with topic `bazaar-compute-plugin`.
+> Read https://github.com/yuchanns/bazaar-compute-node/blob/HEAD/docs/plugin-development.md and build a Bazaar Compute plugin for `<describe your channel, harness, or bridge>`. Follow the exact `plugin.toml` manifest, `moelua` sandbox contract, and packaging checklist, validate the resulting `plugin.zip` with `bcn plugin inspect --dry-run`, and prepare a GitHub Release tagged `v0.1.0` with topic `bazaar-compute-plugin`.
 
 ## License / 许可证
 

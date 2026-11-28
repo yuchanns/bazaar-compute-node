@@ -70,8 +70,8 @@ flowchart TB
    - Enforces max compressed size (**16 MiB**), max entries (**256**), max single file size (**4 MiB**), and max total uncompressed size (**16 MiB**).
    - Rejects symlinks, `..` segments, leading slashes, backslashes, NUL/control characters, duplicate paths, and case-insensitive path collisions (cross-OS safety on macOS/Windows).
 3. **Strict Manifest Decoding (`ParseManifest`)**:
-   - Decodes root `plugin.json` with `DisallowUnknownFields()` and rejects trailing tokens.
-   - Validates `id`, SemVer `version` & `minHostVersion` against the running host version, `apiVersion == 1`, valid `kind` for `HostKind`, allowed `capabilities`, and per-kind permission boundaries.
+   - Decodes root `plugin.toml` strictly and rejects unknown keys (`md.Undecoded()`).
+   - Validates `id`, SemVer `version` & `min_host_version` against the running host version, `api_version == 1`, valid `kind` for `HostKind`, allowed `capabilities`, and per-kind permission boundaries.
 4. **Zero-Execution Static Compilation (`CompileAndVerifyArchive`)**:
    - Rejects any `.lua` entry starting with `\x1bLua` (precompiled binary bytecode).
    - Compiles every `.lua` file in the archive with `moelua.Compile` under a bounded compile timeout (`10s`).
@@ -105,12 +105,12 @@ stateDiagram-v2
 - Every `bazaar.http.request` and `bazaar.ws.connect` call passes through `NetworkGuard`:
   - Restricts schemes to `http`/`https` (HTTP) and `ws`/`wss` (WebSocket).
   - Matches destination hostnames strictly against approved `permissions.network` + `overrides.network` (exact host or single-label wildcard `*.example.com`).
-  - Resolves DNS at dial time and blocks loopback, RFC 1918 private networks, CGNAT, link-local (`169.254.0.0/16`, `fe80::/10`), and multicast IP ranges unless explicitly listed in `permissions.privateHosts` / `overrides.privateHosts`, preventing DNS rebinding.
+  - Resolves DNS at dial time and blocks loopback, RFC 1918 private networks, CGNAT, link-local (`169.254.0.0/16`, `fe80::/10`), and multicast IP ranges unless explicitly listed in `permissions.private_hosts` / `overrides.privateHosts`, preventing DNS rebinding.
   - Re-validates every HTTP redirect hop against the same host and IP policy and strips sensitive headers across cross-origin redirects.
 
 ### Secret Isolation & Redaction (`internal/plugin/host/stdlib.go`)
 
-- Properties marked `"writeOnly": true` in `configSchema` are extracted into an instance-scoped secret table (`ExtractWriteOnlySecrets`) and pre-registered in a copy-on-write `Redactor`.
+- Properties marked `write_only = true` in `[config_schema.properties.<key>]` are extracted into an instance-scoped secret table (`ExtractWriteOnlySecrets`) and pre-registered in a copy-on-write `Redactor`.
 - Plugins can register dynamic credentials (e.g., refreshed OAuth/tenant tokens or `BCN_SESSION_TOKEN`) via `bazaar.secrets.register(val)`.
 - The host scrubs all registered secret values (longest-first) across `bazaar.log` output, returned errors, channel/harness events, and adapter error strings.
 
@@ -118,7 +118,7 @@ stateDiagram-v2
 
 - `permissions.exec` accepts **only bare executable names** (`^[A-Za-z0-9._+-]+$`) — no paths, arguments, or shell metacharacters. Spawning never invokes a shell.
 - `bazaar.process` caps pipe buffering (256 KiB backpressure, 16 MiB line/exec cap), tracks OS process trees for clean staged shutdown and detached-child inspection (`hasDetachedChildren()`), and exposes explicit `closeStdin`/`signal`/`kill`/`wait`.
-- `bazaar.fs` resolves symlinks safely (`lstat` / root containment checks) and confines reads exclusively to approved `permissions.fsRead` prefixes plus the agent's workspace directory (8 MiB per-read cap).
+- `bazaar.fs` resolves symlinks safely (`lstat` / root containment checks) and confines reads exclusively to approved `permissions.fs_read` prefixes plus the agent's workspace directory (8 MiB per-read cap).
 
 ### Opaque Attachments (`attachments.go`)
 
@@ -133,7 +133,7 @@ stateDiagram-v2
 BCN 0.4 supports SQLite (default), PostgreSQL, and MySQL via fixed host tables without allowing plugins to execute raw SQL:
 
 - **`bazaar.kv`**: Key-value store partitioned by `(plugin_id, instance_id, key)` with optional `ttlMs` expiration and prefix listing.
-- **`bazaar.collections`**: Document store partitioned by `(plugin_id, instance_id, collection, doc_id)`. Plugins declare collection names and typed `indexes` statically in `plugin.json`; `query` and `count` reject any `where` or `orderBy` field not declared in the manifest index map, guaranteeing predictable indexed lookups across all SQL dialects.
+- **`bazaar.collections`**: Document store partitioned by `(plugin_id, instance_id, collection, doc_id)`. Plugins declare collection names and typed `indexes` statically in `plugin.toml`; `query` and `count` reject any `where` or `orderBy` field not declared in the manifest index map, guaranteeing predictable indexed lookups across all SQL dialects.
 
 ---
 

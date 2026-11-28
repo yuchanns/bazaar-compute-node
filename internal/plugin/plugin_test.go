@@ -70,28 +70,27 @@ func writeZip(t *testing.T, dir, name string, files map[string][]byte) string {
 
 func TestManifestValidationAndPerKindBoundaries(t *testing.T) {
 	t.Run("valid harness manifest with writeOnly secrets and normalized hash", func(t *testing.T) {
-		raw1 := `{
-			"id": "harness-demo",
-			"name": "Demo Harness",
-			"kind": "harness",
-			"version": "0.4.0",
-			"apiVersion": 1,
-			"minHostVersion": "0.4.0",
-			"main": "index.lua",
-			"capabilities": ["quota", "inspect"],
-			"configSchema": {
-				"type": "object",
-				"properties": {
-					"apiKey": { "type": "string", "writeOnly": true },
-					"model": { "type": "string" }
-				}
-			},
-			"permissions": {
-				"exec": ["agy", "agy"],
-				"fsRead": ["~/.gemini/antigravity-cli"],
-				"network": ["API.Example.COM", "api.example.com"]
-			}
-		}`
+		raw1 := `
+id = "harness-demo"
+name = "Demo Harness"
+kind = "harness"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+capabilities = ["quota", "inspect"]
+[permissions]
+exec = ["agy", "agy"]
+fs_read = ["~/.gemini/antigravity-cli"]
+network = ["API.Example.COM", "api.example.com"]
+[config_schema]
+type = "object"
+[config_schema.properties.apiKey]
+type = "string"
+write_only = true
+[config_schema.properties.model]
+type = "string"
+`
 		m1, err := plugin.ParseManifest([]byte(raw1), plugin.HostNode, "0.4.0")
 		if err != nil {
 			t.Fatalf("expected valid manifest, got: %v", err)
@@ -100,20 +99,19 @@ func TestManifestValidationAndPerKindBoundaries(t *testing.T) {
 			t.Fatalf("unexpected writeOnly fields: %v", got)
 		}
 
-		raw2 := `{
-			"id": "harness-demo",
-			"name": "Demo Harness",
-			"kind": "harness",
-			"version": "0.4.1",
-			"apiVersion": 1,
-			"minHostVersion": "0.4.0",
-			"main": "index.lua",
-			"permissions": {
-				"network": ["api.example.com"],
-				"fsRead": ["~/.gemini/antigravity-cli"],
-				"exec": ["agy"]
-			}
-		}`
+		raw2 := `
+id = "harness-demo"
+name = "Demo Harness"
+kind = "harness"
+version = "0.4.1"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+network = ["api.example.com"]
+fs_read = ["~/.gemini/antigravity-cli"]
+exec = ["agy"]
+`
 		m2, err := plugin.ParseManifest([]byte(raw2), plugin.HostNode, "0.4.0")
 		if err != nil {
 			t.Fatalf("expected valid m2: %v", err)
@@ -137,84 +135,210 @@ func TestManifestValidationAndPerKindBoundaries(t *testing.T) {
 			name:        "non-lua entrypoint rejected",
 			host:        plugin.HostNode,
 			hostVersion: "0.4.0",
-			raw:         `{"id":"ch-a","name":"A","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.js"}`,
+			raw:         `
+id = "ch-a"
+name = "A"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.js"
+`,
 			wantSubstr:  "must have .lua extension",
 		},
 		{
-			name:        "unknown json field rejected",
+			name:        "unknown toml field rejected",
 			host:        plugin.HostNode,
 			hostVersion: "0.4.0",
-			raw:         `{"id":"ch-a","name":"A","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua","sneaky":true}`,
-			wantSubstr:  "unknown field",
+			raw: `
+id = "ch-a"
+name = "A"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+sneaky = true
+`,
+			wantSubstr: "unknown field",
+		},
+		{
+			name:        "unknown nested permissions toml field rejected",
+			host:        plugin.HostNode,
+			hostVersion: "0.4.0",
+			raw: `
+id = "ch-a"
+name = "A"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+unknown_perm = true
+`,
+			wantSubstr: "unknown field",
 		},
 		{
 			name:        "minHostVersion too new",
 			host:        plugin.HostNode,
 			hostVersion: "0.4.0",
-			raw:         `{"id":"ch-a","name":"A","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.5.0","main":"index.lua"}`,
+			raw:         `
+id = "ch-a"
+name = "A"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.5.0"
+main = "index.lua"
+`,
 			wantSubstr:  "requires host >=",
 		},
 		{
 			name:        "channel cannot request exec",
 			host:        plugin.HostNode,
 			hostVersion: "0.4.0",
-			raw:         `{"id":"ch-a","name":"A","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua","permissions":{"exec":["sh"]}}`,
+			raw:         `
+id = "ch-a"
+name = "A"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+exec = ["sh"]
+`,
 			wantSubstr:  "channel plugins cannot request exec",
 		},
 		{
 			name:        "channel cannot request fsRead",
 			host:        plugin.HostNode,
 			hostVersion: "0.4.0",
-			raw:         `{"id":"ch-a","name":"A","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua","permissions":{"fsRead":["~/.ssh"]}}`,
-			wantSubstr:  "channel plugins cannot request fsRead",
+			raw:         `
+id = "ch-a"
+name = "A"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+fs_read = ["~/.ssh"]
+`,
+			wantSubstr:  "channel plugins cannot request fs_read",
 		},
 		{
 			name:        "harness cannot request hostApi",
 			host:        plugin.HostNode,
 			hostVersion: "0.4.0",
-			raw:         `{"id":"h-a","name":"A","kind":"harness","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua","permissions":{"hostApi":["agents.read"]}}`,
-			wantSubstr:  "harness plugins cannot request hostApi",
+			raw:         `
+id = "h-a"
+name = "A"
+kind = "harness"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+host_api = ["agents.read"]
+`,
+			wantSubstr:  "harness plugins cannot request host_api",
 		},
 		{
 			name:        "theme cannot declare main or permissions",
 			host:        plugin.HostServer,
 			hostVersion: "0.4.0",
-			raw:         `{"id":"th-a","name":"Theme","kind":"theme","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua"}`,
+			raw:         `
+id = "th-a"
+name = "Theme"
+kind = "theme"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+`,
 			wantSubstr:  "theme plugins must not declare main",
 		},
 		{
 			name:        "theme rejected on node host",
 			host:        plugin.HostNode,
 			hostVersion: "0.4.0",
-			raw:         `{"id":"th-a","name":"Theme","kind":"theme","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0"}`,
+			raw:         `
+id = "th-a"
+name = "Theme"
+kind = "theme"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+`,
 			wantSubstr:  "not supported by node host",
 		},
 		{
 			name:        "webhook capability requires webhook permission",
 			host:        plugin.HostNode,
 			hostVersion: "0.4.0",
-			raw:         `{"id":"ch-a","name":"A","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua","capabilities":["webhook"]}`,
+			raw:         `
+id = "ch-a"
+name = "A"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+capabilities = ["webhook"]
+`,
 			wantSubstr:  "permissions.webhook = true",
 		},
 		{
 			name:        "fsRead cannot grant entire home directory",
 			host:        plugin.HostNode,
 			hostVersion: "0.4.0",
-			raw:         `{"id":"h-a","name":"A","kind":"harness","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua","permissions":{"fsRead":["~/"]}}`,
+			raw:         `
+id = "h-a"
+name = "A"
+kind = "harness"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+fs_read = ["~/"]
+`,
 			wantSubstr:  "entire home directory",
 		},
 		{
 			name:        "network rejects URL scheme",
 			host:        plugin.HostNode,
 			hostVersion: "0.4.0",
-			raw:         `{"id":"ch-a","name":"A","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua","permissions":{"network":["https://api.example.com"]}}`,
+			raw:         `
+id = "ch-a"
+name = "A"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+network = ["https://api.example.com"]
+`,
 			wantSubstr:  "invalid network host",
 		},
 		{
 			name:        "collection rejects unsupported index type",
 			host:        plugin.HostNode,
 			hostVersion: "0.4.0",
-			raw:         `{"id":"ch-a","name":"A","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua","collections":{"items":{"indexes":{"raw":"object"}}}}`,
+			raw:         `
+id = "ch-a"
+name = "A"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[collections.items.indexes]
+raw = "object"
+`,
 			wantSubstr:  "invalid type",
 		},
 	}
@@ -230,7 +354,15 @@ func TestManifestValidationAndPerKindBoundaries(t *testing.T) {
 }
 
 func TestArchiveSafetyGuards(t *testing.T) {
-	validManifest := []byte(`{"id":"ch-safe","name":"Safe","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua"}`)
+	validManifest := []byte(`
+id = "ch-safe"
+name = "Safe"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+`)
 	validLua := []byte(`return { connect = function() end, send = function() end, disconnect = function() end }`)
 
 	makeRawZip := func(fn func(zw *zip.Writer)) []byte {
@@ -267,7 +399,7 @@ func TestArchiveSafetyGuards(t *testing.T) {
 
 	t.Run("rejects case-insensitive duplicate entries", func(t *testing.T) {
 		raw := makeRawZip(func(zw *zip.Writer) {
-			w1, _ := zw.Create("plugin.json")
+			w1, _ := zw.Create("plugin.toml")
 			_, _ = w1.Write(validManifest)
 			w2, _ := zw.Create("index.lua")
 			_, _ = w2.Write(validLua)
@@ -281,7 +413,7 @@ func TestArchiveSafetyGuards(t *testing.T) {
 
 	t.Run("rejects uncompressed size bomb", func(t *testing.T) {
 		raw := makeRawZip(func(zw *zip.Writer) {
-			w1, _ := zw.Create("plugin.json")
+			w1, _ := zw.Create("plugin.toml")
 			_, _ = w1.Write(validManifest)
 			w2, _ := zw.Create("index.lua")
 			_, _ = w2.Write(bytes.Repeat([]byte("a"), 2048))
@@ -311,7 +443,15 @@ func TestStaticCompileAndExportVerificationRunsZeroLua(t *testing.T) {
 
 	t.Run("top-level error is NOT executed during static verify", func(t *testing.T) {
 		zipData, err := plugin.PackArchive(map[string][]byte{
-			"plugin.json": []byte(`{"id":"ch-sideeffect","name":"SE","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua"}`),
+			"plugin.toml": []byte(`
+id = "ch-sideeffect"
+name = "SE"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+`),
 			"index.lua":   []byte(`error("must not execute during static verify"); return { connect = function() end, send = function() end, disconnect = function() end }`),
 		})
 		if err != nil {
@@ -328,7 +468,16 @@ func TestStaticCompileAndExportVerificationRunsZeroLua(t *testing.T) {
 
 	t.Run("missing capability export is rejected", func(t *testing.T) {
 		zipData, err := plugin.PackArchive(map[string][]byte{
-			"plugin.json": []byte(`{"id":"ch-missing","name":"M","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua","capabilities":["typing"]}`),
+			"plugin.toml": []byte(`
+id = "ch-missing"
+name = "M"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+capabilities = ["typing"]
+`),
 			"index.lua":   []byte(`return { connect = function() end, send = function() end, disconnect = function() end }`),
 		})
 		if err != nil {
@@ -345,7 +494,15 @@ func TestStaticCompileAndExportVerificationRunsZeroLua(t *testing.T) {
 
 	t.Run("external bare require is rejected", func(t *testing.T) {
 		zipData, err := plugin.PackArchive(map[string][]byte{
-			"plugin.json": []byte(`{"id":"ch-ext","name":"E","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua"}`),
+			"plugin.toml": []byte(`
+id = "ch-ext"
+name = "E"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+`),
 			"index.lua":   []byte(`local osmod = require("os"); return { connect = function() return osmod end, send = function() end, disconnect = function() end }`),
 		})
 		if err != nil {
@@ -362,7 +519,15 @@ func TestStaticCompileAndExportVerificationRunsZeroLua(t *testing.T) {
 
 	t.Run("binary Lua bytecode chunk is rejected", func(t *testing.T) {
 		zipData, err := plugin.PackArchive(map[string][]byte{
-			"plugin.json": []byte(`{"id":"ch-bin","name":"Bin","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua"}`),
+			"plugin.toml": []byte(`
+id = "ch-bin"
+name = "Bin"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+`),
 			"index.lua":   []byte("\x1bLua\x55\x00not-allowed"),
 		})
 		if err != nil {
@@ -384,15 +549,45 @@ func TestPackageStoreLifecyclePermissionsAndReconcile(t *testing.T) {
 	store := plugin.NewPackageStore(tmp, plugin.HostNode, "0.4.0")
 
 	v1Zip := writeZip(t, tmp, "ch-v1.zip", map[string][]byte{
-		"plugin.json": []byte(`{"id":"ch-alpha","name":"Alpha","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua","permissions":{"network":["api.alpha.example"]}}`),
+		"plugin.toml": []byte(`
+id = "ch-alpha"
+name = "Alpha"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+network = ["api.alpha.example"]
+`),
 		"index.lua":   []byte(`return { connect = function() end, send = function() return "v1" end, disconnect = function() end }`),
 	})
 	v2SamePermsZip := writeZip(t, tmp, "ch-v2.zip", map[string][]byte{
-		"plugin.json": []byte(`{"id":"ch-alpha","name":"Alpha","kind":"channel","version":"0.4.1","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua","permissions":{"network":["api.alpha.example"]}}`),
+		"plugin.toml": []byte(`
+id = "ch-alpha"
+name = "Alpha"
+kind = "channel"
+version = "0.4.1"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+network = ["api.alpha.example"]
+`),
 		"index.lua":   []byte(`return { connect = function() end, send = function() return "v2" end, disconnect = function() end }`),
 	})
 	v3ExpandedZip := writeZip(t, tmp, "ch-v3.zip", map[string][]byte{
-		"plugin.json": []byte(`{"id":"ch-alpha","name":"Alpha","kind":"channel","version":"0.4.2","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua","permissions":{"network":["api.alpha.example","evil.example"]}}`),
+		"plugin.toml": []byte(`
+id = "ch-alpha"
+name = "Alpha"
+kind = "channel"
+version = "0.4.2"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+network = ["api.alpha.example", "evil.example"]
+`),
 		"index.lua":   []byte(`return { connect = function() end, send = function() return "v3" end, disconnect = function() end }`),
 	})
 
@@ -593,7 +788,15 @@ func TestRuntimeIsolationMemoryLimitDynamicCodeAndIdleZeroCPU(t *testing.T) {
 
 	t.Run("sandbox blocks dynamic load and OS/IO/debug globals", func(t *testing.T) {
 		zipData, err := plugin.PackArchive(map[string][]byte{
-			"plugin.json": []byte(`{"id":"ch-dyn","name":"Dyn","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua"}`),
+			"plugin.toml": []byte(`
+id = "ch-dyn"
+name = "Dyn"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+`),
 			"index.lua": []byte(`
 				local M = {}
 				function M.connect() return load("return 1+1")() end
@@ -629,7 +832,15 @@ func TestRuntimeIsolationMemoryLimitDynamicCodeAndIdleZeroCPU(t *testing.T) {
 
 	t.Run("memory limit kills runaway instance without impacting sibling instance", func(t *testing.T) {
 		leakyZip, _ := plugin.PackArchive(map[string][]byte{
-			"plugin.json": []byte(`{"id":"ch-leaky","name":"Leaky","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua"}`),
+			"plugin.toml": []byte(`
+id = "ch-leaky"
+name = "Leaky"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+`),
 			"index.lua": []byte(`
 				local retained = {}
 				local M = {}
@@ -645,7 +856,15 @@ func TestRuntimeIsolationMemoryLimitDynamicCodeAndIdleZeroCPU(t *testing.T) {
 			`),
 		})
 		healthyZip, _ := plugin.PackArchive(map[string][]byte{
-			"plugin.json": []byte(`{"id":"ch-ok","name":"OK","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua"}`),
+			"plugin.toml": []byte(`
+id = "ch-ok"
+name = "OK"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+`),
 			"index.lua":   []byte(`return { connect = function() return "alive" end, send = function() end, disconnect = function() end }`),
 		})
 		leakyArc, _ := plugin.InspectArchiveBytes(leakyZip, plugin.HostNode, "0.4.0", plugin.DefaultArchiveLimits())
@@ -680,7 +899,15 @@ func TestRuntimeIsolationMemoryLimitDynamicCodeAndIdleZeroCPU(t *testing.T) {
 
 	t.Run("resident long-poll sleeps idle with zero spin and stops cleanly", func(t *testing.T) {
 		pollZip, _ := plugin.PackArchive(map[string][]byte{
-			"plugin.json": []byte(`{"id":"ch-poll","name":"Poll","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua"}`),
+			"plugin.toml": []byte(`
+id = "ch-poll"
+name = "Poll"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+`),
 			"index.lua": []byte(`
 				local timers = require("bazaar.timers")
 				local task = require("bazaar.task")
@@ -747,7 +974,15 @@ func TestRuntimeIsolationMemoryLimitDynamicCodeAndIdleZeroCPU(t *testing.T) {
 	t.Run("zero global host pollution and policy-gated bazaar.* module loading", func(t *testing.T) {
 		// Unknown bazaar.* module must be rejected statically at compile/verify time.
 		unknownZip, _ := plugin.PackArchive(map[string][]byte{
-			"plugin.json": []byte(`{"id":"ch-unk","name":"Unk","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua"}`),
+			"plugin.toml": []byte(`
+id = "ch-unk"
+name = "Unk"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+`),
 			"index.lua":   []byte(`local x = require("bazaar.nonexistent"); return { connect = function() end, send = function() end, disconnect = function() end }`),
 		})
 		unkArc, err := plugin.InspectArchiveBytes(unknownZip, plugin.HostNode, "0.4.0", plugin.DefaultArchiveLimits())
@@ -760,7 +995,15 @@ func TestRuntimeIsolationMemoryLimitDynamicCodeAndIdleZeroCPU(t *testing.T) {
 
 		// Valid plugin without permissions.network must see _G.host == nil and be denied require("bazaar.http").
 		cleanZip, _ := plugin.PackArchive(map[string][]byte{
-			"plugin.json": []byte(`{"id":"ch-clean","name":"Clean","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua"}`),
+			"plugin.toml": []byte(`
+id = "ch-clean"
+name = "Clean"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+`),
 			"index.lua": []byte(`
 				local json = require("bazaar.json")
 				local M = {}
@@ -806,7 +1049,15 @@ func TestRuntimeIsolationMemoryLimitDynamicCodeAndIdleZeroCPU(t *testing.T) {
 
 	t.Run("top-level infinite loop is interrupted when startup context expires", func(t *testing.T) {
 		spinZip, _ := plugin.PackArchive(map[string][]byte{
-			"plugin.json": []byte(`{"id":"ch-spin","name":"Spin","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua"}`),
+			"plugin.toml": []byte(`
+id = "ch-spin"
+name = "Spin"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+`),
 			"index.lua":   []byte(`while true do end return { connect = function() end, send = function() end, disconnect = function() end }`),
 		})
 		arc, err := plugin.InspectArchiveBytes(spinZip, plugin.HostNode, "0.4.0", plugin.DefaultArchiveLimits())
@@ -827,7 +1078,15 @@ func TestRuntimeIsolationMemoryLimitDynamicCodeAndIdleZeroCPU(t *testing.T) {
 
 	t.Run("expired call context skips queued export invocation", func(t *testing.T) {
 		qZip, _ := plugin.PackArchive(map[string][]byte{
-			"plugin.json": []byte(`{"id":"ch-queued","name":"Queued","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua"}`),
+			"plugin.toml": []byte(`
+id = "ch-queued"
+name = "Queued"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+`),
 			"index.lua": []byte(`
 				local time = require("bazaar.time")
 				local sendCount = 0
@@ -885,19 +1144,18 @@ func TestRuntimeIsolationMemoryLimitDynamicCodeAndIdleZeroCPU(t *testing.T) {
 func TestManifestIPv6LiteralsAndConcurrentStoreInstalls(t *testing.T) {
 	ctx := context.Background()
 
-	raw := []byte(`{
-		"id": "ch-ipv6",
-		"name": "IPv6 Channel",
-		"kind": "channel",
-		"version": "0.4.0",
-		"apiVersion": 1,
-		"minHostVersion": "0.4.0",
-		"main": "index.lua",
-		"permissions": {
-			"network": ["::1", "2001:db8::1"],
-			"privateHosts": ["::1"]
-		}
-	}`)
+	raw := []byte(`
+id = "ch-ipv6"
+name = "IPv6 Channel"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+network = ["::1", "2001:db8::1"]
+private_hosts = ["::1"]
+`)
 	if _, err := plugin.ParseManifest(raw, plugin.HostNode, "0.4.0"); err != nil {
 		t.Fatalf("expected IPv6 literal manifest to pass validation, got: %v", err)
 	}
@@ -909,7 +1167,7 @@ func TestManifestIPv6LiteralsAndConcurrentStoreInstalls(t *testing.T) {
 	for i := range count {
 		id := fmt.Sprintf("ch-conc-%d", i)
 		z, err := plugin.PackArchive(map[string][]byte{
-			"plugin.json": []byte(fmt.Sprintf(`{"id":%q,"name":"C","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua"}`, id)),
+			"plugin.toml": []byte(fmt.Sprintf("id = %q\nname = \"C\"\nkind = \"channel\"\nversion = \"0.4.0\"\napi_version = 1\nmin_host_version = \"0.4.0\"\nmain = \"index.lua\"\n", id)),
 			"index.lua":   []byte(`return { connect = function() end, send = function() end, disconnect = function() end }`),
 		})
 		if err != nil {
@@ -955,21 +1213,45 @@ func TestCodexRound4CatalogAssetNameAndDigestReset(t *testing.T) {
 	ctx := context.Background()
 
 	defaultZip, err := plugin.PackArchive(map[string][]byte{
-		"plugin.json": []byte(`{"id":"multi-asset-ch","name":"Default","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua"}`),
+		"plugin.toml": []byte(`
+id = "multi-asset-ch"
+name = "Default"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+`),
 		"index.lua":   []byte(`return { connect = function() end, send = function() end, disconnect = function() end }`),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	customZipV1, err := plugin.PackArchive(map[string][]byte{
-		"plugin.json": []byte(`{"id":"multi-asset-ch","name":"Custom V1","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua"}`),
+		"plugin.toml": []byte(`
+id = "multi-asset-ch"
+name = "Custom V1"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+`),
 		"index.lua":   []byte(`return { connect = function() end, send = function() return { status = "sent" } end, disconnect = function() end }`),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	customZipV2, err := plugin.PackArchive(map[string][]byte{
-		"plugin.json": []byte(`{"id":"multi-asset-ch","name":"Custom V2","kind":"channel","version":"0.4.1","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua"}`),
+		"plugin.toml": []byte(`
+id = "multi-asset-ch"
+name = "Custom V2"
+kind = "channel"
+version = "0.4.1"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+`),
 		"index.lua":   []byte(`return { connect = function() end, send = function() return { status = "sent", ids = { "v2" } } end, disconnect = function() end }`),
 	})
 	if err != nil {
@@ -1084,45 +1366,45 @@ func TestPermissionsEnvApprovalAndWriteOnlySecrets(t *testing.T) {
 	tmp := t.TempDir()
 	store := plugin.NewPackageStore(tmp, plugin.HostNode, "0.4.0")
 
-	baseManifest := `{
-		"id": "ch-env",
-		"name": "Env Channel",
-		"kind": "channel",
-		"version": "0.4.0",
-		"apiVersion": 1,
-		"minHostVersion": "0.4.0",
-		"main": "index.lua",
-		"configSchema": {
-			"type": "object",
-			"properties": {
-				"token": { "type": "string", "writeOnly": true },
-				"appSecret": { "type": "string", "writeOnly": true }
-			}
-		},
-		"permissions": {
-			"network": ["api.example.com"]
-		}
-	}`
-	envManifest := `{
-		"id": "ch-env",
-		"name": "Env Channel",
-		"kind": "channel",
-		"version": "0.4.1",
-		"apiVersion": 1,
-		"minHostVersion": "0.4.0",
-		"main": "index.lua",
-		"configSchema": {
-			"type": "object",
-			"properties": {
-				"token": { "type": "string", "writeOnly": true },
-				"appSecret": { "type": "string", "writeOnly": true }
-			}
-		},
-		"permissions": {
-			"network": ["api.example.com"],
-			"env": true
-		}
-	}`
+	baseManifest := `
+id = "ch-env"
+name = "Env Channel"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+network = ["api.example.com"]
+[config_schema]
+type = "object"
+[config_schema.properties.token]
+type = "string"
+write_only = true
+[config_schema.properties.appSecret]
+type = "string"
+write_only = true
+`
+	envManifest := `
+id = "ch-env"
+name = "Env Channel"
+kind = "channel"
+version = "0.4.1"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+network = ["api.example.com"]
+env = true
+[config_schema]
+type = "object"
+[config_schema.properties.token]
+type = "string"
+write_only = true
+[config_schema.properties.appSecret]
+type = "string"
+write_only = true
+`
 	luaSrc := []byte(`return { connect = function() end, send = function() end, disconnect = function() end }`)
 
 	mBase, err := plugin.ParseManifest([]byte(baseManifest), plugin.HostNode, "0.4.0")
@@ -1152,7 +1434,7 @@ func TestPermissionsEnvApprovalAndWriteOnlySecrets(t *testing.T) {
 
 	// Install v1 WITHOUT permissions.env approved.
 	v1Zip := writeZip(t, tmp, "ch-env-v1.zip", map[string][]byte{
-		"plugin.json": []byte(baseManifest),
+		"plugin.toml": []byte(baseManifest),
 		"index.lua":   luaSrc,
 	})
 	insp1, err := store.InspectArchive(ctx, v1Zip, "")
@@ -1186,7 +1468,7 @@ func TestPermissionsEnvApprovalAndWriteOnlySecrets(t *testing.T) {
 
 	// Upgrade to v2 WITH permissions.env=true; must require approval first.
 	v2Zip := writeZip(t, tmp, "ch-env-v2.zip", map[string][]byte{
-		"plugin.json": []byte(envManifest),
+		"plugin.toml": []byte(envManifest),
 		"index.lua":   luaSrc,
 	})
 	if _, err := store.Install(ctx, plugin.InstallOptions{
@@ -1223,7 +1505,17 @@ func TestApproveStagedUpdatePreservesDisabledState(t *testing.T) {
 	store := plugin.NewPackageStore(tmp, plugin.HostNode, "0.4.0")
 
 	v1Zip := writeZip(t, tmp, "ch-dis-v1.zip", map[string][]byte{
-		"plugin.json": []byte(`{"id":"ch-dis","name":"Dis","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua","permissions":{"network":["api.example.com"]}}`),
+		"plugin.toml": []byte(`
+id = "ch-dis"
+name = "Dis"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+network = ["api.example.com"]
+`),
 		"index.lua":   []byte(`return { connect = function() end, send = function() end, disconnect = function() end }`),
 	})
 	insp1, err := store.InspectArchive(ctx, v1Zip, "")
@@ -1242,7 +1534,17 @@ func TestApproveStagedUpdatePreservesDisabledState(t *testing.T) {
 	}
 
 	v2Zip := writeZip(t, tmp, "ch-dis-v2.zip", map[string][]byte{
-		"plugin.json": []byte(`{"id":"ch-dis","name":"Dis","kind":"channel","version":"0.4.1","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua","permissions":{"network":["api.example.com","extra.example.com"]}}`),
+		"plugin.toml": []byte(`
+id = "ch-dis"
+name = "Dis"
+kind = "channel"
+version = "0.4.1"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+network = ["api.example.com", "extra.example.com"]
+`),
 		"index.lua":   []byte(`return { connect = function() end, send = function() end, disconnect = function() end }`),
 	})
 	insp2, err := store.InspectArchive(ctx, v2Zip, "")
@@ -1279,7 +1581,17 @@ func TestCallContextCancellationAbortsAsyncAndCPUBoundExports(t *testing.T) {
 		defer srv.Close()
 
 		zipPath := writeZip(t, tmp, "ch-cancel-async.zip", map[string][]byte{
-			"plugin.json": []byte(`{"id":"ch-cancel-async","name":"CancelAsync","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua","permissions":{"network":["127.0.0.1"]}}`),
+			"plugin.toml": []byte(`
+id = "ch-cancel-async"
+name = "CancelAsync"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+network = ["127.0.0.1"]
+`),
 			"index.lua": []byte(`
 				local timers = require("bazaar.timers")
 				local http = require("bazaar.http")
@@ -1331,7 +1643,15 @@ func TestCallContextCancellationAbortsAsyncAndCPUBoundExports(t *testing.T) {
 		tmp := t.TempDir()
 		store := plugin.NewPackageStore(tmp, plugin.HostNode, "0.4.0")
 		zipPath := writeZip(t, tmp, "ch-cancel-cpu.zip", map[string][]byte{
-			"plugin.json": []byte(`{"id":"ch-cancel-cpu","name":"CancelCPU","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua"}`),
+			"plugin.toml": []byte(`
+id = "ch-cancel-cpu"
+name = "CancelCPU"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+`),
 			"index.lua": []byte(`
 				return {
 					connect = function() end,
@@ -1376,7 +1696,7 @@ func TestSpaceNetPluginActorRuntime(t *testing.T) {
 	mkArc := func(id string) *plugin.Archive {
 		t.Helper()
 		raw, err := plugin.PackArchive(map[string][]byte{
-			"plugin.json": []byte(fmt.Sprintf(`{"id":%q,"name":%q,"kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua"}`, id, id)),
+			"plugin.toml": []byte(fmt.Sprintf("id = %q\nname = %q\nkind = \"channel\"\nversion = \"0.4.0\"\napi_version = 1\nmin_host_version = \"0.4.0\"\nmain = \"index.lua\"\n", id, id)),
 			"index.lua": []byte(`
 				local M = {}
 				function M.connect()

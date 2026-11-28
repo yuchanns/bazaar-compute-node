@@ -21,7 +21,7 @@ import (
 func installInfraPlugin(t *testing.T, store *plugin.PackageStore, dir, name, manifest, code string) {
 	t.Helper()
 	data, err := plugin.PackArchive(map[string][]byte{
-		"plugin.json": []byte(manifest),
+		"plugin.toml": []byte(manifest),
 		"index.lua":   []byte(code),
 	})
 	if err != nil {
@@ -50,16 +50,17 @@ func TestPluginConfigSourceEncryptedFallbackAndWatch(t *testing.T) {
 	zips := t.TempDir()
 	store := plugin.NewPackageStore(home, plugin.HostNode, "0.4.0")
 
-	installInfraPlugin(t, store, zips, "cfg.zip", `{
-		"id": "mock-config-source",
-		"name": "Mock Config Source",
-		"kind": "config-source",
-		"version": "0.4.0",
-		"apiVersion": 1,
-		"minHostVersion": "0.4.0",
-		"main": "index.lua",
-		"permissions": { "cache": true }
-	}`, `
+	installInfraPlugin(t, store, zips, "cfg.zip", `
+id = "mock-config-source"
+name = "Mock Config Source"
+kind = "config-source"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+cache = true
+`, `
 		local task = require("bazaar.task")
 		local timers = require("bazaar.timers")
 		local calls = 0
@@ -153,15 +154,15 @@ func TestPluginDBResolverDynamicRotationAndInvalidation(t *testing.T) {
 	db1Path := filepath.ToSlash(filepath.Join(home, "rot1.sqlite3"))
 	db2Path := filepath.ToSlash(filepath.Join(home, "rot2.sqlite3"))
 
-	installInfraPlugin(t, store, zips, "dbr.zip", `{
-		"id": "mock-db-resolver",
-		"name": "Mock DB Resolver",
-		"kind": "db-resolver",
-		"version": "0.4.0",
-		"apiVersion": 1,
-		"minHostVersion": "0.4.0",
-		"main": "index.lua"
-	}`, `
+	installInfraPlugin(t, store, zips, "dbr.zip", `
+id = "mock-db-resolver"
+name = "Mock DB Resolver"
+kind = "db-resolver"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+`, `
 		local task = require("bazaar.task")
 		local timers = require("bazaar.timers")
 		local rotated = false
@@ -358,16 +359,17 @@ func TestPluginConfigSourceWatchDoesNotDowngradeFallbackCacheRevision(t *testing
 	zips := t.TempDir()
 	store := plugin.NewPackageStore(home, plugin.HostNode, "0.4.0")
 
-	installInfraPlugin(t, store, zips, "cfg-stale.zip", `{
-		"id": "mock-config-stale",
-		"name": "Mock Config Source Stale Watch",
-		"kind": "config-source",
-		"version": "0.4.0",
-		"apiVersion": 1,
-		"minHostVersion": "0.4.0",
-		"main": "index.lua",
-		"permissions": { "cache": true }
-	}`, `
+	installInfraPlugin(t, store, zips, "cfg-stale.zip", `
+id = "mock-config-stale"
+name = "Mock Config Source Stale Watch"
+kind = "config-source"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+cache = true
+`, `
 		local task = require("bazaar.task")
 		local timers = require("bazaar.timers")
 		local loads = 0
@@ -458,16 +460,17 @@ func TestPluginConfigSourcePersistsEnvelopeRevisionAndValidatesBeforeSave(t *tes
 	zips := t.TempDir()
 	store := plugin.NewPackageStore(home, plugin.HostNode, "0.4.0")
 
-	installInfraPlugin(t, store, zips, "cfg-envrev.zip", `{
-		"id": "mock-config-envrev",
-		"name": "Mock Config Source Envelope Revision",
-		"kind": "config-source",
-		"version": "0.4.0",
-		"apiVersion": 1,
-		"minHostVersion": "0.4.0",
-		"main": "index.lua",
-		"permissions": { "cache": true }
-	}`, `
+	installInfraPlugin(t, store, zips, "cfg-envrev.zip", `
+id = "mock-config-envrev"
+name = "Mock Config Source Envelope Revision"
+kind = "config-source"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+cache = true
+`, `
 		local loads = 0
 		local saveCalls = 0
 		local M = {}
@@ -556,15 +559,15 @@ func TestPluginConfigSourceWatchBurstDoesNotDeadlockOnCallbackLoad(t *testing.T)
 		t.Fatal(err)
 	}
 
-	installInfraPlugin(t, store, zips, "cfg-burst.zip", `{
-		"id": "mock-config-burst",
-		"name": "Burst Config Source",
-		"kind": "config-source",
-		"version": "0.4.0",
-		"apiVersion": 1,
-		"minHostVersion": "0.4.0",
-		"main": "index.lua"
-	}`, `
+	installInfraPlugin(t, store, zips, "cfg-burst.zip", `
+id = "mock-config-burst"
+name = "Burst Config Source"
+kind = "config-source"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+`, `
 		local M = {}
 		function M.load()
 			return { revision = 1, document = "version = 1\nrevision = 1\n" }
@@ -612,16 +615,17 @@ func TestPluginConfigSourceAdvancesRevisionWhenCacheWriteFails(t *testing.T) {
 	zips := t.TempDir()
 	store := plugin.NewPackageStore(home, plugin.HostNode, "0.4.0")
 
-	installInfraPlugin(t, store, zips, "cfg-failcache.zip", `{
-		"id": "mock-config-failcache",
-		"name": "Fail Cache Config Source",
-		"kind": "config-source",
-		"version": "0.4.0",
-		"apiVersion": 1,
-		"minHostVersion": "0.4.0",
-		"main": "index.lua",
-		"permissions": { "cache": true }
-	}`, `
+	installInfraPlugin(t, store, zips, "cfg-failcache.zip", `
+id = "mock-config-failcache"
+name = "Fail Cache Config Source"
+kind = "config-source"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+cache = true
+`, `
 		local task = require("bazaar.task")
 		local timers = require("bazaar.timers")
 		local emitWatch = nil

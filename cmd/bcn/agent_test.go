@@ -77,10 +77,16 @@ func TestAgentQuotaAndInspectCLIOffline(t *testing.T) {
 	store := plugin.NewPackageStore(home, plugin.HostNode, HostVersion)
 
 	z, err := plugin.PackArchive(map[string][]byte{
-		"plugin.json": []byte(`{
-			"id":"h-cli-q","name":"CLIQuota","kind":"harness","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua",
-			"capabilities":["inspect","quota"]
-		}`),
+		"plugin.toml": []byte(`
+id = "h-cli-q"
+name = "CLIQuota"
+kind = "harness"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+capabilities = ["inspect", "quota"]
+`),
 		"index.lua": []byte(`
 			local json = require("bazaar.json")
 			local time = require("bazaar.time")
@@ -188,7 +194,14 @@ func TestAgentAddEdit03ParityAndLipglossRendering(t *testing.T) {
 			code = `return { openSession = function() return { sessionId = "s" } end, startTurn = function() end, cancelTurn = function() end, closeSession = function() end }`
 		}
 		zp := makeCLIPluginZip(t, zips, id+".zip",
-			`{"id":"`+id+`","name":"`+id+`","kind":"`+kind+`","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua"}`,
+			`id = "` + id + `"
+name = "` + id + `"
+kind = "` + kind + `"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+`,
 			code,
 		)
 		if _, err := store.Install(t.Context(), plugin.InstallOptions{ArchivePath: zp, Source: "local:" + zp}); err != nil {

@@ -563,7 +563,7 @@ func printPermissionCard(ui *cliUI, m *plugin.Manifest, source, sha256Hex, appro
 		kv = append(kv, kvRow{Key: "Exports", Value: strings.Join(exports, ", ")})
 	}
 	if secrets := m.WriteOnlyFields(); len(secrets) > 0 {
-		kv = append(kv, kvRow{Key: "Secret Fields", Value: strings.Join(secrets, ", ") + " (writeOnly)", Tone: toneWarn})
+		kv = append(kv, kvRow{Key: "Secret Fields", Value: strings.Join(secrets, ", ") + " (write_only)", Tone: toneWarn})
 	}
 	kv = append(kv, kvRow{Key: "Approval Hash", Value: approvalHash, Tone: toneBrand})
 
@@ -579,34 +579,34 @@ func formatPermissionsBlock(ui *cliUI, p plugin.Permissions) string {
 	}
 	var lines []string
 	if len(p.Exec) > 0 {
-		lines = append(lines, "    exec:         "+ui.paint(strings.Join(p.Exec, ", "), toneWarn))
+		lines = append(lines, "    exec:          "+ui.paint(strings.Join(p.Exec, ", "), toneWarn))
 	}
 	if len(p.FSRead) > 0 {
-		lines = append(lines, "    fsRead:       "+strings.Join(p.FSRead, ", "))
+		lines = append(lines, "    fs_read:       "+strings.Join(p.FSRead, ", "))
 	}
 	if len(p.Network) > 0 {
-		lines = append(lines, "    network:      "+strings.Join(p.Network, ", "))
+		lines = append(lines, "    network:       "+strings.Join(p.Network, ", "))
 	}
 	if len(p.PrivateHosts) > 0 {
-		lines = append(lines, "    privateHosts: "+ui.paint(strings.Join(p.PrivateHosts, ", "), toneWarn))
+		lines = append(lines, "    private_hosts: "+ui.paint(strings.Join(p.PrivateHosts, ", "), toneWarn))
 	}
 	if p.Webhook {
-		lines = append(lines, "    webhook:      true")
+		lines = append(lines, "    webhook:       true")
 	}
 	if p.Attachments {
-		lines = append(lines, "    attachments:  true")
+		lines = append(lines, "    attachments:   true")
 	}
 	if len(p.HostAPI) > 0 {
-		lines = append(lines, "    hostApi:      "+strings.Join(p.HostAPI, ", "))
+		lines = append(lines, "    host_api:      "+strings.Join(p.HostAPI, ", "))
 	}
 	if p.Cache {
-		lines = append(lines, "    cache:        true")
+		lines = append(lines, "    cache:         true")
 	}
 	if p.Crypto {
-		lines = append(lines, "    crypto:       true")
+		lines = append(lines, "    crypto:        true")
 	}
 	if p.Env {
-		lines = append(lines, "    env:          "+ui.paint("true (configured writeOnly *_env only)", toneWarn))
+		lines = append(lines, "    env:           "+ui.paint("true (configured write_only *_env only)", toneWarn))
 	}
 	return strings.Join(lines, "\n")
 }
@@ -624,7 +624,7 @@ func printReceiptDetails(ui *cliUI, r plugin.Receipt) {
 		kv = append(kv, kvRow{Key: "Approved Hash", Value: r.ApprovedHash, Tone: toneBrand})
 	}
 	if len(r.WriteOnlyFields) > 0 {
-		kv = append(kv, kvRow{Key: "Secret Fields", Value: strings.Join(r.WriteOnlyFields, ", ") + " (writeOnly)", Tone: toneWarn})
+		kv = append(kv, kvRow{Key: "Secret Fields", Value: strings.Join(r.WriteOnlyFields, ", ") + " (write_only)", Tone: toneWarn})
 	}
 
 	extra := []string{"  Approved Permissions:\n" + formatPermissionsBlock(ui, r.ApprovedPermissions)}
@@ -635,7 +635,7 @@ func printReceiptDetails(ui *cliUI, r plugin.Receipt) {
 			fmt.Fprintf(&ov, "\n    exec[%s]: %s", k, v)
 		}
 		if len(r.Overrides.PrivateHosts) > 0 {
-			fmt.Fprintf(&ov, "\n    privateHosts: %s", strings.Join(r.Overrides.PrivateHosts, ", "))
+			fmt.Fprintf(&ov, "\n    private_hosts: %s", strings.Join(r.Overrides.PrivateHosts, ", "))
 		}
 		extra = append(extra, ov.String())
 	}

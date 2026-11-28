@@ -8,13 +8,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"path"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/BurntSushi/toml"
 )
 
 // APIVersion is the current plugin manifest API contract version.
@@ -53,59 +54,59 @@ var (
 	execCmdPattern        = regexp.MustCompile(`^[A-Za-z0-9._+-]+$`)
 )
 
-// Manifest is the static plugin.json descriptor bundled at the root of every plugin.zip.
+// Manifest is the static plugin.toml descriptor bundled at the root of every plugin.zip.
 type Manifest struct {
-	ID             string                    `json:"id"`
-	Name           string                    `json:"name"`
-	Description    string                    `json:"description,omitempty"`
-	Kind           Kind                      `json:"kind"`
-	Version        string                    `json:"version"`
-	APIVersion     int                       `json:"apiVersion"`
-	MinHostVersion string                    `json:"minHostVersion"`
-	License        string                    `json:"license,omitempty"`
-	Main           string                    `json:"main,omitempty"`
-	ConfigSchema   *ConfigSchema             `json:"configSchema,omitempty"`
-	Capabilities   []string                  `json:"capabilities,omitempty"`
-	Permissions    Permissions               `json:"permissions"`
-	Collections    map[string]CollectionSpec `json:"collections,omitempty"`
+	ID             string                    `json:"id" toml:"id"`
+	Name           string                    `json:"name" toml:"name"`
+	Description    string                    `json:"description,omitempty" toml:"description,omitempty"`
+	Kind           Kind                      `json:"kind" toml:"kind"`
+	Version        string                    `json:"version" toml:"version"`
+	APIVersion     int                       `json:"apiVersion" toml:"api_version"`
+	MinHostVersion string                    `json:"minHostVersion" toml:"min_host_version"`
+	License        string                    `json:"license,omitempty" toml:"license,omitempty"`
+	Main           string                    `json:"main,omitempty" toml:"main,omitempty"`
+	ConfigSchema   *ConfigSchema             `json:"configSchema,omitempty" toml:"config_schema,omitempty"`
+	Capabilities   []string                  `json:"capabilities,omitempty" toml:"capabilities,omitempty"`
+	Permissions    Permissions               `json:"permissions" toml:"permissions"`
+	Collections    map[string]CollectionSpec `json:"collections,omitempty" toml:"collections,omitempty"`
 }
 
-// ConfigSchema represents the supported JSON Schema subset for plugin configuration.
+// ConfigSchema represents the supported schema subset for plugin configuration.
 type ConfigSchema struct {
-	Type                 string                    `json:"type"`
-	AdditionalProperties *bool                     `json:"additionalProperties,omitempty"`
-	Required             []string                  `json:"required,omitempty"`
-	Properties           map[string]ConfigProperty `json:"properties,omitempty"`
+	Type                 string                    `json:"type" toml:"type"`
+	AdditionalProperties *bool                     `json:"additionalProperties,omitempty" toml:"additional_properties,omitempty"`
+	Required             []string                  `json:"required,omitempty" toml:"required,omitempty"`
+	Properties           map[string]ConfigProperty `json:"properties,omitempty" toml:"properties,omitempty"`
 }
 
 // ConfigProperty describes a single property in ConfigSchema.
 type ConfigProperty struct {
-	Type        string `json:"type"`
-	Title       string `json:"title,omitempty"`
-	Description string `json:"description,omitempty"`
-	Default     any    `json:"default,omitempty"`
-	Enum        []any  `json:"enum,omitempty"`
-	WriteOnly   bool   `json:"writeOnly,omitempty"`
-	XInspect    string `json:"x-inspect,omitempty"`
+	Type        string `json:"type" toml:"type"`
+	Title       string `json:"title,omitempty" toml:"title,omitempty"`
+	Description string `json:"description,omitempty" toml:"description,omitempty"`
+	Default     any    `json:"default,omitempty" toml:"default,omitempty"`
+	Enum        []any  `json:"enum,omitempty" toml:"enum,omitempty"`
+	WriteOnly   bool   `json:"writeOnly,omitempty" toml:"write_only,omitempty"`
+	XInspect    string `json:"x-inspect,omitempty" toml:"x_inspect,omitempty"`
 }
 
 // CollectionSpec declares a dialect-agnostic plugin collection and its indexed fields.
 type CollectionSpec struct {
-	Indexes map[string]string `json:"indexes,omitempty"`
+	Indexes map[string]string `json:"indexes,omitempty" toml:"indexes,omitempty"`
 }
 
 // Permissions declares all privileged host capabilities requested by a plugin.
 type Permissions struct {
-	Exec         []string `json:"exec,omitempty"`
-	FSRead       []string `json:"fsRead,omitempty"`
-	Network      []string `json:"network,omitempty"`
-	Webhook      bool     `json:"webhook,omitempty"`
-	Attachments  bool     `json:"attachments,omitempty"`
-	HostAPI      []string `json:"hostApi,omitempty"`
-	Crypto       bool     `json:"crypto,omitempty"`
-	Cache        bool     `json:"cache,omitempty"`
-	PrivateHosts []string `json:"privateHosts,omitempty"`
-	Env          bool     `json:"env,omitempty"`
+	Exec         []string `json:"exec,omitempty" toml:"exec,omitempty"`
+	FSRead       []string `json:"fsRead,omitempty" toml:"fs_read,omitempty"`
+	Network      []string `json:"network,omitempty" toml:"network,omitempty"`
+	Webhook      bool     `json:"webhook,omitempty" toml:"webhook,omitempty"`
+	Attachments  bool     `json:"attachments,omitempty" toml:"attachments,omitempty"`
+	HostAPI      []string `json:"hostApi,omitempty" toml:"host_api,omitempty"`
+	Crypto       bool     `json:"crypto,omitempty" toml:"crypto,omitempty"`
+	Cache        bool     `json:"cache,omitempty" toml:"cache,omitempty"`
+	PrivateHosts []string `json:"privateHosts,omitempty" toml:"private_hosts,omitempty"`
+	Env          bool     `json:"env,omitempty" toml:"env,omitempty"`
 }
 
 // PermissionDiff captures newly added permissions between an approved and incoming manifest.
@@ -122,19 +123,21 @@ type PermissionDiff struct {
 	Env          bool     `json:"env,omitempty"`
 }
 
-// ParseManifest decodes plugin.json strictly (rejecting unknown fields and trailing data)
+// ParseManifest decodes plugin.toml strictly (rejecting unknown fields)
 // and validates it against hostKind and hostVersion.
 func ParseManifest(data []byte, hostKind HostKind, hostVersion string) (*Manifest, error) {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-
 	var m Manifest
-	if err := dec.Decode(&m); err != nil {
-		return nil, fmt.Errorf("plugin: parse plugin.json: %w", err)
+	md, err := toml.NewDecoder(bytes.NewReader(data)).Decode(&m)
+	if err != nil {
+		return nil, fmt.Errorf("plugin: parse plugin.toml: %w", err)
 	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		return nil, errors.New("plugin: plugin.json contains trailing data")
+	if undecoded := md.Undecoded(); len(undecoded) > 0 {
+		keys := make([]string, 0, len(undecoded))
+		for _, k := range undecoded {
+			keys = append(keys, k.String())
+		}
+		slices.Sort(keys)
+		return nil, fmt.Errorf("plugin: parse plugin.toml: unknown field(s): %s", strings.Join(keys, ", "))
 	}
 
 	if err := m.Validate(hostKind, hostVersion); err != nil {
@@ -162,10 +165,10 @@ func (m *Manifest) Validate(hostKind HostKind, hostVersion string) error {
 		return fmt.Errorf("plugin: invalid version %q (must be semver)", m.Version)
 	}
 	if m.APIVersion != APIVersion {
-		return fmt.Errorf("plugin: unsupported apiVersion %d (host supports %d)", m.APIVersion, APIVersion)
+		return fmt.Errorf("plugin: unsupported api_version %d (host supports %d)", m.APIVersion, APIVersion)
 	}
 	if !semverPattern.MatchString(m.MinHostVersion) {
-		return fmt.Errorf("plugin: invalid minHostVersion %q (must be semver)", m.MinHostVersion)
+		return fmt.Errorf("plugin: invalid min_host_version %q (must be semver)", m.MinHostVersion)
 	}
 	if hostVersion != "" {
 		cmp, err := CompareSemver(hostVersion, m.MinHostVersion)
@@ -328,10 +331,10 @@ func (m *Manifest) validatePermissions() error {
 			return errors.New("plugin: channel plugins cannot request exec permission")
 		}
 		if len(p.FSRead) > 0 {
-			return errors.New("plugin: channel plugins cannot request fsRead permission")
+			return errors.New("plugin: channel plugins cannot request fs_read permission")
 		}
 		if len(p.HostAPI) > 0 {
-			return errors.New("plugin: channel plugins cannot request hostApi permission")
+			return errors.New("plugin: channel plugins cannot request host_api permission")
 		}
 		if p.Cache {
 			return errors.New("plugin: channel plugins cannot request infra cache permission")
@@ -344,7 +347,7 @@ func (m *Manifest) validatePermissions() error {
 			return errors.New("plugin: harness plugins cannot request attachments permission")
 		}
 		if len(p.HostAPI) > 0 {
-			return errors.New("plugin: harness plugins cannot request hostApi permission")
+			return errors.New("plugin: harness plugins cannot request host_api permission")
 		}
 		if p.Cache {
 			return errors.New("plugin: harness plugins cannot request infra cache permission")
@@ -354,7 +357,7 @@ func (m *Manifest) validatePermissions() error {
 			return errors.New("plugin: bridge plugins cannot request exec permission")
 		}
 		if len(p.FSRead) > 0 {
-			return errors.New("plugin: bridge plugins cannot request fsRead permission")
+			return errors.New("plugin: bridge plugins cannot request fs_read permission")
 		}
 		if p.Webhook {
 			return errors.New("plugin: bridge plugins cannot request webhook permission")
@@ -370,7 +373,7 @@ func (m *Manifest) validatePermissions() error {
 			return fmt.Errorf("plugin: %s plugins cannot request exec permission", m.Kind)
 		}
 		if len(p.FSRead) > 0 {
-			return fmt.Errorf("plugin: %s plugins cannot request fsRead permission", m.Kind)
+			return fmt.Errorf("plugin: %s plugins cannot request fs_read permission", m.Kind)
 		}
 		if p.Webhook {
 			return fmt.Errorf("plugin: %s plugins cannot request webhook permission", m.Kind)
@@ -379,7 +382,7 @@ func (m *Manifest) validatePermissions() error {
 			return fmt.Errorf("plugin: %s plugins cannot request attachments permission", m.Kind)
 		}
 		if len(p.HostAPI) > 0 {
-			return fmt.Errorf("plugin: %s plugins cannot request hostApi permission", m.Kind)
+			return fmt.Errorf("plugin: %s plugins cannot request host_api permission", m.Kind)
 		}
 	case KindAuth, KindRelay:
 		if len(p.Exec) > 0 || len(p.FSRead) > 0 || p.Webhook || p.Attachments || len(p.HostAPI) > 0 {
@@ -387,7 +390,7 @@ func (m *Manifest) validatePermissions() error {
 		}
 	case KindExtension:
 		if len(p.Exec) > 0 || len(p.FSRead) > 0 || p.Webhook || p.Cache {
-			return errors.New("plugin: extension plugins cannot request exec, fsRead, webhook, or infra cache permissions")
+			return errors.New("plugin: extension plugins cannot request exec, fs_read, webhook, or infra cache permissions")
 		}
 	}
 
@@ -409,12 +412,12 @@ func (m *Manifest) validatePermissions() error {
 	}
 	for _, priv := range p.PrivateHosts {
 		if err := validatePrivateHost(priv); err != nil {
-			return fmt.Errorf("plugin: invalid privateHost %q: %w", priv, err)
+			return fmt.Errorf("plugin: invalid private_hosts entry %q: %w", priv, err)
 		}
 	}
 	for _, scope := range p.HostAPI {
 		if !hostAPIScopePattern.MatchString(scope) {
-			return fmt.Errorf("plugin: invalid hostApi scope %q", scope)
+			return fmt.Errorf("plugin: invalid host_api scope %q", scope)
 		}
 	}
 	if slices.Contains(m.Capabilities, "webhook") && !p.Webhook {
@@ -425,27 +428,27 @@ func (m *Manifest) validatePermissions() error {
 
 func validateFSReadDecl(p string) error {
 	if p == "" || strings.ContainsRune(p, '\x00') || strings.ContainsRune(p, '\\') {
-		return fmt.Errorf("plugin: invalid fsRead path %q", p)
+		return fmt.Errorf("plugin: invalid fs_read path %q", p)
 	}
 	if after, ok := strings.CutPrefix(p, "~/"); ok {
 		rest := after
 		if rest == "" {
-			return errors.New("plugin: fsRead cannot grant entire home directory ~/")
+			return errors.New("plugin: fs_read cannot grant entire home directory ~/")
 		}
 		for seg := range strings.SplitSeq(rest, "/") {
 			if seg == "" || seg == "." || seg == ".." {
-				return fmt.Errorf("plugin: invalid fsRead path %q", p)
+				return fmt.Errorf("plugin: invalid fs_read path %q", p)
 			}
 		}
 		return nil
 	}
 	if strings.HasPrefix(p, "/") {
 		if p == "/" {
-			return errors.New("plugin: fsRead cannot grant filesystem root /")
+			return errors.New("plugin: fs_read cannot grant filesystem root /")
 		}
 		for seg := range strings.SplitSeq(strings.TrimPrefix(p, "/"), "/") {
 			if seg == "" || seg == "." || seg == ".." {
-				return fmt.Errorf("plugin: invalid fsRead path %q", p)
+				return fmt.Errorf("plugin: invalid fs_read path %q", p)
 			}
 		}
 		return nil
@@ -455,12 +458,12 @@ func validateFSReadDecl(p string) error {
 		rest := p[3:]
 		for seg := range strings.SplitSeq(rest, "/") {
 			if seg == "" || seg == "." || seg == ".." {
-				return fmt.Errorf("plugin: invalid fsRead path %q", p)
+				return fmt.Errorf("plugin: invalid fs_read path %q", p)
 			}
 		}
 		return nil
 	}
-	return fmt.Errorf("plugin: fsRead path %q must be absolute or start with ~/", p)
+	return fmt.Errorf("plugin: fs_read path %q must be absolute or start with ~/", p)
 }
 
 func validateHostPattern(pattern string) error {
@@ -524,21 +527,21 @@ func (m *Manifest) validateConfigSchema() error {
 		return nil
 	}
 	if m.ConfigSchema.Type != "object" {
-		return fmt.Errorf("plugin: configSchema.type must be \"object\", got %q", m.ConfigSchema.Type)
+		return fmt.Errorf("plugin: config_schema.type must be \"object\", got %q", m.ConfigSchema.Type)
 	}
 	for propName, prop := range m.ConfigSchema.Properties {
 		if strings.TrimSpace(propName) == "" {
-			return errors.New("plugin: configSchema property name cannot be empty")
+			return errors.New("plugin: config_schema property name cannot be empty")
 		}
 		switch prop.Type {
 		case "string", "number", "integer", "boolean", "array", "object":
 		default:
-			return fmt.Errorf("plugin: configSchema property %q has unsupported type %q", propName, prop.Type)
+			return fmt.Errorf("plugin: config_schema property %q has unsupported type %q", propName, prop.Type)
 		}
 	}
 	for _, req := range m.ConfigSchema.Required {
 		if _, ok := m.ConfigSchema.Properties[req]; !ok {
-			return fmt.Errorf("plugin: configSchema required field %q is not defined in properties", req)
+			return fmt.Errorf("plugin: config_schema required field %q is not defined in properties", req)
 		}
 	}
 	return nil
@@ -655,13 +658,13 @@ func (p Permissions) Summary() string {
 		parts = append(parts, fmt.Sprintf("exec(%d)", len(norm.Exec)))
 	}
 	if len(norm.FSRead) > 0 {
-		parts = append(parts, fmt.Sprintf("fsRead(%d)", len(norm.FSRead)))
+		parts = append(parts, fmt.Sprintf("fs_read(%d)", len(norm.FSRead)))
 	}
 	if len(norm.Network) > 0 {
 		parts = append(parts, fmt.Sprintf("net(%d)", len(norm.Network)))
 	}
 	if len(norm.PrivateHosts) > 0 {
-		parts = append(parts, fmt.Sprintf("privateNet(%d)", len(norm.PrivateHosts)))
+		parts = append(parts, fmt.Sprintf("private_hosts(%d)", len(norm.PrivateHosts)))
 	}
 	if norm.Webhook {
 		parts = append(parts, "webhook")
@@ -670,7 +673,7 @@ func (p Permissions) Summary() string {
 		parts = append(parts, "attachments")
 	}
 	if len(norm.HostAPI) > 0 {
-		parts = append(parts, fmt.Sprintf("hostApi(%d)", len(norm.HostAPI)))
+		parts = append(parts, fmt.Sprintf("host_api(%d)", len(norm.HostAPI)))
 	}
 	if norm.Cache {
 		parts = append(parts, "cache")
@@ -740,13 +743,13 @@ func (d PermissionDiff) Lines() []string {
 		lines = append(lines, "+ exec: "+v)
 	}
 	for _, v := range d.FSRead {
-		lines = append(lines, "+ fsRead: "+v)
+		lines = append(lines, "+ fs_read: "+v)
 	}
 	for _, v := range d.Network {
 		lines = append(lines, "+ network: "+v)
 	}
 	for _, v := range d.PrivateHosts {
-		lines = append(lines, "+ privateHosts: "+v)
+		lines = append(lines, "+ private_hosts: "+v)
 	}
 	if d.Webhook {
 		lines = append(lines, "+ webhook: true")
@@ -755,7 +758,7 @@ func (d PermissionDiff) Lines() []string {
 		lines = append(lines, "+ attachments: true")
 	}
 	for _, v := range d.HostAPI {
-		lines = append(lines, "+ hostApi: "+v)
+		lines = append(lines, "+ host_api: "+v)
 	}
 	if d.Cache {
 		lines = append(lines, "+ cache: true")
@@ -764,7 +767,7 @@ func (d PermissionDiff) Lines() []string {
 		lines = append(lines, "+ crypto: true")
 	}
 	if d.Env {
-		lines = append(lines, "+ env: true (configured writeOnly *_env variables)")
+		lines = append(lines, "+ env: true (configured write_only *_env variables)")
 	}
 	return lines
 }

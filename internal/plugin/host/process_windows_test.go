@@ -14,18 +14,17 @@ func TestProcessSpawnApprovalAndJobObjectTeardown(t *testing.T) {
 	ctx := context.Background()
 	wsDir := t.TempDir()
 
-	manifest := `{
-		"id": "h-proc-win",
-		"name": "Proc Harness Win",
-		"kind": "harness",
-		"version": "0.4.0",
-		"apiVersion": 1,
-		"minHostVersion": "0.4.0",
-		"main": "index.lua",
-		"permissions": {
-			"exec": ["cmd"]
-		}
-	}`
+	manifest := `
+id = "h-proc-win"
+name = "Proc Harness Win"
+kind = "harness"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+exec = ["cmd"]
+`
 	code := `
 		local process = require("bazaar.process")
 		local active = nil

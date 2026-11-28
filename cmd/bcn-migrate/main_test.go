@@ -148,15 +148,15 @@ func TestMigrateV03PluginConfigSourceRequiresDBOnlyAndResolvesChannelsFromPlugin
 
 	store := plugin.NewPackageStore(dstDir, plugin.HostNode, HostVersion)
 	arc, err := plugin.PackArchive(map[string][]byte{
-		"plugin.json": []byte(`{
-			"id": "mock-cfg-src",
-			"name": "Mock Config Source",
-			"kind": "config-source",
-			"version": "0.4.0",
-			"apiVersion": 1,
-			"minHostVersion": "0.4.0",
-			"main": "index.lua"
-		}`),
+		"plugin.toml": []byte(`
+id = "mock-cfg-src"
+name = "Mock Config Source"
+kind = "config-source"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+`),
 		"index.lua": []byte(`
 			return {
 				load = function()

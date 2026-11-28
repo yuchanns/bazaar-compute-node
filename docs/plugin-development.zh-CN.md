@@ -15,54 +15,50 @@ Bazaar Compute 支持直接通过 GitHub Topic **`bazaar-compute-plugin`**（`bc
 | **GitHub Topic** | 为未归档的公开仓库添加 Topic `bazaar-compute-plugin`，即可出现在 `bcn plugin search` 发现列表中。 |
 | **Release 附件** | 在 GitHub Release 中上传文件名严格为 **`plugin.zip`** 的附件（建议同时附带 `SHA256SUMS.txt`）。 |
 | **压缩包配额** | 压缩包 ≤ **16 MiB**、文件条目 ≤ **256**、单文件 ≤ **4 MiB**、解压总大小 ≤ **16 MiB**。 |
-| **压缩包结构** | `plugin.json` 必须位于 `plugin.zip` **根目录**（不要再套一层外层目录）；拒绝软链接、`..` 路径穿越、反斜杠、控制字符及大小写冲突路径。 |
-| **版本一致** | Release 标签必须与 `plugin.json` 的 `version` 一致（例如 tag `v1.0.0` ↔ `"version": "1.0.0"`，严格语义化版本）。 |
-| **严格清单解析** | 清单使用 `DisallowUnknownFields` 严格解码，拒绝未定义字段与尾部多余数据。 |
+| **压缩包结构** | `plugin.toml` 必须位于 `plugin.zip` **根目录**（不要再套一层外层目录）；拒绝软链接、`..` 路径穿越、反斜杠、控制字符及大小写冲突路径。 |
+| **版本一致** | Release 标签必须与 `plugin.toml` 的 `version` 一致（例如 tag `v1.0.0` ↔ `version = "1.0.0"`，严格语义化版本）。 |
+| **严格清单解析** | `plugin.toml` 严格解码，拒绝未定义字段。 |
 | **静态编译校验** | 安装前使用 Lua 5.5（`moelua`）静态编译包内全部 `.lua` 文件；拒绝预编译二进制字节码（`\x1bLua`）、包外 `require()` 路径、未知 `bazaar.*` 模块及缺失必需导出函数，全过程不执行插件代码。 |
 | **完整性与来源绑定** | 宿主持久化压缩包 SHA-256 摘要，并将插件 `id` 绑定到原始来源；升级不可更改 `kind`，若新增权限则会以 `pending_approval` 状态暂存，等待人工批准。 |
 
-### 通用 `plugin.json` 头部字段
+### 通用 `plugin.toml` 头部字段
 
-```json
-{
-  "id": "channel-example",
-  "name": "Example Channel",
-  "description": "一句话说明该插件接入的平台或能力。",
-  "kind": "channel",
-  "version": "0.1.0",
-  "apiVersion": 1,
-  "minHostVersion": "0.4.0",
-  "license": "Apache-2.0",
-  "main": "index.lua",
-  "capabilities": ["typing", "interactive_prompt"],
-  "permissions": {
-    "network": ["api.example.com"]
-  },
-  "configSchema": {
-    "type": "object",
-    "additionalProperties": false,
-    "required": ["token"],
-    "properties": {
-      "token": {
-        "type": "string",
-        "title": "Bot Token",
-        "description": "API 凭据（自动作为脱敏密钥管理）",
-        "writeOnly": true
-      }
-    }
-  }
-}
+```toml
+id = "channel-example"
+name = "Example Channel"
+description = "一句话说明该插件接入的平台或能力。"
+kind = "channel"
+version = "0.1.0"
+api_version = 1
+min_host_version = "0.4.0"
+license = "Apache-2.0"
+main = "index.lua"
+capabilities = ["typing", "interactive_prompt"]
+
+[permissions]
+network = ["api.example.com"]
+
+[config_schema]
+type = "object"
+additional_properties = false
+required = ["token"]
+
+[config_schema.properties.token]
+type = "string"
+title = "Bot Token"
+description = "API 凭据（自动作为脱敏密钥管理）"
+write_only = true
 ```
 
 字段约束说明：
 - `id`：匹配 `^[a-z0-9][a-z0-9-]{1,62}$`（2–63 位小写字母、数字或连字符）。
 - `kind`：Node（`bcn`）支持 `"channel"`、`"harness"`、`"bridge"`、`"config-source"`、`"db-resolver"`。
-- `version` / `minHostVersion`：严格 SemVer（`MAJOR.MINOR.PATCH[-prerelease][+build]`）。
-- `apiVersion`：当前为 `1`。
+- `version` / `min_host_version`：严格 SemVer（`MAJOR.MINOR.PATCH[-prerelease][+build]`）。
+- `api_version`：当前为 `1`。
 - `main`：所有 Lua 插件必填，为 `plugin.zip` 内的相对 `.lua` 路径（通常为 `"index.lua"`）。
-- `configSchema`：支持的 JSON Schema 子集（`type: "object"`、`additionalProperties`、`required`，以及属性级 `type`、`title`、`description`、`default`、`enum`、`writeOnly`、`x-inspect`）。
-  - 标记 `"writeOnly": true` 的配置字段会由宿主作为密钥管理：通过 `bazaar.secrets.get("<key>")` 读取，并在日志、错误与审计事件中自动脱敏。
-  - `"x-inspect"` 用于为运行时配置界面标注动态发现字段（如 `"models"`、`"efforts"`）。
+- `config_schema`：支持的配置模式子集（`type = "object"`、`additional_properties`、`required`，以及属性级 `type`、`title`、`description`、`default`、`enum`、`write_only`、`x_inspect`）。
+  - 标记 `write_only = true` 的配置字段会由宿主作为密钥管理：通过 `bazaar.secrets.get("<key>")` 读取，并在日志、错误与审计事件中自动脱敏。
+  - `x_inspect` 用于为运行时配置界面标注动态发现字段（如 `"models"`、`"efforts"`）。
 - `collections`：可选的文档集合声明（名称匹配 `^[a-z][a-z0-9_]{0,62}$`）及其索引字段类型（`string` | `number` | `boolean`），供 `bazaar.collections` 查询使用。
 - 建议在压缩包根目录附带 `LICENSE` 文件。
 
@@ -90,23 +86,23 @@ Bazaar Compute 支持直接通过 GitHub Topic **`bazaar-compute-plugin`**（`bc
 | `bazaar.url` | 默认可用 | `parse(rawUrl)`、`encodeQuery(tbl)`、`encodeComponent(str)`、`decodeComponent(str)`。 |
 | `bazaar.time` | 默认可用 | `nowMs()`（UTC 毫秒时间戳）、`isoNow()`（RFC 3339 UTC 时间字符串）。 |
 | `bazaar.log` | 默认可用 | 带自动密钥脱敏的结构化宿主日志：`debug(msg, fields?)`、`info(msg, fields?)`、`warn(msg, fields?)`、`error(msg, fields?)`。 |
-| `bazaar.secrets` | 默认可用 | `get(name)` 读取已配置的 `writeOnly` 密钥；`register(val)` 将运行期动态获取的令牌（长度 ≥ 4）注册到脱敏器。 |
+| `bazaar.secrets` | 默认可用 | `get(name)` 读取已配置的 `write_only` 密钥；`register(val)` 将运行期动态获取的令牌（长度 ≥ 4）注册到脱敏器。 |
 | `bazaar.crypto` | 默认可用 | 二进制安全的加密原语：`sha256`、`hmacSha1`、`hmacSha256`、`aesGcmEncrypt`、`aesGcmDecrypt`、`aesCbcEncrypt`、`aesCbcDecrypt`、`base64Encode`、`base64Decode`、`hexEncode`、`hexDecode`、`randomBytes`。 |
 | `bazaar.compress` | 默认可用 | `gzipCompress`、`gzipDecompress`、`zlibCompress`、`zlibDecompress`（解压上限 16 MiB）。 |
 | `bazaar.kv` | 默认可用 | 插件实例级持久化键值存储：`get(key)`、`set(key, value, { ttlMs? })`、`delete(key)`、`list(prefix?, limit?)`。 |
 | `bazaar.collections` | 需在 `manifest.collections` 中声明 | 方言无关文档集合存储（SQLite / Postgres / MySQL）：`put(col, id, doc)`、`get(col, id)`、`delete(col, id)`、`query(col, { where?, orderBy?, desc?, limit?, cursor? })`、`count(col, { where? })`。所有 `where` 和 `orderBy` 字段必须预先在清单中声明索引。 |
 | `bazaar.http` | `permissions.network` | 受网络策略保护的 HTTP 客户端：`request({ url, method?, headers?, body?, timeoutMs?, maxResponseBytes?, followRedirects? })` → `{ status, ok, headers, body }`。默认响应上限 8 MiB（硬上限 16 MiB），每次重定向都会重新校验白名单与 SSRF 策略。 |
-| `bazaar.ws` | `permissions.network` | 受策略保护的 RFC 6455 WebSocket 客户端：`connect({ url, headers?, timeoutMs?, pingIntervalMs? })` → 支持 `:recv(timeoutMs?)`、`:send(data, isBinary?)`、`:close(code?, reason?)`、`:closed()` 与 `<close>`。 |
-| `bazaar.attachments` | `permissions.attachments: true` | 不暴露宿主磁盘路径的不透明附件传输：`download({ url, headers?, filename?, contentType?, timeoutMs? })` → `{ attachmentId, filename, contentType, size, sha256 }`；`upload({ attachmentId?, path?, url, method?, headers?, fieldName?, formFields?, filename?, contentType?, timeoutMs? })`；`stat(attachmentId)`。默认上限 64 MiB。 |
+| `bazaar.ws` | `permissions.network` | 受策略保护的 RFC 6455 WebSocket 客户端：`connect(url, { headers?, timeoutMs?, pingIntervalMs? })` → 支持 `:recv(timeoutMs?)`、`:send(data, isBinary?)`、`:close(code?, reason?)`、`:closed()` 与 `<close>`。 |
+| `bazaar.attachments` | `permissions.attachments = true` | 不暴露宿主磁盘路径的不透明附件传输：`download({ url, headers?, filename?, contentType?, timeoutMs? })` → `{ attachmentId, filename, contentType, size, sha256 }`；`upload({ attachmentId, url, method?, headers?, fieldName?, fields?, filename?, contentType?, timeoutMs? })`；`stat(attachmentId)`。默认上限 64 MiB。 |
 | `bazaar.process` | `permissions.exec` | 仅允许白名单裸命令名的子进程接口（无 shell 拼接）：`exec({ command, args?, cwd?, env?, stdin?, timeoutMs?, maxOutputBytes? })` → `{ code, signal, stdout, stderr, timedOut }`；`spawn(...)` → 支持 `:readLine`、`:readStderrLine`、`:writeStdin`、`:closeStdin`、`:signal`、`:kill`、`:wait`、`:hasDetachedChildren` 与 `<close>`。 |
-| `bazaar.fs` | `permissions.fsRead` | 仅限已批准根目录（及智能体工作区）内的只读文件访问：`readFile(path)`、`readFileTail(path, maxBytes)`、`readDir(path)`、`stat(path)`、`lstat(path)`（单次读取上限 8 MiB）。 |
-| `bazaar.api` | `permissions.hostApi` | 供桥接插件调用宿主控制 RPC：`call(method, params?)`，`method` 必须匹配 `permissions.hostApi` 中已批准的作用域模式。 |
+| `bazaar.fs` | `permissions.fs_read` | 仅限已批准根目录（及智能体工作区）内的只读文件访问：`readFile(path)`、`readFileTail(path, maxBytes)`、`readDir(path)`、`stat(path)`、`lstat(path)`（单次读取上限 8 MiB）。 |
+| `bazaar.api` | `permissions.host_api` | 供桥接插件调用宿主控制 RPC：`call(method, params?)`，`method` 必须匹配 `permissions.host_api` 中已批准的作用域模式。 |
 
 ### 各类型插件权限边界矩阵
 
 清单校验器会拒绝超出插件领域边界的权限声明：
 
-| 插件类型 | `network` / `privateHosts` | `attachments` | `webhook` | `exec` | `fsRead` | `hostApi` | `cache` |
+| 插件类型 | `network` / `private_hosts` | `attachments` | `webhook` | `exec` | `fs_read` | `host_api` | `cache` |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | `channel` | 允许 | 允许 | 允许 | 禁止 | 禁止 | 禁止 | 禁止 |
 | `harness` | 允许 | 禁止 | 禁止 | 允许 | 允许 | 禁止 | 禁止 |
@@ -114,7 +110,7 @@ Bazaar Compute 支持直接通过 GitHub Topic **`bazaar-compute-plugin`**（`bc
 | `config-source` | 允许 | 禁止 | 禁止 | 禁止 | 禁止 | 禁止 | 允许 |
 | `db-resolver` | 允许 | 禁止 | 禁止 | 禁止 | 禁止 | 禁止 | 允许 |
 
-> **网络白名单规则（`permissions.network`）**：支持精确域名（如 `api.telegram.org`）或单级泛域名（如 `*.feishu.cn`）。默认拦截回环、内网与链路本地地址以防范 DNS 重绑定与 SSRF，除非通过 `permissions.privateHosts` 或本地 `receipts.json` 覆盖显式放行。
+> **网络白名单规则（`permissions.network`）**：支持精确域名（如 `api.telegram.org`）或单级泛域名（如 `*.feishu.cn`）。默认拦截回环、内网与链路本地地址以防范 DNS 重绑定与 SSRF，除非通过 `permissions.private_hosts` 或本地 `receipts.json` 覆盖显式放行。
 
 ---
 
@@ -275,7 +271,7 @@ return {
 桥接插件用于将节点状态、审计事件与远程控制命令同步到外部服务端或可观测平台。
 
 - **必需导出**：`start(ctx, config)` 与 `stop()`。
-- 在 `permissions.hostApi` 中声明所需宿主 RPC 作用域（如 `["node.info", "agents.*", "events.*", "reviews.*", "plugins.*"]`），并通过 `require("bazaar.api").call(method, params)` 调用。
+- 在 `permissions.host_api` 中声明所需宿主 RPC 作用域（如 `["node.info", "agents.*", "events.*", "reviews.*", "plugins.*"]`），并通过 `require("bazaar.api").call(method, params)` 调用。
 - 不要在 `start()` 中阻塞：初始化状态后通过 `bazaar.task.fork` 与 `bazaar.timers` 运行后台上报和同步循环。
 
 ---
@@ -284,10 +280,10 @@ return {
 
 高级部署可通过 `~/.bcn/bootstrap.toml` 替换默认的本地 `config.toml` 与 SQLite，无需修改 `bcn` 主程序：
 
-- **`kind: "config-source"`**：
+- **`kind = "config-source"`**：
   - 导出：`load(ctx, config)` → `{ document = "<toml>", revision = N }`、`watch(ctx, config, emit)`（配置变更时调用 `emit({ document, revision })`），声明 `"save"` 能力时提供 `save(ctx, config, req)`。
-  - 声明 `"permissions": { "cache": true }` 时，宿主自动启用 `~/.bcn/cache/` 的 AES-256-GCM 加密回退缓存。
-- **`kind: "db-resolver"`**：
+  - 在 `[permissions]` 下声明 `cache = true` 时，宿主自动启用 `~/.bcn/cache/` 的 AES-256-GCM 加密回退缓存。
+- **`kind = "db-resolver"`**：
   - 导出：`init(ctx, config, emit)`（凭据或拓扑轮转时调用 `emit({ invalidate = { "cacheKey" } })`）、`resolve(ctx, req)` → `{ driver = "sqlite" | "postgres" | "mysql", dsn = "...", cacheKey = "...", pool = { maxOpenConns, maxIdleConns, connMaxLifetimeSec } }`，声明 `"on_config_change"` 能力时提供 `onConfigChange`。
 
 ---
@@ -299,7 +295,7 @@ return {
 仅将运行时必需文件打包在压缩包根目录（排除 `tests/`、`docs/`、`.github/`、`README.md` 及点前缀文件）：
 
 ```sh
-zip -r plugin.zip plugin.json index.lua LICENSE
+zip -r plugin.zip plugin.toml index.lua LICENSE
 shasum -a 256 plugin.zip > SHA256SUMS.txt
 ```
 
@@ -320,9 +316,9 @@ bcn --home /tmp/bcn-dev plugin list
 
 打标签发布前请逐项确认：
 1. 仓库已添加 GitHub Topic **`bazaar-compute-plugin`** 且未归档。
-2. `plugin.json` 的 `version` 与 Git 标签去掉前缀 `v` 后完全一致（例如 `v0.1.0` ↔ `"version": "0.1.0"`）。
+2. `plugin.toml` 的 `version` 与 Git 标签去掉前缀 `v` 后完全一致（例如 `v0.1.0` ↔ `version = "0.1.0"`）。
 3. `bcn plugin inspect --dry-run ./plugin.zip` 返回 `0`，导出函数与最小权限集合符合预期。
-4. 代码中无硬编码密钥；敏感配置均标注 `"writeOnly": true`，动态令牌通过 `bazaar.secrets.register` 注册脱敏。
+4. 代码中无硬编码密钥；敏感配置均标注 `write_only = true`，动态令牌通过 `bazaar.secrets.register` 注册脱敏。
 5. `plugin.zip` 内不含测试文件、`.git/` 或外层包裹目录。
 6. GitHub Release 上传 `plugin.zip`（及 `SHA256SUMS.txt`）。
 7. 端到端测试在真实 `bcn` 二进制下覆盖 Linux、macOS 与 Windows。

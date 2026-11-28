@@ -13,13 +13,13 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
 )
 
-func startInlineHarness(t *testing.T, pluginID, manifestJSON, luaSrc string) *harness.Adapter {
+func startInlineHarness(t *testing.T, pluginID, manifestTOML, luaSrc string) *harness.Adapter {
 	t.Helper()
 	ctx := t.Context()
 	home := t.TempDir()
 	store := plugin.NewPackageStore(home, plugin.HostNode, "0.4.0")
 	data, err := plugin.PackArchive(map[string][]byte{
-		"plugin.json": []byte(manifestJSON),
+		"plugin.toml": []byte(manifestTOML),
 		"index.lua":   []byte(luaSrc),
 	})
 	if err != nil {
@@ -60,10 +60,16 @@ func TestHarnessSteerBooleanProviderThreadRedactionAndCloseDrain(t *testing.T) {
 	ad := startInlineHarness(
 		t,
 		"test-harness",
-		`{
-			"id":"test-harness","name":"TestHarness","kind":"harness","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua",
-			"capabilities":["inspect","quota","steer","approval","background_check"]
-		}`,
+		`
+id = "test-harness"
+name = "TestHarness"
+kind = "harness"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+capabilities = ["inspect", "quota", "steer", "approval", "background_check"]
+`,
 		`
 		local M = {}
 		local emitters = {}

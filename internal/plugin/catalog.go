@@ -116,7 +116,7 @@ func validRepoSegment(seg string) bool {
 }
 
 // ReleaseVersionMatches verifies that a GitHub release tag (with optional leading v/V)
-// matches the semantic version declared in plugin.json.
+// matches the semantic version declared in plugin.toml.
 func ReleaseVersionMatches(tagName, manifestVersion string) bool {
 	tag := strings.TrimSpace(tagName)
 	ver := strings.TrimSpace(manifestVersion)
