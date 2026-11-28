@@ -30,11 +30,12 @@ type Scheduler struct {
 	wheel *timerwheel.Wheel
 	wake  WakeFunc
 
-	mu      sync.Mutex
-	running bool
-	cancel  context.CancelFunc
-	doneCh  chan struct{}
-	pokeCh  chan struct{}
+	mu       sync.Mutex
+	running  bool
+	stopping bool
+	cancel   context.CancelFunc
+	doneCh   chan struct{}
+	pokeCh   chan struct{}
 }
 
 // NewScheduler creates a frontier Reminder Scheduler bound to store and wheel.
@@ -61,24 +62,51 @@ func (s *Scheduler) Poke() {
 
 // Start runs initial overdue materialization and starts the background frontier loop.
 func (s *Scheduler) Start(ctx context.Context) error {
-	s.mu.Lock()
-	if s.running {
+	var (
+		runCtx context.Context
+		cancel context.CancelFunc
+		done   chan struct{}
+	)
+	for {
+		s.mu.Lock()
+		if s.running {
+			if !s.stopping {
+				s.mu.Unlock()
+				return nil
+			}
+			prevDone := s.doneCh
+			s.mu.Unlock()
+			if prevDone != nil {
+				select {
+				case <-prevDone:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			continue
+		}
+		runCtx, cancel = context.WithCancel(ctx)
+		done = make(chan struct{})
+		s.cancel = cancel
+		s.doneCh = done
+		s.running = true
+		s.stopping = false
 		s.mu.Unlock()
-		return nil
+		break
 	}
-	runCtx, cancel := context.WithCancel(ctx)
-	s.cancel = cancel
-	s.doneCh = make(chan struct{})
-	s.running = true
-	s.mu.Unlock()
 
 	if s.wheel != nil {
 		if err := s.wheel.Start(); err != nil {
 			cancel()
 			s.mu.Lock()
-			s.running = false
-			close(s.doneCh)
+			if s.doneCh == done {
+				s.doneCh = nil
+				s.cancel = nil
+				s.running = false
+				s.stopping = false
+			}
 			s.mu.Unlock()
+			close(done)
 			return err
 		}
 	}
@@ -89,7 +117,7 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	s.recoverPendingNotifications(runCtx)
 	_ = s.MaterializeDue(runCtx)
 
-	go s.loop(runCtx)
+	go s.loop(runCtx, done)
 	return nil
 }
 
@@ -116,9 +144,9 @@ func (s *Scheduler) Stop() {
 		s.mu.Unlock()
 		return
 	}
+	s.stopping = true
 	cancel := s.cancel
 	done := s.doneCh
-	s.running = false
 	s.mu.Unlock()
 
 	if cancel != nil {
@@ -130,15 +158,17 @@ func (s *Scheduler) Stop() {
 	}
 }
 
-func (s *Scheduler) loop(ctx context.Context) {
+func (s *Scheduler) loop(ctx context.Context, done chan struct{}) {
 	defer func() {
 		s.mu.Lock()
-		if s.doneCh != nil {
-			close(s.doneCh)
+		if s.doneCh == done {
 			s.doneCh = nil
+			s.cancel = nil
+			s.running = false
+			s.stopping = false
 		}
-		s.running = false
 		s.mu.Unlock()
+		close(done)
 	}()
 
 	for {

@@ -1,10 +1,15 @@
 package reminder
 
 import (
+	"context"
 	"fmt"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/yuchanns/bazaar-compute-node/internal/node/conversation"
+	"github.com/yuchanns/bazaar-compute-node/internal/storage"
 )
 
 func TestStoreReclaimsConvLocks(t *testing.T) {
@@ -40,4 +45,32 @@ func TestClampWaitDelayDoesNotOverflowFarFuture(t *testing.T) {
 	if got := clampWaitDelay(-10); got != 0 {
 		t.Fatalf("expected 0 for negative remainingMs, got %v", got)
 	}
+}
+
+func TestSchedulerConcurrentStartStopSafe(t *testing.T) {
+	ctx := context.Background()
+	db, err := storage.Open(ctx, storage.Target{
+		Driver: storage.DialectSQLite,
+		DSN:    filepath.Join(t.TempDir(), "startstop.sqlite3"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	cs := conversation.NewStore(db)
+	rs := NewStore(db, cs)
+	sched := NewScheduler(rs, nil, nil)
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 15 {
+				_ = sched.Start(ctx)
+				sched.Stop()
+			}
+		})
+	}
+	wg.Wait()
+	sched.Stop()
 }
