@@ -67,7 +67,10 @@ type Options struct {
 	OpenRetryBaseDelay   time.Duration
 	VersionCheckFn       func(ctx context.Context) (*upgrade.Result, error)
 	NowFunc              func() time.Time
-	UpgradeRestartFn     func(ctx context.Context, targetVersion string) error
+	// DisableSelfUpgrade rejects node.upgrade with UPGRADE_UNSUPPORTED unless UpgradeRestartFn is set,
+	// preventing embedded host applications from accidentally overwriting their own binary via upgrade.Apply.
+	DisableSelfUpgrade bool
+	UpgradeRestartFn   func(ctx context.Context, targetVersion string) error
 }
 
 // Orchestrator coordinates all configured agents, channels, harnesses, reminders,

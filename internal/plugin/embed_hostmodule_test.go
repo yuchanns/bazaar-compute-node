@@ -214,6 +214,76 @@ return M
 	}
 }
 
+func TestEmbeddedPluginInstanceSpecificHostModuleAllowDeferredUntilStart(t *testing.T) {
+	ctx := t.Context()
+	home := t.TempDir()
+	store := plugin.NewPackageStore(home, plugin.HostNode, "0.4.0")
+
+	fsys := fstest.MapFS{
+		"plugin.toml": {Data: []byte(`
+id = "scoped-bridge"
+name = "Scoped Bridge"
+kind = "bridge"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+`)},
+		"index.lua": {Data: []byte(`
+local scoped = require("app.scoped")
+local M = {}
+function M.start() return scoped.id() end
+function M.stop() return {} end
+return M
+`)},
+	}
+
+	mods := map[string]plugin.HostModule{
+		"app.scoped": {
+			Allow: func(info plugin.PluginInfo) bool {
+				return info.InstanceID == "bridge-allowed"
+			},
+			Sync: map[string]plugin.HostSyncFunc{
+				"id": func(_ context.Context, info plugin.PluginInfo, _ []any) (any, error) {
+					return info.InstanceID, nil
+				},
+			},
+		},
+	}
+
+	// Registration must NOT fail even though Allow rejects placeholder InstanceID == plugin ID.
+	if _, err := store.RegisterFS(ctx, fsys, mods); err != nil {
+		t.Fatalf("RegisterFS failed with instance-specific Allow: %v", err)
+	}
+
+	// Startup with an authorized InstanceID succeeds.
+	inst, err := plugin.StartInstance(ctx, store, "scoped-bridge", plugin.InstanceConfig{
+		InstanceID:  "bridge-allowed",
+		HostModules: mods,
+	})
+	if err != nil {
+		t.Fatalf("StartInstance for authorized instance failed: %v", err)
+	}
+	defer inst.Stop()
+	got, err := inst.Call(ctx, "start")
+	if err != nil {
+		t.Fatalf("Call(start): %v", err)
+	}
+	if got != "bridge-allowed" {
+		t.Fatalf("expected bridge-allowed, got %#v", got)
+	}
+
+	// Startup with an unauthorized InstanceID is still rejected.
+	if deniedInst, err := plugin.StartInstance(ctx, store, "scoped-bridge", plugin.InstanceConfig{
+		InstanceID:  "bridge-denied",
+		HostModules: mods,
+	}); err == nil {
+		deniedInst.Stop()
+		t.Fatal("expected unauthorized InstanceID to be rejected at startup")
+	}
+}
+
 func TestConfigSourceAndDBResolverKindsRejected(t *testing.T) {
 	for _, kind := range []string{"config-source", "db-resolver"} {
 		manifest := []byte(`

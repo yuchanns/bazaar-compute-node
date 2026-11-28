@@ -667,8 +667,9 @@ func (l *Loop) DispatchWithContext(ctx context.Context, fn moelua.Value, args []
 		}
 	}
 
-	callCtx, callCancel := context.WithCancel(l.ctx)
+	callCtx, callCancel := context.WithCancel(ctx)
 	l.callCtxs[cid] = callCtx
+	stopLoopWatch := context.AfterFunc(l.ctx, callCancel)
 	stopWatch := context.AfterFunc(ctx, func() {
 		callCancel()
 		errText := "context canceled"
@@ -680,6 +681,7 @@ func (l *Loop) DispatchWithContext(ctx context.Context, fn moelua.Value, args []
 		})
 	})
 	l.callCleanups[cid] = func() {
+		stopLoopWatch()
 		stopWatch()
 		callCancel()
 	}

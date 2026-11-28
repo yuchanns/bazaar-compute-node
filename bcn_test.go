@@ -127,6 +127,7 @@ main = "index.lua"
 `)},
 		"plugins/app-channel/index.lua": {Data: []byte(`
 local task = require("bazaar.task")
+local kv = require("bazaar.kv")
 local bus = require("app.bus")
 local M = {}
 
@@ -145,6 +146,9 @@ function M.connect(_ctx, _opts, emit)
 end
 
 function M.send(req)
+	kv.set("last_sent", req.body)
+	local echoed = kv.get("last_sent")
+	assert(echoed == req.body, "kv roundtrip mismatch: " .. tostring(echoed))
 	local id = bus.deliver(req)
 	return { status = "sent", ids = { id } }
 end
@@ -424,12 +428,28 @@ return M
 	assertBodies("alpha", "echo:hello alpha tenant", "beta")
 	assertBodies("beta", "echo:hello beta tenant", "alpha")
 
-	// Verify DBScope was propagated into DBSource.DB(ctx).
+	// Verify DBScope was propagated into DBSource.DB(ctx) for both conversation and plugin KV storage.
 	dbSrc.mu.Lock()
 	convHits := dbSrc.scopes[bcn.DBScopeConversation]
+	pluginHits := dbSrc.scopes[bcn.DBScopePlugin]
 	dbSrc.mu.Unlock()
 	if convHits == 0 {
 		t.Fatal("expected DBScopeConversation calls in DBSource")
+	}
+	if pluginHits == 0 {
+		t.Fatal("expected DBScopePlugin calls in DBSource from channel bazaar.kv inside routed send()")
+	}
+	for tenant, wantBody := range map[string]string{
+		"alpha": "echo:hello alpha tenant",
+		"beta":  "echo:hello beta tenant",
+	} {
+		var kvVal string
+		if err := dbSrc.dbs[tenant].SQL.QueryRowContext(ctx, `SELECT v FROM plugin_kv WHERE k = 'last_sent'`).Scan(&kvVal); err != nil {
+			t.Fatalf("query tenant %s plugin_kv: %v", tenant, err)
+		}
+		if kvVal != wantBody {
+			t.Fatalf("tenant %s plugin_kv last_sent = %q, want %q", tenant, kvVal, wantBody)
+		}
 	}
 
 	// Node.Close must stop everything and call DBSource.Close exactly once.
@@ -558,6 +578,10 @@ return M
 	}
 	if node.SpaceNet() != snNode {
 		t.Fatal("expected node.SpaceNet() to return caller-provided SpaceNet node")
+	}
+	// Standalone self-upgrade must be disabled by default for embedded hosts.
+	if _, err := node.HandleControl(ctx, "node.upgrade", map[string]any{"version": "9.9.9"}); err == nil || !strings.Contains(err.Error(), "self-upgrade is disabled") {
+		t.Fatalf("expected node.upgrade to fail as disabled by default for embedded host, got err=%v", err)
 	}
 	if err := node.Close(); err != nil {
 		t.Fatalf("node.Close: %v", err)

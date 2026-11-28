@@ -180,7 +180,8 @@ func WithQuotaPollInterval(d time.Duration) Option {
 	}
 }
 
-// WithUpgradeRestartFunc registers a host-specific callback invoked when `bcc upgrade` triggers an upgrade.
+// WithUpgradeRestartFunc registers a host-specific callback invoked when `node.upgrade` is requested.
+// Embedded hosts have standalone self-upgrade disabled by default unless this callback is supplied.
 func WithUpgradeRestartFunc(fn func(ctx context.Context, targetVersion string) error) Option {
 	return func(o *nodeOptions) error {
 		o.upgradeRestartFn = fn
@@ -274,6 +275,10 @@ func New(opts ...Option) (*Node, error) {
 		}
 	}
 
+	verInterval := o.versionCheckInterval
+	if verInterval == 0 && o.upgradeRestartFn == nil {
+		verInterval = -1
+	}
 	cfgAdapter := &configSourceAdapter{src: o.configSource}
 	orch, err := orchestrator.New(orchestrator.Options{
 		HomeDir:              o.homeDir,
@@ -289,8 +294,9 @@ func New(opts ...Option) (*Node, error) {
 		SpaceNetOptions:      o.spaceNetOptions,
 		WebhookAddr:          o.webhookAddr,
 		Logger:               o.logger,
-		VersionCheckInterval: o.versionCheckInterval,
+		VersionCheckInterval: verInterval,
 		QuotaPollInterval:    o.quotaPollInterval,
+		DisableSelfUpgrade:   o.upgradeRestartFn == nil,
 		UpgradeRestartFn:     o.upgradeRestartFn,
 	})
 	if err != nil {

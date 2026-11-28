@@ -75,24 +75,22 @@ func newRunCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {
 				}
 			}
 
-			// Only trigger exit-based restart when running under `bcn service supervise` so a foreground
-			// `bcn run` process is never shut down without a supervisor to relaunch the upgraded binary.
-			var upgradeRestartFn func(context.Context, string) error
-			if strings.TrimSpace(os.Getenv("BCN_SUPERVISED")) == "1" {
-				upgradeRestartFn = func(uctx context.Context, targetVersion string) error {
-					res, err := upgrade.Apply(uctx, upgrade.Options{
-						CurrentVersion: HostVersion,
-						TargetTag:      targetVersion,
-						TargetPath:     realBinPath,
-					})
-					if err != nil {
-						return err
-					}
-					if res.Applied {
-						time.AfterFunc(250*time.Millisecond, cancelRun)
-					}
-					return nil
+			supervised := strings.TrimSpace(os.Getenv("BCN_SUPERVISED")) == "1"
+			upgradeRestartFn := func(uctx context.Context, targetVersion string) error {
+				res, err := upgrade.Apply(uctx, upgrade.Options{
+					CurrentVersion: HostVersion,
+					TargetTag:      targetVersion,
+					TargetPath:     realBinPath,
+				})
+				if err != nil {
+					return err
 				}
+				// Only trigger exit-based restart when running under a supervisor so a foreground
+				// `bcn run` process is never shut down without a supervisor to relaunch the upgraded binary.
+				if res.Applied && supervised {
+					time.AfterFunc(250*time.Millisecond, cancelRun)
+				}
+				return nil
 			}
 
 			node, err := bcn.New(

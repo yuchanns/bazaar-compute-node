@@ -1608,6 +1608,12 @@ func (o *Orchestrator) registerNodeIPC() {
 }
 
 func (o *Orchestrator) performNodeUpgrade(ctx context.Context, targetVersion string) (map[string]any, error) {
+	if o.opts.DisableSelfUpgrade && o.opts.UpgradeRestartFn == nil {
+		return nil, &ipc.RPCError{
+			Code:    "UPGRADE_UNSUPPORTED",
+			Message: "host self-upgrade is disabled; configure WithUpgradeRestartFunc to handle upgrades",
+		}
+	}
 	if !o.upgrading.CompareAndSwap(false, true) {
 		return nil, &ipc.RPCError{Code: "UPGRADE_IN_PROGRESS", Message: "a host upgrade is already in progress"}
 	}

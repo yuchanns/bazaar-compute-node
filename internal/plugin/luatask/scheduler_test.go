@@ -628,6 +628,130 @@ func TestSchedulerCanceledChannelWaitersDoNotLoseOrInjectMessages(t *testing.T) 
 	}
 }
 
+func TestDispatchWithContextPreservesValuesAndLoopCancel(t *testing.T) {
+	type ctxKey struct{}
+	l := newTestLoop(t, Options{})
+	t.Cleanup(l.Terminate)
+	if err := l.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	var gotSyncVal string
+	var gotAsyncVal string
+	asyncStarted := make(chan struct{})
+	asyncCtxDone := make(chan error, 1)
+
+	setupDone := make(chan error, 1)
+	ok := l.RunOnLoop(func(s *moelua.State) {
+		tbl, err := s.TryNewTable(0, 2)
+		if err != nil {
+			setupDone <- err
+			return
+		}
+		fn, err := s.TryNewFunc1("ctxtest.syncVal", func(cs *moelua.State, _ []moelua.Value) (moelua.Value, error) {
+			v, _ := l.CurrentCallContext().Value(ctxKey{}).(string)
+			gotSyncVal = v
+			return cs.TryString(v)
+		})
+		if err != nil {
+			setupDone <- err
+			return
+		}
+		if err := tbl.SetString("syncVal", fn); err != nil {
+			setupDone <- err
+			return
+		}
+		if err := l.SetSimpleAsyncMethod(tbl, "blockAsync", "ctxtest.blockAsync", func(_ *moelua.State, _ []moelua.Value) (int64, error) {
+			cctx := l.CurrentCallContext()
+			gotAsyncVal, _ = cctx.Value(ctxKey{}).(string)
+			opID, resolve := l.NewAsyncOp()
+			go func() {
+				close(asyncStarted)
+				<-cctx.Done()
+				asyncCtxDone <- cctx.Err()
+				ResolveErr(resolve, cctx.Err())
+			}()
+			return opID, nil
+		}); err != nil {
+			setupDone <- err
+			return
+		}
+		s.SetGlobal("ctxtest", tbl.Value())
+		setupDone <- nil
+	})
+	if !ok {
+		t.Fatal("loop closed")
+	}
+	if err := <-setupDone; err != nil {
+		t.Fatalf("setup ctxtest: %v", err)
+	}
+
+	reqCtx := context.WithValue(t.Context(), ctxKey{}, "tenant-alpha")
+	doneCh := make(chan any, 1)
+	errCh := make(chan error, 1)
+	l.RunOnLoop(func(s *moelua.State) {
+		chunk, err := moelua.Compile("=ctx_sync", "return ctxtest.syncVal()")
+		if err != nil {
+			errCh <- err
+			return
+		}
+		fn, err := s.Load(chunk)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		if err := l.DispatchWithContext(reqCtx, fn, nil, func(v any, err error) {
+			if err != nil {
+				errCh <- err
+				return
+			}
+			doneCh <- v
+		}); err != nil {
+			errCh <- err
+		}
+	})
+	select {
+	case err := <-errCh:
+		t.Fatalf("syncVal failed: %v", err)
+	case v := <-doneCh:
+		if v != "tenant-alpha" || gotSyncVal != "tenant-alpha" {
+			t.Fatalf("expected tenant-alpha preserved in CurrentCallContext, got v=%#v sync=%q", v, gotSyncVal)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for syncVal")
+	}
+
+	// Verify async op receives request context value AND cancels when the loop shuts down.
+	l.RunOnLoop(func(s *moelua.State) {
+		chunk, err := moelua.Compile("=ctx_async", "return ctxtest.blockAsync()")
+		if err != nil {
+			return
+		}
+		fn, err := s.Load(chunk)
+		if err != nil {
+			return
+		}
+		_ = l.DispatchWithContext(reqCtx, fn, nil, nil)
+	})
+	select {
+	case <-asyncStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for async op to start")
+	}
+	if gotAsyncVal != "tenant-alpha" {
+		t.Fatalf("expected tenant-alpha in async CurrentCallContext, got %q", gotAsyncVal)
+	}
+	l.Terminate()
+	select {
+	case err := <-asyncCtxDone:
+		if err == nil {
+			t.Fatal("expected async callCtx to cancel on loop shutdown")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for async callCtx cancellation on loop shutdown")
+	}
+}
+
 type testActorSvc struct {
 	stateOpts    []moelua.Option
 	opts         Options

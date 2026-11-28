@@ -173,8 +173,7 @@ func (s *PackageStore) RegisterFS(ctx context.Context, fsys fs.FS, hostModules m
 	for _, arc := range archives {
 		m := arc.Manifest
 		if m.Kind.UsesCode() {
-			info := PluginInfo{ID: m.ID, Kind: m.Kind, InstanceID: m.ID}
-			_, allowedNames, authErr := AuthorizedHostModules(hostModules, info)
+			allowedNames, authErr := CandidateHostModuleNames(hostModules, m.ID)
 			if authErr != nil {
 				return nil, authErr
 			}

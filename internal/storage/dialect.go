@@ -185,7 +185,7 @@ func (d *SQLiteDialect) Migrate(ctx context.Context, db *sql.DB) error {
 	if d == nil || d.DisableFTS5 {
 		return nil
 	}
-	if err := ensureSQLiteMessagesFTS5(ctx, db); err == nil {
+	if err := ensureSQLiteMessagesFTS5(ctx, db, d.LowerExpr); err == nil {
 		d.fts5Ready.Store(true)
 	}
 	return nil
@@ -199,8 +199,9 @@ func (d *SQLiteDialect) TextSearchPredicate(tableAlias, column string, fragments
 	}
 	var ftsTerms []string
 	for _, frag := range fragments {
-		if len([]rune(frag)) >= 3 {
-			escaped := strings.ReplaceAll(frag, `"`, `""`)
+		lowered := strings.ToLower(frag)
+		if len([]rune(lowered)) >= 3 {
+			escaped := strings.ReplaceAll(lowered, `"`, `""`)
 			ftsTerms = append(ftsTerms, `"`+escaped+`"`)
 		}
 	}
@@ -283,37 +284,67 @@ func (MySQLDialect) Migrate(ctx context.Context, db *sql.DB) error {
 	return migrateWithKind(ctx, db, dialectKindMySQL)
 }
 
-func ensureSQLiteMessagesFTS5(ctx context.Context, db *sql.DB) error {
-	var exists int
-	err := db.QueryRowContext(ctx, `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts' LIMIT 1`).Scan(&exists)
-	existed := err == nil
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+func ensureSQLiteMessagesFTS5(ctx context.Context, db *sql.DB, lowerExpr func(string) string) error {
+	// Verify the configured lowering SQL function (e.g. unicode_lower) is actually registered
+	// on this connection before installing FTS5 triggers that invoke it.
+	var probe string
+	if err := db.QueryRowContext(ctx, `SELECT `+lowerExpr(`'A'`)).Scan(&probe); err != nil {
 		return err
 	}
+
+	lowerNewBody := lowerExpr("new.body")
+	lowerBody := lowerExpr("body")
+
+	var tableSQL, triggerSQL string
+	tableErr := db.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts' LIMIT 1`).Scan(&tableSQL)
+	if tableErr != nil && !errors.Is(tableErr, sql.ErrNoRows) {
+		return tableErr
+	}
+	trigErr := db.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'trigger' AND name = 'messages_fts_ai' LIMIT 1`).Scan(&triggerSQL)
+	if trigErr != nil && !errors.Is(trigErr, sql.ErrNoRows) {
+		return trigErr
+	}
+	lowTable := strings.ToLower(tableSQL)
+	if tableErr == nil && trigErr == nil &&
+		strings.Contains(lowTable, "case_sensitive 1") &&
+		!strings.Contains(lowTable, "content=") &&
+		strings.Contains(strings.ToLower(triggerSQL), strings.ToLower(lowerNewBody)) {
+		return nil
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Store normalized lowerExpr(body) text in a standalone case-sensitive trigram FTS5 table
+	// so FTS5 prefiltering matches Go's strings.ToLower / unicode_lower() semantics exactly
+	// (including Unicode folds such as Turkish İ -> i that SQLite's built-in trigram folder misses).
 	stmts := []string{
-		`CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(body, content='messages', content_rowid='rowid', tokenize='trigram')`,
-		`CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
-			INSERT INTO messages_fts(rowid, body) VALUES (new.rowid, new.body);
+		`DROP TRIGGER IF EXISTS messages_fts_ai`,
+		`DROP TRIGGER IF EXISTS messages_fts_ad`,
+		`DROP TRIGGER IF EXISTS messages_fts_au`,
+		`DROP TABLE IF EXISTS messages_fts`,
+		`CREATE VIRTUAL TABLE messages_fts USING fts5(body, tokenize='trigram case_sensitive 1')`,
+		`CREATE TRIGGER messages_fts_ai AFTER INSERT ON messages BEGIN
+			INSERT INTO messages_fts(rowid, body) VALUES (new.rowid, ` + lowerNewBody + `);
 		END`,
-		`CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
-			INSERT INTO messages_fts(messages_fts, rowid, body) VALUES('delete', old.rowid, old.body);
+		`CREATE TRIGGER messages_fts_ad AFTER DELETE ON messages BEGIN
+			DELETE FROM messages_fts WHERE rowid = old.rowid;
 		END`,
-		`CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF body ON messages BEGIN
-			INSERT INTO messages_fts(messages_fts, rowid, body) VALUES('delete', old.rowid, old.body);
-			INSERT INTO messages_fts(rowid, body) VALUES (new.rowid, new.body);
+		`CREATE TRIGGER messages_fts_au AFTER UPDATE OF body ON messages BEGIN
+			DELETE FROM messages_fts WHERE rowid = old.rowid;
+			INSERT INTO messages_fts(rowid, body) VALUES (new.rowid, ` + lowerNewBody + `);
 		END`,
+		`INSERT INTO messages_fts(rowid, body) SELECT rowid, ` + lowerBody + ` FROM messages`,
 	}
 	for _, stmt := range stmts {
-		if _, err := db.ExecContext(ctx, stmt); err != nil {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			return err
 		}
 	}
-	if !existed {
-		if _, err := db.ExecContext(ctx, `INSERT INTO messages_fts(messages_fts) VALUES('rebuild')`); err != nil {
-			return err
-		}
-	}
-	return nil
+	return tx.Commit()
 }
 
 var (

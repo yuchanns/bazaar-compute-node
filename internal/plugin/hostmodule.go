@@ -152,6 +152,25 @@ func AuthorizedHostModules(modules map[string]HostModule, info PluginInfo) (map[
 	return permitted, names, nil
 }
 
+// CandidateHostModuleNames validates every entry in modules and returns the module names
+// statically permitted for pluginID (checking AllowedPlugins without evaluating instance-specific
+// Allow callbacks, which are enforced against the real InstanceID in startArchiveInstance).
+func CandidateHostModuleNames(modules map[string]HostModule, pluginID string) (map[string]struct{}, error) {
+	if len(modules) == 0 {
+		return nil, nil
+	}
+	names := make(map[string]struct{}, len(modules))
+	for name, mod := range modules {
+		if err := ValidateHostModule(name, mod); err != nil {
+			return nil, err
+		}
+		if len(mod.AllowedPlugins) == 0 || slices.Contains(mod.AllowedPlugins, pluginID) {
+			names[name] = struct{}{}
+		}
+	}
+	return names, nil
+}
+
 func registerHostModule(loop *luatask.Loop, state *moelua.State, info PluginInfo, modName string, mod HostModule) error {
 	modCopy := mod.Clone()
 	return luatask.WrapError(state.Preload(modName, func(st *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
