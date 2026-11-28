@@ -294,3 +294,115 @@ package = "bazaar-contrib-agents"
 		t.Fatalf("expected review_reply preserved, got %q", envCfg.Agents[0].ReviewReply)
 	}
 }
+
+func TestMigratePreservesLegacySessionSandboxPolicyAndV02NotifiesRuntime(t *testing.T) {
+	ctx := context.Background()
+	srcDir := t.TempDir()
+	dstDir := t.TempDir()
+
+	// 1. Legacy 0.3 session-mode agent with nested session.config.sandbox.policy = "danger-full-access".
+	legacyCfg := `
+[[contribs]]
+package = "bazaar-contrib-agents"
+  [[contribs.enabled]]
+  entry = "agents"
+    [[contribs.enabled.config.agents]]
+    id = "sess-ag"
+    name = "SessionAgent"
+    mode = "session"
+      [contribs.enabled.config.agents.session.config.sandbox]
+      policy = "danger-full-access"
+      [[contribs.enabled.config.agents.channels]]
+      id = "tg-1"
+      kind = "telegram"
+      token_env = "TG_TOKEN"
+      [[contribs.enabled.config.agents.harnesses]]
+      id = "h-1"
+      kind = "codex"
+`
+	if err := os.WriteFile(filepath.Join(srcDir, "config.toml"), []byte(legacyCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Legacy v0.2 database with inbound_messages carrying explicit notifies_runtime = 0 and 1.
+	srcDBPath := filepath.Join(srcDir, "bazaar.sqlite3")
+	srcDB, err := sql.Open("sqlite", srcDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v02Stmts := []string{
+		`CREATE TABLE consumer_cursors (session_id TEXT PRIMARY KEY, delivered_through_seq INTEGER)`,
+		`CREATE TABLE inbound_messages (
+			message_id TEXT PRIMARY KEY, seq INTEGER, session_id TEXT, channel_session_id TEXT,
+			channel TEXT, provider_thread_id TEXT, provider_message_id TEXT,
+			received_at_ms INTEGER, provider_time_ms INTEGER, sender TEXT,
+			message_type TEXT, canonical_target TEXT, target_kind TEXT,
+			reply_to_message_id TEXT, body TEXT, mentions_agent INTEGER,
+			notifies_runtime INTEGER, metadata_json TEXT
+		)`,
+		`INSERT INTO consumer_cursors VALUES ('conv-silent', 0)`,
+		`INSERT INTO inbound_messages VALUES ('m-silent', 1, 'conv-silent', 'conv-silent', 'telegram', 'telegram:1:-100:0', 'pm-1', 1000, 1000, 'alice', 'human', '#Group:conv-silent', 'group', '', 'ambient chatter', 0, 0, '{}')`,
+		`INSERT INTO inbound_messages VALUES ('m-loud', 2, 'conv-loud', 'conv-loud', 'telegram', 'telegram:1:-200:0', 'pm-2', 2000, 2000, 'bob', 'human', '#Group2:conv-loud', 'group', '', '@bot help', 1, 1, '{}')`,
+	}
+	for _, s := range v02Stmts {
+		if _, err := srcDB.Exec(s); err != nil {
+			t.Fatalf("seed v0.2 SQL failed (%s): %v", s, err)
+		}
+	}
+	_ = srcDB.Close()
+
+	installed := []v03.InstalledPlugin{
+		{ID: "channel-telegram", Kind: "channel", StrictOptions: true, AllowedOptions: map[string]bool{"token": true, "tokenEnv": true}},
+		{ID: "harness-codex", Kind: "harness", StrictOptions: true, AllowedOptions: map[string]bool{}},
+	}
+
+	rep, err := v03.Run(ctx, v03.Options{
+		FromDir:          srcDir,
+		ToDir:            dstDir,
+		SourceDBPath:     srcDBPath,
+		InstalledPlugins: installed,
+	})
+	if err != nil {
+		t.Fatalf("v03.Run failed: %v", err)
+	}
+	if rep.SourceSchema != "v0.2" {
+		t.Fatalf("expected v0.2 schema, got %s", rep.SourceSchema)
+	}
+
+	cfg, err := config.NewFileStore(dstDir).Load()
+	if err != nil {
+		t.Fatalf("load migrated config: %v", err)
+	}
+	if len(cfg.Agents) != 1 || cfg.Agents[0].Mode != config.ModeSession || cfg.Agents[0].Sandbox != config.SandboxDangerFullAccess {
+		t.Fatalf("expected nested session.config.sandbox.policy='danger-full-access' preserved, got %+v", cfg.Agents)
+	}
+
+	dstDB, err := storage.Open(ctx, storage.Target{
+		Driver: storage.DialectSQLite,
+		DSN:    filepath.Join(dstDir, "node.sqlite3"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dstDB.Close()
+
+	var silentNotifies, loudNotifies int
+	if err := dstDB.QueryRowContext(ctx, `SELECT notifies_runtime FROM messages WHERE id = 'm-silent'`).Scan(&silentNotifies); err != nil {
+		t.Fatalf("query m-silent: %v", err)
+	}
+	if err := dstDB.QueryRowContext(ctx, `SELECT notifies_runtime FROM messages WHERE id = 'm-loud'`).Scan(&loudNotifies); err != nil {
+		t.Fatalf("query m-loud: %v", err)
+	}
+	if silentNotifies != 0 || loudNotifies != 1 {
+		t.Fatalf("expected m-silent notifies_runtime=0 and m-loud=1, got silent=%d loud=%d", silentNotifies, loudNotifies)
+	}
+
+	// Verify ListUnreadOwners only wakes conv-loud and NOT conv-silent!
+	owners, err := conversation.NewStore(dstDB).ListUnreadOwners(ctx, "sess-ag")
+	if err != nil {
+		t.Fatalf("ListUnreadOwners: %v", err)
+	}
+	if len(owners) != 1 || owners[0].ConversationID != "conv-loud" {
+		t.Fatalf("expected only conv-loud in unread owners, got %+v", owners)
+	}
+}

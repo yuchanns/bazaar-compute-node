@@ -1428,12 +1428,20 @@ func extractV02(ctx context.Context, src *sql.DB, tables map[string]bool, report
 	orderCounter := 0
 
 	if tables["inbound_messages"] {
+		inCols, err := tableColumns(ctx, src, "inbound_messages")
+		if err != nil {
+			return nil, fmt.Errorf("migrate-v03: inspect v0.2 inbound_messages columns: %w", err)
+		}
+		notifiesExpr := "1"
+		if inCols["notifies_runtime"] {
+			notifiesExpr = "COALESCE(notifies_runtime, 1)"
+		}
 		rows, err := src.QueryContext(ctx,
 			`SELECT message_id, COALESCE(seq, 0), COALESCE(session_id, channel_session_id, ''), COALESCE(channel, ''),
 			        COALESCE(provider_thread_id, ''), COALESCE(provider_message_id, ''),
 			        COALESCE(received_at_ms, provider_time_ms, 0), COALESCE(sender, ''),
 			        COALESCE(message_type, 'human'), COALESCE(canonical_target, ''), COALESCE(target_kind, 'dm'),
-			        COALESCE(reply_to_message_id, ''), COALESCE(body, ''), COALESCE(mentions_agent, 0), COALESCE(metadata_json, '{}')
+			        COALESCE(reply_to_message_id, ''), COALESCE(body, ''), COALESCE(mentions_agent, 0), `+notifiesExpr+`, COALESCE(metadata_json, '{}')
 			 FROM inbound_messages ORDER BY seq ASC`)
 		if err != nil {
 			return nil, fmt.Errorf("migrate-v03: query v0.2 inbound_messages: %w", err)
@@ -1441,7 +1449,7 @@ func extractV02(ctx context.Context, src *sql.DB, tables map[string]bool, report
 		for rows.Next() {
 			var m msgRow
 			var channelName, provThread, msgType, targetKind string
-			if err := rows.Scan(&m.id, &m.seq, &m.conversationID, &channelName, &provThread, &m.providerMsgID, &m.createdAt, &m.senderHandle, &msgType, &m.target, &targetKind, &m.replyToID, &m.body, &m.mentionsAgent, &m.metadataJSON); err != nil {
+			if err := rows.Scan(&m.id, &m.seq, &m.conversationID, &channelName, &provThread, &m.providerMsgID, &m.createdAt, &m.senderHandle, &msgType, &m.target, &targetKind, &m.replyToID, &m.body, &m.mentionsAgent, &m.notifiesRuntime, &m.metadataJSON); err != nil {
 				rows.Close()
 				return nil, err
 			}
@@ -1450,7 +1458,11 @@ func extractV02(ctx context.Context, src *sql.DB, tables map[string]bool, report
 				continue
 			}
 			m.agentID = "default"
-			m.notifiesRuntime = 1
+			if m.notifiesRuntime != 0 {
+				m.notifiesRuntime = 1
+			} else {
+				m.notifiesRuntime = 0
+			}
 			if strings.TrimSpace(m.metadataJSON) == "" {
 				m.metadataJSON = "{}"
 			}
@@ -2485,7 +2497,7 @@ func extractLegacyAgents(doc map[string]any, resolver *pluginResolver, lookupEnv
 		if mode != config.ModeSession && mode != config.ModeDangerousIndividual {
 			mode = config.ModeSession
 		}
-		sandbox := stringField(m, "sandbox")
+		sandbox := extractLegacySandboxPolicy(m)
 		if mode == config.ModeDangerousIndividual {
 			sandbox = config.SandboxDangerFullAccess
 		} else if sandbox != config.SandboxWorkspaceWrite && sandbox != config.SandboxDangerFullAccess {
@@ -2524,6 +2536,40 @@ func extractLegacyAgents(doc map[string]any, resolver *pluginResolver, lookupEnv
 		})
 	}
 	return out
+}
+
+// extractLegacySandboxPolicy reads an agent's sandbox policy from either top-level `sandbox`
+// or the 0.3 nested `session.config.sandbox.policy` structure (and `sandbox.policy` / `session.sandbox.policy`).
+func extractLegacySandboxPolicy(m map[string]any) string {
+	if s := stringField(m, "sandbox"); s != "" {
+		return s
+	}
+	if sb, ok := m["sandbox"].(map[string]any); ok {
+		if s := stringField(sb, "policy"); s != "" {
+			return s
+		}
+	}
+	if sess, ok := m["session"].(map[string]any); ok {
+		if cfgMap, ok := sess["config"].(map[string]any); ok {
+			if s := stringField(cfgMap, "sandbox"); s != "" {
+				return s
+			}
+			if sb, ok := cfgMap["sandbox"].(map[string]any); ok {
+				if s := stringField(sb, "policy"); s != "" {
+					return s
+				}
+			}
+		}
+		if s := stringField(sess, "sandbox"); s != "" {
+			return s
+		}
+		if sb, ok := sess["sandbox"].(map[string]any); ok {
+			if s := stringField(sb, "policy"); s != "" {
+				return s
+			}
+		}
+	}
+	return ""
 }
 
 func asTableSlice(v any) []map[string]any {
