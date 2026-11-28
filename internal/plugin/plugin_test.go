@@ -19,6 +19,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yuchanns/spacenet"
+
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
 )
 
@@ -1364,6 +1366,129 @@ func TestCallContextCancellationAbortsAsyncAndCPUBoundExports(t *testing.T) {
 		}
 		if _, err := inst.Call(ctx, "disconnect"); !errors.Is(err, plugin.ErrInstanceClosed) {
 			t.Fatalf("expected wedged instance to be terminated (ErrInstanceClosed), got %v", err)
+		}
+	})
+}
+
+func TestSpaceNetPluginActorRuntime(t *testing.T) {
+	ctx := context.Background()
+
+	mkArc := func(id string) *plugin.Archive {
+		t.Helper()
+		raw, err := plugin.PackArchive(map[string][]byte{
+			"plugin.json": []byte(fmt.Sprintf(`{"id":%q,"name":%q,"kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua"}`, id, id)),
+			"index.lua": []byte(`
+				local M = {}
+				function M.connect()
+					local okCore = pcall(require, "spacenet.core")
+					local okSkynet = pcall(require, "skynet")
+					return { okCore = okCore, okSkynet = okSkynet }
+				end
+				function M.send(x) return x end
+				function M.disconnect() return "bye" end
+				return M
+			`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		arc, err := plugin.InspectArchiveBytes(raw, plugin.HostNode, "0.4.0", plugin.DefaultArchiveLimits())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return arc
+	}
+
+	t.Run("requires SpaceNetContrib on custom nodes", func(t *testing.T) {
+		bare, err := spacenet.New(spacenet.WithDisableOSFS())
+		if err != nil {
+			t.Fatalf("spacenet.New: %v", err)
+		}
+		defer bare.Close()
+
+		arc := mkArc("ch-bare")
+		_, err = plugin.StartArchiveInstance(ctx, arc, arc.Manifest.Permissions, plugin.PermissionOverrides{}, plugin.InstanceConfig{
+			SpaceNet: bare,
+		})
+		if err == nil || !strings.Contains(err.Error(), "SpaceNetContrib") {
+			t.Fatalf("expected SpaceNetContrib error on bare node, got: %v", err)
+		}
+	})
+
+	t.Run("shared SpaceNet node schedules isolated plugin actors and tears down on Node.Close", func(t *testing.T) {
+		snNode, err := plugin.NewSpaceNetNode(2)
+		if err != nil {
+			t.Fatalf("NewSpaceNetNode: %v", err)
+		}
+		defer snNode.Close()
+
+		arc1 := mkArc("ch-sn-1")
+		arc2 := mkArc("ch-sn-2")
+
+		inst1, err := plugin.StartArchiveInstance(ctx, arc1, arc1.Manifest.Permissions, plugin.PermissionOverrides{}, plugin.InstanceConfig{
+			InstanceID: "sn-1",
+			SpaceNet:   snNode,
+		})
+		if err != nil {
+			t.Fatalf("start inst1: %v", err)
+		}
+		defer inst1.Stop()
+
+		inst2, err := plugin.StartArchiveInstance(ctx, arc2, arc2.Manifest.Permissions, plugin.PermissionOverrides{}, plugin.InstanceConfig{
+			InstanceID: "sn-2",
+			SpaceNet:   snNode,
+		})
+		if err != nil {
+			t.Fatalf("start inst2: %v", err)
+		}
+		defer inst2.Stop()
+
+		if inst1.Handle() == 0 || inst2.Handle() == 0 || inst1.Handle() == inst2.Handle() {
+			t.Fatalf("expected distinct non-zero SpaceNet handles, got h1=%x h2=%x", inst1.Handle(), inst2.Handle())
+		}
+		if got := snNode.Runtime().ActiveActors(); got != 2 {
+			t.Fatalf("expected 2 active actors on shared node, got %d", got)
+		}
+		memInfo := snNode.Runtime().MemoryInfo()
+		if memInfo[inst1.Handle()] <= 0 || memInfo[inst2.Handle()] <= 0 {
+			t.Fatalf("expected positive Arena memory accounting in SpaceNet MemoryInfo, got %+v", memInfo)
+		}
+
+		// Verify sandboxed plugin VM has zero access to snlua / spacenet.core.
+		raw, err := inst1.Call(ctx, "connect")
+		if err != nil {
+			t.Fatalf("inst1 connect: %v", err)
+		}
+		res := raw.(map[string]any)
+		if res["okCore"] != false || res["okSkynet"] != false {
+			t.Fatalf("sandboxed plugin must not access spacenet.core or skynet, got %+v", res)
+		}
+
+		// Stopping inst1 must retire only inst1 while inst2 remains healthy.
+		if err := inst1.Stop(); err != nil {
+			t.Fatalf("inst1.Stop: %v", err)
+		}
+		deadline := time.Now().Add(time.Second)
+		for snNode.Runtime().ActiveActors() != 1 && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if got := snNode.Runtime().ActiveActors(); got != 1 {
+			t.Fatalf("expected 1 active actor after inst1.Stop, got %d", got)
+		}
+		echo, err := inst2.Call(ctx, "send", "still-alive")
+		if err != nil || echo != "still-alive" {
+			t.Fatalf("inst2 broken after sibling stop: val=%v err=%v", echo, err)
+		}
+
+		// Closing the SpaceNet node must cleanly tear down inst2 without deadlock.
+		if err := snNode.Close(); err != nil {
+			t.Fatalf("snNode.Close: %v", err)
+		}
+		if _, err := inst2.Call(ctx, "send", "after-close"); !errors.Is(err, plugin.ErrInstanceClosed) {
+			t.Fatalf("expected ErrInstanceClosed after Node.Close, got %v", err)
+		}
+		if err := inst2.Stop(); err != nil {
+			t.Fatalf("idempotent inst2.Stop after Node.Close failed: %v", err)
 		}
 	})
 }
