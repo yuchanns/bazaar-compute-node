@@ -501,6 +501,10 @@ func (s *PackageStore) Approve(ctx context.Context, id, approveHash string, appr
 		return nil, fmt.Errorf("%w: approval_hash=%s", ErrApprovalRequired, insp.ApprovalHash)
 	}
 
+	enabled := true
+	if rec.ApprovedAt != nil {
+		enabled = rec.Enabled
+	}
 	updated := Receipt{
 		ID:                  m.ID,
 		Name:                m.Name,
@@ -511,7 +515,7 @@ func (s *PackageStore) Approve(ctx context.Context, id, approveHash string, appr
 		Source:              source,
 		DownloadURL:         downloadURL,
 		AssetName:           assetName,
-		Enabled:             true,
+		Enabled:             enabled,
 		Status:              StatusApproved,
 		ApprovedPermissions: m.Permissions.Normalize(),
 		ApprovedHash:        insp.ApprovalHash,

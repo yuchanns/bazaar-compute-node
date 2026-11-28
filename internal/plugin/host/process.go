@@ -910,6 +910,7 @@ func (m *ProcessManager) luaExecStart(s *moelua.State, args []moelua.Value) (int
 		return 0, err
 	}
 
+	callCtx := m.loop.CurrentCallContext()
 	opID, resolve := m.loop.NewAsyncOp()
 	go func() {
 		defer proc.closeStreams()
@@ -971,7 +972,7 @@ func (m *ProcessManager) luaExecStart(s *moelua.State, args []moelua.Value) (int
 					select {
 					case <-stopWatch:
 						return
-					case <-m.base.Done():
+					case <-callCtx.Done():
 						abort()
 						return
 					case <-tm.Done():
@@ -985,7 +986,7 @@ func (m *ProcessManager) luaExecStart(s *moelua.State, args []moelua.Value) (int
 			defer t.Stop()
 			select {
 			case <-stopWatch:
-			case <-m.base.Done():
+			case <-callCtx.Done():
 				abort()
 			case <-t.C:
 				timedOut.Store(true)

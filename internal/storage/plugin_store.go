@@ -65,26 +65,20 @@ func (s *PluginKVStore) Set(ctx context.Context, pluginID, instanceID, key, valu
 	if ttl > 0 {
 		expiresAt = time.Now().Add(ttl).UnixMilli()
 	}
-	// Portable upsert across SQLite, PostgreSQL, and MySQL using delete + insert inside a transaction.
-	tx, err := db.SQL.BeginTx(ctx, nil)
-	if err != nil {
+	if db.Dialect == DialectMySQL {
+		_, err = db.ExecContext(ctx,
+			`INSERT INTO plugin_kv (plugin_id, instance_id, k, v, expires_at) VALUES (?, ?, ?, ?, ?)
+			 ON DUPLICATE KEY UPDATE v = VALUES(v), expires_at = VALUES(expires_at)`,
+			pluginID, instanceID, key, value, expiresAt,
+		)
 		return err
 	}
-	defer tx.Rollback()
-
-	if _, err := tx.ExecContext(ctx,
-		db.Rebind(`DELETE FROM plugin_kv WHERE plugin_id = ? AND instance_id = ? AND k = ?`),
-		pluginID, instanceID, key,
-	); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx,
-		db.Rebind(`INSERT INTO plugin_kv (plugin_id, instance_id, k, v, expires_at) VALUES (?, ?, ?, ?, ?)`),
+	_, err = db.ExecContext(ctx,
+		`INSERT INTO plugin_kv (plugin_id, instance_id, k, v, expires_at) VALUES (?, ?, ?, ?, ?)
+		 ON CONFLICT(plugin_id, instance_id, k) DO UPDATE SET v = excluded.v, expires_at = excluded.expires_at`,
 		pluginID, instanceID, key, value, expiresAt,
-	); err != nil {
-		return err
-	}
-	return tx.Commit()
+	)
+	return err
 }
 
 func (s *PluginKVStore) Delete(ctx context.Context, pluginID, instanceID, key string) error {
@@ -166,17 +160,22 @@ func (s *PluginCollectionStore) Put(ctx context.Context, pluginID, instanceID, c
 	}
 	defer tx.Rollback()
 
-	if _, err := tx.ExecContext(ctx,
-		db.Rebind(`DELETE FROM plugin_docs WHERE plugin_id = ? AND instance_id = ? AND collection = ? AND doc_id = ?`),
-		pluginID, instanceID, collection, docID,
-	); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx,
-		db.Rebind(`INSERT INTO plugin_docs (plugin_id, instance_id, collection, doc_id, body, updated_at) VALUES (?, ?, ?, ?, ?, ?)`),
-		pluginID, instanceID, collection, docID, string(raw), now,
-	); err != nil {
-		return err
+	if db.Dialect == DialectMySQL {
+		if _, err := tx.ExecContext(ctx,
+			db.Rebind(`INSERT INTO plugin_docs (plugin_id, instance_id, collection, doc_id, body, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+			           ON DUPLICATE KEY UPDATE body = VALUES(body), updated_at = VALUES(updated_at)`),
+			pluginID, instanceID, collection, docID, string(raw), now,
+		); err != nil {
+			return err
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx,
+			db.Rebind(`INSERT INTO plugin_docs (plugin_id, instance_id, collection, doc_id, body, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+			           ON CONFLICT(plugin_id, instance_id, collection, doc_id) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at`),
+			pluginID, instanceID, collection, docID, string(raw), now,
+		); err != nil {
+			return err
+		}
 	}
 	if _, err := tx.ExecContext(ctx,
 		db.Rebind(`DELETE FROM plugin_doc_indexes WHERE plugin_id = ? AND instance_id = ? AND collection = ? AND doc_id = ?`),
@@ -199,11 +198,22 @@ func (s *PluginCollectionStore) Put(ctx context.Context, pluginID, instanceID, c
 		if typ != "number" {
 			valHash = hashIndexText(valText)
 		}
-		if _, err := tx.ExecContext(ctx,
-			db.Rebind(`INSERT INTO plugin_doc_indexes (plugin_id, instance_id, collection, field, val_hash, val_text, val_num, doc_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`),
-			pluginID, instanceID, collection, field, valHash, valText, valNum, docID,
-		); err != nil {
-			return err
+		if db.Dialect == DialectMySQL {
+			if _, err := tx.ExecContext(ctx,
+				db.Rebind(`INSERT INTO plugin_doc_indexes (plugin_id, instance_id, collection, field, val_hash, val_text, val_num, doc_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+				           ON DUPLICATE KEY UPDATE val_hash = VALUES(val_hash), val_text = VALUES(val_text), val_num = VALUES(val_num)`),
+				pluginID, instanceID, collection, field, valHash, valText, valNum, docID,
+			); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.ExecContext(ctx,
+				db.Rebind(`INSERT INTO plugin_doc_indexes (plugin_id, instance_id, collection, field, val_hash, val_text, val_num, doc_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+				           ON CONFLICT(plugin_id, instance_id, collection, field, doc_id) DO UPDATE SET val_hash = excluded.val_hash, val_text = excluded.val_text, val_num = excluded.val_num`),
+				pluginID, instanceID, collection, field, valHash, valText, valNum, docID,
+			); err != nil {
+				return err
+			}
 		}
 	}
 

@@ -122,6 +122,7 @@ type Loop struct {
 	dispatchFn    moelua.Value
 	resumeOpFn    moelua.Value
 	drainFn       moelua.Value
+	cancelCallFn  moelua.Value
 	makeAsyncFn   moelua.Value
 	bindTimersFn  moelua.Value
 	closeSchedFn  moelua.Value
@@ -130,7 +131,10 @@ type Loop struct {
 	// Scheduler-goroutine-only state (never accessed concurrently).
 	nextOpID     int64
 	nextCallID   int64
+	activeCallID int64
 	calls        map[int64]func(val any, err error)
+	callCtxs     map[int64]context.Context
+	callCleanups map[int64]func()
 	drainPending bool
 
 	mu          sync.Mutex
@@ -180,6 +184,8 @@ func New(state *moelua.State, opts Options) (*Loop, error) {
 		onWake:       opts.OnWake,
 		onClose:      opts.OnClose,
 		calls:        make(map[int64]func(any, error)),
+		callCtxs:     make(map[int64]context.Context),
+		callCleanups: make(map[int64]func()),
 		notify:       make(chan struct{}, 1),
 		doneCh:       make(chan struct{}),
 	}
@@ -195,6 +201,11 @@ func New(state *moelua.State, opts Options) (*Loop, error) {
 			return moelua.Nil(), nil
 		}
 		delete(l.calls, cid)
+		delete(l.callCtxs, cid)
+		if cleanup, cok := l.callCleanups[cid]; cok {
+			delete(l.callCleanups, cid)
+			cleanup()
+		}
 
 		if !Arg(args, 1).IsTrue() {
 			msg := "luatask: task failed"
@@ -235,6 +246,21 @@ func New(state *moelua.State, opts Options) (*Loop, error) {
 	reportPin := state.Pin(goReportErr)
 	defer reportPin.Release()
 
+	goSetActiveCall, err := state.TryNewFunc1("luatask.set_active_call", func(_ *moelua.State, args []moelua.Value) (moelua.Value, error) {
+		if v := Arg(args, 0); v.IsInt() {
+			l.activeCallID = v.Int()
+		} else {
+			l.activeCallID = 0
+		}
+		return moelua.Nil(), nil
+	})
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("luatask: create set_active_call: %w", WrapError(err))
+	}
+	activePin := state.Pin(goSetActiveCall)
+	defer activePin.Release()
+
 	loader, err := state.Load(ch)
 	if err != nil {
 		cancel()
@@ -243,7 +269,7 @@ func New(state *moelua.State, opts Options) (*Loop, error) {
 	loaderPin := state.Pin(loader)
 	defer loaderPin.Release()
 
-	ctrlVal, err := state.Call1(loader, goFinishCall, goReportErr)
+	ctrlVal, err := state.Call1(loader, goFinishCall, goReportErr, goSetActiveCall)
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("luatask: init scheduler.lua: %w", WrapError(err))
@@ -259,6 +285,7 @@ func New(state *moelua.State, opts Options) (*Loop, error) {
 	l.dispatchFn = ctrlTbl.GetString("dispatch")
 	l.resumeOpFn = ctrlTbl.GetString("resume_op")
 	l.drainFn = ctrlTbl.GetString("drain")
+	l.cancelCallFn = ctrlTbl.GetString("cancel_call")
 	l.makeAsyncFn = ctrlTbl.GetString("make_async")
 	l.bindTimersFn = ctrlTbl.GetString("bind_timers")
 	l.closeSchedFn = ctrlTbl.GetString("close")
@@ -389,6 +416,11 @@ func (l *Loop) cleanupOnLoop() {
 		closeCancel()
 		for cid, cb := range l.calls {
 			delete(l.calls, cid)
+			delete(l.callCtxs, cid)
+			if cleanup, cok := l.callCleanups[cid]; cok {
+				delete(l.callCleanups, cid)
+				cleanup()
+			}
 			cb(nil, ErrLoopClosed)
 		}
 
@@ -627,12 +659,38 @@ func (l *Loop) resumeOp(s *moelua.State, opID int64, build func(*moelua.State) (
 	}
 }
 
+// CurrentCallContext returns the cancellation context of the currently executing
+// dispatched Go->Lua call, or the loop's base context when running background tasks.
+// Must be called on the scheduler goroutine.
+func (l *Loop) CurrentCallContext() context.Context {
+	if l.activeCallID > 0 {
+		if ctx, ok := l.callCtxs[l.activeCallID]; ok && ctx != nil {
+			return ctx
+		}
+	}
+	return l.ctx
+}
+
 // Dispatch invokes fn(args...) inside a pooled Lua task coroutine managed by scheduler.lua
 // and calls onDone once the coroutine finishes or raises an error.
 // Must be called on the scheduler goroutine.
 func (l *Loop) Dispatch(fn moelua.Value, args []moelua.Value, onDone func(val any, err error)) error {
+	return l.DispatchWithContext(context.Background(), fn, args, onDone)
+}
+
+// DispatchWithContext invokes fn(args...) inside a pooled Lua task coroutine bound to ctx.
+// When ctx is cancelled, the per-call context returned by CurrentCallContext() is cancelled
+// immediately and the suspended Lua task coroutine is closed cleanly on the loop.
+// Must be called on the scheduler goroutine.
+func (l *Loop) DispatchWithContext(ctx context.Context, fn moelua.Value, args []moelua.Value, onDone func(val any, err error)) error {
 	if !IsCallable(l.state, fn) {
 		return errors.New("luatask: callable function is required")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	l.nextCallID++
 	cid := l.nextCallID
@@ -646,6 +704,23 @@ func (l *Loop) Dispatch(fn moelua.Value, args []moelua.Value, onDone func(val an
 		}
 	}
 
+	callCtx, callCancel := context.WithCancel(l.ctx)
+	l.callCtxs[cid] = callCtx
+	stopWatch := context.AfterFunc(ctx, func() {
+		callCancel()
+		errText := "context canceled"
+		if err := ctx.Err(); err != nil {
+			errText = err.Error()
+		}
+		_ = l.Post(func(s *moelua.State) {
+			l.cancelCallOnLoop(s, cid, errText)
+		})
+	})
+	l.callCleanups[cid] = func() {
+		stopWatch()
+		callCancel()
+	}
+
 	callArgs := make([]moelua.Value, 2+len(args))
 	callArgs[0] = fn
 	callArgs[1] = moelua.Int(cid)
@@ -655,6 +730,11 @@ func (l *Loop) Dispatch(fn moelua.Value, args []moelua.Value, onDone func(val an
 	if err != nil {
 		if _, ok := l.calls[cid]; ok {
 			delete(l.calls, cid)
+			delete(l.callCtxs, cid)
+			if cleanup, cok := l.callCleanups[cid]; cok {
+				delete(l.callCleanups, cid)
+				cleanup()
+			}
 			return WrapError(err)
 		}
 		l.reportError(WrapError(err))
@@ -664,6 +744,27 @@ func (l *Loop) Dispatch(fn moelua.Value, args []moelua.Value, onDone func(val an
 		l.scheduleDrain()
 	}
 	return nil
+}
+
+func (l *Loop) cancelCallOnLoop(s *moelua.State, cid int64, errText string) {
+	if _, ok := l.calls[cid]; !ok {
+		return
+	}
+	msgVal, err := s.TryString(errText)
+	if err != nil {
+		l.reportError(WrapError(err))
+		return
+	}
+	pin := s.Pin(msgVal)
+	more, callErr := s.Call1(l.cancelCallFn, moelua.Int(cid), msgVal)
+	pin.Release()
+	if callErr != nil {
+		l.reportError(WrapError(callErr))
+		return
+	}
+	if more.IsTrue() {
+		l.scheduleDrain()
+	}
 }
 
 func (l *Loop) reportError(err error) {

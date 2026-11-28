@@ -143,8 +143,9 @@ func RegisterHTTPModule(loop *luatask.Loop, ctx context.Context, guard *NetworkG
 				maxBytes = min(spec.MaxResponseBytes, hardMaxHTTPResponseBytes)
 			}
 
+			callCtx := loop.CurrentCallContext()
 			// Validate URL and host allowlist up front before spawning a goroutine.
-			probeReq, err := http.NewRequestWithContext(ctx, spec.Method, spec.URL, nil)
+			probeReq, err := http.NewRequestWithContext(callCtx, spec.Method, spec.URL, nil)
 			if err != nil {
 				return 0, fmt.Errorf("bazaar.http.request: %w", err)
 			}
@@ -154,7 +155,7 @@ func RegisterHTTPModule(loop *luatask.Loop, ctx context.Context, guard *NetworkG
 
 			opID, resolve := loop.NewAsyncOp()
 			go func() {
-				reqCtx, cancel := context.WithTimeout(ctx, timeout)
+				reqCtx, cancel := context.WithTimeout(callCtx, timeout)
 				defer cancel()
 
 				var bodyReader io.Reader

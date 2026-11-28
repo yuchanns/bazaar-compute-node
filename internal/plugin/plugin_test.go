@@ -1214,3 +1214,156 @@ func TestPermissionsEnvApprovalAndWriteOnlySecrets(t *testing.T) {
 		t.Fatalf("expected env-resolved secrets after approval, got %v", gotApproved)
 	}
 }
+
+func TestApproveStagedUpdatePreservesDisabledState(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	store := plugin.NewPackageStore(tmp, plugin.HostNode, "0.4.0")
+
+	v1Zip := writeZip(t, tmp, "ch-dis-v1.zip", map[string][]byte{
+		"plugin.json": []byte(`{"id":"ch-dis","name":"Dis","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua","permissions":{"network":["api.example.com"]}}`),
+		"index.lua":   []byte(`return { connect = function() end, send = function() end, disconnect = function() end }`),
+	})
+	insp1, err := store.InspectArchive(ctx, v1Zip, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Install(ctx, plugin.InstallOptions{
+		ArchivePath: v1Zip,
+		Source:      "github:open-bazaar/plugin-ch-dis",
+		ApproveHash: insp1.ApprovalHash,
+	}); err != nil {
+		t.Fatalf("install v1: %v", err)
+	}
+	if err := store.SetEnabled("ch-dis", false); err != nil {
+		t.Fatalf("SetEnabled(false): %v", err)
+	}
+
+	v2Zip := writeZip(t, tmp, "ch-dis-v2.zip", map[string][]byte{
+		"plugin.json": []byte(`{"id":"ch-dis","name":"Dis","kind":"channel","version":"0.4.1","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua","permissions":{"network":["api.example.com","extra.example.com"]}}`),
+		"index.lua":   []byte(`return { connect = function() end, send = function() end, disconnect = function() end }`),
+	})
+	insp2, err := store.InspectArchive(ctx, v2Zip, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Install(ctx, plugin.InstallOptions{
+		ArchivePath: v2Zip,
+		Source:      "github:open-bazaar/plugin-ch-dis",
+		PendingOnly: true,
+	}); err != nil {
+		t.Fatalf("stage pending v2: %v", err)
+	}
+	approved, err := store.Approve(ctx, "ch-dis", insp2.ApprovalHash, nil)
+	if err != nil {
+		t.Fatalf("Approve staged v2: %v", err)
+	}
+	if approved.Enabled {
+		t.Fatal("expected staged update approval to preserve Enabled=false")
+	}
+}
+
+func TestCallContextCancellationAbortsAsyncAndCPUBoundExports(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("cancelling async export aborts follow-up work without killing instance", func(t *testing.T) {
+		tmp := t.TempDir()
+		store := plugin.NewPackageStore(tmp, plugin.HostNode, "0.4.0")
+		var sideEffectHit atomic.Bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			sideEffectHit.Store(true)
+			_, _ = w.Write([]byte("ok"))
+		}))
+		defer srv.Close()
+
+		zipPath := writeZip(t, tmp, "ch-cancel-async.zip", map[string][]byte{
+			"plugin.json": []byte(`{"id":"ch-cancel-async","name":"CancelAsync","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua","permissions":{"network":["127.0.0.1"]}}`),
+			"index.lua": []byte(`
+				local timers = require("bazaar.timers")
+				local http = require("bazaar.http")
+				return {
+					connect = function() end,
+					send = function(url)
+						timers.sleep(300)
+						http.request({ method = "POST", url = url, body = "should-not-send" })
+						return "sent"
+					end,
+					disconnect = function() return "alive" end,
+				}
+			`),
+		})
+		insp, err := store.InspectArchive(ctx, zipPath, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Install(ctx, plugin.InstallOptions{ArchivePath: zipPath, ApproveHash: insp.ApprovalHash}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SetOverrides("ch-cancel-async", plugin.PermissionOverrides{PrivateHosts: []string{"127.0.0.1"}}); err != nil {
+			t.Fatal(err)
+		}
+		inst, err := plugin.StartInstance(ctx, store, "ch-cancel-async", plugin.InstanceConfig{InstanceID: "c1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer inst.Stop()
+
+		callCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		defer cancel()
+		if _, err := inst.Call(callCtx, "send", srv.URL); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded, got %v", err)
+		}
+		// Wait past the original 300ms sleep to verify the cancelled coroutine never executed the HTTP send.
+		time.Sleep(400 * time.Millisecond)
+		if sideEffectHit.Load() {
+			t.Fatal("cancelled send export still executed HTTP request after timeout")
+		}
+		// Instance must still be alive for sibling exports.
+		got, err := inst.Call(ctx, "disconnect")
+		if err != nil || got != "alive" {
+			t.Fatalf("expected resident instance to stay alive after cooperative call cancel, got val=%v err=%v", got, err)
+		}
+	})
+
+	t.Run("cancelling CPU-bound export terminates wedged instance", func(t *testing.T) {
+		tmp := t.TempDir()
+		store := plugin.NewPackageStore(tmp, plugin.HostNode, "0.4.0")
+		zipPath := writeZip(t, tmp, "ch-cancel-cpu.zip", map[string][]byte{
+			"plugin.json": []byte(`{"id":"ch-cancel-cpu","name":"CancelCPU","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua"}`),
+			"index.lua": []byte(`
+				return {
+					connect = function() end,
+					send = function()
+						while true do end
+					end,
+					disconnect = function() end,
+				}
+			`),
+		})
+		insp, err := store.InspectArchive(ctx, zipPath, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Install(ctx, plugin.InstallOptions{ArchivePath: zipPath, ApproveHash: insp.ApprovalHash}); err != nil {
+			t.Fatal(err)
+		}
+		inst, err := plugin.StartInstance(ctx, store, "ch-cancel-cpu", plugin.InstanceConfig{InstanceID: "c2"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer inst.Stop()
+
+		callCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		if _, err := inst.Call(callCtx, "send"); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded for CPU-bound loop, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("CPU-bound call cancellation took too long: %v", elapsed)
+		}
+		if _, err := inst.Call(ctx, "disconnect"); !errors.Is(err, plugin.ErrInstanceClosed) {
+			t.Fatalf("expected wedged instance to be terminated (ErrInstanceClosed), got %v", err)
+		}
+	})
+}

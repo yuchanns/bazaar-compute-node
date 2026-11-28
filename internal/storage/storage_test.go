@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -153,6 +154,27 @@ func TestSQLiteMigrationsPluginKVCollectionsAndPoolInvalidation(t *testing.T) {
 	kv2 := storage.NewPluginKVStore(db2)
 	if _, ok, _ := kv2.Get(ctx, "p1", "i1", "k:a"); ok {
 		t.Fatal("expected empty new database after rotation")
+	}
+
+	// Concurrent atomic upsert on the same absent KV key and collection doc must never fail.
+	kvConc := storage.NewPluginKVStore(db2)
+	colsConc := storage.NewPluginCollectionStore(db2, schemas)
+	var wg sync.WaitGroup
+	errCh := make(chan error, 32)
+	for g := range 16 {
+		wg.Go(func() {
+			if err := kvConc.Set(ctx, "p1", "i1", "race-key", "val", 0); err != nil {
+				errCh <- err
+			}
+			if err := colsConc.Put(ctx, "p1", "i1", "threads", "race-doc", map[string]any{"chatId": "c-race", "seq": g}); err != nil {
+				errCh <- err
+			}
+		})
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent upsert failed: %v", err)
 	}
 }
 

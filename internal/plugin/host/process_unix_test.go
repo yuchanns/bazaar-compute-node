@@ -259,10 +259,11 @@ func TestProcessExecBoundedDrainOnSeparatePgrpHelper(t *testing.T) {
 			"exec": ["python3"]
 		}
 	}`
-	// Parent spawns a child in a new session (separate process group) that inherits stdout
-	// and sleeps, then parent exits immediately.
+	// Parent spawns a child in a new session (separate process group) with BCN_PROC_TREE stripped
+	// so it escapes containment and holds stdout open after parent exits.
 	helperScript := `import os, subprocess, sys
-p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+env = {k: v for k, v in os.environ.items() if k != "BCN_PROC_TREE"}
+p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True, env=env)
 sys.stdout.write(str(p.pid) + "\n")
 sys.stdout.flush()
 `
@@ -307,7 +308,8 @@ sys.stdout.flush()
 	t.Run("unblocked promptly by Instance.Stop after parent exit", func(t *testing.T) {
 		pidFile := t.TempDir() + "/helper.pid"
 		stopScript := `import os, subprocess, sys
-p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+env = {k: v for k, v in os.environ.items() if k != "BCN_PROC_TREE"}
+p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True, env=env)
 with open(` + strconv.Quote(pidFile) + `, "w") as f:
     f.write(str(p.pid))
 sys.stdout.write(str(p.pid) + "\n")
@@ -423,4 +425,76 @@ time.sleep(60)
 		time.Sleep(25 * time.Millisecond)
 	}
 	t.Fatalf("detached setsid child process %d survived Instance.Stop()", detachedPID)
+}
+
+func TestProcessSetsidChildKilledAfterParentExits(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not available for setsid parent-exit kill test")
+	}
+	ctx := context.Background()
+	wsDir := t.TempDir()
+
+	manifest := `{
+		"id": "h-proc-setsid-exit",
+		"name": "Setsid Parent Exit Harness",
+		"kind": "harness",
+		"version": "0.4.0",
+		"apiVersion": 1,
+		"minHostVersion": "0.4.0",
+		"main": "index.lua",
+		"permissions": {
+			"exec": ["python3"]
+		}
+	}`
+	script := `import subprocess, sys
+p = subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(60)"],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    start_new_session=True,
+)
+sys.stdout.write(str(p.pid) + "\n")
+sys.stdout.flush()
+`
+	code := `
+		local process = require("bazaar.process")
+		local M = {}
+		function M.openSession(script)
+			local proc = process.spawn({
+				command = "python3",
+				args = { "-c", script },
+				stderr = "discard",
+			})
+			local line = proc:readLine()
+			proc:wait()
+			return math.tointeger(tonumber(line))
+		end
+		function M.startTurn() end
+		function M.cancelTurn() end
+		function M.closeSession() end
+		return M
+	`
+	inst := startInlinePlugin(t, manifest, code, plugin.PermissionOverrides{}, plugin.InstanceConfig{
+		WorkspaceDir: wsDir,
+	})
+
+	raw, err := inst.Call(ctx, "openSession", script)
+	if err != nil {
+		t.Fatalf("openSession failed: %v", err)
+	}
+	detachedPID := int(raw.(int64))
+	if detachedPID <= 0 {
+		t.Fatalf("invalid detached child pid: %d", detachedPID)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(detachedPID, syscall.SIGKILL) })
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(detachedPID, 0); err == syscall.ESRCH {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("reparented setsid child process %d survived parent exit", detachedPID)
 }

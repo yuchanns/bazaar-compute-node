@@ -511,7 +511,7 @@ func (i *Instance) Call(ctx context.Context, exportName string, goArgs ...any) (
 				pins = append(pins, s.Pin(v))
 			}
 		}
-		err := i.loop.Dispatch(fn, luaArgs, func(val any, callErr error) {
+		err := i.loop.DispatchWithContext(ctx, fn, luaArgs, func(val any, callErr error) {
 			finish(val, callErr)
 		})
 		releasePins()
@@ -527,6 +527,17 @@ func (i *Instance) Call(ctx context.Context, exportName string, goArgs ...any) (
 	case out := <-resCh:
 		return out.val, out.err
 	case <-ctx.Done():
+		// Give cooperative/async cancellation a brief grace window to close the coroutine cleanly
+		// without disrupting sibling background tasks (e.g. connect() loops). If the loop goroutine
+		// remains wedged (e.g. CPU-bound infinite Lua loop), terminate the instance so execution stops.
+		grace := time.NewTimer(150 * time.Millisecond)
+		defer grace.Stop()
+		select {
+		case <-resCh:
+		case <-i.ctx.Done():
+		case <-grace.C:
+			_ = i.Stop()
+		}
 		return nil, ctx.Err()
 	case <-i.ctx.Done():
 		return nil, ErrInstanceClosed

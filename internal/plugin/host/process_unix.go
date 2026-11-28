@@ -3,33 +3,77 @@
 package host
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 )
 
+const procTreeEnvKey = "BCN_PROC_TREE"
+
 type processTreeHandle struct {
 	pgid int
+	tag  string
 }
 
 func (h *processTreeHandle) Close() {}
+
+func newProcTreeTag() string {
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return hex.EncodeToString(b[:])
+	}
+	return strconv.FormatInt(time.Now().UnixNano(), 16)
+}
 
 func configureProcessTree(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Setpgid: true,
 	}
+	env := cmd.Env
+	if env == nil {
+		env = os.Environ()
+	}
+	prefix := procTreeEnvKey + "="
+	filtered := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		if !strings.HasPrefix(kv, prefix) {
+			filtered = append(filtered, kv)
+		}
+	}
+	filtered = append(filtered, prefix+newProcTreeTag())
+	cmd.Env = filtered
+}
+
+func extractProcTreeTag(env []string) string {
+	prefix := procTreeEnvKey + "="
+	for _, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			return strings.TrimPrefix(kv, prefix)
+		}
+	}
+	return ""
 }
 
 func afterProcessStart(cmd *exec.Cmd) (*processTreeHandle, error) {
 	if cmd.Process == nil {
 		return nil, errors.New("process not started")
 	}
-	return &processTreeHandle{pgid: cmd.Process.Pid}, nil
+	return &processTreeHandle{
+		pgid: cmd.Process.Pid,
+		tag:  extractProcTreeTag(cmd.Env),
+	}, nil
 }
 
 func signalProcessTree(cmd *exec.Cmd, h *processTreeHandle, sigName string) error {
@@ -48,29 +92,130 @@ func signalProcessTree(cmd *exec.Cmd, h *processTreeHandle, sigName string) erro
 	}
 
 	pgid := 0
-	if h != nil && h.pgid > 0 {
+	tag := ""
+	if h != nil {
 		pgid = h.pgid
-	} else if cmd != nil && cmd.Process != nil {
+		tag = h.tag
+	}
+	if pgid <= 0 && cmd != nil && cmd.Process != nil {
 		pgid = cmd.Process.Pid
 	}
-	if pgid <= 0 {
+	if tag == "" && cmd != nil {
+		tag = extractProcTreeTag(cmd.Env)
+	}
+	if pgid <= 0 && tag == "" {
 		return nil
 	}
-	// Snapshot recursive descendants BEFORE signalling the process group so descendants
-	// that created their own process group/session (setpgid/setsid) are also cleaned up,
-	// matching 0.3 psutil.children(recursive=True) teardown semantics.
-	var detachedPIDs []int
+
+	// Collect both live recursive descendants (catches children that cleared their env while
+	// parent is alive) and environment-tagged processes (catches setpgid/setsid children even
+	// after the parent has exited and the child was reparented to PID 1).
+	var extraPIDs []int
 	if sig == syscall.SIGKILL || sig == syscall.SIGTERM {
-		detachedPIDs = snapshotDetachedDescendants(pgid)
+		seen := make(map[int]struct{})
+		selfPID := os.Getpid()
+		for _, pid := range snapshotDetachedDescendants(pgid) {
+			if pid > 0 && pid != selfPID {
+				seen[pid] = struct{}{}
+			}
+		}
+		for _, pid := range findTaggedProcesses(tag) {
+			if pid > 0 && pid != selfPID {
+				seen[pid] = struct{}{}
+			}
+		}
+		extraPIDs = make([]int, 0, len(seen))
+		for pid := range seen {
+			extraPIDs = append(extraPIDs, pid)
+		}
+		slices.Sort(extraPIDs)
 	}
-	err := syscall.Kill(-pgid, sig)
-	for _, pid := range detachedPIDs {
+
+	var err error
+	if pgid > 0 {
+		err = syscall.Kill(-pgid, sig)
+	}
+	selfPgrp := syscall.Getpgrp()
+	for _, pid := range extraPIDs {
+		if targetPgrp, pErr := syscall.Getpgid(pid); pErr == nil && targetPgrp == pid && targetPgrp != selfPgrp {
+			_ = syscall.Kill(-targetPgrp, sig)
+		}
 		_ = syscall.Kill(pid, sig)
 	}
 	if errors.Is(err, syscall.ESRCH) || errors.Is(err, syscall.EPERM) {
 		return nil
 	}
 	return err
+}
+
+func findTaggedProcesses(tag string) []int {
+	if tag == "" {
+		return nil
+	}
+	if runtime.GOOS == "linux" {
+		return findTaggedProcessesProcFS(tag)
+	}
+	return findTaggedProcessesPS(tag)
+}
+
+func findTaggedProcessesProcFS(tag string) []int {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil
+	}
+	needle := []byte(procTreeEnvKey + "=" + tag)
+	selfPID := os.Getpid()
+	var pids []int
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil || pid <= 0 || pid == selfPID {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "environ"))
+		if err != nil || len(data) == 0 {
+			continue
+		}
+		for item := range bytes.SplitSeq(data, []byte{0}) {
+			if bytes.Equal(item, needle) {
+				pids = append(pids, pid)
+				break
+			}
+		}
+	}
+	return pids
+}
+
+func findTaggedProcessesPS(tag string) []int {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ps", "-axww", "-E", "-o", "pid=,command=").Output()
+	if err != nil {
+		return nil
+	}
+	needle := procTreeEnvKey + "=" + tag
+	selfPID := os.Getpid()
+	var pids []int
+	for line := range strings.SplitSeq(string(out), "\n") {
+		if !strings.Contains(line, needle) {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		pid, err := strconv.Atoi(fields[0])
+		if err != nil || pid <= 0 || pid == selfPID {
+			continue
+		}
+		// Match exact whitespace-delimited env assignment (avoids matching our own ps command).
+		if slices.Contains(fields[1:], needle) {
+			pids = append(pids, pid)
+		}
+	}
+	return pids
 }
 
 func snapshotDetachedDescendants(rootPID int) []int {

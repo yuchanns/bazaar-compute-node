@@ -11,7 +11,7 @@
 --   close()                         -- close all active/pooled coroutines on VM teardown
 --   task                            -- public bazaar.task module table
 
-local go_finish_call, go_report_error = ...
+local go_finish_call, go_report_error, go_set_active_call = ...
 
 local raw_create = coroutine.create
 local raw_resume = coroutine.resume
@@ -221,12 +221,19 @@ local function finish_task_error(co, err)
 end
 
 local function step_task(co, ...)
-	if closed then
+	if closed or not active_tasks[co] then
 		return
+	end
+	local cid = call_ids[co] or 0
+	if cid ~= 0 and go_set_active_call ~= nil then
+		go_set_active_call(cid)
 	end
 	running_thread = co
 	local ok, tag, a1 = raw_resume(co, ...)
 	running_thread = nil
+	if cid ~= 0 and go_set_active_call ~= nil then
+		go_set_active_call(0)
+	end
 
 	if not ok then
 		finish_task_error(co, tag)
@@ -804,6 +811,47 @@ function control.drain()
 	if closed then
 		return false
 	end
+	return drain_wakeups()
+end
+
+function control.cancel_call(call_id, err_msg)
+	if closed then
+		return false
+	end
+	local target_co = nil
+	for co, cid in pairs(call_ids) do
+		if cid == call_id then
+			target_co = co
+			break
+		end
+	end
+	if target_co == nil then
+		return false
+	end
+	call_ids[target_co] = nil
+	active_tasks[target_co] = nil
+	for op_id, co in pairs(pending_ops) do
+		if co == target_co then
+			pending_ops[op_id] = nil
+		end
+	end
+	for tok, co in pairs(waiting) do
+		if co == target_co then
+			waiting[tok] = nil
+		end
+	end
+	for tok, list in pairs(multi_waiting) do
+		for i = #list, 1, -1 do
+			if list[i] == target_co then
+				table_remove(list, i)
+			end
+		end
+		if #list == 0 then
+			multi_waiting[tok] = nil
+		end
+	end
+	pcall(raw_close, target_co)
+	go_finish_call(call_id, false, err_msg or "context canceled")
 	return drain_wakeups()
 end
 

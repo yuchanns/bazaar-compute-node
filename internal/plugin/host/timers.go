@@ -315,9 +315,10 @@ func (m *TimerManager) luaSleepStart(_ *moelua.State, args []moelua.Value) (int6
 	if err != nil {
 		return 0, fmt.Errorf("host.timers.sleep: %w", err)
 	}
+	callCtx := m.loop.CurrentCallContext()
 	opID, resolve := m.loop.NewAsyncOp()
 	go func() {
-		waitErr := tm.Wait(m.base)
+		waitErr := tm.Wait(callCtx)
 		m.untrack(tm.ID())
 		if waitErr != nil {
 			luatask.ResolveErr(resolve, waitErr)

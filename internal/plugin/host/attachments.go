@@ -412,10 +412,11 @@ func (b *AttachmentBridge) luaDownloadStart(s *moelua.State, args []moelua.Value
 		timeout = min(time.Duration(reqSpec.TimeoutMs)*time.Millisecond, 10*time.Minute)
 	}
 
+	callCtx := b.loop.CurrentCallContext()
 	opID, resolve := b.loop.NewAsyncOp()
 	go func() {
 		client := b.guard.NewHTTPClient(timeout)
-		httpReq, err := http.NewRequestWithContext(b.ctx, http.MethodGet, reqSpec.URL, nil)
+		httpReq, err := http.NewRequestWithContext(callCtx, http.MethodGet, reqSpec.URL, nil)
 		if err != nil {
 			luatask.ResolveErr(resolve, err)
 			return

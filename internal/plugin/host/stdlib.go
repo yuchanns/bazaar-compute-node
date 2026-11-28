@@ -727,9 +727,10 @@ func RegisterKVModule(loop *luatask.Loop, ctx context.Context, store KVStore, pl
 			if err != nil || k == "" {
 				return 0, errors.New("bazaar.kv.get: key is required")
 			}
+			callCtx := loop.CurrentCallContext()
 			opID, resolve := loop.NewAsyncOp()
 			go func() {
-				val, ok, err := store.Get(ctx, pluginID, instanceID, k)
+				val, ok, err := store.Get(callCtx, pluginID, instanceID, k)
 				if err != nil {
 					luatask.ResolveErr(resolve, err)
 					return
@@ -760,9 +761,10 @@ func RegisterKVModule(loop *luatask.Loop, ctx context.Context, store KVStore, pl
 					ttl = time.Duration(ttlMs) * time.Millisecond
 				}
 			}
+			callCtx := loop.CurrentCallContext()
 			opID, resolve := loop.NewAsyncOp()
 			go func() {
-				err := store.Set(ctx, pluginID, instanceID, k, v, ttl)
+				err := store.Set(callCtx, pluginID, instanceID, k, v, ttl)
 				luatask.ResolveValue(resolve, func(*moelua.State) (moelua.Value, error) {
 					return moelua.Nil(), err
 				})
@@ -776,9 +778,10 @@ func RegisterKVModule(loop *luatask.Loop, ctx context.Context, store KVStore, pl
 			if err != nil || k == "" {
 				return 0, errors.New("bazaar.kv.delete: key is required")
 			}
+			callCtx := loop.CurrentCallContext()
 			opID, resolve := loop.NewAsyncOp()
 			go func() {
-				err := store.Delete(ctx, pluginID, instanceID, k)
+				err := store.Delete(callCtx, pluginID, instanceID, k)
 				luatask.ResolveValue(resolve, func(*moelua.State) (moelua.Value, error) {
 					return moelua.Nil(), err
 				})
