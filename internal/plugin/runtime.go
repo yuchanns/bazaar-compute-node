@@ -5,7 +5,6 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"slices"
 	"strings"
@@ -14,6 +13,7 @@ import (
 	"time"
 
 	"github.com/yuchanns/moelua"
+	"github.com/yuchanns/spacenet"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin/host"
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin/luatask"
@@ -41,68 +41,7 @@ var (
 // Stats snapshots resource usage of a running plugin Lua State.
 type Stats = luatask.Stats
 
-var (
-	baseTemplateOnce sync.Once
-	baseTemplate     *moelua.Template
-	baseTemplateErr  error
-)
-
-func getPluginTemplate() (*moelua.Template, error) {
-	baseTemplateOnce.Do(func() {
-		bootChunk, err := moelua.Compile("@internal/plugin/lua/bootstrap.lua", bootstrapLuaSrc)
-		if err != nil {
-			baseTemplateErr = fmt.Errorf("compile bootstrap.lua: %w", err)
-			return
-		}
-		baseTemplate, baseTemplateErr = moelua.NewTemplate(
-			func(s *moelua.State) error {
-				// Run embedded bootstrap.lua (disables load(), enables Lua 5.5 generational GC).
-				bootFn, err := s.Load(bootChunk)
-				if err != nil {
-					return err
-				}
-				if _, err := s.Call(bootFn); err != nil {
-					return err
-				}
-				// Pre-register the JSON array metatable in the template registry.
-				if _, _, err := s.TryNewMetatable(luatask.ArrayMetatableName); err != nil {
-					return err
-				}
-				// Pre-bake stateless bazaar.* modules into package.loaded (global = false)
-				// inside the compacted Arena template so every cloned plugin State inherits
-				// them via require("bazaar.*") in nanoseconds with zero rebuild or _G pollution.
-				stateless := []struct {
-					name  string
-					build func(*moelua.State) map[string]any
-				}{
-					{"bazaar.crypto", host.NewCryptoNamespace},
-					{"bazaar.compress", func(st *moelua.State) map[string]any { return host.NewCompressNamespace(st, 0) }},
-					{"bazaar.json", host.NewJSONNamespace},
-					{"bazaar.url", host.NewURLNamespace},
-					{"bazaar.time", func(*moelua.State) map[string]any { return host.NewTimeNamespace() }},
-				}
-				for _, entry := range stateless {
-					entry := entry
-					if _, err := s.RequireLib(entry.name, func(st *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
-						val, err := luatask.FromGo(st, entry.build(st))
-						if err != nil {
-							return nil, fmt.Errorf("template %s: %w", entry.name, err)
-						}
-						return []moelua.Value{val}, nil
-					}, false); err != nil {
-						return fmt.Errorf("template preload %s: %w", entry.name, err)
-					}
-				}
-				return nil
-			},
-			moelua.WithLibs(moelua.LibSafe|moelua.LibPackageSafe),
-			moelua.WithNoEnv(),
-		)
-	})
-	return baseTemplate, baseTemplateErr
-}
-
-// InstanceConfig configures a resident moelua plugin instance.
+// InstanceConfig configures a resident SpaceNet-hosted moelua plugin actor.
 type InstanceConfig struct {
 	InstanceID      string
 	MemoryLimit     int64
@@ -114,33 +53,61 @@ type InstanceConfig struct {
 	HostAPIHandler  host.HostAPIHandler
 	LogSink         host.LogSink
 	TimerWheel      *timerwheel.Wheel
+	SpaceNet        *spacenet.Node
 	OnError         func(err error)
 	OnIdle          func()
 	OnWake          func() error
 }
 
-// Instance manages one isolated, resident moelua.State + coroutine event loop + policy-gated host.* primitives.
+// Instance manages one isolated, sandboxed SpaceNet plugin actor + coroutine loop + policy-gated host.* primitives.
 type Instance struct {
-	ID         string
-	InstanceID string
-	Manifest   *Manifest
+	ID          string
+	InstanceID  string
+	Manifest    *Manifest
+	actorHandle uint32
 
-	loop       *luatask.Loop
-	mod        *CompiledModule
-	exportsPin *moelua.Handle
-	exportsVal moelua.Value
-	netGuard   *host.NetworkGuard
-	wsMgr      *host.WebSocketManager
-	procMgr    *host.ProcessManager
-	timerMgr   *host.TimerManager
-	redactor   *host.Redactor
-	ctx        context.Context
-	cancel     context.CancelFunc
-	closed     atomic.Bool
-	closeOnce  sync.Once
-	stopErr    error
-	stopErrMu  sync.Mutex
-	onError    func(error)
+	loop          *luatask.Loop
+	mod           *CompiledModule
+	exportsPin    *moelua.Handle
+	exportsVal    moelua.Value
+	netGuard      *host.NetworkGuard
+	wsMgr         *host.WebSocketManager
+	procMgr       *host.ProcessManager
+	timerMgr      *host.TimerManager
+	redactor      *host.Redactor
+	ctx           context.Context
+	cancel        context.CancelFunc
+	closed        atomic.Bool
+	resourcesOnce sync.Once
+	closeOnce     sync.Once
+	stopErr       error
+	stopErrMu     sync.Mutex
+	onError       func(error)
+}
+
+// Handle returns the SpaceNet Actor handle backing this plugin instance.
+func (i *Instance) Handle() uint32 {
+	if i == nil {
+		return 0
+	}
+	return i.actorHandle
+}
+
+func (i *Instance) closeResources() {
+	i.resourcesOnce.Do(func() {
+		if i.timerMgr != nil {
+			i.timerMgr.CloseAll()
+		}
+		if i.wsMgr != nil {
+			i.wsMgr.CloseAll()
+		}
+		if i.procMgr != nil {
+			i.procMgr.CloseAll()
+		}
+		if i.netGuard != nil {
+			i.netGuard.CloseIdleConnections()
+		}
+	})
 }
 
 // StartInstance compiles, verifies, wires policy-gated host.* primitives, loads the Lua module,
@@ -177,8 +144,8 @@ func StartInstance(ctx context.Context, store *PackageStore, id string, cfg Inst
 	return StartArchiveInstance(ctx, insp.Archive, rec.ApprovedPermissions, rec.Overrides, cfg)
 }
 
-// StartArchiveInstance starts a resident moelua instance directly from a verified Archive and explicit
-// approved permissions (used by StartInstance and direct unit tests).
+// StartArchiveInstance launches a sandboxed SpaceNet plugin actor directly from a verified
+// Archive and explicit approved permissions (used by StartInstance and direct unit tests).
 func StartArchiveInstance(
 	ctx context.Context,
 	arc *Archive,
@@ -198,9 +165,16 @@ func StartArchiveInstance(
 		return nil, err
 	}
 
-	tmpl, err := getPluginTemplate()
+	snNode := cfg.SpaceNet
+	if snNode == nil {
+		snNode, err = getDefaultSpaceNetNode()
+		if err != nil {
+			return nil, fmt.Errorf("plugin: init default spacenet node: %w", err)
+		}
+	}
+	snHost, err := lookupPluginHost(snNode)
 	if err != nil {
-		return nil, fmt.Errorf("plugin: init moelua template: %w", err)
+		return nil, err
 	}
 
 	memLimit := cfg.MemoryLimit
@@ -218,233 +192,30 @@ func StartArchiveInstance(
 	}
 	instCtx, cancel := context.WithCancel(parent)
 
-	state := tmpl.NewState(
-		moelua.WithJIT(),
-		moelua.WithMemoryLimit(memLimit),
-		moelua.WithNoEnv(),
-		moelua.WithOutput(io.Discard),
-		moelua.WithErrorOutput(io.Discard),
-	)
-
-	// Install archive-only Lua require() searcher using precompiled chunks (zero disk access).
-	state.AddSearcher("bazaar_archive", func(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-		spec, err := luatask.ArgString(s, args, 0)
-		if err != nil {
-			return nil, err
-		}
-		if IsBuiltinHostModule(spec) {
-			msg, _ := s.TryString(fmt.Sprintf("\n\thost module %q is not permitted for this plugin", spec))
-			return []moelua.Value{msg}, nil
-		}
-		target, err := ResolveArchiveLuaModule(arc.Files, spec)
-		if err != nil {
-			msg, _ := s.TryString("\n\t" + err.Error())
-			return []moelua.Value{msg}, nil
-		}
-		ch, ok := mod.Chunks[target]
-		if !ok {
-			msg, _ := s.TryString(fmt.Sprintf("\n\tno compiled chunk for %q", target))
-			return []moelua.Value{msg}, nil
-		}
-		fn, err := s.Load(ch)
-		if err != nil {
-			return nil, err
-		}
-		fnPin := s.Pin(fn)
-		defer fnPin.Release()
-		pathVal, err := s.TryString(target)
-		if err != nil {
-			return nil, err
-		}
-		return []moelua.Value{fn, pathVal}, nil
-	})
-
-	inst := &Instance{
-		ID:         arc.Manifest.ID,
-		InstanceID: instID,
-		Manifest:   arc.Manifest,
-		mod:        mod,
-		ctx:        instCtx,
-		cancel:     cancel,
-		redactor:   host.NewRedactor(),
-		onError:    cfg.OnError,
+	launchToken := snHost.nextToken()
+	spec := &pluginLaunchSpec{
+		arc:       arc,
+		mod:       mod,
+		approved:  approved,
+		overrides: overrides,
+		cfg:       cfg,
+		memLimit:  memLimit,
+		instID:    instID,
+		instCtx:   instCtx,
+		cancel:    cancel,
 	}
+	snHost.pending.Store(launchToken, spec)
 
-	loop, err := luatask.New(state, luatask.Options{
-		Context: instCtx,
-		OnError: func(e error) {
-			if inst.onError != nil {
-				inst.onError(e)
-			}
-		},
-		OnIdle: cfg.OnIdle,
-		OnWake: cfg.OnWake,
-		OnClose: func(*moelua.State) {
-			if inst.exportsPin != nil {
-				inst.exportsPin.Release()
-				inst.exportsPin = nil
-			}
-		},
-	})
-	if err != nil {
-		state.Close()
+	if _, err := snNode.Launch(SpaceNetServiceName, launchToken); err != nil {
+		snHost.pending.Delete(launchToken)
 		cancel()
-		return nil, fmt.Errorf("plugin: init luatask: %w", err)
+		return nil, err
 	}
-	inst.loop = loop
-
-	cleanupInit := func() {
-		if inst.exportsPin != nil {
-			inst.exportsPin.Release()
-			inst.exportsPin = nil
-		}
-		if inst.timerMgr != nil {
-			inst.timerMgr.CloseAll()
-		}
-		if inst.wsMgr != nil {
-			inst.wsMgr.CloseAll()
-		}
-		if inst.procMgr != nil {
-			inst.procMgr.CloseAll()
-		}
-		if inst.netGuard != nil {
-			inst.netGuard.CloseIdleConnections()
-		}
-		loop.Terminate()
+	if spec.inst == nil {
 		cancel()
+		return nil, ErrInstanceClosed
 	}
-
-	policy := buildHostPolicy(arc.Manifest, instID, approved, overrides, cfg.WorkspaceDir)
-	netGuard := host.NewNetworkGuard(policy)
-	inst.netGuard = netGuard
-
-	preloadMap := func(modName string, ns map[string]any) error {
-		return luatask.WrapError(state.Preload(modName, func(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
-			val, err := luatask.FromGo(s, ns)
-			if err != nil {
-				return nil, fmt.Errorf("plugin: build %s: %w", modName, luatask.WrapError(err))
-			}
-			return []moelua.Value{val}, nil
-		}))
-	}
-
-	if err := loop.RegisterTaskModule(); err != nil {
-		cleanupInit()
-		return nil, err
-	}
-	inst.timerMgr = host.NewTimerManager(loop, instCtx, cfg.TimerWheel)
-	if err := inst.timerMgr.RegisterModule(); err != nil {
-		cleanupInit()
-		return nil, err
-	}
-	if err := preloadMap("bazaar.log", host.NewLogNamespace(state, arc.Manifest.ID, instID, inst.redactor, cfg.LogSink)); err != nil {
-		cleanupInit()
-		return nil, err
-	}
-	if err := preloadMap("bazaar.secrets", host.NewSecretsNamespace(cfg.Secrets, inst.redactor)); err != nil {
-		cleanupInit()
-		return nil, err
-	}
-
-	if netGuard.Enabled() {
-		if err := host.RegisterHTTPModule(loop, instCtx, netGuard); err != nil {
-			cleanupInit()
-			return nil, err
-		}
-		inst.wsMgr = host.NewWebSocketManager(loop, instCtx, netGuard)
-		inst.wsMgr.SetTimerWheel(inst.timerMgr.Wheel())
-		if err := inst.wsMgr.RegisterModule(); err != nil {
-			cleanupInit()
-			return nil, err
-		}
-	}
-
-	if policy.AllowAttachments && cfg.AttachmentStore != nil {
-		attBridge := host.NewAttachmentBridge(loop, instCtx, netGuard, cfg.AttachmentStore, 0)
-		if err := attBridge.RegisterModule(); err != nil {
-			cleanupInit()
-			return nil, err
-		}
-	}
-
-	if arc.Manifest.Kind == KindHarness {
-		if len(policy.AllowedExec) > 0 {
-			inst.procMgr = host.NewProcessManager(loop, instCtx, policy)
-			inst.procMgr.SetTimerWheel(inst.timerMgr.Wheel())
-			if err := inst.procMgr.RegisterModule(); err != nil {
-				cleanupInit()
-				return nil, err
-			}
-		}
-		if policy.WorkspaceDir != "" || len(policy.AllowedFSRead) > 0 {
-			pathGuard, err := host.NewPathGuard(policy.WorkspaceDir, policy.AllowedFSRead)
-			if err != nil {
-				cleanupInit()
-				return nil, err
-			}
-			fsBridge := host.NewFSBridge(loop, instCtx, pathGuard)
-			if err := fsBridge.RegisterFSModule(); err != nil {
-				cleanupInit()
-				return nil, err
-			}
-		}
-	}
-
-	kvStore := cfg.KVStore
-	if kvStore == nil {
-		kvStore = host.NewMemoryKVStore()
-	}
-	if err := host.RegisterKVModule(loop, instCtx, kvStore, arc.Manifest.ID, instID); err != nil {
-		cleanupInit()
-		return nil, err
-	}
-
-	if len(policy.Collections) > 0 {
-		colStore := cfg.CollectionStore
-		if colStore == nil {
-			colStore = host.NewMemoryCollectionStore()
-		}
-		if err := host.RegisterCollectionsModule(loop, instCtx, colStore, arc.Manifest.ID, instID, policy.Collections); err != nil {
-			cleanupInit()
-			return nil, err
-		}
-	}
-
-	if len(policy.AllowedHostAPI) > 0 {
-		if err := host.RegisterHostAPIModule(loop, instCtx, policy.AllowedHostAPI, cfg.HostAPIHandler); err != nil {
-			cleanupInit()
-			return nil, err
-		}
-	}
-
-	// Evaluate top-level plugin entrypoint under a strict startup timeout context.
-	loadCtx, loadCancel := context.WithTimeout(instCtx, DefaultLoadTimeout)
-	state.SetContext(loadCtx)
-	entryChunk := mod.Chunks[mod.Main]
-	entryFn, loadErr := state.Load(entryChunk)
-	var exportsVal moelua.Value
-	if loadErr == nil {
-		exportsVal, loadErr = state.Call1(entryFn)
-	}
-	loadCancel()
-	if loadErr != nil {
-		cleanupInit()
-		return nil, fmt.Errorf("plugin: load module %q: %w", arc.Manifest.ID, luatask.WrapError(loadErr))
-	}
-
-	if _, err := VerifyRuntimeExports(state, arc.Manifest, exportsVal); err != nil {
-		cleanupInit()
-		return nil, err
-	}
-	inst.exportsVal = exportsVal
-	inst.exportsPin = state.Pin(exportsVal)
-
-	if err := loop.Start(); err != nil {
-		cleanupInit()
-		return nil, fmt.Errorf("plugin: start event loop: %w", err)
-	}
-
-	return inst, nil
+	return spec.inst, nil
 }
 
 // Call invokes an exported Lua function in its own coroutine on the resident event loop
@@ -585,23 +356,12 @@ func (i *Instance) Stats(ctx context.Context) (Stats, error) {
 }
 
 // Stop cancels all active network requests, WebSockets, child process trees, and timers,
-// and terminates the event loop (which closes the Lua State).
+// and terminates the SpaceNet plugin actor (which closes the Lua State).
 func (i *Instance) Stop() error {
 	i.closeOnce.Do(func() {
 		i.closed.Store(true)
 		i.cancel()
-		if i.timerMgr != nil {
-			i.timerMgr.CloseAll()
-		}
-		if i.wsMgr != nil {
-			i.wsMgr.CloseAll()
-		}
-		if i.procMgr != nil {
-			i.procMgr.CloseAll()
-		}
-		if i.netGuard != nil {
-			i.netGuard.CloseIdleConnections()
-		}
+		i.closeResources()
 		i.loop.Terminate()
 	})
 	i.stopErrMu.Lock()

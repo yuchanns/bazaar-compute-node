@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/yuchanns/moelua"
+	spnrt "github.com/yuchanns/spacenet/runtime"
 )
 
 const defaultCloseTimeout = 2 * time.Second
@@ -104,10 +105,13 @@ func ResolveNil(resolve AsyncResolver) {
 //   - (_, _, err != nil): raise err immediately inside Lua without yielding.
 type AsyncStartFunc func(s *moelua.State, args []moelua.Value) (opID int64, immediate []moelua.Value, err error)
 
-// Loop owns a single *moelua.State exclusively on one goroutine and delegates cooperative
-// coroutine scheduling to the embedded ltask-style scheduler.lua runtime.
+// Loop owns a single *moelua.State (either backed by a SpaceNet Actor on the
+// shared worker pool via NewActor, or a standalone goroutine via New) and
+// delegates cooperative coroutine scheduling to the embedded scheduler.lua runtime.
 type Loop struct {
 	state        *moelua.State
+	actor        *spnrt.Actor
+	stopActorCtx func() bool
 	ctx          context.Context
 	cancel       context.CancelFunc
 	closeTimeout time.Duration
@@ -128,7 +132,7 @@ type Loop struct {
 	closeSchedFn  moelua.Value
 	taskNamespace moelua.Value
 
-	// Scheduler-goroutine-only state (never accessed concurrently).
+	// Scheduler-owner-only state (never accessed concurrently).
 	nextOpID     int64
 	nextCallID   int64
 	activeCallID int64
@@ -137,23 +141,39 @@ type Loop struct {
 	callCleanups map[int64]func()
 	drainPending bool
 
-	mu          sync.Mutex
-	queue       []func(*moelua.State)
-	started     bool
-	closed      bool
-	terminating bool
-	holds       int
-	notify      chan struct{}
-	doneCh      chan struct{}
-	cleanupOnce sync.Once
-	stopErr     error
+	mu           sync.Mutex
+	queue        []func(*moelua.State)
+	started      bool
+	closed       bool
+	terminating  bool
+	holds        int
+	notify       chan struct{}
+	doneCh       chan struct{}
+	cleanupOnce  sync.Once
+	stopErr      error
+	pendingPosts atomic.Int64
+	wasIdle      atomic.Bool
 
 	interruptCause atomic.Value
 }
 
-// New initializes a Loop bound to state and boots the embedded Lua coroutine scheduler.
+// New initializes a standalone Loop bound to state and boots the embedded Lua coroutine scheduler.
 // Call Start before posting concurrent work, and Terminate to shut down and close state cleanly.
 func New(state *moelua.State, opts Options) (*Loop, error) {
+	return newLoop(nil, state, opts)
+}
+
+// NewActor initializes a SpaceNet-backed Loop bound to actor and its cloned state.
+// Callbacks posted via Post execute on SpaceNet's bounded worker pool via
+// DispatchActorMessage with zero per-plugin background goroutines.
+func NewActor(actor *spnrt.Actor, state *moelua.State, opts Options) (*Loop, error) {
+	if actor == nil {
+		return nil, errors.New("luatask: nil spacenet actor")
+	}
+	return newLoop(actor, state, opts)
+}
+
+func newLoop(actor *spnrt.Actor, state *moelua.State, opts Options) (*Loop, error) {
 	if state == nil {
 		return nil, errors.New("luatask: nil moelua.State")
 	}
@@ -162,9 +182,16 @@ func New(state *moelua.State, opts Options) (*Loop, error) {
 		parent = context.Background()
 	}
 	loopCtx, cancel := context.WithCancel(parent)
+	var stopActorCtx func() bool
+	if actor != nil && actor.Context() != nil {
+		stopActorCtx = context.AfterFunc(actor.Context(), cancel)
+	}
 
 	ch, err := getSchedulerChunk()
 	if err != nil {
+		if stopActorCtx != nil {
+			stopActorCtx()
+		}
 		cancel()
 		return nil, fmt.Errorf("luatask: compile scheduler.lua: %w", err)
 	}
@@ -176,6 +203,8 @@ func New(state *moelua.State, opts Options) (*Loop, error) {
 
 	l := &Loop{
 		state:        state,
+		actor:        actor,
+		stopActorCtx: stopActorCtx,
 		ctx:          loopCtx,
 		cancel:       cancel,
 		closeTimeout: closeTimeout,
@@ -188,6 +217,14 @@ func New(state *moelua.State, opts Options) (*Loop, error) {
 		callCleanups: make(map[int64]func()),
 		notify:       make(chan struct{}, 1),
 		doneCh:       make(chan struct{}),
+	}
+
+	failInit := func(wrapErr error) (*Loop, error) {
+		if stopActorCtx != nil {
+			stopActorCtx()
+		}
+		cancel()
+		return nil, wrapErr
 	}
 
 	goFinishCall, err := state.TryNewFunc1("luatask.finish_call", func(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
@@ -225,8 +262,7 @@ func New(state *moelua.State, opts Options) (*Loop, error) {
 		return moelua.Nil(), nil
 	})
 	if err != nil {
-		cancel()
-		return nil, fmt.Errorf("luatask: create finish_call: %w", WrapError(err))
+		return failInit(fmt.Errorf("luatask: create finish_call: %w", WrapError(err)))
 	}
 	finishPin := state.Pin(goFinishCall)
 	defer finishPin.Release()
@@ -240,8 +276,7 @@ func New(state *moelua.State, opts Options) (*Loop, error) {
 		return moelua.Nil(), nil
 	})
 	if err != nil {
-		cancel()
-		return nil, fmt.Errorf("luatask: create report_error: %w", WrapError(err))
+		return failInit(fmt.Errorf("luatask: create report_error: %w", WrapError(err)))
 	}
 	reportPin := state.Pin(goReportErr)
 	defer reportPin.Release()
@@ -255,28 +290,24 @@ func New(state *moelua.State, opts Options) (*Loop, error) {
 		return moelua.Nil(), nil
 	})
 	if err != nil {
-		cancel()
-		return nil, fmt.Errorf("luatask: create set_active_call: %w", WrapError(err))
+		return failInit(fmt.Errorf("luatask: create set_active_call: %w", WrapError(err)))
 	}
 	activePin := state.Pin(goSetActiveCall)
 	defer activePin.Release()
 
 	loader, err := state.Load(ch)
 	if err != nil {
-		cancel()
-		return nil, fmt.Errorf("luatask: load scheduler.lua: %w", WrapError(err))
+		return failInit(fmt.Errorf("luatask: load scheduler.lua: %w", WrapError(err)))
 	}
 	loaderPin := state.Pin(loader)
 	defer loaderPin.Release()
 
 	ctrlVal, err := state.Call1(loader, goFinishCall, goReportErr, goSetActiveCall)
 	if err != nil {
-		cancel()
-		return nil, fmt.Errorf("luatask: init scheduler.lua: %w", WrapError(err))
+		return failInit(fmt.Errorf("luatask: init scheduler.lua: %w", WrapError(err)))
 	}
 	if !ctrlVal.IsTable() {
-		cancel()
-		return nil, errors.New("luatask: scheduler.lua must return a control table")
+		return failInit(errors.New("luatask: scheduler.lua must return a control table"))
 	}
 
 	// Pinning the control table roots every function and table reachable from it.
@@ -318,7 +349,9 @@ func (l *Loop) Context() context.Context {
 	return l.ctx
 }
 
-// Start launches the dedicated scheduler goroutine.
+// Start activates the loop: for standalone loops it launches the dedicated
+// scheduler goroutine; for SpaceNet actor loops it binds l.ctx and enqueues the
+// initial drain onto the actor mailbox without spawning a goroutine.
 func (l *Loop) Start() error {
 	l.mu.Lock()
 	if l.closed {
@@ -335,14 +368,58 @@ func (l *Loop) Start() error {
 	l.state.SetContext(l.ctx)
 	// Drain any tasks queued at module evaluation time before the loop goes idle.
 	l.scheduleDrain()
-	go l.run()
+	if l.actor == nil {
+		go l.run()
+	}
 	return nil
+}
+
+// DispatchActorMessage executes one mailbox callback posted to a SpaceNet-backed
+// Loop on the SpaceNet worker goroutine.
+func (l *Loop) DispatchActorMessage(s *moelua.State, msg *spnrt.Message) error {
+	if msg == nil {
+		return nil
+	}
+	fn, ok := msg.Payload.(func(*moelua.State))
+	if !ok || fn == nil {
+		return nil
+	}
+	l.mu.Lock()
+	term := l.terminating || l.closed
+	l.mu.Unlock()
+	if term {
+		l.pendingPosts.Add(-1)
+		return nil
+	}
+	if l.wasIdle.Swap(false) && l.onWake != nil {
+		if err := l.onWake(); err != nil {
+			l.reportError(err)
+		}
+	}
+	fn(s)
+	if l.pendingPosts.Add(-1) == 0 {
+		l.mu.Lock()
+		stillOpen := !l.terminating && !l.closed
+		l.mu.Unlock()
+		if stillOpen {
+			l.wasIdle.Store(true)
+			if l.onIdle != nil {
+				l.onIdle()
+			}
+		}
+	}
+	return nil
+}
+
+// CloseOnActor runs scheduler teardown and closes the underlying *moelua.State
+// before signaling doneCh during SpaceNet actor Close().
+func (l *Loop) CloseOnActor(s *moelua.State) {
+	l.cleanupWithState(s, true)
 }
 
 func (l *Loop) run() {
 	defer func() {
 		l.cleanupOnLoop()
-		close(l.doneCh)
 	}()
 
 	for {
@@ -405,15 +482,31 @@ func (l *Loop) run() {
 }
 
 func (l *Loop) cleanupOnLoop() {
+	l.cleanupWithState(l.state, true)
+}
+
+func (l *Loop) cleanupWithState(s *moelua.State, closeState bool) {
 	l.cleanupOnce.Do(func() {
-		// Give Lua <close> metamethods a bounded grace period so clean resource teardown
-		// can run after l.ctx cancellation without letting a runaway __close block Stop().
-		closeCtx, closeCancel := context.WithTimeout(context.Background(), l.closeTimeout)
-		l.state.SetContext(closeCtx)
-		if !l.closeSchedFn.IsNil() {
-			_, _ = l.state.Call(l.closeSchedFn)
+		defer close(l.doneCh)
+		if l.stopActorCtx != nil {
+			l.stopActorCtx()
 		}
-		closeCancel()
+		l.mu.Lock()
+		l.closed = true
+		l.queue = nil
+		l.mu.Unlock()
+
+		if s != nil {
+			// Give Lua <close> metamethods a bounded grace period so clean resource teardown
+			// can run after l.ctx cancellation without letting a runaway __close block Stop().
+			closeCtx, closeCancel := context.WithTimeout(context.Background(), l.closeTimeout)
+			s.SetContext(closeCtx)
+			if !l.closeSchedFn.IsNil() {
+				_, _ = s.Call(l.closeSchedFn)
+			}
+			closeCancel()
+			s.SetContext(nil)
+		}
 		for cid, cb := range l.calls {
 			delete(l.calls, cid)
 			delete(l.callCtxs, cid)
@@ -424,18 +517,16 @@ func (l *Loop) cleanupOnLoop() {
 			cb(nil, ErrLoopClosed)
 		}
 
-		l.mu.Lock()
-		l.queue = nil
-		l.mu.Unlock()
-
-		if l.onClose != nil {
-			l.onClose(l.state)
+		if l.onClose != nil && s != nil {
+			l.onClose(s)
 		}
 		if l.ctrlPin != nil {
 			l.ctrlPin.Release()
 			l.ctrlPin = nil
 		}
-		l.state.Close()
+		if closeState && s != nil {
+			s.Close()
+		}
 	})
 }
 
@@ -446,11 +537,31 @@ func (l *Loop) wake() {
 	}
 }
 
-// Post enqueues fn to run on the scheduler goroutine. Returns false if closed/terminating.
+// Post enqueues fn to run on the scheduler owner (SpaceNet actor mailbox or standalone goroutine).
+// Returns false if closed/terminating.
 func (l *Loop) Post(fn func(*moelua.State)) bool {
 	if fn == nil {
 		return false
 	}
+	if l.actor != nil {
+		l.mu.Lock()
+		if l.closed || l.terminating {
+			l.mu.Unlock()
+			return false
+		}
+		l.pendingPosts.Add(1)
+		l.mu.Unlock()
+
+		if !l.actor.Node().PushTypedMessage(l.actor.Handle(), spnrt.Message{
+			Type:    spnrt.PTypeClient,
+			Payload: fn,
+		}) {
+			l.pendingPosts.Add(-1)
+			return false
+		}
+		return true
+	}
+
 	l.mu.Lock()
 	if l.closed || l.terminating {
 		l.mu.Unlock()
@@ -491,21 +602,32 @@ func (l *Loop) Interrupt(cause any) {
 		l.interruptCause.Store(cause)
 	}
 	l.cancel()
+	if l.actor != nil {
+		l.actor.InterruptFlag().Store(true)
+		l.actor.Node().Kill(nil, l.actor.Handle())
+		return
+	}
 	l.wake()
 }
 
 // Terminate stops the scheduler, closes all active Lua coroutines (invoking <close> metamethods),
-// closes the Lua State, and waits for the goroutine to exit.
+// closes the Lua State, and waits for teardown to complete.
 func (l *Loop) Terminate() {
 	l.mu.Lock()
 	started := l.started
 	l.terminating = true
-	if !started {
+	if !started && l.actor == nil {
 		l.closed = true
 	}
 	l.mu.Unlock()
 
 	l.cancel()
+	if l.actor != nil {
+		l.actor.InterruptFlag().Store(true)
+		l.actor.Node().Kill(nil, l.actor.Handle())
+		<-l.doneCh
+		return
+	}
 	l.wake()
 
 	if started {

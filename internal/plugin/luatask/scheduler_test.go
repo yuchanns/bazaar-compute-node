@@ -3,12 +3,17 @@ package luatask
 import (
 	"context"
 	"errors"
+	"io"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/yuchanns/moelua"
+	"github.com/yuchanns/spacenet"
+	spnrt "github.com/yuchanns/spacenet/runtime"
+	"github.com/yuchanns/spacenet/runtime/contrib"
 )
 
 func newTestLoop(t *testing.T, opts Options) *Loop {
@@ -610,5 +615,209 @@ func TestSchedulerCanceledChannelWaitersDoNotLoseOrInjectMessages(t *testing.T) 
 	m := got2.(map[string]any)
 	if m["ok2"] != false {
 		t.Fatalf("expected canceled sender value to be discarded, got %+v", m)
+	}
+}
+
+type testActorSvc struct {
+	onReady   func(*Loop)
+	onIdle    func()
+	onWake    func() error
+	state     *moelua.State
+	loop      *Loop
+	closeOnce sync.Once
+}
+
+func (s *testActorSvc) Init(actor *spnrt.Actor, _ string) error {
+	st := moelua.New(moelua.WithLibs(moelua.LibSafe|moelua.LibPackageSafe), moelua.WithJIT())
+	s.state = st
+	loop, err := NewActor(actor, st, Options{
+		OnIdle: s.onIdle,
+		OnWake: s.onWake,
+	})
+	if err != nil {
+		return err
+	}
+	if err := loop.RegisterTaskModule(); err != nil {
+		return err
+	}
+	s.loop = loop
+	if err := loop.Start(); err != nil {
+		return err
+	}
+	s.onReady(loop)
+	return nil
+}
+
+func (s *testActorSvc) Dispatch(_ *spnrt.Actor, msg *spnrt.Message) error {
+	if s.loop == nil || s.state == nil {
+		return nil
+	}
+	return s.loop.DispatchActorMessage(s.state, msg)
+}
+
+func (s *testActorSvc) Signal(actor *spnrt.Actor, sig int) {
+	if sig == 0 {
+		actor.InterruptFlag().Store(true)
+	}
+}
+
+func (s *testActorSvc) Close(_ *spnrt.Actor) {
+	s.closeOnce.Do(func() {
+		if s.loop != nil {
+			s.loop.CloseOnActor(s.state)
+		} else if s.state != nil {
+			s.state.Close()
+		}
+		s.state = nil
+	})
+}
+
+func TestActorLoopLifecycleAndAsyncOps(t *testing.T) {
+	var (
+		loopMu    sync.Mutex
+		loop      *Loop
+		idleCount atomic.Int32
+		wakeCount atomic.Int32
+		closedLua atomic.Bool
+	)
+	idleCh := make(chan struct{}, 4)
+
+	c := contrib.New("luatask_test", contrib.WithService("luatask_test", func() spnrt.ServiceHandler {
+		return &testActorSvc{
+			onReady: func(l *Loop) {
+				loopMu.Lock()
+				loop = l
+				loopMu.Unlock()
+			},
+			onIdle: func() {
+				idleCount.Add(1)
+				select {
+				case idleCh <- struct{}{}:
+				default:
+				}
+			},
+			onWake: func() error {
+				wakeCount.Add(1)
+				return nil
+			},
+		}
+	}))
+
+	sn, err := spacenet.New(
+		spacenet.WithDisableOSFS(),
+		spacenet.WithLogOutput(io.Discard),
+		spacenet.WithThreads(2),
+		spacenet.WithContrib(c),
+	)
+	if err != nil {
+		t.Fatalf("spacenet.New: %v", err)
+	}
+	defer sn.Close()
+
+	if _, err := sn.Launch("luatask_test", ""); err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+
+	loopMu.Lock()
+	l := loop
+	loopMu.Unlock()
+	if l == nil {
+		t.Fatal("expected Loop initialized synchronously by Init")
+	}
+
+	// Wait for initial drain -> idle transition.
+	select {
+	case <-idleCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("actor loop did not enter initial idle state")
+	}
+
+	// Register an async op and a <close> probe, dispatch a coroutine, and verify wake + idle + <close>.
+	resCh := make(chan any, 1)
+	errCh := make(chan error, 1)
+	if !l.RunOnLoop(func(s *moelua.State) {
+		asyncEcho, err := l.AsyncFunc("async_echo", func(_ *moelua.State, args []moelua.Value) (int64, []moelua.Value, error) {
+			in, err := ArgString(s, args, 0)
+			if err != nil {
+				return 0, nil, err
+			}
+			opID, resolve := l.NewAsyncOp()
+			go func() {
+				time.Sleep(15 * time.Millisecond)
+				ResolveValue(resolve, func(st *moelua.State) (moelua.Value, error) {
+					return st.TryString("echo:" + in)
+				})
+			}()
+			return opID, nil, nil
+		})
+		if err != nil {
+			errCh <- err
+			return
+		}
+		if err := s.TrySetGlobal("asyncEcho", asyncEcho); err != nil {
+			errCh <- err
+			return
+		}
+		markClosed, err := s.TryNewFunc1("markClosed", func(_ *moelua.State, _ []moelua.Value) (moelua.Value, error) {
+			closedLua.Store(true)
+			return moelua.Nil(), nil
+		})
+		if err != nil {
+			errCh <- err
+			return
+		}
+		if err := s.TrySetGlobal("markClosed", markClosed); err != nil {
+			errCh <- err
+			return
+		}
+		ch, err := moelua.Compile("=actor_test", `
+			local task = require("bazaar.task")
+			local ch = task.channel(1)
+			task.fork(function()
+				local guard <close> = setmetatable({}, { __close = function() markClosed() end })
+				ch:recv()
+			end)
+			return asyncEcho("spacenet")
+		`)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		fn, err := s.Load(ch)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		if err := l.Dispatch(fn, nil, func(val any, callErr error) {
+			if callErr != nil {
+				errCh <- callErr
+				return
+			}
+			resCh <- val
+		}); err != nil {
+			errCh <- err
+		}
+	}) {
+		t.Fatal("RunOnLoop returned false")
+	}
+
+	select {
+	case err := <-errCh:
+		t.Fatalf("actor dispatch failed: %v", err)
+	case val := <-resCh:
+		if val != "echo:spacenet" {
+			t.Fatalf("unexpected async result: %#v", val)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("actor async dispatch timed out")
+	}
+
+	if wakeCount.Load() == 0 {
+		t.Fatal("expected OnWake to fire after idle")
+	}
+
+	l.Terminate()
+	if !closedLua.Load() {
+		t.Fatal("expected <close> metamethod to run during SpaceNet actor Terminate")
 	}
 }

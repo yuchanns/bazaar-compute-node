@@ -7,6 +7,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/yuchanns/spacenet"
+
 	"github.com/yuchanns/bazaar-compute-node/internal/node/bcc"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/bootstrap"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/bridge"
@@ -47,6 +49,7 @@ type Options struct {
 	DBSource      storage.DBSource
 	ConfigSource  bootstrap.ConfigSource
 	Wheel         *timerwheel.Wheel
+	SpaceNet      *spacenet.Node
 	WebhookAddr   string
 
 	// Optional overrides for deterministic tests & tuning.
@@ -70,6 +73,8 @@ type Orchestrator struct {
 
 	wheel          *timerwheel.Wheel
 	ownWheel       bool
+	spaceNet       *spacenet.Node
+	ownSpaceNet    bool
 	dbSrc          storage.DBSource
 	convStore      *conversation.Store
 	remStore       *reminder.Store

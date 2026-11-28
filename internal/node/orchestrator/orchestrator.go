@@ -15,6 +15,8 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/yuchanns/spacenet"
+
 	"github.com/yuchanns/bazaar-compute-node/internal/node/bcc"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/bootstrap"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/bridge"
@@ -59,19 +61,38 @@ func New(opts Options) (*Orchestrator, error) {
 		ownWheel = true
 	}
 
-	attStore, err := host.NewDiskAttachmentStore(filepath.Join(opts.HomeDir, "attachments"))
-	if err != nil {
-		if ownWheel {
+	snNode := opts.SpaceNet
+	ownSpaceNet := false
+	if snNode == nil {
+		var err error
+		snNode, err = plugin.NewSpaceNetNode(0)
+		if err != nil {
+			if ownWheel {
+				wheel.Close()
+			}
+			return nil, fmt.Errorf("orchestrator: init spacenet node: %w", err)
+		}
+		ownSpaceNet = true
+	}
+
+	cleanupOwned := func() {
+		if ownSpaceNet && snNode != nil {
+			_ = snNode.Close()
+		}
+		if ownWheel && wheel != nil {
 			wheel.Close()
 		}
+	}
+
+	attStore, err := host.NewDiskAttachmentStore(filepath.Join(opts.HomeDir, "attachments"))
+	if err != nil {
+		cleanupOwned()
 		return nil, fmt.Errorf("orchestrator: attachment store: %w", err)
 	}
 
 	ipcSrv, err := ipc.NewServer(opts.HomeDir)
 	if err != nil {
-		if ownWheel {
-			wheel.Close()
-		}
+		cleanupOwned()
 		return nil, fmt.Errorf("orchestrator: ipc server: %w", err)
 	}
 
@@ -79,6 +100,8 @@ func New(opts Options) (*Orchestrator, error) {
 		opts:        opts,
 		wheel:       wheel,
 		ownWheel:    ownWheel,
+		spaceNet:    snNode,
+		ownSpaceNet: ownSpaceNet,
 		dbSrc:       opts.DBSource,
 		convStore:   conversation.NewStore(opts.DBSource),
 		events:      bridge.NewEventBus(opts.DBSource),
@@ -175,6 +198,9 @@ func (o *Orchestrator) ReminderStore() *reminder.Store { return o.remStore }
 
 // EventBus exposes the orchestrator's audit EventBus.
 func (o *Orchestrator) EventBus() *bridge.EventBus { return o.events }
+
+// SpaceNet exposes the orchestrator's shared SpaceNet actor runtime.
+func (o *Orchestrator) SpaceNet() *spacenet.Node { return o.spaceNet }
 
 // Start runs schema migration, starts IPC/webhooks/config watcher/schedulers,
 // reconciles initial agents & bridges, and recovers unread messages.
@@ -331,6 +357,9 @@ func (o *Orchestrator) Stop(ctx context.Context) error {
 	}
 	if o.opts.ConfigSource != nil {
 		_ = o.opts.ConfigSource.Close()
+	}
+	if o.ownSpaceNet && o.spaceNet != nil {
+		_ = o.spaceNet.Close()
 	}
 	if o.ownWheel && o.wheel != nil {
 		o.wheel.Close()
@@ -754,6 +783,7 @@ func (o *Orchestrator) startHarnessPlugin(ctx context.Context, ar *agentRuntime,
 		KVStore:         o.kvStore,
 		CollectionStore: colStore,
 		TimerWheel:      o.wheel,
+		SpaceNet:        o.spaceNet,
 	})
 	if err != nil {
 		return nil, err
@@ -776,6 +806,7 @@ func (o *Orchestrator) startChannelPlugin(ctx context.Context, ar *agentRuntime,
 		KVStore:         o.kvStore,
 		CollectionStore: colStore,
 		TimerWheel:      o.wheel,
+		SpaceNet:        o.spaceNet,
 	})
 	if err != nil {
 		return nil, err
@@ -872,6 +903,7 @@ func (o *Orchestrator) startBridgePlugin(ctx context.Context, cfg config.PluginC
 		CollectionStore: colStore,
 		HostAPIHandler:  o.HandleControl,
 		TimerWheel:      o.wheel,
+		SpaceNet:        o.spaceNet,
 	})
 	if err != nil {
 		return nil, err
