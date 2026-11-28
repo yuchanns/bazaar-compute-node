@@ -27,7 +27,8 @@ import (
 
 const (
 	DefaultRepo        = "yuchanns/bazaar-compute-node"
-	DefaultModulePath  = "github.com/yuchanns/bazaar-compute-node"
+	DefaultModulePath  = "github.com/yuchanns/bazaar-compute-node/cmd/bcn"
+	DefaultTagPrefix   = "cmd/bcn/"
 	DefaultGoProxy     = "https://proxy.golang.org"
 	DefaultReleaseBase = "https://github.com"
 	DefaultGitHubAPI   = "https://api.github.com"
@@ -59,7 +60,8 @@ type ReleaseInfo struct {
 type Options struct {
 	CurrentVersion      string
 	Repo                string
-	ModulePath          string // Go module path for GOPROXY discovery (defaults to github.com/<Repo>)
+	ModulePath          string // Go module path for GOPROXY discovery (defaults to DefaultModulePath for DefaultRepo, else github.com/<Repo>)
+	TagPrefix           string // optional Git tag prefix for submodule releases (e.g. "cmd/bcn/"); inferred from ModulePath when omitted
 	GoProxy             string // GOPROXY list (defaults to $GOPROXY or https://proxy.golang.org)
 	ReleaseDownloadBase string // direct release download base (defaults to https://github.com)
 	GitHubAPIBase       string // optional explicit GitHub Releases API base (used when set or when GOPROXY=off)
@@ -145,8 +147,12 @@ func Apply(ctx context.Context, opts Options) (*Result, error) {
 				return nil, fmt.Errorf("%w: got %s, want %s", ErrChecksumMismatch, got, opts.ExpectedSHA256)
 			}
 		}
+		localVer := ""
+		if strings.TrimSpace(opts.TargetTag) != "" {
+			_, localVer = formatGitTag(opts.TagPrefix, opts.TargetTag)
+		}
 		res.Release = ReleaseInfo{
-			Version:   strings.TrimPrefix(opts.TargetTag, "v"),
+			Version:   localVer,
 			AssetName: filepath.Base(srcPath),
 			SHA256:    opts.ExpectedSHA256,
 		}
@@ -232,6 +238,20 @@ func (o Options) withDefaults() Options {
 			o.ModulePath = "github.com/" + strings.TrimPrefix(o.Repo, "/")
 		}
 	}
+	if o.TagPrefix == "" {
+		repoPrefix := "github.com/" + strings.TrimPrefix(o.Repo, "/") + "/"
+		if sub, ok := strings.CutPrefix(o.ModulePath, repoPrefix); ok {
+			sub = strings.Trim(sub, "/")
+			if sub != "" {
+				o.TagPrefix = sub + "/"
+			}
+		}
+	} else {
+		o.TagPrefix = strings.Trim(o.TagPrefix, "/")
+		if o.TagPrefix != "" {
+			o.TagPrefix += "/"
+		}
+	}
 	if o.ReleaseDownloadBase == "" {
 		o.ReleaseDownloadBase = DefaultReleaseBase
 	}
@@ -273,11 +293,7 @@ func resolveRelease(ctx context.Context, opts Options) (ReleaseInfo, error) {
 
 	// Explicit TargetTag downloads directly from GitHub Releases without touching api.github.com.
 	if strings.TrimSpace(opts.TargetTag) != "" {
-		tag := strings.TrimSpace(opts.TargetTag)
-		if !strings.HasPrefix(tag, "v") {
-			tag = "v" + tag
-		}
-		return resolveDirectRelease(ctx, opts, tag)
+		return resolveDirectRelease(ctx, opts, opts.TargetTag)
 	}
 
 	// Default zero-quota discovery: resolve latest tag via GOPROXY, then fetch SHA256SUMS + archive directly.
@@ -449,10 +465,41 @@ func queryGoProxyVersionList(ctx context.Context, hc *http.Client, proxyBase, es
 	return best, nil
 }
 
-func resolveDirectRelease(ctx context.Context, opts Options, tag string) (ReleaseInfo, error) {
+func formatGitTag(tagPrefix, raw string) (gitTag, version string) {
+	s := strings.TrimSpace(raw)
+	if tagPrefix != "" {
+		s = strings.TrimPrefix(s, tagPrefix)
+	}
+	version = strings.TrimPrefix(s, "v")
+	if version == "" {
+		return "", ""
+	}
+	return tagPrefix + "v" + version, version
+}
+
+func parseGitTagVersion(tagPrefix, gitTag string) (string, bool) {
+	s := strings.TrimSpace(gitTag)
+	if tagPrefix != "" {
+		rest, ok := strings.CutPrefix(s, tagPrefix)
+		if !ok {
+			return "", false
+		}
+		s = rest
+	}
+	if !IsReleaseTag(s) {
+		return "", false
+	}
+	return strings.TrimPrefix(s, "v"), true
+}
+
+func resolveDirectRelease(ctx context.Context, opts Options, verOrTag string) (ReleaseInfo, error) {
+	gitTag, version := formatGitTag(opts.TagPrefix, verOrTag)
+	if gitTag == "" {
+		return ReleaseInfo{}, fmt.Errorf("upgrade: invalid target version %q", verOrTag)
+	}
 	wantAsset := ExpectedAssetName(opts.GOOS, opts.GOARCH)
 	base := strings.TrimRight(opts.ReleaseDownloadBase, "/")
-	escTag := url.PathEscape(tag)
+	escTag := url.PathEscape(gitTag)
 	dlURL := fmt.Sprintf("%s/%s/releases/download/%s/%s", base, opts.Repo, escTag, url.PathEscape(wantAsset))
 	sumsURL := fmt.Sprintf("%s/%s/releases/download/%s/SHA256SUMS", base, opts.Repo, escTag)
 	exactSHAURL := fmt.Sprintf("%s/%s/releases/download/%s/%s.sha256", base, opts.Repo, escTag, url.PathEscape(wantAsset))
@@ -463,12 +510,12 @@ func resolveDirectRelease(ctx context.Context, opts Options, tag string) (Releas
 	} else if d2, err2 := fetchChecksum(ctx, opts.httpClient(), exactSHAURL, wantAsset, true); err2 == nil {
 		shaDigest = d2
 	} else {
-		return ReleaseInfo{}, fmt.Errorf("%w: release %s checksum unavailable (%v)", ErrChecksumMissing, tag, err)
+		return ReleaseInfo{}, fmt.Errorf("%w: release %s checksum unavailable (%v)", ErrChecksumMissing, gitTag, err)
 	}
 
 	return ReleaseInfo{
-		Version:     strings.TrimPrefix(tag, "v"),
-		TagName:     tag,
+		Version:     version,
+		TagName:     gitTag,
 		AssetName:   wantAsset,
 		DownloadURL: dlURL,
 		SHA256:      shaDigest,
@@ -480,12 +527,12 @@ func resolveReleaseViaGitHubAPI(ctx context.Context, opts Options) (ReleaseInfo,
 	listMode := false
 	endpoint := fmt.Sprintf("%s/repos/%s/releases/latest", base, opts.Repo)
 	if opts.TargetTag != "" {
-		tag := opts.TargetTag
-		if !strings.HasPrefix(tag, "v") {
-			tag = "v" + tag
+		gitTag, _ := formatGitTag(opts.TagPrefix, opts.TargetTag)
+		if gitTag == "" {
+			return ReleaseInfo{}, fmt.Errorf("upgrade: invalid target version %q", opts.TargetTag)
 		}
-		endpoint = fmt.Sprintf("%s/repos/%s/releases/tags/%s", base, opts.Repo, url.PathEscape(tag))
-	} else if opts.IncludePrerelease {
+		endpoint = fmt.Sprintf("%s/repos/%s/releases/tags/%s", base, opts.Repo, url.PathEscape(gitTag))
+	} else if opts.IncludePrerelease || opts.TagPrefix != "" {
 		listMode = true
 		endpoint = fmt.Sprintf("%s/repos/%s/releases?per_page=100", base, opts.Repo)
 	}
@@ -507,6 +554,7 @@ func resolveReleaseViaGitHubAPI(ctx context.Context, opts Options) (ReleaseInfo,
 	}
 
 	var rel githubReleaseResp
+	var relVer string
 	if listMode {
 		var list []githubReleaseResp
 		if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&list); err != nil {
@@ -514,11 +562,19 @@ func resolveReleaseViaGitHubAPI(ctx context.Context, opts Options) (ReleaseInfo,
 		}
 		found := false
 		for _, item := range list {
-			if item.Draft || !IsReleaseTag(item.TagName) {
+			if item.Draft {
 				continue
 			}
-			if !found || CompareVersions(item.TagName, rel.TagName) > 0 {
+			ver, ok := parseGitTagVersion(opts.TagPrefix, item.TagName)
+			if !ok {
+				continue
+			}
+			if !opts.IncludePrerelease && (item.Prerelease || parseSemver(ver).pre != "") {
+				continue
+			}
+			if !found || CompareVersions(ver, relVer) > 0 {
 				rel = item
+				relVer = ver
 				found = true
 			}
 		}
@@ -528,6 +584,11 @@ func resolveReleaseViaGitHubAPI(ctx context.Context, opts Options) (ReleaseInfo,
 	} else {
 		if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&rel); err != nil {
 			return ReleaseInfo{}, fmt.Errorf("upgrade: decode release metadata: %w", err)
+		}
+		if ver, ok := parseGitTagVersion(opts.TagPrefix, rel.TagName); ok {
+			relVer = ver
+		} else {
+			_, relVer = formatGitTag(opts.TagPrefix, rel.TagName)
 		}
 	}
 
@@ -565,7 +626,7 @@ func resolveReleaseViaGitHubAPI(ctx context.Context, opts Options) (ReleaseInfo,
 		}
 	}
 	return ReleaseInfo{
-		Version:     strings.TrimPrefix(rel.TagName, "v"),
+		Version:     relVer,
 		TagName:     rel.TagName,
 		AssetName:   wantAsset,
 		DownloadURL: downloadURL,

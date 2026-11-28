@@ -56,9 +56,9 @@ func newUpgradeCmd() *cobra.Command {
 
 	cmd.Flags().BoolVar(&checkOnly, "check", false, "Check for a newer release without downloading or replacing the binary")
 	cmd.Flags().BoolVar(&includePrerelease, "prerelease", false, "Include prerelease versions during GOPROXY version discovery")
-	cmd.Flags().StringVar(&targetVersion, "version", "", "Target release tag (e.g. v0.4.1); defaults to latest release")
+	cmd.Flags().StringVar(&targetVersion, "version", "", "Target release version or tag (e.g. 0.4.1 or cmd/bcn/v0.4.1); defaults to latest release")
 	cmd.Flags().StringVar(&repo, "repo", upgrade.DefaultRepo, "GitHub owner/repo hosting bcn releases")
-	cmd.Flags().StringVar(&modulePath, "module", "", "Go module path for GOPROXY version discovery (defaults to github.com/<repo>)")
+	cmd.Flags().StringVar(&modulePath, "module", "", "Go module path for GOPROXY version discovery (defaults to github.com/<repo>/cmd/bcn for the official repo, else github.com/<repo>)")
 	cmd.Flags().StringVar(&goProxy, "proxy", "", "GOPROXY URL list for version discovery (defaults to $GOPROXY or https://proxy.golang.org)")
 	cmd.Flags().StringVar(&localFile, "file", "", "Optional local archive (.tar.gz/.zip) or bcn binary to install")
 	cmd.Flags().StringVar(&expectedSHA, "sha256", "", "Expected SHA-256 hex digest when installing from --file")
