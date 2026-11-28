@@ -624,6 +624,7 @@ func (m *ProcessManager) registerMetatable(s *moelua.State) error {
 		if err != nil {
 			return 0, err
 		}
+		callCtx := p.mgr.loop.CurrentCallContext()
 		opID, resolve := p.mgr.loop.NewAsyncOp()
 		go func() {
 			select {
@@ -634,7 +635,7 @@ func (m *ProcessManager) registerMetatable(s *moelua.State) error {
 				return
 			default:
 			}
-			has := hasDetachedChildren(p.mgr.base, p.pid)
+			has := hasDetachedChildren(callCtx, p.pid)
 			luatask.ResolveValue(resolve, func(*moelua.State) (moelua.Value, error) {
 				return moelua.Bool(has), nil
 			})

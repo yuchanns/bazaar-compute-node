@@ -241,9 +241,10 @@ func (b *FSBridge) luaReadFileStart(s *moelua.State, args []moelua.Value) (int64
 		return 0, err
 	}
 
+	callCtx := b.loop.CurrentCallContext()
 	opID, resolve := b.loop.NewAsyncOp()
 	go func() {
-		if err := b.ctx.Err(); err != nil {
+		if err := callCtx.Err(); err != nil {
 			luatask.ResolveErr(resolve, err)
 			return
 		}
@@ -254,14 +255,14 @@ func (b *FSBridge) luaReadFileStart(s *moelua.State, args []moelua.Value) (int64
 		}
 		defer f.Close()
 
-		stopCancel := context.AfterFunc(b.ctx, func() {
+		stopCancel := context.AfterFunc(callCtx, func() {
 			_ = f.Close()
 		})
 		defer stopCancel()
 
 		data, err := readLimited(f, defaultMaxReadFileBytes)
 		if err != nil {
-			if ctxErr := b.ctx.Err(); ctxErr != nil {
+			if ctxErr := callCtx.Err(); ctxErr != nil {
 				luatask.ResolveErr(resolve, ctxErr)
 				return
 			}
@@ -400,9 +401,10 @@ func (b *FSBridge) luaReadFileTailStart(s *moelua.State, args []moelua.Value) (i
 		return 0, err
 	}
 
+	callCtx := b.loop.CurrentCallContext()
 	opID, resolve := b.loop.NewAsyncOp()
 	go func() {
-		if err := b.ctx.Err(); err != nil {
+		if err := callCtx.Err(); err != nil {
 			luatask.ResolveErr(resolve, err)
 			return
 		}
@@ -413,7 +415,7 @@ func (b *FSBridge) luaReadFileTailStart(s *moelua.State, args []moelua.Value) (i
 		}
 		defer f.Close()
 
-		stopCancel := context.AfterFunc(b.ctx, func() {
+		stopCancel := context.AfterFunc(callCtx, func() {
 			_ = f.Close()
 		})
 		defer stopCancel()

@@ -455,7 +455,7 @@ func (b *AttachmentBridge) luaDownloadStart(s *moelua.State, args []moelua.Value
 		if (contentType == "" || strings.EqualFold(contentType, "application/octet-stream")) && strings.TrimSpace(reqSpec.ContentType) != "" {
 			contentType = strings.TrimSpace(reqSpec.ContentType)
 		}
-		meta, err := b.store.PutStream(b.ctx, filename, contentType, resp.Body, limit)
+		meta, err := b.store.PutStream(callCtx, filename, contentType, resp.Body, limit)
 		if err != nil {
 			luatask.ResolveErr(resolve, err)
 			return
@@ -501,8 +501,13 @@ func (b *AttachmentBridge) luaUploadStart(s *moelua.State, args []moelua.Value) 
 		timeout = min(time.Duration(reqSpec.TimeoutMs)*time.Millisecond, 10*time.Minute)
 	}
 
+	callCtx := b.loop.CurrentCallContext()
 	opID, resolve := b.loop.NewAsyncOp()
 	go func() {
+		if err := callCtx.Err(); err != nil {
+			luatask.ResolveErr(resolve, err)
+			return
+		}
 		rc, meta, err := b.store.Open(reqSpec.AttachmentID)
 		if err != nil {
 			luatask.ResolveErr(resolve, err)
@@ -520,7 +525,7 @@ func (b *AttachmentBridge) luaUploadStart(s *moelua.State, args []moelua.Value) 
 		}
 
 		// Validate method, URL, and network policy before spawning any multipart writer goroutine.
-		probeReq, err := http.NewRequestWithContext(b.ctx, reqSpec.Method, reqSpec.URL, nil)
+		probeReq, err := http.NewRequestWithContext(callCtx, reqSpec.Method, reqSpec.URL, nil)
 		if err != nil {
 			luatask.ResolveErr(resolve, err)
 			return
@@ -540,6 +545,11 @@ func (b *AttachmentBridge) luaUploadStart(s *moelua.State, args []moelua.Value) 
 			pr, pw := io.Pipe()
 			pipeReader = pr
 			defer pipeReader.Close()
+			stopPipeCancel := context.AfterFunc(callCtx, func() {
+				_ = pw.CloseWithError(callCtx.Err())
+				_ = pr.CloseWithError(callCtx.Err())
+			})
+			defer stopPipeCancel()
 			mw := multipart.NewWriter(pw)
 			contentType = mw.FormDataContentType()
 			go func() {
@@ -565,7 +575,7 @@ func (b *AttachmentBridge) luaUploadStart(s *moelua.State, args []moelua.Value) 
 			bodyReader = rc
 		}
 
-		httpReq, err := http.NewRequestWithContext(b.ctx, reqSpec.Method, reqSpec.URL, bodyReader)
+		httpReq, err := http.NewRequestWithContext(callCtx, reqSpec.Method, reqSpec.URL, bodyReader)
 		if err != nil {
 			luatask.ResolveErr(resolve, err)
 			return

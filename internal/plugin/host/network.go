@@ -483,10 +483,13 @@ func (m *WebSocketManager) registerMetatable(s *moelua.State) error {
 			}
 		}
 		payload := []byte(data)
+		callCtx := c.mgr.loop.CurrentCallContext()
 		opID, resolve := c.mgr.loop.NewAsyncOp()
 		go func() {
 			wctx, cancel := context.WithTimeout(c.ctx, 30*time.Second)
 			defer cancel()
+			stopCall := context.AfterFunc(callCtx, cancel)
+			defer stopCall()
 			if err := c.conn.Write(wctx, msgType, payload); err != nil {
 				luatask.ResolveErr(resolve, err)
 				return
@@ -690,20 +693,29 @@ func (m *WebSocketManager) luaConnectStart(s *moelua.State, args []moelua.Value)
 		}
 	}
 
+	callCtx := m.loop.CurrentCallContext()
 	opID, resolve := m.loop.NewAsyncOp()
 	go func() {
 		c.ctx, c.cancel = context.WithCancel(m.base)
-		dialCtx, dialCancel := context.WithTimeout(c.ctx, dialTimeout)
+		dialCtx, dialCancel := context.WithTimeout(callCtx, dialTimeout)
+		stopBase := context.AfterFunc(c.ctx, dialCancel)
 		dialOpts := &websocket.DialOptions{
 			HTTPClient:   m.guard.NewHTTPClient(0),
 			HTTPHeader:   headers,
 			Subprotocols: subprotocols,
 		}
 		conn, _, err := websocket.Dial(dialCtx, rawURL, dialOpts)
+		stopBase()
 		dialCancel()
 		if err != nil {
 			c.cancel()
 			luatask.ResolveErr(resolve, fmt.Errorf("host.ws.connect: %w", err))
+			return
+		}
+		if callErr := callCtx.Err(); callErr != nil {
+			_ = conn.Close(websocket.StatusGoingAway, "call canceled")
+			c.cancel()
+			luatask.ResolveErr(resolve, fmt.Errorf("host.ws.connect: %w", callErr))
 			return
 		}
 		conn.SetReadLimit(4 << 20) // 4 MiB max WS frame

@@ -796,9 +796,10 @@ func RegisterKVModule(loop *luatask.Loop, ctx context.Context, store KVStore, pl
 			if num, err := luatask.ArgNumber(args, 1); err == nil {
 				limit = int(num)
 			}
+			callCtx := loop.CurrentCallContext()
 			opID, resolve := loop.NewAsyncOp()
 			go func() {
-				items, err := store.List(ctx, pluginID, instanceID, prefix, limit)
+				items, err := store.List(callCtx, pluginID, instanceID, prefix, limit)
 				if err != nil {
 					luatask.ResolveErr(resolve, err)
 					return
@@ -1082,9 +1083,10 @@ func RegisterCollectionsModule(
 			if err != nil {
 				return 0, fmt.Errorf("bazaar.collections.put: doc: %w", err)
 			}
+			callCtx := loop.CurrentCallContext()
 			opID, resolve := loop.NewAsyncOp()
 			go func() {
-				err := store.Put(ctx, pluginID, instanceID, col, id, doc)
+				err := store.Put(callCtx, pluginID, instanceID, col, id, doc)
 				luatask.ResolveValue(resolve, func(*moelua.State) (moelua.Value, error) {
 					return moelua.Nil(), err
 				})
@@ -1106,9 +1108,10 @@ func RegisterCollectionsModule(
 			if err != nil || id == "" {
 				return 0, errors.New("bazaar.collections.get: doc id is required")
 			}
+			callCtx := loop.CurrentCallContext()
 			opID, resolve := loop.NewAsyncOp()
 			go func() {
-				doc, ok, err := store.Get(ctx, pluginID, instanceID, col, id)
+				doc, ok, err := store.Get(callCtx, pluginID, instanceID, col, id)
 				if err != nil {
 					luatask.ResolveErr(resolve, err)
 					return
@@ -1137,9 +1140,10 @@ func RegisterCollectionsModule(
 			if err != nil || id == "" {
 				return 0, errors.New("bazaar.collections.delete: doc id is required")
 			}
+			callCtx := loop.CurrentCallContext()
 			opID, resolve := loop.NewAsyncOp()
 			go func() {
-				err := store.Delete(ctx, pluginID, instanceID, col, id)
+				err := store.Delete(callCtx, pluginID, instanceID, col, id)
 				luatask.ResolveValue(resolve, func(*moelua.State) (moelua.Value, error) {
 					return moelua.Nil(), err
 				})
@@ -1174,9 +1178,10 @@ func RegisterCollectionsModule(
 					return 0, err
 				}
 			}
+			callCtx := loop.CurrentCallContext()
 			opID, resolve := loop.NewAsyncOp()
 			go func() {
-				rows, err := store.Query(ctx, pluginID, instanceID, col, q)
+				rows, err := store.Query(callCtx, pluginID, instanceID, col, q)
 				if err != nil {
 					luatask.ResolveErr(resolve, err)
 					return
@@ -1216,9 +1221,10 @@ func RegisterCollectionsModule(
 					return 0, err
 				}
 			}
+			callCtx := loop.CurrentCallContext()
 			opID, resolve := loop.NewAsyncOp()
 			go func() {
-				n, err := store.Count(ctx, pluginID, instanceID, col, where)
+				n, err := store.Count(callCtx, pluginID, instanceID, col, where)
 				if err != nil {
 					luatask.ResolveErr(resolve, err)
 					return
@@ -1269,9 +1275,10 @@ func RegisterHostAPIModule(loop *luatask.Loop, ctx context.Context, grantedScope
 					return 0, fmt.Errorf("bazaar.api.call: params: %w", err)
 				}
 			}
+			callCtx := loop.CurrentCallContext()
 			opID, resolve := loop.NewAsyncOp()
 			go func() {
-				res, err := handler(ctx, method, params)
+				res, err := handler(callCtx, method, params)
 				if err != nil {
 					luatask.ResolveErr(resolve, err)
 					return

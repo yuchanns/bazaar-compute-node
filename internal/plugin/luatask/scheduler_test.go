@@ -1,6 +1,7 @@
 package luatask
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"sync/atomic"
@@ -502,5 +503,112 @@ func TestSchedulerDrainsModuleScopeTasksOnStart(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("module-scope task.fork did not run after Loop.Start()")
+	}
+}
+
+func TestSchedulerCanceledChannelWaitersDoNotLoseOrInjectMessages(t *testing.T) {
+	l := newTestLoop(t, Options{})
+	t.Cleanup(l.Terminate)
+
+	if err := l.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	dispatchCall := func(ctx context.Context, code string) (any, error) {
+		type res struct {
+			v   any
+			err error
+		}
+		ch := make(chan res, 1)
+		ok := l.RunOnLoop(func(s *moelua.State) {
+			chunk, err := moelua.Compile("=chan_cancel", code)
+			if err != nil {
+				ch <- res{err: err}
+				return
+			}
+			fn, err := s.Load(chunk)
+			if err != nil {
+				ch <- res{err: err}
+				return
+			}
+			if err := l.DispatchWithContext(ctx, fn, nil, func(v any, err error) {
+				ch <- res{v: v, err: err}
+			}); err != nil {
+				ch <- res{err: err}
+			}
+		})
+		if !ok {
+			t.Fatal("loop closed")
+		}
+		select {
+		case r := <-ch:
+			return r.v, r.err
+		case <-time.After(3 * time.Second):
+			t.Fatal("dispatchCall timed out")
+			return nil, nil
+		}
+	}
+
+	// Create a retained capacity-1 channel on _G.
+	if _, err := dispatchCall(t.Context(), `
+		local task = require("bazaar.task")
+		_G.testCh = task.channel(1)
+	`); err != nil {
+		t.Fatalf("create channel: %v", err)
+	}
+
+	// Part 1: Canceled blocked receiver must not silently swallow a subsequent send.
+	recvCtx, recvCancel := context.WithCancel(t.Context())
+	recvDone := make(chan error, 1)
+	go func() {
+		_, err := dispatchCall(recvCtx, `return _G.testCh:recv()`)
+		recvDone <- err
+	}()
+	time.Sleep(40 * time.Millisecond)
+	recvCancel()
+	if err := <-recvDone; err == nil {
+		t.Fatal("expected canceled recv call to return an error")
+	}
+	// Allow cancel_call to run on the scheduler loop before sending.
+	got, err := dispatchCall(t.Context(), `
+		assert(_G.testCh:try_send("preserved") == true)
+		local v, ok = _G.testCh:recv()
+		assert(ok == true)
+		return v
+	`)
+	if err != nil {
+		t.Fatalf("send/recv after canceled receiver failed: %v", err)
+	}
+	if got != "preserved" {
+		t.Fatalf("expected 'preserved' to reach live receiver, got %#v", got)
+	}
+
+	// Part 2: Canceled blocked sender must not inject its abandoned value on a later recv.
+	if _, err := dispatchCall(t.Context(), `assert(_G.testCh:try_send("first") == true)`); err != nil {
+		t.Fatalf("seed channel: %v", err)
+	}
+	sendCtx, sendCancel := context.WithCancel(t.Context())
+	sendDone := make(chan error, 1)
+	go func() {
+		_, err := dispatchCall(sendCtx, `return _G.testCh:send("abandoned")`)
+		sendDone <- err
+	}()
+	time.Sleep(40 * time.Millisecond)
+	sendCancel()
+	if err := <-sendDone; err == nil {
+		t.Fatal("expected canceled blocked send call to return an error")
+	}
+	got2, err := dispatchCall(t.Context(), `
+		local v1, ok1 = _G.testCh:try_recv()
+		assert(ok1 == true and v1 == "first")
+		local v2, ok2 = _G.testCh:try_recv()
+		return { ok2 = ok2, v2 = v2 }
+	`)
+	if err != nil {
+		t.Fatalf("drain after canceled sender failed: %v", err)
+	}
+	m := got2.(map[string]any)
+	if m["ok2"] != false {
+		t.Fatalf("expected canceled sender value to be discarded, got %+v", m)
 	}
 }

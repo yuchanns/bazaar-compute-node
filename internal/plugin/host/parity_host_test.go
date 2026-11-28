@@ -311,3 +311,175 @@ func TestRedactorConcurrentAddAndRedact(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestAttachmentUploadCanceledWithCallContext(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	reqStarted := make(chan struct{}, 1)
+	reqCanceled := make(chan struct{}, 1)
+	releaseServer := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		select {
+		case reqStarted <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+			select {
+			case reqCanceled <- struct{}{}:
+			default:
+			}
+		case <-releaseServer:
+		}
+	}))
+	defer srv.Close()
+	defer close(releaseServer)
+
+	attStore, err := host.NewDiskAttachmentStore(filepath.Join(t.TempDir(), "att"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta, err := attStore.PutStream(ctx, "report.txt", "text/plain", strings.NewReader("payload"), 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	inst := startInlinePlugin(
+		t,
+		`{
+			"id":"att-cancel","name":"AttCancel","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua",
+			"permissions":{"network":["127.0.0.1"],"privateHosts":["127.0.0.1"],"attachments":true}
+		}`,
+		`
+			local attachments = require("bazaar.attachments")
+			local M = {}
+			function M.uploadSlow(attId, url)
+				return attachments.upload({
+					attachmentId = attId,
+					url = url,
+					fieldName = "file",
+				})
+			end
+			function M.connect() end
+			function M.send() return { status = "sent" } end
+			function M.disconnect() end
+			return M
+		`,
+		plugin.PermissionOverrides{},
+		plugin.InstanceConfig{InstanceID: "att-cancel-1", AttachmentStore: attStore},
+	)
+
+	callCtx, callCancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() {
+		_, callErr := inst.Call(callCtx, "uploadSlow", meta.ID, srv.URL+"/upload")
+		done <- callErr
+	}()
+
+	select {
+	case <-reqStarted:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for upload request to reach server")
+	}
+	callCancel()
+
+	select {
+	case <-reqCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected HTTP upload request to be canceled promptly when Instance.Call context is canceled")
+	}
+	if err := <-done; err == nil {
+		t.Fatal("expected canceled upload call to return an error")
+	}
+}
+
+type blockingCollectionStore struct {
+	started  chan struct{}
+	canceled chan struct{}
+}
+
+func (s *blockingCollectionStore) Put(ctx context.Context, _, _, _, _ string, _ map[string]any) error {
+	select {
+	case s.started <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	select {
+	case s.canceled <- struct{}{}:
+	default:
+	}
+	return ctx.Err()
+}
+
+func (s *blockingCollectionStore) Get(ctx context.Context, _, _, _, _ string) (map[string]any, bool, error) {
+	return nil, false, ctx.Err()
+}
+
+func (s *blockingCollectionStore) Delete(ctx context.Context, _, _, _, _ string) error {
+	return ctx.Err()
+}
+
+func (s *blockingCollectionStore) Query(ctx context.Context, _, _, _ string, _ host.CollectionQuery) ([]map[string]any, error) {
+	return nil, ctx.Err()
+}
+
+func (s *blockingCollectionStore) Count(ctx context.Context, _, _, _ string, _ map[string]any) (int64, error) {
+	return 0, ctx.Err()
+}
+
+func TestCollectionsCanceledWithCallContext(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	store := &blockingCollectionStore{
+		started:  make(chan struct{}, 1),
+		canceled: make(chan struct{}, 1),
+	}
+
+	inst := startInlinePlugin(
+		t,
+		`{
+			"id":"col-cancel","name":"ColCancel","kind":"channel","version":"0.4.0","apiVersion":1,"minHostVersion":"0.4.0","main":"index.lua",
+			"collections":{"items":{"indexes":{"tag":"string"}}}
+		}`,
+		`
+			local cols = require("bazaar.collections")
+			local M = {}
+			function M.putSlow()
+				cols.put("items", "doc1", { tag = "v1" })
+				return true
+			end
+			function M.connect() end
+			function M.send() return { status = "sent" } end
+			function M.disconnect() end
+			return M
+		`,
+		plugin.PermissionOverrides{},
+		plugin.InstanceConfig{InstanceID: "col-cancel-1", CollectionStore: store},
+	)
+
+	callCtx, callCancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() {
+		_, callErr := inst.Call(callCtx, "putSlow")
+		done <- callErr
+	}()
+
+	select {
+	case <-store.started:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for collection Put to start")
+	}
+	callCancel()
+
+	select {
+	case <-store.canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected collection Put context to cancel promptly on Instance.Call cancellation")
+	}
+	if err := <-done; err == nil {
+		t.Fatal("expected canceled putSlow call to return an error")
+	}
+}

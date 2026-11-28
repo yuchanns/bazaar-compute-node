@@ -139,6 +139,7 @@ local call_ids = {} -- [co] = go_call_id for Go-initiated Instance.Call tasks
 local pending_ops = {} -- [op_id] = co suspended on Go async host op
 local waiting = {} -- [token] = co for single-waiter bazaar.task.wait
 local multi_waiting = {} -- [token] = { co1, co2, ... } for bazaar.task.multi_wait
+local wait_cleanup = {} -- [co] = fn() invoked if co is canceled/closed while waiting
 
 -- O(1) FIFO wakeup queue preserving nil varargs via table.pack.
 local wakeup_queue = {}
@@ -207,10 +208,19 @@ local function new_thread(fn)
 	return co
 end
 
+local function clear_wait_cleanup(co)
+	local fn = wait_cleanup[co]
+	if fn ~= nil then
+		wait_cleanup[co] = nil
+		pcall(fn)
+	end
+end
+
 local function finish_task_error(co, err)
 	local cid = call_ids[co]
 	call_ids[co] = nil
 	active_tasks[co] = nil
+	clear_wait_cleanup(co)
 	pcall(raw_close, co)
 	local msg = type(err) == "string" and err or tostring(err)
 	if cid ~= nil then
@@ -375,11 +385,15 @@ function task.timeout(ms, fn, ...)
 	return t
 end
 
-local function finish_wait(state, ok, ...)
+local function finish_wait(co, state, ok, ...)
+	if co ~= nil then
+		wait_cleanup[co] = nil
+	end
 	if state ~= nil then
 		state.done = true
 		if state.timer ~= nil then
 			state.timer:cancel()
+			state.timer = nil
 		end
 	end
 	if ok then
@@ -401,6 +415,13 @@ function task.wait(token, timeoutMs)
 	if timeoutMs ~= nil then
 		local t = assert_timers("bazaar.task.wait").create(timeoutMs)
 		state = { done = false, timer = t }
+		wait_cleanup[co] = function()
+			state.done = true
+			if state.timer ~= nil then
+				state.timer:cancel()
+				state.timer = nil
+			end
+		end
 	end
 	waiting[token] = co
 	if state ~= nil then
@@ -412,12 +433,14 @@ function task.wait(token, timeoutMs)
 			local ok = pcall(t.wait, t)
 			if ok and not state.done and waiting[token] == co then
 				state.done = true
+				state.timer = nil
 				waiting[token] = nil
+				wait_cleanup[co] = nil
 				enqueue_wakeup(co, false, "timeout")
 			end
 		end)
 	end
-	return finish_wait(state, raw_yield(YIELD_WAIT))
+	return finish_wait(co, state, raw_yield(YIELD_WAIT))
 end
 
 function task.wakeup(token, ...)
@@ -457,7 +480,7 @@ function task.multi_wait(token)
 	else
 		multi_waiting[token] = { co }
 	end
-	return finish_wait(nil, raw_yield(YIELD_WAIT))
+	return finish_wait(co, nil, raw_yield(YIELD_WAIT))
 end
 
 function task.multi_wakeup(token, ...)
@@ -564,6 +587,17 @@ do
 		end
 	end
 
+	local function compact_send_head(self)
+		local q = self._send_q
+		while self._send_head <= self._send_tail and q[self._send_head] == nil do
+			self._send_head = self._send_head + 1
+		end
+		if self._send_head > self._send_tail then
+			self._send_head = 1
+			self._send_tail = 0
+		end
+	end
+
 	local function pop_live_recv_waiter(self)
 		local q = self._recv_q
 		while self._recv_head <= self._recv_tail do
@@ -575,7 +609,15 @@ do
 				self._recv_tail = 0
 			end
 			if w ~= nil and not w.state.done then
-				return w
+				if active_tasks[w.co] then
+					return w
+				end
+				w.state.done = true
+				wait_cleanup[w.co] = nil
+				if w.state.timer ~= nil then
+					w.state.timer:cancel()
+					w.state.timer = nil
+				end
 			end
 		end
 		return nil
@@ -583,7 +625,7 @@ do
 
 	local function pop_send_waiter(self)
 		local q = self._send_q
-		if self._send_head <= self._send_tail then
+		while self._send_head <= self._send_tail do
 			local sw = q[self._send_head]
 			q[self._send_head] = nil
 			self._send_head = self._send_head + 1
@@ -591,7 +633,13 @@ do
 				self._send_head = 1
 				self._send_tail = 0
 			end
-			return sw
+			if sw ~= nil and not sw.done then
+				if active_tasks[sw.co] then
+					return sw
+				end
+				sw.done = true
+				wait_cleanup[sw.co] = nil
+			end
 		end
 		return nil
 	end
@@ -614,8 +662,10 @@ do
 		local w = pop_live_recv_waiter(self)
 		if w ~= nil then
 			w.state.done = true
+			wait_cleanup[w.co] = nil
 			if w.state.timer ~= nil then
 				w.state.timer:cancel()
+				w.state.timer = nil
 			end
 			enqueue_wakeup(w.co, true, val, true)
 			return true
@@ -638,8 +688,19 @@ do
 		end
 		local co = assert_task_coro("channel:send")
 		self._send_tail = self._send_tail + 1
-		self._send_q[self._send_tail] = { co = co, val = val }
+		local slot = self._send_tail
+		local sw = { co = co, val = val, done = false }
+		self._send_q[slot] = sw
+		wait_cleanup[co] = function()
+			if not sw.done then
+				sw.done = true
+				self._send_q[slot] = nil
+				compact_send_head(self)
+			end
+		end
 		local wok, werr = raw_yield(YIELD_WAIT)
+		wait_cleanup[co] = nil
+		sw.done = true
 		if not wok then
 			error(werr or "channel closed", 2)
 		end
@@ -657,6 +718,8 @@ do
 			end
 			local sw = pop_send_waiter(self)
 			if sw ~= nil then
+				sw.done = true
+				wait_cleanup[sw.co] = nil
 				self._buf_tail = self._buf_tail + 1
 				self._buf[self._buf_tail] = sw.val
 				enqueue_wakeup(sw.co, true)
@@ -682,6 +745,17 @@ do
 		self._recv_tail = self._recv_tail + 1
 		local slot = self._recv_tail
 		self._recv_q[slot] = { co = co, state = state }
+		wait_cleanup[co] = function()
+			if not state.done then
+				state.done = true
+				if state.timer ~= nil then
+					state.timer:cancel()
+					state.timer = nil
+				end
+				self._recv_q[slot] = nil
+				compact_recv_head(self)
+			end
+		end
 		if state.timer ~= nil then
 			local t = state.timer
 			task.fork(function()
@@ -692,13 +766,14 @@ do
 				if tok and not state.done then
 					state.done = true
 					state.timer = nil
+					wait_cleanup[co] = nil
 					self._recv_q[slot] = nil
 					compact_recv_head(self)
 					enqueue_wakeup(co, true, nil, "timeout")
 				end
 			end)
 		end
-		return finish_wait(state, raw_yield(YIELD_WAIT))
+		return finish_wait(co, state, raw_yield(YIELD_WAIT))
 	end
 
 	function Channel:close()
@@ -712,8 +787,10 @@ do
 				break
 			end
 			w.state.done = true
+			wait_cleanup[w.co] = nil
 			if w.state.timer ~= nil then
 				w.state.timer:cancel()
+				w.state.timer = nil
 			end
 			enqueue_wakeup(w.co, true, nil, false)
 		end
@@ -722,6 +799,8 @@ do
 			if sw == nil then
 				break
 			end
+			sw.done = true
+			wait_cleanup[sw.co] = nil
 			enqueue_wakeup(sw.co, false, "channel closed")
 		end
 	end
@@ -830,6 +909,7 @@ function control.cancel_call(call_id, err_msg)
 	end
 	call_ids[target_co] = nil
 	active_tasks[target_co] = nil
+	clear_wait_cleanup(target_co)
 	for op_id, co in pairs(pending_ops) do
 		if co == target_co then
 			pending_ops[op_id] = nil
@@ -889,6 +969,9 @@ function control.close()
 	end
 	for k in pairs(multi_waiting) do
 		multi_waiting[k] = nil
+	end
+	for co in pairs(wait_cleanup) do
+		clear_wait_cleanup(co)
 	end
 	for i = wakeup_head, wakeup_tail do
 		wakeup_queue[i] = nil
