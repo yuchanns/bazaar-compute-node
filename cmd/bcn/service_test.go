@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -234,5 +236,30 @@ func TestDeprecatedTopLevelServiceShortcuts(t *testing.T) {
 	}
 	if !strings.Contains(errOut, "deprecated") {
 		t.Fatalf("expected deprecation notice on stderr/stdout, got errOut=%q out=%q", errOut, out)
+	}
+}
+
+func TestServiceInstallUsesBootstrapLogDir(t *testing.T) {
+	home := t.TempDir()
+	customDir := filepath.Join(t.TempDir(), "custom-bcn-logs")
+	if err := os.WriteFile(filepath.Join(home, "bootstrap.toml"), []byte("[logging]\ndir = "+`"`+filepath.ToSlash(customDir)+`"`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var captured service.Spec
+	backend := serviceBackend{
+		install: func(spec service.Spec) (string, error) {
+			captured = spec
+			return filepath.Join(home, "service.conf"), nil
+		},
+	}
+	out, _, err := execServiceTestCmd(t, home, false, backend, "service", "install")
+	if err != nil {
+		t.Fatalf("service install failed: %v", err)
+	}
+	if filepath.Clean(captured.LogDir) != filepath.Clean(customDir) {
+		t.Fatalf("expected service.Spec.LogDir=%q, got %q", customDir, captured.LogDir)
+	}
+	if !strings.Contains(out, filepath.Clean(customDir)) {
+		t.Fatalf("expected custom log dir in install summary:\n%s", out)
 	}
 }

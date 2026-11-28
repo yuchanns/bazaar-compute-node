@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -697,5 +698,88 @@ cache = true
 	time.Sleep(120 * time.Millisecond)
 	if reverted.Load() {
 		t.Fatal("delayed revision-1 watch event bypassed revision guard when cache write failed")
+	}
+}
+
+func TestBootstrapLoggingConfigDefaultsCustomAndValidation(t *testing.T) {
+	home := t.TempDir()
+
+	// Missing bootstrap.toml returns defaults.
+	def, err := bootstrap.Load(home, "")
+	if err != nil {
+		t.Fatalf("Load default: %v", err)
+	}
+	if def.Logging.Dir != filepath.Join(home, "logs") {
+		t.Fatalf("expected default log dir %s, got %s", filepath.Join(home, "logs"), def.Logging.Dir)
+	}
+	if def.Logging.Level != "info" || def.LogLevel != "info" || def.Logging.Format != "json" || def.Logging.RetentionDays != 7 {
+		t.Fatalf("unexpected default logging config: %+v", def.Logging)
+	}
+	if maxB, err := def.Logging.MaxSizeBytes(); err != nil || maxB != 20*1024*1024 {
+		t.Fatalf("expected default 20MiB, got %d (err=%v)", maxB, err)
+	}
+
+	// Custom [logging] with relative dir, size unit, retention, text format, and level precedence over legacy log_level.
+	bootPath := filepath.Join(home, "bootstrap.toml")
+	if err := os.WriteFile(bootPath, []byte(`
+log_level = "error"
+
+[logging]
+dir = "custom-logs"
+level = "debug"
+format = "text"
+max_size = "50MB"
+retention_days = 14
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	custom, err := bootstrap.Load(home, "")
+	if err != nil {
+		t.Fatalf("Load custom: %v", err)
+	}
+	if custom.Logging.Dir != filepath.Join(home, "custom-logs") {
+		t.Fatalf("expected relative dir resolved against homeDir, got %q", custom.Logging.Dir)
+	}
+	if custom.Logging.Level != "debug" || custom.LogLevel != "debug" {
+		t.Fatalf("expected [logging].level to take precedence over log_level, got %+v", custom)
+	}
+	if lvl, err := custom.Logging.SlogLevel(); err != nil || lvl != slog.LevelDebug {
+		t.Fatalf("expected slog.LevelDebug, got %v (err=%v)", lvl, err)
+	}
+	if custom.Logging.Format != "text" || custom.Logging.RetentionDays != 14 {
+		t.Fatalf("unexpected custom logging fields: %+v", custom.Logging)
+	}
+	if maxB, err := custom.Logging.MaxSizeBytes(); err != nil || maxB != 50*1000*1000 {
+		t.Fatalf("expected 50MB = 50000000, got %d (err=%v)", maxB, err)
+	}
+
+	// Legacy top-level log_level still works when [logging].level is omitted.
+	if err := os.WriteFile(bootPath, []byte("log_level = \"warn\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := bootstrap.Load(home, "")
+	if err != nil {
+		t.Fatalf("Load legacy log_level: %v", err)
+	}
+	if legacy.Logging.Level != "warn" || legacy.LogLevel != "warn" {
+		t.Fatalf("expected legacy log_level inherited, got %+v", legacy)
+	}
+
+	// Invalid values fail fast.
+	for _, tc := range []struct {
+		name string
+		doc  string
+	}{
+		{"bad_level", "[logging]\nlevel = \"verbose\"\n"},
+		{"bad_format", "[logging]\nformat = \"xml\"\n"},
+		{"bad_max_size", "[logging]\nmax_size = \"-5MB\"\n"},
+		{"zero_retention", "[logging]\nretention_days = 0\n"},
+	} {
+		if err := os.WriteFile(bootPath, []byte(tc.doc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := bootstrap.Load(home, ""); err == nil {
+			t.Fatalf("%s: expected validation error, got nil", tc.name)
+		}
 	}
 }

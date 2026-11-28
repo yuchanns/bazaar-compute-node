@@ -1,8 +1,10 @@
 package orchestrator_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -2393,4 +2395,117 @@ func TestReusedDeadSessionReconcilesAndResumesOnceWithoutBan(t *testing.T) {
 			t.Fatalf("unexpected ban/error event after silent dead-session recovery: %+v", ev)
 		}
 	}
+}
+
+type syncedLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncedLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncedLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestOrchestratorSlogReceivesPluginAndAuditLogs(t *testing.T) {
+	home := t.TempDir()
+	store := plugin.NewPackageStore(home, plugin.HostNode, "0.4.0")
+	installInlinePlugin(t, store, `
+id = "log-bridge"
+name = "Log Bridge"
+kind = "bridge"
+version = "0.1.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+
+[config_schema]
+type = "object"
+[config_schema.properties.apiToken]
+type = "string"
+write_only = true
+`, `
+local secrets = require("bazaar.secrets")
+local log = require("bazaar.log")
+local M = {}
+function M.start(ctx, cfg)
+	local tok = secrets.get("apiToken")
+	log.info("bridge ready token=" .. tok, { step = "boot", leaked = tok })
+	return {}
+end
+function M.stop() end
+return M
+`)
+
+	db, err := storage.Open(t.Context(), storage.Target{Driver: storage.DialectSQLite, DSN: ":memory:"})
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	const secretVal = "super-secret-bridge-token-999"
+	cfg := config.Config{
+		Version: config.CurrentVersion,
+		Bridges: []config.PluginConfig{{
+			ID:       "log-1",
+			PluginID: "log-bridge",
+			Options:  map[string]any{"apiToken": secretVal},
+		}},
+	}
+	if _, err := config.NewFileStore(home).Save(cfg, -1); err != nil {
+		t.Fatalf("Save config: %v", err)
+	}
+
+	var logBuf syncedLogBuffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	orch, err := orchestrator.New(orchestrator.Options{
+		HomeDir:              home,
+		HostVersion:          "0.4.0",
+		Store:                store,
+		DBSource:             db,
+		Logger:               logger,
+		QuotaPollInterval:    -1,
+		VersionCheckInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("orchestrator.New: %v", err)
+	}
+	if err := orch.Start(t.Context()); err != nil {
+		t.Fatalf("orch.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = orch.Stop(context.Background()) })
+
+	var sawPluginLog, sawAuditLog bool
+	waitUntil(t, 4*time.Second, func() bool {
+		raw := logBuf.String()
+		if strings.Contains(raw, secretVal) {
+			t.Fatalf("raw write_only secret leaked into slog output:\n%s", raw)
+		}
+		for line := range strings.SplitSeq(strings.TrimSpace(raw), "\n") {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			var rec map[string]any
+			if json.Unmarshal([]byte(line), &rec) != nil {
+				continue
+			}
+			if rec["source"] == "plugin" && rec["plugin_id"] == "log-bridge" && rec["instance_id"] == "bridge-log-1" {
+				if msg, _ := rec["msg"].(string); strings.Contains(msg, "[REDACTED]") {
+					sawPluginLog = true
+				}
+			}
+			if rec["source"] == "audit" && rec["msg"] == "node.started" {
+				sawAuditLog = true
+			}
+		}
+		return sawPluginLog && sawAuditLog
+	}, "plugin and audit slog records")
 }

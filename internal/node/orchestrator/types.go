@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -51,6 +52,7 @@ type Options struct {
 	SpaceNet        *spacenet.Node
 	SpaceNetOptions []spacenet.Option
 	WebhookAddr     string
+	Logger          *slog.Logger
 
 	// Optional overrides for deterministic tests & tuning.
 	HarnessBanDuration   time.Duration
@@ -69,7 +71,8 @@ type Options struct {
 // Orchestrator coordinates all configured agents, channels, harnesses, reminders,
 // bridges, IPC commands, and live config reloads inside a single BCN process.
 type Orchestrator struct {
-	opts Options
+	opts   Options
+	logger *slog.Logger
 
 	wheel          *timerwheel.Wheel
 	ownWheel       bool

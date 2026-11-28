@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"uuid"
 
@@ -27,8 +30,9 @@ type AuditEvent struct {
 
 // EventBus persists structured events into audit_events and fans them out to bridge subscribers.
 type EventBus struct {
-	dbSrc storage.DBSource
-	runID string
+	dbSrc  storage.DBSource
+	runID  string
+	logger atomic.Pointer[slog.Logger]
 
 	mu   sync.RWMutex
 	subs map[uint64]chan AuditEvent
@@ -42,6 +46,62 @@ func NewEventBus(dbSrc storage.DBSource) *EventBus {
 		runID: uuid.NewV7().String(),
 		subs:  make(map[uint64]chan AuditEvent),
 	}
+}
+
+// SetLogger attaches an optional standard slog.Logger to record every published audit event.
+func (b *EventBus) SetLogger(l *slog.Logger) {
+	if b == nil {
+		return
+	}
+	b.logger.Store(l)
+}
+
+func auditEventLogLevel(eventType string) slog.Level {
+	ev := strings.ToLower(strings.TrimSpace(eventType))
+	switch {
+	case strings.HasSuffix(ev, ".error"),
+		strings.HasSuffix(ev, "_error"),
+		strings.HasSuffix(ev, ".failed"),
+		strings.HasSuffix(ev, "_failed"):
+		return slog.LevelError
+	case strings.HasSuffix(ev, ".disconnected"),
+		strings.HasSuffix(ev, "_disconnected"),
+		strings.HasSuffix(ev, ".banned"),
+		strings.HasSuffix(ev, "_expired"):
+		return slog.LevelWarn
+	default:
+		return slog.LevelInfo
+	}
+}
+
+func (b *EventBus) logEvent(ctx context.Context, ev AuditEvent) {
+	l := b.logger.Load()
+	if l == nil {
+		return
+	}
+	lvl := auditEventLogLevel(ev.Type)
+	if !l.Enabled(ctx, lvl) {
+		return
+	}
+	attrs := make([]slog.Attr, 0, 7)
+	attrs = append(attrs,
+		slog.String("source", "audit"),
+		slog.Int64("seq", ev.Seq),
+		slog.String("run_id", ev.RunID),
+	)
+	if ev.AgentID != "" {
+		attrs = append(attrs, slog.String("agent_id", ev.AgentID))
+	}
+	if ev.ActorID != "" {
+		attrs = append(attrs, slog.String("actor_id", ev.ActorID))
+	}
+	if ev.PluginID != "" {
+		attrs = append(attrs, slog.String("plugin_id", ev.PluginID))
+	}
+	if len(ev.Payload) > 0 {
+		attrs = append(attrs, slog.Any("payload", ev.Payload))
+	}
+	l.LogAttrs(ctx, lvl, ev.Type, attrs...)
 }
 
 // RunID returns the current node process run identifier.
@@ -98,6 +158,8 @@ func (b *EventBus) Publish(ctx context.Context, eventType, agentID, actorID, plu
 		Payload:   payload,
 		CreatedAt: nowMs,
 	}
+
+	b.logEvent(ctx, ev)
 
 	b.mu.RLock()
 	for _, ch := range b.subs {
