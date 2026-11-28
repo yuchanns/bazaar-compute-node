@@ -1,0 +1,1857 @@
+package orchestrator_test
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/yuchanns/bazaar-compute-node/internal/node/bcc"
+	"github.com/yuchanns/bazaar-compute-node/internal/node/channel"
+	"github.com/yuchanns/bazaar-compute-node/internal/node/config"
+	"github.com/yuchanns/bazaar-compute-node/internal/node/conversation"
+	"github.com/yuchanns/bazaar-compute-node/internal/node/ipc"
+	"github.com/yuchanns/bazaar-compute-node/internal/node/orchestrator"
+	"github.com/yuchanns/bazaar-compute-node/internal/node/reminder"
+	"github.com/yuchanns/bazaar-compute-node/internal/node/templates"
+	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
+	"github.com/yuchanns/bazaar-compute-node/internal/plugin/host"
+	"github.com/yuchanns/bazaar-compute-node/internal/storage"
+	"github.com/yuchanns/bazaar-compute-node/internal/upgrade"
+)
+
+func installInlinePlugin(t *testing.T, store *plugin.PackageStore, manifestJSON, luaCode string) {
+	t.Helper()
+	rawZip, err := plugin.PackArchive(map[string][]byte{
+		"plugin.json": []byte(manifestJSON),
+		"index.lua":   []byte(luaCode),
+	})
+	if err != nil {
+		t.Fatalf("PackArchive: %v", err)
+	}
+	zipPath := filepath.Join(t.TempDir(), "plugin.zip")
+	if err := os.WriteFile(zipPath, rawZip, 0o600); err != nil {
+		t.Fatalf("WriteFile zip: %v", err)
+	}
+	if _, err := store.Install(t.Context(), plugin.InstallOptions{
+		ArchivePath: zipPath,
+		Approver:    func(plugin.ApprovalPrompt) (bool, error) { return true, nil },
+	}); err != nil {
+		t.Fatalf("store.Install: %v", err)
+	}
+}
+
+type fakeChannelServer struct {
+	mu           sync.Mutex
+	sent         []map[string]any
+	prompts      []map[string]any
+	cancels      []map[string]any
+	typingEvents []map[string]any
+	inboundCh    chan map[string]any
+	srv          *httptest.Server
+}
+
+func newFakeChannelServer(t *testing.T) *fakeChannelServer {
+	t.Helper()
+	fc := &fakeChannelServer{
+		inboundCh: make(chan map[string]any, 64),
+	}
+	fc.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		switch r.URL.Path {
+		case "/poll":
+			select {
+			case ev := <-fc.inboundCh:
+				_ = json.NewEncoder(w).Encode(ev)
+			case <-time.After(150 * time.Millisecond):
+				w.WriteHeader(http.StatusNoContent)
+			case <-r.Context().Done():
+			}
+		case "/send":
+			fc.mu.Lock()
+			fc.sent = append(fc.sent, body)
+			id := len(fc.sent)
+			fc.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "sent", "ids": []string{strings.ReplaceAll(time.Now().Format("150405"), "", "") + "-" + string(rune('a'+id))}})
+		case "/prompt":
+			fc.mu.Lock()
+			fc.prompts = append(fc.prompts, body)
+			fc.mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		case "/cancel":
+			fc.mu.Lock()
+			fc.cancels = append(fc.cancels, body)
+			fc.mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		case "/typing":
+			fc.mu.Lock()
+			fc.typingEvents = append(fc.typingEvents, body)
+			fc.mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(fc.srv.Close)
+	return fc
+}
+
+func (fc *fakeChannelServer) push(ev map[string]any) {
+	fc.inboundCh <- ev
+}
+
+func (fc *fakeChannelServer) sentList() []map[string]any {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	out := make([]map[string]any, len(fc.sent))
+	copy(out, fc.sent)
+	return out
+}
+
+func (fc *fakeChannelServer) promptList() []map[string]any {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	out := make([]map[string]any, len(fc.prompts))
+	copy(out, fc.prompts)
+	return out
+}
+
+func (fc *fakeChannelServer) cancelList() []map[string]any {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	out := make([]map[string]any, len(fc.cancels))
+	copy(out, fc.cancels)
+	return out
+}
+
+func installFakeChannelPlugin(t *testing.T, store *plugin.PackageStore) {
+	t.Helper()
+	installInlinePlugin(t, store, `{
+		"id": "chan-fake",
+		"name": "Fake Channel",
+		"kind": "channel",
+		"version": "0.4.0",
+		"apiVersion": 1,
+		"minHostVersion": "0.4.0",
+		"main": "index.lua",
+		"capabilities": ["typing", "interactive_prompt", "dm_resolve", "conversation_key"],
+		"permissions": {"network": ["127.0.0.1"], "privateHosts": ["127.0.0.1"]}
+	}`, `
+		local http = require("bazaar.http")
+		local json = require("bazaar.json")
+		local task = require("bazaar.task")
+		local M = {}
+		local baseUrl = ""
+		local stopping = false
+
+		function M.connect(ctx, cfg, emit)
+			baseUrl = cfg.baseUrl
+			stopping = false
+			emit({ type = "connected", identity = { id = cfg.botId or "bot-1", name = cfg.botName or "FakeBot", username = cfg.botUser or "fakebot" } })
+			task.fork(function()
+				while not stopping do
+					local ok, res = pcall(http.request, { url = baseUrl .. "/poll", method = "GET", timeoutMs = 2000 })
+					if stopping then break end
+					if ok and res and res.status == 200 and res.body and #res.body > 0 then
+						local decOk, ev = pcall(json.decode, res.body)
+						if decOk and type(ev) == "table" and ev.type then
+							emit(ev)
+						end
+					else
+						task.sleep(15)
+					end
+				end
+			end)
+		end
+
+		function M.send(req)
+			local res = http.request({
+				url = baseUrl .. "/send",
+				method = "POST",
+				headers = { ["Content-Type"] = "application/json" },
+				body = json.encode(req),
+			})
+			return json.decode(res.body)
+		end
+
+		function M.setTyping(target, active, meta)
+			pcall(http.request, {
+				url = baseUrl .. "/typing",
+				method = "POST",
+				headers = { ["Content-Type"] = "application/json" },
+				body = json.encode({ target = target, active = active, meta = meta }),
+			})
+		end
+
+		function M.promptInteraction(prompt)
+			http.request({
+				url = baseUrl .. "/prompt",
+				method = "POST",
+				headers = { ["Content-Type"] = "application/json" },
+				body = json.encode(prompt),
+			})
+		end
+
+		function M.cancelInteraction(promptId, reason)
+			pcall(http.request, {
+				url = baseUrl .. "/cancel",
+				method = "POST",
+				headers = { ["Content-Type"] = "application/json" },
+				body = json.encode({ promptId = promptId, reason = reason }),
+			})
+		end
+
+		function M.resolveDM(query, contact)
+			return "dm_chat:" .. (contact and contact.senderId or query)
+		end
+
+		function M.conversationKey(target)
+			return target
+		end
+
+		function M.disconnect()
+			stopping = true
+		end
+		return M
+	`)
+}
+
+type fakeHarnessServer struct {
+	mu            sync.Mutex
+	opens         []map[string]any
+	turns         []map[string]any
+	steers        []map[string]any
+	approvals     []map[string]any
+	inspectCalls  int
+	quotaCalls    int
+	hasBgJob      bool
+	failBgJob     bool
+	nextAction    func(turn map[string]any) map[string]any
+	steerAccepted bool
+	srv           *httptest.Server
+}
+
+func newFakeHarnessServer(t *testing.T) *fakeHarnessServer {
+	t.Helper()
+	fh := &fakeHarnessServer{
+		steerAccepted: true,
+	}
+	fh.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		switch r.URL.Path {
+		case "/open":
+			fh.mu.Lock()
+			fh.opens = append(fh.opens, body)
+			fh.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"providerThreadId": "prov-thread-1",
+				"model":            "test-model",
+			})
+		case "/turn":
+			fh.mu.Lock()
+			fh.turns = append(fh.turns, body)
+			fn := fh.nextAction
+			fh.mu.Unlock()
+			resp := map[string]any{"outcome": "completed"}
+			if fn != nil {
+				resp = fn(body)
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+		case "/steer":
+			fh.mu.Lock()
+			fh.steers = append(fh.steers, body)
+			acc := fh.steerAccepted
+			fh.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"accepted": acc})
+		case "/approval":
+			fh.mu.Lock()
+			fh.approvals = append(fh.approvals, body)
+			fh.mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		case "/inspect":
+			fh.mu.Lock()
+			fh.inspectCalls++
+			fh.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"available": true, "version": "1.2.3", "models": []string{"test-model"}})
+		case "/quota":
+			fh.mu.Lock()
+			fh.quotaCalls++
+			fh.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"observedAtMs": time.Now().UnixMilli(),
+				"windows":      []map[string]any{{"key": "5h", "label": "5h", "remainingPercent": 88.5}},
+			})
+		case "/bg":
+			fh.mu.Lock()
+			bg := fh.hasBgJob
+			fail := fh.failBgJob
+			fh.mu.Unlock()
+			if fail {
+				http.Error(w, "bg probe failed", http.StatusInternalServerError)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"hasBg": bg})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(fh.srv.Close)
+	return fh
+}
+
+func (fh *fakeHarnessServer) openList() []map[string]any {
+	fh.mu.Lock()
+	defer fh.mu.Unlock()
+	out := make([]map[string]any, len(fh.opens))
+	copy(out, fh.opens)
+	return out
+}
+
+func (fh *fakeHarnessServer) turnList() []map[string]any {
+	fh.mu.Lock()
+	defer fh.mu.Unlock()
+	out := make([]map[string]any, len(fh.turns))
+	copy(out, fh.turns)
+	return out
+}
+
+func (fh *fakeHarnessServer) steerList() []map[string]any {
+	fh.mu.Lock()
+	defer fh.mu.Unlock()
+	out := make([]map[string]any, len(fh.steers))
+	copy(out, fh.steers)
+	return out
+}
+
+func (fh *fakeHarnessServer) approvalList() []map[string]any {
+	fh.mu.Lock()
+	defer fh.mu.Unlock()
+	out := make([]map[string]any, len(fh.approvals))
+	copy(out, fh.approvals)
+	return out
+}
+
+func installFakeHarnessPlugin(t *testing.T, store *plugin.PackageStore) {
+	t.Helper()
+	installInlinePlugin(t, store, `{
+		"id": "harn-fake",
+		"name": "Fake Harness",
+		"kind": "harness",
+		"version": "0.4.0",
+		"apiVersion": 1,
+		"minHostVersion": "0.4.0",
+		"main": "index.lua",
+		"capabilities": ["steer", "approval", "background_check", "inspect", "quota"],
+		"permissions": {"network": ["127.0.0.1"], "privateHosts": ["127.0.0.1"]}
+	}`, `
+		local http = require("bazaar.http")
+		local json = require("bazaar.json")
+		local task = require("bazaar.task")
+		local M = {}
+		local baseUrl = ""
+		local sessions = {}
+
+		function M.inspect(ctx, cfg)
+			local res = http.request({ url = cfg.baseUrl .. "/inspect", method = "GET" })
+			return json.decode(res.body)
+		end
+
+		function M.readQuota(ctx, cfg)
+			local res = http.request({ url = cfg.baseUrl .. "/quota", method = "GET" })
+			return json.decode(res.body)
+		end
+
+		function M.openSession(ctx, cfg, input, emit)
+			baseUrl = cfg.baseUrl
+			local res = http.request({
+				url = baseUrl .. "/open",
+				method = "POST",
+				headers = { ["Content-Type"] = "application/json" },
+				body = json.encode(input),
+			})
+			local out = json.decode(res.body)
+			sessions[input.sessionId] = {
+				emit = emit,
+				env = input.env,
+				approvals = {},
+			}
+			emit({ type = "session_started", sessionId = input.sessionId, providerThreadId = out.providerThreadId, model = out.model })
+			return { sessionId = input.sessionId, providerThreadId = out.providerThreadId, model = out.model }
+		end
+
+		function M.startTurn(sessionId, input)
+			local sess = sessions[sessionId]
+			assert(sess, "session not open")
+			sess.emit({ type = "turn_started", sessionId = sessionId, turnId = input.turnId })
+			local res = http.request({
+				url = baseUrl .. "/turn",
+				method = "POST",
+				headers = { ["Content-Type"] = "application/json" },
+				body = json.encode({ sessionId = sessionId, turnId = input.turnId, inputText = input.inputText, attachments = input.attachments, env = sess.env }),
+			})
+			local act = json.decode(res.body)
+			if act.usage then
+				sess.emit({ type = "usage_updated", sessionId = sessionId, turnId = input.turnId, usage = act.usage })
+			end
+			if act.approval then
+				local reqId = act.approval.requestId or "req-1"
+				local tok = {}
+				sess.approvals[reqId] = tok
+				sess.emit({
+					type = "approval_requested",
+					sessionId = sessionId,
+					turnId = input.turnId,
+					requestId = reqId,
+					title = act.approval.title or "Run shell",
+					action = act.approval.action or "exec",
+					allowedScopes = act.approval.allowedScopes,
+				})
+				if act.approval.wait then
+					local dec = task.wait(tok, 4000)
+					http.request({
+						url = baseUrl .. "/approval",
+						method = "POST",
+						headers = { ["Content-Type"] = "application/json" },
+						body = json.encode({ requestId = reqId, decision = dec }),
+					})
+				end
+			end
+			if act.sleepMs and act.sleepMs > 0 then
+				task.sleep(act.sleepMs)
+			end
+			if act.expireSession then
+				sess.emit({ type = "session_expired", sessionId = sessionId })
+			end
+			if act.outcome == "failed" then
+				sess.emit({
+					type = "turn_failed",
+					sessionId = sessionId,
+					turnId = input.turnId,
+					error = act.error or "boom",
+					failureReason = act.failureReason or "execution",
+					reconcile = act.reconcile == true,
+				})
+			elseif act.outcome == "cancelled" then
+				sess.emit({ type = "turn_cancelled", sessionId = sessionId, turnId = input.turnId })
+			else
+				sess.emit({ type = "turn_completed", sessionId = sessionId, turnId = input.turnId })
+			end
+		end
+
+		function M.steerTurn(sessionId, turnId, inputText)
+			local res = http.request({
+				url = baseUrl .. "/steer",
+				method = "POST",
+				headers = { ["Content-Type"] = "application/json" },
+				body = json.encode({ sessionId = sessionId, turnId = turnId, inputText = inputText }),
+			})
+			local out = json.decode(res.body)
+			return out.accepted == true
+		end
+
+		function M.respondApproval(sessionId, requestId, decision)
+			local sess = sessions[sessionId]
+			if sess and sess.approvals[requestId] then
+				local tok = sess.approvals[requestId]
+				sess.approvals[requestId] = nil
+				task.wakeup(tok, decision)
+			else
+				http.request({
+					url = baseUrl .. "/approval",
+					method = "POST",
+					headers = { ["Content-Type"] = "application/json" },
+					body = json.encode({ requestId = requestId, decision = decision }),
+				})
+			end
+		end
+
+		function M.hasBackgroundJob(sessionId)
+			local res = http.request({ url = baseUrl .. "/bg", method = "GET" })
+			if not res.ok then error("bg check failed") end
+			return json.decode(res.body).hasBg == true
+		end
+
+		function M.cancelTurn(sessionId, turnId) end
+
+		function M.closeSession(sessionId)
+			sessions[sessionId] = nil
+		end
+		return M
+	`)
+}
+
+func waitUntil(t *testing.T, timeout time.Duration, cond func() bool, msg string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting: %s", msg)
+}
+
+func newTestOrchestrator(t *testing.T, cfg config.Config, mutateOpts func(*orchestrator.Options)) (*orchestrator.Orchestrator, *plugin.PackageStore) {
+	t.Helper()
+	home := t.TempDir()
+	db, err := storage.Open(t.Context(), storage.Target{
+		Driver: storage.DialectSQLite,
+		DSN:    ":memory:",
+	})
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	store := plugin.NewPackageStore(home, plugin.HostNode, "0.4.0")
+	installFakeChannelPlugin(t, store)
+	installFakeHarnessPlugin(t, store)
+
+	fs := config.NewFileStore(home)
+	if _, err := fs.Save(cfg, -1); err != nil {
+		t.Fatalf("config.FileStore.Save: %v", err)
+	}
+
+	zero := 0
+	opts := orchestrator.Options{
+		HomeDir:              home,
+		HostVersion:          "0.4.0",
+		Store:                store,
+		DBSource:             db,
+		SteerDebounce:        80 * time.Millisecond,
+		ApprovalTimeout:      2 * time.Second,
+		TurnTimeout:          10 * time.Second,
+		QuotaPollInterval:    -1,
+		VersionCheckInterval: -1,
+		OpenSessionRetries:   &zero,
+		OpenRetryBaseDelay:   10 * time.Millisecond,
+	}
+	if mutateOpts != nil {
+		mutateOpts(&opts)
+	}
+	orch, err := orchestrator.New(opts)
+	if err != nil {
+		t.Fatalf("orchestrator.New: %v", err)
+	}
+	if err := orch.Start(t.Context()); err != nil {
+		t.Fatalf("orch.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = orch.Stop(context.Background()) })
+	return orch, store
+}
+
+func TestEndToEndReviewApprovalNoticeBCCSendAndUsage(t *testing.T) {
+	chSrv := newFakeChannelServer(t)
+	harnSrv := newFakeHarnessServer(t)
+
+	var ipcEndpoint, sessionToken string
+	var capturedMu sync.Mutex
+	var sawInstructions string
+	var sawNotice string
+
+	harnSrv.nextAction = func(turn map[string]any) map[string]any {
+		env, _ := turn["env"].(map[string]any)
+		capturedMu.Lock()
+		ipcEndpoint, _ = env["BCN_IPC_ENDPOINT"].(string)
+		sessionToken, _ = env["BCN_SESSION_TOKEN"].(string)
+		sawNotice, _ = turn["inputText"].(string)
+		capturedMu.Unlock()
+
+		// Simulate the agent invoking `bcc message check` and `bcc message send` over IPC!
+		client := &bcc.Client{Endpoint: ipcEndpoint, Token: sessionToken}
+		var chk conversation.CheckResult
+		if err := client.Call(context.Background(), bcc.MethodMessageCheck, map[string]any{}, &chk); err == nil && len(chk.Messages) > 0 {
+			var sendRes bcc.MessageSendResult
+			_ = client.Call(context.Background(), bcc.MethodMessageSend, bcc.MessageSendParams{
+				Target: chk.Messages[0].Target,
+				Body:   "Hello back from 0.4!",
+			}, &sendRes)
+		}
+		return map[string]any{
+			"outcome": "completed",
+			"usage":   map[string]any{"inputTokens": 120, "outputTokens": 45, "cachedInputTokens": 30},
+		}
+	}
+
+	agentID := config.NewAgentID()
+	cfg := config.Config{
+		Version: config.CurrentVersion,
+		Agents: []config.AgentConfig{{
+			ID:          agentID,
+			Name:        "Kana",
+			Mode:        config.ModeDangerousIndividual,
+			Sandbox:     config.SandboxDangerFullAccess,
+			ReviewReply: "Pending approval, hang tight!",
+			Channels: []config.PluginConfig{{
+				ID:       "ch-1",
+				PluginID: "chan-fake",
+				Options:  map[string]any{"baseUrl": chSrv.srv.URL, "botName": "KanaBot"},
+			}},
+			Harnesses: []config.PluginConfig{{
+				ID:       "h-1",
+				PluginID: "harn-fake",
+				Options:  map[string]any{"baseUrl": harnSrv.srv.URL},
+			}},
+		}},
+	}
+
+	orch, _ := newTestOrchestrator(t, cfg, nil)
+
+	// 1. Inbound DM from unreviewed user -> must NOT wake harness, MUST send review_reply!
+	chSrv.push(map[string]any{
+		"type":            "message",
+		"target":          "dm:u1",
+		"conversationKey": "dm:u1",
+		"kind":            "dm",
+		"providerMsgId":   "pm-1",
+		"senderId":        "u1",
+		"senderHandle":    "alice",
+		"senderName":      "Alice",
+		"senderType":      "human",
+		"body":            "Hi Kana!",
+		"mentionsAgent":   true,
+	})
+
+	waitUntil(t, 4*time.Second, func() bool {
+		return len(chSrv.sentList()) >= 1
+	}, "review reply sent to unapproved DM")
+	if got := chSrv.sentList()[0]["body"]; got != "Pending approval, hang tight!" {
+		t.Fatalf("unexpected review reply: %v", got)
+	}
+	if len(harnSrv.turnList()) != 0 {
+		t.Fatalf("expected 0 harness turns for unapproved conversation, got %d", len(harnSrv.turnList()))
+	}
+
+	// 2. Approve conversation via control.call (reviews.list + reviews.decide) -> activates buffered msg & wakes agent!
+	reviewsRaw, err := orch.HandleControl(t.Context(), "reviews.list", map[string]any{"status": "pending"})
+	if err != nil {
+		t.Fatalf("reviews.list: %v", err)
+	}
+	reviews := reviewsRaw.(map[string]any)["reviews"].([]conversation.Conversation)
+	if len(reviews) != 1 {
+		t.Fatalf("expected 1 pending review, got %d", len(reviews))
+	}
+
+	if _, err := orch.HandleControl(t.Context(), "reviews.decide", map[string]any{
+		"agentId":        agentID,
+		"conversationId": reviews[0].ID,
+		"decision":       "approved",
+	}); err != nil {
+		t.Fatalf("reviews.decide: %v", err)
+	}
+
+	waitUntil(t, 5*time.Second, func() bool {
+		return len(chSrv.sentList()) >= 2
+	}, "agent reply via bcc message send")
+
+	if got := chSrv.sentList()[1]["body"]; got != "Hello back from 0.4!" {
+		t.Fatalf("unexpected agent reply: %v", got)
+	}
+
+	// Verify 212-line 0.3 developer_instructions & content-free inbox notice & zero hot-path inspect!
+	opens := harnSrv.openList()
+	if len(opens) != 1 {
+		t.Fatalf("expected 1 openSession, got %d", len(opens))
+	}
+	sawInstructions, _ = opens[0]["instructions"].(string)
+	if !strings.Contains(sawInstructions, "You're Kana") || !strings.Contains(sawInstructions, "bcc message check") {
+		t.Fatalf("expected full 0.3 developer_instructions, got %q", sawInstructions[:min(len(sawInstructions), 160)])
+	}
+	capturedMu.Lock()
+	notice := sawNotice
+	capturedMu.Unlock()
+	if !strings.Contains(notice, "[inbox notice:") || strings.Contains(notice, "Hi Kana!") {
+		t.Fatalf("expected content-free inbox notice without raw body, got %q", notice)
+	}
+	harnSrv.mu.Lock()
+	inspCount := harnSrv.inspectCalls
+	harnSrv.mu.Unlock()
+	if inspCount != 0 {
+		t.Fatalf("inspect must NEVER be called on OpenSession hot path, got %d calls", inspCount)
+	}
+
+	// Verify daily usage & on-demand inspect + quota via control plane.
+	waitUntil(t, 3*time.Second, func() bool {
+		acts := orch.SnapshotActivity(t.Context(), false)
+		return len(acts) == 1 && acts[0].Usage.Input == 120 && acts[0].Usage.Output == 45
+	}, "usage tracked in AgentActivity")
+
+	inspReports, err := orch.InspectAgentHarnesses(t.Context(), agentID, true)
+	if err != nil || len(inspReports) != 1 || !inspReports[0].Result.Available {
+		t.Fatalf("expected on-demand inspect to succeed, got %+v err=%v", inspReports, err)
+	}
+	quotas := orch.SnapshotQuotas(t.Context(), agentID, true)
+	if len(quotas) != 1 || len(quotas[0].Runtimes) != 1 || quotas[0].Runtimes[0].Quota == nil {
+		t.Fatalf("expected quota snapshot, got %+v", quotas)
+	}
+}
+
+func TestMultiAgentChannelIsolationWhenSharingChannelID(t *testing.T) {
+	chA := newFakeChannelServer(t)
+	chB := newFakeChannelServer(t)
+	harnA := newFakeHarnessServer(t)
+	harnB := newFakeHarnessServer(t)
+
+	replyHandler := func(tag string) func(map[string]any) map[string]any {
+		return func(turn map[string]any) map[string]any {
+			env, _ := turn["env"].(map[string]any)
+			ep, _ := env["BCN_IPC_ENDPOINT"].(string)
+			tok, _ := env["BCN_SESSION_TOKEN"].(string)
+			c := &bcc.Client{Endpoint: ep, Token: tok}
+			var chk conversation.CheckResult
+			if err := c.Call(context.Background(), bcc.MethodMessageCheck, map[string]any{}, &chk); err == nil && len(chk.Messages) > 0 {
+				var out bcc.MessageSendResult
+				_ = c.Call(context.Background(), bcc.MethodMessageSend, bcc.MessageSendParams{
+					Target: chk.Messages[0].Target,
+					Body:   "reply-from-" + tag,
+				}, &out)
+			}
+			return map[string]any{"outcome": "completed"}
+		}
+	}
+	harnA.nextAction = replyHandler("A")
+	harnB.nextAction = replyHandler("B")
+
+	agentA := config.NewAgentID()
+	agentB := config.NewAgentID()
+	cfg := config.Config{
+		Version: config.CurrentVersion,
+		Agents: []config.AgentConfig{
+			{
+				ID:      agentA,
+				Name:    "AgentA",
+				Mode:    config.ModeSession,
+				Sandbox: config.SandboxWorkspaceWrite,
+				// BOTH agents intentionally share the SAME channel ID "chan-fake-1"!
+				Channels:  []config.PluginConfig{{ID: "chan-fake-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chA.srv.URL, "botId": "bot-a"}}},
+				Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnA.srv.URL}}},
+			},
+			{
+				ID:        agentB,
+				Name:      "AgentB",
+				Mode:      config.ModeSession,
+				Sandbox:   config.SandboxWorkspaceWrite,
+				Channels:  []config.PluginConfig{{ID: "chan-fake-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chB.srv.URL, "botId": "bot-b"}}},
+				Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnB.srv.URL}}},
+			},
+		},
+	}
+
+	orch, _ := newTestOrchestrator(t, cfg, nil)
+
+	// Pre-approve DM conversations on both agents using the same provider target "chat-shared".
+	for _, pair := range []struct {
+		agent string
+		ch    *fakeChannelServer
+	}{{agentA, chA}, {agentB, chB}} {
+		pair.ch.push(map[string]any{
+			"type": "message", "target": "chat-shared", "conversationKey": "chat-shared",
+			"kind": "dm", "providerMsgId": "m-1", "senderId": "u1", "senderHandle": "bob", "senderType": "human",
+			"body": "hello", "mentionsAgent": true,
+		})
+	}
+
+	waitUntil(t, 4*time.Second, func() bool {
+		lA, _ := orch.ConversationStore().ListConversations(t.Context(), agentA, conversation.ReviewPending)
+		lB, _ := orch.ConversationStore().ListConversations(t.Context(), agentB, conversation.ReviewPending)
+		return len(lA) == 1 && len(lB) == 1
+	}, "both pending conversations created")
+
+	lA, _ := orch.ConversationStore().ListConversations(t.Context(), agentA, conversation.ReviewPending)
+	lB, _ := orch.ConversationStore().ListConversations(t.Context(), agentB, conversation.ReviewPending)
+	_, _ = orch.HandleControl(t.Context(), "reviews.decide", map[string]any{"agentId": agentA, "conversationId": lA[0].ID, "decision": "approved"})
+	_, _ = orch.HandleControl(t.Context(), "reviews.decide", map[string]any{"agentId": agentB, "conversationId": lB[0].ID, "decision": "approved"})
+
+	waitUntil(t, 5*time.Second, func() bool {
+		return len(chA.sentList()) == 1 && len(chB.sentList()) == 1
+	}, "both agents replied on their own channel")
+
+	if got := chA.sentList()[0]["body"]; got != "reply-from-A" {
+		t.Fatalf("AgentA channel received wrong message: %v", got)
+	}
+	if got := chB.sentList()[0]["body"]; got != "reply-from-B" {
+		t.Fatalf("AgentB channel received wrong message: %v", got)
+	}
+}
+
+func TestHarnessFallbackBanReleaseAndInterruptedDoesNotBan(t *testing.T) {
+	chSrv := newFakeChannelServer(t)
+	h1 := newFakeHarnessServer(t)
+	h2 := newFakeHarnessServer(t)
+
+	h1.nextAction = func(turn map[string]any) map[string]any {
+		return map[string]any{"outcome": "failed", "error": "rate limit exceeded", "failureReason": "execution"}
+	}
+	h2.nextAction = func(turn map[string]any) map[string]any {
+		// Consume unread so turn doesn't repeat on subsequent events.
+		env, _ := turn["env"].(map[string]any)
+		c := &bcc.Client{Endpoint: env["BCN_IPC_ENDPOINT"].(string), Token: env["BCN_SESSION_TOKEN"].(string)}
+		var chk conversation.CheckResult
+		_ = c.Call(context.Background(), bcc.MethodMessageCheck, map[string]any{}, &chk)
+		return map[string]any{"outcome": "completed"}
+	}
+
+	agentID := config.NewAgentID()
+	cfg := config.Config{
+		Version: config.CurrentVersion,
+		Agents: []config.AgentConfig{{
+			ID:      agentID,
+			Name:    "FallbackBot",
+			Mode:    config.ModeSession,
+			Sandbox: config.SandboxWorkspaceWrite,
+			Channels: []config.PluginConfig{{
+				ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL},
+			}},
+			Harnesses: []config.PluginConfig{
+				{ID: "h-primary", PluginID: "harn-fake", Options: map[string]any{"baseUrl": h1.srv.URL}},
+				{ID: "h-backup", PluginID: "harn-fake", Options: map[string]any{"baseUrl": h2.srv.URL}},
+			},
+		}},
+	}
+
+	orch, _ := newTestOrchestrator(t, cfg, nil)
+
+	// Record and approve an inbound message.
+	chSrv.push(map[string]any{
+		"type": "message", "target": "dm:u1", "conversationKey": "dm:u1",
+		"kind": "dm", "providerMsgId": "fb-1", "senderId": "u1", "senderHandle": "u1", "senderType": "human",
+		"body": "trigger fallback", "mentionsAgent": true,
+	})
+	waitUntil(t, 4*time.Second, func() bool {
+		convs, _ := orch.ConversationStore().ListConversations(t.Context(), agentID, conversation.ReviewPending)
+		return len(convs) == 1
+	}, "pending conversation recorded")
+	convs, _ := orch.ConversationStore().ListConversations(t.Context(), agentID, conversation.ReviewPending)
+	_, _ = orch.HandleControl(t.Context(), "reviews.decide", map[string]any{"agentId": agentID, "conversationId": convs[0].ID, "decision": "approved"})
+
+	// h-primary fails -> banned -> h-backup succeeds with ZERO error message sent to user!
+	// Wait until Turn 1 has actually finished (actor no longer working) so fb-2 starts a fresh
+	// Turn 2 instead of racing with Turn 1's steer window on slower CI runners.
+	waitUntil(t, 5*time.Second, func() bool {
+		if len(h1.turnList()) != 1 || len(h2.turnList()) != 1 {
+			return false
+		}
+		acts := orch.SnapshotActivity(t.Context(), false)
+		return len(acts) == 1 && acts[0].Working == nil
+	}, "primary failed and backup finished turn 1")
+
+	acts := orch.SnapshotActivity(t.Context(), false)
+	if len(acts) != 1 || len(acts[0].Runtimes) != 2 {
+		t.Fatalf("unexpected activity: %+v", acts)
+	}
+	if acts[0].Runtimes[0].State != "banned" || acts[0].Runtimes[1].State != "running" {
+		t.Fatalf("expected primary=banned backup=running, got %+v", acts[0].Runtimes)
+	}
+	if len(chSrv.sentList()) != 0 {
+		t.Fatalf("expected no error message sent when backup succeeded, got %+v", chSrv.sentList())
+	}
+
+	// Now make h-backup return interrupted -> must NOT ban h-backup and must NOT send error feedback!
+	h2.mu.Lock()
+	h2.nextAction = func(turn map[string]any) map[string]any {
+		env, _ := turn["env"].(map[string]any)
+		c := &bcc.Client{Endpoint: env["BCN_IPC_ENDPOINT"].(string), Token: env["BCN_SESSION_TOKEN"].(string)}
+		var chk conversation.CheckResult
+		_ = c.Call(context.Background(), bcc.MethodMessageCheck, map[string]any{}, &chk)
+		return map[string]any{"outcome": "failed", "failureReason": "interrupted", "error": "user cancelled"}
+	}
+	h2.mu.Unlock()
+
+	chSrv.push(map[string]any{
+		"type": "message", "target": "dm:u1", "conversationKey": "dm:u1",
+		"kind": "dm", "providerMsgId": "fb-2", "senderId": "u1", "senderHandle": "u1", "senderType": "human",
+		"body": "interrupt me", "mentionsAgent": true,
+	})
+	waitUntil(t, 5*time.Second, func() bool {
+		return len(h2.turnList()) == 2
+	}, "second turn ran on h-backup")
+
+	time.Sleep(100 * time.Millisecond)
+	acts2 := orch.SnapshotActivity(t.Context(), false)
+	if acts2[0].Runtimes[1].State != "running" {
+		t.Fatalf("interrupted failure must NEVER ban harness, got state=%q", acts2[0].Runtimes[1].State)
+	}
+	if len(chSrv.sentList()) != 0 {
+		t.Fatalf("interrupted failure must NEVER send error feedback, got %+v", chSrv.sentList())
+	}
+}
+
+func TestSteerDeclinedRetainsPendingForNextTurn(t *testing.T) {
+	chSrv := newFakeChannelServer(t)
+	harnSrv := newFakeHarnessServer(t)
+
+	harnSrv.steerAccepted = false // Decline steer (P0 #5)!
+	turn1Entered := make(chan struct{}, 1)
+	releaseTurn1 := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseTurn1) }) }
+	defer release()
+	var turnCount int
+	var mu sync.Mutex
+
+	harnSrv.nextAction = func(turn map[string]any) map[string]any {
+		mu.Lock()
+		turnCount++
+		n := turnCount
+		mu.Unlock()
+
+		env, _ := turn["env"].(map[string]any)
+		c := &bcc.Client{Endpoint: env["BCN_IPC_ENDPOINT"].(string), Token: env["BCN_SESSION_TOKEN"].(string)}
+		if n == 1 {
+			var chk conversation.CheckResult
+			_ = c.Call(context.Background(), bcc.MethodMessageCheck, map[string]any{}, &chk)
+			select {
+			case turn1Entered <- struct{}{}:
+			default:
+			}
+			<-releaseTurn1
+			return map[string]any{"outcome": "completed"}
+		}
+		var chk conversation.CheckResult
+		_ = c.Call(context.Background(), bcc.MethodMessageCheck, map[string]any{}, &chk)
+		return map[string]any{"outcome": "completed"}
+	}
+
+	agentID := config.NewAgentID()
+	cfg := config.Config{
+		Version: config.CurrentVersion,
+		Agents: []config.AgentConfig{{
+			ID:        agentID,
+			Name:      "SteerBot",
+			Mode:      config.ModeSession,
+			Sandbox:   config.SandboxWorkspaceWrite,
+			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
+		}},
+	}
+	orch, _ := newTestOrchestrator(t, cfg, nil)
+
+	chSrv.push(map[string]any{
+		"type": "message", "target": "dm:u1", "conversationKey": "dm:u1",
+		"kind": "dm", "providerMsgId": "st-1", "senderId": "u1", "senderHandle": "u1", "senderType": "human",
+		"body": "first message", "mentionsAgent": true,
+	})
+	waitUntil(t, 4*time.Second, func() bool {
+		convs, _ := orch.ConversationStore().ListConversations(t.Context(), agentID, conversation.ReviewPending)
+		return len(convs) == 1
+	}, "pending conv")
+	convs, _ := orch.ConversationStore().ListConversations(t.Context(), agentID, conversation.ReviewPending)
+	_, _ = orch.HandleControl(t.Context(), "reviews.decide", map[string]any{"agentId": agentID, "conversationId": convs[0].ID, "decision": "approved"})
+
+	<-turn1Entered
+
+	// Second message arrives mid-turn -> steerTurn is called after 80ms debounce and returns false!
+	chSrv.push(map[string]any{
+		"type": "message", "target": "dm:u1", "conversationKey": "dm:u1",
+		"kind": "dm", "providerMsgId": "st-2", "senderId": "u1", "senderHandle": "u1", "senderType": "human",
+		"body": "mid-turn follow-up", "mentionsAgent": true,
+	})
+
+	waitUntil(t, 4*time.Second, func() bool {
+		return len(harnSrv.steerList()) >= 1
+	}, "steerTurn attempted")
+
+	// Release turn 1 -> declined message MUST trigger turn 2 immediately!
+	release()
+	waitUntil(t, 5*time.Second, func() bool {
+		return len(harnSrv.turnList()) >= 2
+	}, "declined steer message ran as turn 2")
+}
+
+func TestApprovalRoutingAuthorizationDangerFullAccessAndTurnScopedCancel(t *testing.T) {
+	chSrv := newFakeChannelServer(t)
+	harnSrv := newFakeHarnessServer(t)
+
+	harnSrv.nextAction = func(turn map[string]any) map[string]any {
+		env, _ := turn["env"].(map[string]any)
+		c := &bcc.Client{Endpoint: env["BCN_IPC_ENDPOINT"].(string), Token: env["BCN_SESSION_TOKEN"].(string)}
+		var chk conversation.CheckResult
+		_ = c.Call(context.Background(), bcc.MethodMessageCheck, map[string]any{}, &chk)
+		return map[string]any{
+			"outcome": "completed",
+			"approval": map[string]any{
+				"requestId":     "req-human-1",
+				"title":         "Run git status",
+				"action":        "exec",
+				"allowedScopes": []string{"once", "session"},
+				"wait":          true,
+			},
+		}
+	}
+
+	agentID := config.NewAgentID()
+	cfg := config.Config{
+		Version: config.CurrentVersion,
+		Agents: []config.AgentConfig{{
+			ID:        agentID,
+			Name:      "ApprovalBot",
+			Mode:      config.ModeSession,
+			Sandbox:   config.SandboxWorkspaceWrite,
+			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
+		}},
+	}
+	orch, _ := newTestOrchestrator(t, cfg, nil)
+
+	chSrv.push(map[string]any{
+		"type": "message", "target": "dm:u1", "conversationKey": "dm:u1",
+		"kind": "dm", "providerMsgId": "ap-1", "senderId": "human-42", "senderHandle": "alice", "senderType": "human",
+		"body": "run command", "mentionsAgent": true,
+	})
+	waitUntil(t, 4*time.Second, func() bool {
+		convs, _ := orch.ConversationStore().ListConversations(t.Context(), agentID, conversation.ReviewPending)
+		return len(convs) == 1
+	}, "conv recorded")
+	convs, _ := orch.ConversationStore().ListConversations(t.Context(), agentID, conversation.ReviewPending)
+	_, _ = orch.HandleControl(t.Context(), "reviews.decide", map[string]any{"agentId": agentID, "conversationId": convs[0].ID, "decision": "approved"})
+
+	waitUntil(t, 4*time.Second, func() bool {
+		return len(chSrv.promptList()) == 1
+	}, "approval prompt sent to channel")
+
+	promptID := chSrv.promptList()[0]["promptId"].(string)
+
+	// Spoofed responder ID MUST be ignored!
+	chSrv.push(map[string]any{
+		"type":        "interaction_response",
+		"promptId":    promptID,
+		"actionId":    "approve:once",
+		"responderId": "imposter-99",
+	})
+	time.Sleep(100 * time.Millisecond)
+	if len(harnSrv.approvalList()) != 0 {
+		t.Fatalf("spoofed responder must not resolve approval: %+v", harnSrv.approvalList())
+	}
+
+	// Authorized human approves -> forwarded as "approve:once"!
+	chSrv.push(map[string]any{
+		"type":        "interaction_response",
+		"promptId":    promptID,
+		"actionId":    "approve:once",
+		"responderId": "human-42",
+	})
+	waitUntil(t, 4*time.Second, func() bool {
+		return len(harnSrv.approvalList()) == 1
+	}, "approval delivered to harness")
+
+	if got := harnSrv.approvalList()[0]["decision"]; got != "approve:once" {
+		t.Fatalf("expected approve:once, got %v", got)
+	}
+
+	// Non-human sender (bot) must be rejected immediately with ApprovalNoPersonReason without sending a card!
+	chSrv.push(map[string]any{
+		"type": "message", "target": "dm:bot2", "conversationKey": "dm:bot2",
+		"kind": "dm", "providerMsgId": "ap-bot", "senderId": "bot-2", "senderHandle": "otherbot", "senderType": "agent",
+		"body": "bot task", "mentionsAgent": true,
+	})
+	waitUntil(t, 4*time.Second, func() bool {
+		all, _ := orch.ConversationStore().ListConversations(t.Context(), agentID, conversation.ReviewPending)
+		return len(all) == 1
+	}, "bot conv created")
+	botConvs, _ := orch.ConversationStore().ListConversations(t.Context(), agentID, conversation.ReviewPending)
+	_, _ = orch.HandleControl(t.Context(), "reviews.decide", map[string]any{"agentId": agentID, "conversationId": botConvs[0].ID, "decision": "approved"})
+
+	waitUntil(t, 4*time.Second, func() bool {
+		return len(harnSrv.approvalList()) == 2
+	}, "bot approval denied automatically")
+	if got := harnSrv.approvalList()[1]["decision"]; got != "deny" {
+		t.Fatalf("expected non-human approval to be denied, got %v", got)
+	}
+	if len(chSrv.promptList()) != 1 {
+		t.Fatalf("non-human approval must not display interactive prompt, got %d prompts", len(chSrv.promptList()))
+	}
+	// Verify audit event carries exact ApprovalNoPersonReason.
+	evs, _ := orch.EventBus().Since(t.Context(), 0, 200)
+	foundReason := false
+	for _, ev := range evs {
+		if ev.Type == "approval.decided" && ev.Payload["reason"] == templates.ApprovalNoPersonReason {
+			foundReason = true
+			break
+		}
+	}
+	if !foundReason {
+		t.Fatalf("expected approval.decided with ApprovalNoPersonReason=%q", templates.ApprovalNoPersonReason)
+	}
+
+	// Verify turn-scoped CancelInteraction when a turn completes while an approval card is still open!
+	harnSrv.mu.Lock()
+	harnSrv.nextAction = func(turn map[string]any) map[string]any {
+		env, _ := turn["env"].(map[string]any)
+		c := &bcc.Client{Endpoint: env["BCN_IPC_ENDPOINT"].(string), Token: env["BCN_SESSION_TOKEN"].(string)}
+		var chk conversation.CheckResult
+		_ = c.Call(context.Background(), bcc.MethodMessageCheck, map[string]any{}, &chk)
+		return map[string]any{
+			"outcome": "completed",
+			"sleepMs": 80,
+			"approval": map[string]any{
+				"requestId":     "req-orphan",
+				"title":         "Orphan card",
+				"allowedScopes": []string{"once"},
+				"wait":          false, // Turn finishes without waiting!
+			},
+		}
+	}
+	harnSrv.mu.Unlock()
+
+	chSrv.push(map[string]any{
+		"type": "message", "target": "dm:u1", "conversationKey": "dm:u1",
+		"kind": "dm", "providerMsgId": "ap-orphan", "senderId": "human-42", "senderHandle": "alice", "senderType": "human",
+		"body": "orphan approval", "mentionsAgent": true,
+	})
+	waitUntil(t, 4*time.Second, func() bool {
+		return len(chSrv.cancelList()) >= 1
+	}, "turn-scoped CancelInteraction called on turn completion")
+}
+
+func TestDangerFullAccessAutoApprovesWithExplicitScopeAndReminderWakesAgent(t *testing.T) {
+	chSrv := newFakeChannelServer(t)
+	harnSrv := newFakeHarnessServer(t)
+
+	harnSrv.nextAction = func(turn map[string]any) map[string]any {
+		env, _ := turn["env"].(map[string]any)
+		c := &bcc.Client{Endpoint: env["BCN_IPC_ENDPOINT"].(string), Token: env["BCN_SESSION_TOKEN"].(string)}
+		var chk conversation.CheckResult
+		_ = c.Call(context.Background(), bcc.MethodMessageCheck, map[string]any{}, &chk)
+		return map[string]any{
+			"outcome": "completed",
+			"approval": map[string]any{
+				"requestId":     "req-dfa-1",
+				"title":         "Write file",
+				"allowedScopes": []string{"session", "always"},
+				"wait":          true,
+			},
+		}
+	}
+
+	agentID := config.NewAgentID()
+	cfg := config.Config{
+		Version: config.CurrentVersion,
+		Agents: []config.AgentConfig{{
+			ID:        agentID,
+			Name:      "FullAccessBot",
+			Mode:      config.ModeDangerousIndividual,
+			Sandbox:   config.SandboxDangerFullAccess,
+			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
+		}},
+	}
+	orch, _ := newTestOrchestrator(t, cfg, func(o *orchestrator.Options) {
+		o.VersionCheckFn = func(context.Context) (*upgrade.Result, error) {
+			return &upgrade.Result{CurrentVersion: "0.4.0", LatestVersion: "0.4.9", UpToDate: false}, nil
+		}
+	})
+
+	// Seed an approved inbound message + schedule a short reminder anchored to it.
+	rec, err := orch.ConversationStore().RecordInbound(t.Context(), agentID, "ch-1", "bot-1", conversationInbound("dm:u1", "rem-anchor-1", "human-1"), conversation.ReviewApproved)
+	if err != nil {
+		t.Fatalf("RecordInbound: %v", err)
+	}
+	// Mark anchor message already read so only the reminder fires the turn!
+	if _, err := orch.ConversationStore().CheckMessages(t.Context(), agentID, ""); err != nil {
+		t.Fatalf("CheckMessages: %v", err)
+	}
+
+	delay := 1
+	if _, err := orch.ReminderStore().Schedule(t.Context(), reminder.ScheduleRequest{
+		AgentID:      agentID,
+		Title:        "Check deployment",
+		MessageID:    rec.Message.ID,
+		DelaySeconds: &delay,
+	}); err != nil {
+		t.Fatalf("Reminder.Schedule: %v", err)
+	}
+
+	waitUntil(t, 5*time.Second, func() bool {
+		return len(harnSrv.approvalList()) == 1
+	}, "reminder woke agent and danger-full-access auto-approved")
+
+	if got := harnSrv.approvalList()[0]["decision"]; got != "approve:session" {
+		t.Fatalf("expected explicit scoped decision 'approve:session' (never bare 'approve'), got %v", got)
+	}
+
+	// Verify node.check_updates & node.info control methods work cleanly via Admin IPC.
+	var info map[string]any
+	if err := ipc.Call(t.Context(), orch.IPCEndpoint(), orch.AdminToken(), "control.call", map[string]any{
+		"method": "node.check_updates",
+	}, &info); err != nil {
+		t.Fatalf("control.call node.check_updates: %v", err)
+	}
+	if info["availableVersion"] != "0.4.9" {
+		t.Fatalf("expected availableVersion=0.4.9, got %+v", info)
+	}
+
+	// Verify `bcc node version` subcommand over IPC.
+	var outBuf, errBuf strings.Builder
+	code := bcc.RunCLI(t.Context(), &bcc.Client{Endpoint: orch.IPCEndpoint(), Token: orch.AdminToken()},
+		[]string{"node", "version"}, nil, &outBuf, &errBuf, bcc.CLIOptions{
+			Extra: map[string]bcc.SubcommandHandler{"node": orchestrator.NodeBCCSubcommand()},
+		})
+	if code != 0 || strings.TrimSpace(outBuf.String()) != "0.4.0" {
+		t.Fatalf("bcc node version failed: code=%d out=%q err=%q", code, outBuf.String(), errBuf.String())
+	}
+}
+
+func conversationInbound(target, provID, senderID string) channel.InboundEvent {
+	return channel.InboundEvent{
+		Type:            "message",
+		Target:          target,
+		ConversationKey: target,
+		Kind:            conversation.KindDM,
+		ProviderMsgID:   provID,
+		SenderID:        senderID,
+		SenderHandle:    senderID,
+		SenderType:      conversation.SenderHuman,
+		Body:            "anchor message",
+		MentionsAgent:   true,
+	}
+}
+
+func TestIdleTimeoutBackgroundCheckFailSafeAndResumeSessionID(t *testing.T) {
+	chSrv := newFakeChannelServer(t)
+	harnSrv := newFakeHarnessServer(t)
+
+	harnSrv.failBgJob = true // Fail-safe: error on hasBackgroundJob must keep session alive!
+	harnSrv.nextAction = func(turn map[string]any) map[string]any {
+		env, _ := turn["env"].(map[string]any)
+		c := &bcc.Client{Endpoint: env["BCN_IPC_ENDPOINT"].(string), Token: env["BCN_SESSION_TOKEN"].(string)}
+		var chk conversation.CheckResult
+		_ = c.Call(context.Background(), bcc.MethodMessageCheck, map[string]any{}, &chk)
+		return map[string]any{"outcome": "completed"}
+	}
+
+	agentID := config.NewAgentID()
+	cfg := config.Config{
+		Version: config.CurrentVersion,
+		Agents: []config.AgentConfig{{
+			ID:                 agentID,
+			Name:               "IdleBot",
+			Mode:               config.ModeSession,
+			Sandbox:            config.SandboxWorkspaceWrite,
+			IdleTimeoutSeconds: 1,
+			Channels:           []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses:          []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
+		}},
+	}
+	orch, _ := newTestOrchestrator(t, cfg, nil)
+
+	rec, err := orch.ConversationStore().RecordInbound(t.Context(), agentID, "ch-1", "bot-1", conversationInbound("dm:idle1", "id-1", "u1"), conversation.ReviewApproved)
+	if err != nil {
+		t.Fatalf("RecordInbound: %v", err)
+	}
+	// Trigger wake via channel message so actor opens session.
+	chSrv.push(map[string]any{
+		"type": "message", "target": "dm:idle1", "conversationKey": "dm:idle1",
+		"kind": "dm", "providerMsgId": "id-2", "senderId": "u1", "senderHandle": "u1", "senderType": "human",
+		"body": "open session", "mentionsAgent": true,
+	})
+	_ = rec
+	waitUntil(t, 4*time.Second, func() bool {
+		return len(harnSrv.turnList()) == 1
+	}, "first turn finished")
+
+	// Wait 1.3s while hasBackgroundJob errors -> session must NOT be reaped!
+	time.Sleep(1300 * time.Millisecond)
+	acts := orch.SnapshotActivity(t.Context(), false)
+	if len(acts) != 1 || len(acts[0].Runtimes) != 1 || !acts[0].Runtimes[0].InUse {
+		t.Fatalf("expected session to stay alive when hasBackgroundJob fails safe, got %+v", acts)
+	}
+
+	// Now allow hasBackgroundJob=false -> idle reaper should close session within ~1.5s.
+	harnSrv.mu.Lock()
+	harnSrv.failBgJob = false
+	harnSrv.hasBgJob = false
+	harnSrv.mu.Unlock()
+
+	waitUntil(t, 3*time.Second, func() bool {
+		a := orch.SnapshotActivity(t.Context(), false)
+		return len(a) == 1 && len(a[0].Runtimes) == 1 && !a[0].Runtimes[0].InUse
+	}, "session reaped after idle timeout when no background job")
+
+	// Next message reopens session with persisted resumeSessionId = "prov-thread-1"!
+	chSrv.push(map[string]any{
+		"type": "message", "target": "dm:idle1", "conversationKey": "dm:idle1",
+		"kind": "dm", "providerMsgId": "id-3", "senderId": "u1", "senderHandle": "u1", "senderType": "human",
+		"body": "reopen session", "mentionsAgent": true,
+	})
+	waitUntil(t, 4*time.Second, func() bool {
+		return len(harnSrv.openList()) == 2
+	}, "second openSession invoked")
+
+	if got := harnSrv.openList()[1]["resumeSessionId"]; got != "prov-thread-1" {
+		t.Fatalf("expected resumeSessionId='prov-thread-1' on reopen, got %v", got)
+	}
+}
+
+func TestHotReloadPreservesSecretsAndReconcilesLive(t *testing.T) {
+	chSrv := newFakeChannelServer(t)
+	harn1 := newFakeHarnessServer(t)
+	harn2 := newFakeHarnessServer(t)
+
+	home := t.TempDir()
+	db, err := storage.Open(t.Context(), storage.Target{Driver: storage.DialectSQLite, DSN: ":memory:"})
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	store := plugin.NewPackageStore(home, plugin.HostNode, "0.4.0")
+	// Install channel with a writeOnly secret option!
+	installInlinePlugin(t, store, `{
+		"id": "chan-sec",
+		"name": "Secret Channel",
+		"kind": "channel",
+		"version": "0.4.0",
+		"apiVersion": 1,
+		"minHostVersion": "0.4.0",
+		"main": "index.lua",
+		"configSchema": {
+			"type": "object",
+			"properties": {
+				"baseUrl": {"type": "string"},
+				"apiSecret": {"type": "string", "writeOnly": true}
+			}
+		},
+		"permissions": {"network": ["127.0.0.1"], "privateHosts": ["127.0.0.1"]}
+	}`, `
+		local M = {}
+		function M.connect(ctx, cfg, emit)
+			emit({ type = "connected", identity = { id = "sec-bot", name = "SecBot" } })
+		end
+		function M.send() return { status = "sent" } end
+		function M.disconnect() end
+		return M
+	`)
+	installFakeHarnessPlugin(t, store)
+
+	agentID := config.NewAgentID()
+	cfg := config.Config{
+		Version: config.CurrentVersion,
+		Agents: []config.AgentConfig{{
+			ID:      agentID,
+			Name:    "SecAgent",
+			Mode:    config.ModeSession,
+			Sandbox: config.SandboxWorkspaceWrite,
+			Channels: []config.PluginConfig{{
+				ID:       "ch-1",
+				PluginID: "chan-sec",
+				Options:  map[string]any{"baseUrl": chSrv.srv.URL, "apiSecret": "super-secret-value"},
+			}},
+			Harnesses: []config.PluginConfig{{
+				ID:       "h-1",
+				PluginID: "harn-fake",
+				Options:  map[string]any{"baseUrl": harn1.srv.URL},
+			}},
+		}},
+	}
+	if _, err := config.NewFileStore(home).Save(cfg, -1); err != nil {
+		t.Fatalf("Save initial config: %v", err)
+	}
+
+	orch, err := orchestrator.New(orchestrator.Options{
+		HomeDir:              home,
+		HostVersion:          "0.4.0",
+		Store:                store,
+		DBSource:             db,
+		QuotaPollInterval:    -1,
+		VersionCheckInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("orchestrator.New: %v", err)
+	}
+	if err := orch.Start(t.Context()); err != nil {
+		t.Fatalf("orch.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = orch.Stop(context.Background()) })
+
+	// 1. config.get masks apiSecret as "***".
+	gotRaw, err := orch.HandleControl(t.Context(), "config.get", nil)
+	if err != nil {
+		t.Fatalf("config.get: %v", err)
+	}
+	gotMap := gotRaw.(map[string]any)
+	maskedCfg := gotMap["config"].(config.Config)
+	if maskedCfg.Agents[0].Channels[0].Options["apiSecret"] != "***" {
+		t.Fatalf("expected apiSecret masked as '***', got %+v", maskedCfg.Agents[0].Channels[0].Options)
+	}
+
+	// 2. config.save sends masked "***" + adds a second harness -> real secret preserved on disk, 2 harnesses live!
+	maskedCfg.Agents[0].Harnesses = append(maskedCfg.Agents[0].Harnesses, config.PluginConfig{
+		ID:       "h-2",
+		PluginID: "harn-fake",
+		Options:  map[string]any{"baseUrl": harn2.srv.URL},
+	})
+	if _, err := orch.HandleControl(t.Context(), "config.save", map[string]any{
+		"config":           maskedCfg,
+		"expectedRevision": float64(maskedCfg.Revision),
+	}); err != nil {
+		t.Fatalf("config.save: %v", err)
+	}
+
+	reloaded, err := config.NewFileStore(home).Load()
+	if err != nil {
+		t.Fatalf("reload config.toml: %v", err)
+	}
+	if reloaded.Agents[0].Channels[0].Options["apiSecret"] != "super-secret-value" {
+		t.Fatalf("expected writeOnly secret preserved across config.save, got %+v", reloaded.Agents[0].Channels[0].Options)
+	}
+	acts := orch.SnapshotActivity(t.Context(), false)
+	if len(acts) != 1 || len(acts[0].Runtimes) != 2 {
+		t.Fatalf("expected 2 live harnesses after hot reload, got %+v", acts)
+	}
+}
+
+func TestSandboxHotReloadRecreatesSessionsWithUpdatedPolicy(t *testing.T) {
+	chSrv := newFakeChannelServer(t)
+	harnSrv := newFakeHarnessServer(t)
+	harnSrv.nextAction = func(turn map[string]any) map[string]any {
+		env, _ := turn["env"].(map[string]any)
+		c := &bcc.Client{Endpoint: env["BCN_IPC_ENDPOINT"].(string), Token: env["BCN_SESSION_TOKEN"].(string)}
+		var chk conversation.CheckResult
+		_ = c.Call(context.Background(), bcc.MethodMessageCheck, map[string]any{}, &chk)
+		return map[string]any{"outcome": "completed"}
+	}
+
+	agentID := config.NewAgentID()
+	cfg := config.Config{
+		Version: config.CurrentVersion,
+		Agents: []config.AgentConfig{{
+			ID:        agentID,
+			Name:      "SandboxBot",
+			Mode:      config.ModeSession,
+			Sandbox:   config.SandboxDangerFullAccess,
+			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
+		}},
+	}
+	orch, _ := newTestOrchestrator(t, cfg, nil)
+
+	if _, err := orch.ConversationStore().RecordInbound(t.Context(), agentID, "ch-1", "bot-1", conversationInbound("dm:sbx1", "sbx-seed", "u1"), conversation.ReviewApproved); err != nil {
+		t.Fatal(err)
+	}
+	chSrv.push(map[string]any{
+		"type": "message", "target": "dm:sbx1", "conversationKey": "dm:sbx1",
+		"kind": "dm", "providerMsgId": "sbx-1", "senderId": "u1", "senderHandle": "u1", "senderType": "human",
+		"body": "turn one", "mentionsAgent": true,
+	})
+	waitUntil(t, 4*time.Second, func() bool {
+		if len(harnSrv.turnList()) != 1 {
+			return false
+		}
+		acts := orch.SnapshotActivity(t.Context(), false)
+		return len(acts) == 1 && acts[0].Working == nil
+	}, "first turn completed")
+	if got := harnSrv.openList()[0]["sandboxPolicy"]; got != config.SandboxDangerFullAccess {
+		t.Fatalf("expected initial sandboxPolicy=danger-full-access, got %v", got)
+	}
+
+	// Hot-reload sandbox policy to workspace-write: existing session must be recreated on next turn!
+	cfg.Agents[0].Sandbox = config.SandboxWorkspaceWrite
+	if err := orch.ApplyConfig(t.Context(), cfg); err != nil {
+		t.Fatalf("ApplyConfig(workspace-write): %v", err)
+	}
+	chSrv.push(map[string]any{
+		"type": "message", "target": "dm:sbx1", "conversationKey": "dm:sbx1",
+		"kind": "dm", "providerMsgId": "sbx-2", "senderId": "u1", "senderHandle": "u1", "senderType": "human",
+		"body": "turn two", "mentionsAgent": true,
+	})
+	waitUntil(t, 4*time.Second, func() bool { return len(harnSrv.turnList()) == 2 }, "second turn completed")
+	opens := harnSrv.openList()
+	if len(opens) < 2 || opens[len(opens)-1]["sandboxPolicy"] != config.SandboxWorkspaceWrite {
+		t.Fatalf("expected recreated session with sandboxPolicy=workspace-write, got %+v", opens)
+	}
+}
+
+func TestHotReloadEnablingHarnessRecoversUnreadMessages(t *testing.T) {
+	chSrv := newFakeChannelServer(t)
+	harnSrv := newFakeHarnessServer(t)
+	harnSrv.nextAction = func(turn map[string]any) map[string]any {
+		env, _ := turn["env"].(map[string]any)
+		c := &bcc.Client{Endpoint: env["BCN_IPC_ENDPOINT"].(string), Token: env["BCN_SESSION_TOKEN"].(string)}
+		var chk conversation.CheckResult
+		_ = c.Call(context.Background(), bcc.MethodMessageCheck, map[string]any{}, &chk)
+		return map[string]any{"outcome": "completed"}
+	}
+
+	agentID := config.NewAgentID()
+	disabled := false
+	enabled := true
+	cfg := config.Config{
+		Version: config.CurrentVersion,
+		Agents: []config.AgentConfig{{
+			ID:        agentID,
+			Name:      "RecoverHarnessBot",
+			Mode:      config.ModeSession,
+			Sandbox:   config.SandboxWorkspaceWrite,
+			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Enabled: &disabled, Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
+		}},
+	}
+	orch, _ := newTestOrchestrator(t, cfg, nil)
+
+	// Approve conversation and send an inbound message while all harnesses are disabled.
+	if _, err := orch.ConversationStore().RecordInbound(t.Context(), agentID, "ch-1", "bot-1", conversationInbound("dm:rec1", "rec-seed", "u1"), conversation.ReviewApproved); err != nil {
+		t.Fatal(err)
+	}
+	chSrv.push(map[string]any{
+		"type": "message", "target": "dm:rec1", "conversationKey": "dm:rec1",
+		"kind": "dm", "providerMsgId": "rec-1", "senderId": "u1", "senderHandle": "u1", "senderType": "human",
+		"body": "waiting for harness", "mentionsAgent": true,
+	})
+	time.Sleep(150 * time.Millisecond)
+	if len(harnSrv.turnList()) != 0 {
+		t.Fatalf("expected 0 turns while harness disabled, got %d", len(harnSrv.turnList()))
+	}
+
+	// Enable harness via hot reload without touching channel -> unread message must be recovered!
+	cfg.Agents[0].Harnesses[0].Enabled = &enabled
+	if err := orch.ApplyConfig(t.Context(), cfg); err != nil {
+		t.Fatalf("ApplyConfig(enable harness): %v", err)
+	}
+	waitUntil(t, 4*time.Second, func() bool { return len(harnSrv.turnList()) == 1 }, "unread recovered after harness enabled")
+}
+
+func TestHotReloadFailureRollsBackStagedHarnessesAndPreservesExisting(t *testing.T) {
+	chSrv := newFakeChannelServer(t)
+	harnOrig := newFakeHarnessServer(t)
+	harnStaged := newFakeHarnessServer(t)
+
+	harnOrig.nextAction = func(turn map[string]any) map[string]any {
+		env, _ := turn["env"].(map[string]any)
+		c := &bcc.Client{Endpoint: env["BCN_IPC_ENDPOINT"].(string), Token: env["BCN_SESSION_TOKEN"].(string)}
+		var chk conversation.CheckResult
+		_ = c.Call(context.Background(), bcc.MethodMessageCheck, map[string]any{}, &chk)
+		return map[string]any{"outcome": "completed"}
+	}
+
+	agentID := config.NewAgentID()
+	cfg := config.Config{
+		Version: config.CurrentVersion,
+		Agents: []config.AgentConfig{{
+			ID:        agentID,
+			Name:      "RollbackBot",
+			Mode:      config.ModeSession,
+			Sandbox:   config.SandboxWorkspaceWrite,
+			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnOrig.srv.URL}}},
+		}},
+	}
+	orch, _ := newTestOrchestrator(t, cfg, nil)
+
+	if _, err := orch.ConversationStore().RecordInbound(t.Context(), agentID, "ch-1", "bot-1", conversationInbound("dm:rb1", "rb-seed", "u1"), conversation.ReviewApproved); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := orch.ConversationStore().CheckMessages(t.Context(), agentID, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Attempt a hot reload that replaces h-1 (starts harnStaged) AND adds a missing plugin h-2.
+	// Reload must fail, stop the staged h-1 replacement, and leave the original h-1 active (not stopping).
+	badCfg := cfg
+	badCfg.Agents = []config.AgentConfig{cfg.Agents[0]}
+	badCfg.Agents[0].Harnesses = []config.PluginConfig{
+		{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnStaged.srv.URL}},
+		{ID: "h-2", PluginID: "missing-harness-plugin"},
+	}
+	if err := orch.ApplyConfig(t.Context(), badCfg); err == nil {
+		t.Fatal("expected ApplyConfig to fail when h-2 plugin is not installed")
+	}
+
+	// Original h-1 must still handle new inbound turns cleanly!
+	chSrv.push(map[string]any{
+		"type": "message", "target": "dm:rb1", "conversationKey": "dm:rb1",
+		"kind": "dm", "providerMsgId": "rb-after-fail", "senderId": "u1", "senderHandle": "u1", "senderType": "human",
+		"body": "still alive after failed reload", "mentionsAgent": true,
+	})
+	waitUntil(t, 4*time.Second, func() bool { return len(harnOrig.turnList()) == 1 }, "original harness handled turn after failed reload")
+	if got := len(harnStaged.turnList()); got != 0 {
+		t.Fatalf("expected rolled-back staged harness to receive 0 turns, got %d", got)
+	}
+}
+
+func TestHotReloadRemovingChannelDrainsInFlightSendAndBlocksNewInbound(t *testing.T) {
+	chSrv := newFakeChannelServer(t)
+	harnSrv := newFakeHarnessServer(t)
+
+	turnStarted := make(chan struct{})
+	allowSend := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseSend := func() { releaseOnce.Do(func() { close(allowSend) }) }
+	t.Cleanup(releaseSend)
+	sendErrCh := make(chan error, 1)
+
+	harnSrv.nextAction = func(turn map[string]any) map[string]any {
+		env, _ := turn["env"].(map[string]any)
+		c := &bcc.Client{Endpoint: env["BCN_IPC_ENDPOINT"].(string), Token: env["BCN_SESSION_TOKEN"].(string)}
+		var chk conversation.CheckResult
+		_ = c.Call(context.Background(), bcc.MethodMessageCheck, map[string]any{}, &chk)
+		close(turnStarted)
+		<-allowSend
+		var sendRes bcc.MessageSendResult
+		err := c.Call(context.Background(), bcc.MethodMessageSend, bcc.MessageSendParams{
+			Target: "dm:@u1",
+			Body:   "reply during channel drain",
+		}, &sendRes)
+		sendErrCh <- err
+		return map[string]any{"outcome": "completed"}
+	}
+
+	agentID := config.NewAgentID()
+	cfg := config.Config{
+		Version: config.CurrentVersion,
+		Agents: []config.AgentConfig{{
+			ID:        agentID,
+			Name:      "DrainChanBot",
+			Mode:      config.ModeSession,
+			Sandbox:   config.SandboxWorkspaceWrite,
+			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
+		}},
+	}
+	orch, _ := newTestOrchestrator(t, cfg, nil)
+
+	if _, err := orch.ConversationStore().RecordInbound(t.Context(), agentID, "ch-1", "bot-1", conversationInbound("dm:drain1", "dr-seed", "u1"), conversation.ReviewApproved); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := orch.ConversationStore().CheckMessages(t.Context(), agentID, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	chSrv.push(map[string]any{
+		"type": "message", "target": "dm:drain1", "conversationKey": "dm:drain1",
+		"kind": "dm", "providerMsgId": "dr-1", "senderId": "u1", "senderHandle": "u1", "senderType": "human",
+		"body": "start draining turn", "mentionsAgent": true,
+	})
+	select {
+	case <-turnStarted:
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for active turn to start")
+	}
+
+	// Disable ch-1 while the turn is active: ApplyConfig must block draining while keeping outbound sends working.
+	disabled := false
+	nextCfg := cfg
+	nextCfg.Agents = []config.AgentConfig{cfg.Agents[0]}
+	nextCfg.Agents[0].Channels = []config.PluginConfig{{
+		ID:       "ch-1",
+		PluginID: "chan-fake",
+		Enabled:  &disabled,
+		Options:  map[string]any{"baseUrl": chSrv.srv.URL},
+	}}
+
+	reloadDone := make(chan error, 1)
+	go func() {
+		reloadDone <- orch.ApplyConfig(t.Context(), nextCfg)
+	}()
+
+	// Wait until Activity reflects channel no longer active (marked draining) while reload is still waiting.
+	waitUntil(t, 2*time.Second, func() bool {
+		acts := orch.SnapshotActivity(t.Context(), false)
+		return len(acts) == 1 && len(acts[0].Channels) == 0
+	}, "channel marked draining during reload")
+
+	select {
+	case err := <-reloadDone:
+		t.Fatalf("ApplyConfig returned early before active turn drained: %v", err)
+	default:
+	}
+
+	// New inbound messages arriving on the draining channel must be ignored.
+	chSrv.push(map[string]any{
+		"type": "message", "target": "dm:drain1", "conversationKey": "dm:drain1",
+		"kind": "dm", "providerMsgId": "dr-ignored", "senderId": "u1", "senderHandle": "u1", "senderType": "human",
+		"body": "should be ignored while draining", "mentionsAgent": true,
+	})
+	time.Sleep(150 * time.Millisecond)
+
+	// Allow the active turn to send its reply through the draining channel and finish.
+	releaseSend()
+	if err := <-sendErrCh; err != nil {
+		t.Fatalf("expected outbound message.send to succeed while channel drains, got: %v", err)
+	}
+	select {
+	case err := <-reloadDone:
+		if err != nil {
+			t.Fatalf("ApplyConfig failed: %v", err)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for ApplyConfig to complete after turn finished")
+	}
+
+	sent := chSrv.sentList()
+	if len(sent) != 1 || sent[0]["body"] != "reply during channel drain" {
+		t.Fatalf("expected 1 delivered reply during drain, got %+v", sent)
+	}
+	// Verify the inbound message pushed while draining was never persisted.
+	readRes, err := orch.ConversationStore().ReadHistory(t.Context(), agentID, "", "dm:@u1", "", 20, "*")
+	if err != nil {
+		t.Fatalf("ReadHistory: %v", err)
+	}
+	for _, m := range readRes.Messages {
+		if m.ProviderMsgID == "dr-ignored" {
+			t.Fatalf("expected inbound message on draining channel to be ignored, but found %+v", m)
+		}
+	}
+}
+
+func TestStartupUnreadRecoveryMaterializesPendingAttachments(t *testing.T) {
+	chSrv := newFakeChannelServer(t)
+	harnSrv := newFakeHarnessServer(t)
+	harnSrv.nextAction = func(turn map[string]any) map[string]any {
+		env, _ := turn["env"].(map[string]any)
+		c := &bcc.Client{Endpoint: env["BCN_IPC_ENDPOINT"].(string), Token: env["BCN_SESSION_TOKEN"].(string)}
+		var chk conversation.CheckResult
+		_ = c.Call(context.Background(), bcc.MethodMessageCheck, map[string]any{}, &chk)
+		return map[string]any{"outcome": "completed"}
+	}
+
+	home := t.TempDir()
+	db, err := storage.Open(t.Context(), storage.Target{Driver: storage.DialectSQLite, DSN: ":memory:"})
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.Migrate(t.Context()); err != nil {
+		t.Fatalf("db.Migrate: %v", err)
+	}
+
+	attStore, err := host.NewDiskAttachmentStore(filepath.Join(home, "attachments"))
+	if err != nil {
+		t.Fatalf("NewDiskAttachmentStore: %v", err)
+	}
+	attMeta, err := attStore.PutStream(t.Context(), "report.txt", "text/plain", strings.NewReader("recovered-attachment-body"), host.DefaultMaxAttachmentBytes)
+	if err != nil {
+		t.Fatalf("PutStream: %v", err)
+	}
+
+	agentID := config.NewAgentID()
+	convStore := conversation.NewStore(db)
+	// Message 1 carries a pending attachment (simulating crash after RecordInbound before materializeAttachments).
+	ev1 := conversationInbound("dm:attrec", "att-msg-1", "u1")
+	ev1.Body = "here is the report"
+	ev1.Attachments = []channel.InboundAttachment{{
+		AttachmentID: attMeta.ID,
+		Filename:     "report.txt",
+		ContentType:  "text/plain",
+		SizeBytes:    attMeta.Size,
+		SHA256:       attMeta.SHA256,
+		Status:       "pending",
+	}}
+	rec1, err := convStore.RecordInbound(t.Context(), agentID, "ch-1", "bot-1", ev1, conversation.ReviewApproved)
+	if err != nil {
+		t.Fatalf("RecordInbound msg1: %v", err)
+	}
+	// Message 2 has no attachments and becomes the latest owner trigger message.
+	ev2 := conversationInbound("dm:attrec", "att-msg-2", "u1")
+	ev2.Body = "please review it"
+	if _, err := convStore.RecordInbound(t.Context(), agentID, "ch-1", "bot-1", ev2, conversation.ReviewApproved); err != nil {
+		t.Fatalf("RecordInbound msg2: %v", err)
+	}
+
+	store := plugin.NewPackageStore(home, plugin.HostNode, "0.4.0")
+	installFakeChannelPlugin(t, store)
+	installFakeHarnessPlugin(t, store)
+	cfg := config.Config{
+		Version: config.CurrentVersion,
+		Agents: []config.AgentConfig{{
+			ID:        agentID,
+			Name:      "AttRecoverBot",
+			Mode:      config.ModeSession,
+			Sandbox:   config.SandboxWorkspaceWrite,
+			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
+		}},
+	}
+	if _, err := config.NewFileStore(home).Save(cfg, -1); err != nil {
+		t.Fatalf("Save config: %v", err)
+	}
+
+	zero := 0
+	orch, err := orchestrator.New(orchestrator.Options{
+		HomeDir:              home,
+		HostVersion:          "0.4.0",
+		Store:                store,
+		DBSource:             db,
+		QuotaPollInterval:    -1,
+		VersionCheckInterval: -1,
+		OpenSessionRetries:   &zero,
+		OpenRetryBaseDelay:   10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("orchestrator.New: %v", err)
+	}
+	if err := orch.Start(t.Context()); err != nil {
+		t.Fatalf("orch.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = orch.Stop(context.Background()) })
+
+	waitUntil(t, 4*time.Second, func() bool { return len(harnSrv.turnList()) == 1 }, "recovered turn started")
+
+	turn := harnSrv.turnList()[0]
+	loadedMsg1, loadErr := convStore.GetMessage(t.Context(), agentID, rec1.Message.ID)
+	atts, _ := turn["attachments"].([]any)
+	if len(atts) != 1 {
+		t.Fatalf("expected 1 materialized attachment in recovered turn, got turn=%+v loadedMsg1=%+v (err=%v)", turn, loadedMsg1, loadErr)
+	}
+	matPath, _ := atts[0].(string)
+	data, err := os.ReadFile(matPath)
+	if err != nil {
+		t.Fatalf("read materialized attachment %q: %v", matPath, err)
+	}
+	if string(data) != "recovered-attachment-body" {
+		t.Fatalf("unexpected materialized attachment content: %q", string(data))
+	}
+	if loadErr != nil || loadedMsg1 == nil || len(loadedMsg1.Attachments) != 1 || loadedMsg1.Attachments[0].Status != "ready" {
+		t.Fatalf("expected msg1 attachment status=ready in DB, got %+v (err=%v)", loadedMsg1, loadErr)
+	}
+}
+
+func TestBCCNodeUpgradeAppliesUpgradeCallTimeoutAndSucceeds(t *testing.T) {
+	chSrv := newFakeChannelServer(t)
+	harnSrv := newFakeHarnessServer(t)
+
+	var gotTarget string
+	var gotRemaining time.Duration
+	agentID := config.NewAgentID()
+	cfg := config.Config{
+		Version: config.CurrentVersion,
+		Agents: []config.AgentConfig{{
+			ID:        agentID,
+			Name:      "UpgradeBot",
+			Mode:      config.ModeSession,
+			Sandbox:   config.SandboxWorkspaceWrite,
+			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
+		}},
+	}
+	orch, _ := newTestOrchestrator(t, cfg, func(o *orchestrator.Options) {
+		o.UpgradeRestartFn = func(ctx context.Context, targetVersion string) error {
+			gotTarget = targetVersion
+			if d, ok := ctx.Deadline(); ok {
+				gotRemaining = time.Until(d)
+			}
+			return nil
+		}
+	})
+
+	// Run with deadline-free context (context.Background) to verify upgrade path applies ipc.UpgradeCallTimeout.
+	var outBuf, errBuf strings.Builder
+	code := bcc.RunCLI(context.Background(), &bcc.Client{Endpoint: orch.IPCEndpoint(), Token: orch.AdminToken()},
+		[]string{"node", "upgrade", "--version", "0.4.9"}, nil, &outBuf, &errBuf, bcc.CLIOptions{
+			Extra: map[string]bcc.SubcommandHandler{"node": orchestrator.NodeBCCSubcommand()},
+		})
+	if code != 0 || gotTarget != "0.4.9" || !strings.Contains(outBuf.String(), "Upgraded bcn from 0.4.0 to 0.4.9.") {
+		t.Fatalf("bcc node upgrade failed: code=%d target=%q out=%q err=%q", code, gotTarget, outBuf.String(), errBuf.String())
+	}
+	if gotRemaining <= ipc.DefaultCallTimeout {
+		t.Fatalf("expected upgrade deadline > DefaultCallTimeout (%v), got %v", ipc.DefaultCallTimeout, gotRemaining)
+	}
+}

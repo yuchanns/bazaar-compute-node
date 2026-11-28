@@ -399,6 +399,52 @@ func (s *Store) ListUnreadOwners(ctx context.Context, agentID string) ([]UnreadO
 	return owners, nil
 }
 
+// ListUnreadMessagesWithPendingAttachments returns all unread inbound messages in an approved
+// conversation that still have at least one attachment in 'pending' or 'downloading' status,
+// so startup/recovery paths can materialize interrupted attachment downloads before waking actors.
+func (s *Store) ListUnreadMessagesWithPendingAttachments(ctx context.Context, agentID, convID string) ([]Message, error) {
+	db, err := s.db(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := querySQL(ctx, db, db.SQL,
+		`SELECT m.id, m.conversation_id, m.agent_id, m.seq, m.target, m.provider_msg_id, m.provider_msg_ids_json,
+		        m.sender_id, m.sender_handle, m.sender_name, m.sender_type, m.body, m.reply_to_id, m.edit_of_id, m.edit_version,
+		        m.mentions_agent, m.notifies_runtime, m.is_outbound, m.delivery_state, m.error_message, m.metadata_json, m.created_at
+		 FROM messages m
+		 JOIN conversations c ON c.id = m.conversation_id
+		 WHERE c.agent_id = ? AND c.id = ? AND c.review_status = 'approved'
+		   AND m.is_outbound = 0 AND m.seq > c.delivered_seq
+		   AND EXISTS (
+		     SELECT 1 FROM message_attachments a
+		     WHERE a.message_id = m.id AND a.status IN ('pending', 'downloading')
+		   )
+		 ORDER BY m.seq ASC`,
+		agentID, convID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	var msgs []Message
+	for rows.Next() {
+		m, scanErr := scanMessage(rows)
+		if scanErr != nil {
+			rows.Close()
+			return nil, scanErr
+		}
+		msgs = append(msgs, m)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	if err := s.loadAttachments(ctx, db, db.SQL, msgs); err != nil {
+		return nil, err
+	}
+	return msgs, nil
+}
+
 // ReadHistory reads message history for a conversation WITHOUT advancing delivered_seq (0.3 P0 parity!).
 // Only updates the process-local freshness snapshot for SendMessage freshness checks.
 func (s *Store) ReadHistory(
