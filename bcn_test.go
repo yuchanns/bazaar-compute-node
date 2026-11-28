@@ -123,6 +123,7 @@ version = "0.4.0"
 api_version = 1
 min_host_version = "0.4.0"
 main = "index.lua"
+capabilities = ["typing"]
 [permissions]
 `)},
 		"plugins/app-channel/index.lua": {Data: []byte(`
@@ -142,6 +143,13 @@ function M.connect(_ctx, _opts, emit)
 			emit(ev)
 		end
 	end)
+	return {}
+end
+
+function M.setTyping(target, active, _meta)
+	if active then
+		kv.set("last_typing", target)
+	end
 	return {}
 end
 
@@ -307,6 +315,9 @@ return M
 						return nil, fmt.Errorf("bcc check: %w", err)
 					}
 					for _, m := range chk.Messages {
+						if m.Body == "trigger-error" {
+							return nil, fmt.Errorf("simulated harness error")
+						}
 						var sendRes bcc.MessageSendResult
 						if err := client.Call(callCtx, bcc.MethodMessageSend, bcc.MessageSendParams{
 							Target: m.Target,
@@ -450,6 +461,46 @@ return M
 		if kvVal != wantBody {
 			t.Fatalf("tenant %s plugin_kv last_sent = %q, want %q", tenant, kvVal, wantBody)
 		}
+		var typingVal string
+		if err := dbSrc.dbs[tenant].SQL.QueryRowContext(ctx, `SELECT v FROM plugin_kv WHERE k = 'last_typing'`).Scan(&typingVal); err != nil {
+			t.Fatalf("query tenant %s plugin_kv last_typing: %v", tenant, err)
+		}
+		if typingVal != "dm:shared-user" {
+			t.Fatalf("tenant %s plugin_kv last_typing = %q, want dm:shared-user", tenant, typingVal)
+		}
+	}
+
+	// Verify runtime error feedback (reportTurnError) ALSO attaches RouteMeta so channel send() can use bazaar.kv.
+	inboundCh <- map[string]any{
+		"type":            "message",
+		"target":          "dm:shared-user",
+		"conversationKey": "app:dm:shared-user",
+		"kind":            "dm",
+		"providerMsgId":   "p-alpha-err",
+		"senderId":        "u-shared",
+		"senderHandle":    "shared_user",
+		"senderName":      "Shared User",
+		"senderType":      "human",
+		"body":            "trigger-error",
+		"meta":            map[string]any{"tenant": "alpha"},
+	}
+	waitUntil(t, 10*time.Second, "alpha error feedback reply", func() bool {
+		outMu.Lock()
+		defer outMu.Unlock()
+		return len(outbound) == 3
+	})
+	outMu.Lock()
+	errRec := outbound[2]
+	outMu.Unlock()
+	if errRec.tenant != "alpha" || !strings.Contains(errRec.body, "simulated harness error") {
+		t.Fatalf("unexpected error feedback record: %+v", errRec)
+	}
+	var errKV string
+	if err := dbSrc.dbs["alpha"].SQL.QueryRowContext(ctx, `SELECT v FROM plugin_kv WHERE k = 'last_sent'`).Scan(&errKV); err != nil {
+		t.Fatalf("query alpha plugin_kv after error feedback: %v", err)
+	}
+	if !strings.Contains(errKV, "simulated harness error") {
+		t.Fatalf("expected alpha plugin_kv last_sent to record error feedback via routed ctx, got %q", errKV)
 	}
 
 	// Node.Close must stop everything and call DBSource.Close exactly once.

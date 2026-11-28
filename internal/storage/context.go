@@ -1,9 +1,11 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"slices"
 )
 
@@ -11,11 +13,16 @@ import (
 type DBScope string
 
 const (
-	DBScopeNode         DBScope = "node"
+	// DBScopeNode is used for node-level lifecycle operations such as startup schema migration.
+	DBScopeNode DBScope = "node"
+	// DBScopeConversation covers conversation-coupled tables (conversations, messages,
+	// message_attachments, drafts, reminders, runtime_attempts, and settings), which share
+	// SQL joins and transactions and therefore must resolve to the same database.
 	DBScopeConversation DBScope = "conversation"
-	DBScopeReminder     DBScope = "reminder"
-	DBScopeAudit        DBScope = "audit"
-	DBScopePlugin       DBScope = "plugin"
+	// DBScopeAudit covers the append-only audit_events table.
+	DBScopeAudit DBScope = "audit"
+	// DBScopePlugin covers plugin storage tables (plugin_kv, plugin_docs, plugin_doc_indexes).
+	DBScopePlugin DBScope = "plugin"
 )
 
 // ErrRouteRequired may be returned by a dynamic multi-tenant DBSource when a caller
@@ -40,10 +47,21 @@ func CloneMeta(meta map[string]any) map[string]any {
 }
 
 func cloneMetaValue(v any) any {
+	if v == nil {
+		return nil
+	}
 	switch x := v.(type) {
+	case string, bool,
+		int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64, uintptr,
+		float32, float64:
+		return x
 	case map[string]any:
 		return CloneMeta(x)
 	case []any:
+		if x == nil {
+			return []any(nil)
+		}
 		cp := make([]any, len(x))
 		for i, item := range x {
 			cp[i] = cloneMetaValue(item)
@@ -51,8 +69,112 @@ func cloneMetaValue(v any) any {
 		return cp
 	case []string:
 		return slices.Clone(x)
+	case []byte:
+		return bytes.Clone(x)
 	default:
-		return v
+		rv := reflect.ValueOf(v)
+		return cloneReflectValue(rv, nil).Interface()
+	}
+}
+
+type cloneVisitKey struct {
+	ptr uintptr
+	typ reflect.Type
+}
+
+func cloneReflectValue(rv reflect.Value, seen map[cloneVisitKey]reflect.Value) reflect.Value {
+	if !rv.IsValid() {
+		return rv
+	}
+	switch rv.Kind() {
+	case reflect.Interface:
+		if rv.IsNil() {
+			return reflect.Zero(rv.Type())
+		}
+		cloned := cloneReflectValue(rv.Elem(), seen)
+		box := reflect.New(rv.Type()).Elem()
+		box.Set(cloned)
+		return box
+
+	case reflect.Map:
+		if rv.IsNil() {
+			return reflect.Zero(rv.Type())
+		}
+		if seen == nil {
+			seen = make(map[cloneVisitKey]reflect.Value)
+		}
+		key := cloneVisitKey{ptr: rv.Pointer(), typ: rv.Type()}
+		if prev, ok := seen[key]; ok {
+			return prev
+		}
+		cp := reflect.MakeMapWithSize(rv.Type(), rv.Len())
+		seen[key] = cp
+		iter := rv.MapRange()
+		for iter.Next() {
+			k := cloneReflectValue(iter.Key(), seen)
+			val := cloneReflectValue(iter.Value(), seen)
+			cp.SetMapIndex(k, val)
+		}
+		return cp
+
+	case reflect.Slice:
+		if rv.IsNil() {
+			return reflect.Zero(rv.Type())
+		}
+		if seen == nil {
+			seen = make(map[cloneVisitKey]reflect.Value)
+		}
+		key := cloneVisitKey{ptr: rv.Pointer(), typ: rv.Type()}
+		if rv.Len() > 0 {
+			if prev, ok := seen[key]; ok {
+				return prev
+			}
+		}
+		cp := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
+		if rv.Len() > 0 {
+			seen[key] = cp
+		}
+		for i := range rv.Len() {
+			cp.Index(i).Set(cloneReflectValue(rv.Index(i), seen))
+		}
+		return cp
+
+	case reflect.Array:
+		cp := reflect.New(rv.Type()).Elem()
+		for i := range rv.Len() {
+			cp.Index(i).Set(cloneReflectValue(rv.Index(i), seen))
+		}
+		return cp
+
+	case reflect.Pointer:
+		if rv.IsNil() {
+			return reflect.Zero(rv.Type())
+		}
+		if seen == nil {
+			seen = make(map[cloneVisitKey]reflect.Value)
+		}
+		key := cloneVisitKey{ptr: rv.Pointer(), typ: rv.Type()}
+		if prev, ok := seen[key]; ok {
+			return prev
+		}
+		cp := reflect.New(rv.Type().Elem())
+		seen[key] = cp
+		cp.Elem().Set(cloneReflectValue(rv.Elem(), seen))
+		return cp
+
+	case reflect.Struct:
+		cp := reflect.New(rv.Type()).Elem()
+		cp.Set(rv)
+		for i := range rv.NumField() {
+			f := cp.Field(i)
+			if f.CanSet() {
+				f.Set(cloneReflectValue(rv.Field(i), seen))
+			}
+		}
+		return cp
+
+	default:
+		return rv
 	}
 }
 

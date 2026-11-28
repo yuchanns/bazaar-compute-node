@@ -544,7 +544,7 @@ func (ar *agentRuntime) openHarnessSession(
 }
 
 func (ar *agentRuntime) hasRuntimeAttempt(ctx context.Context, turnID string) (bool, error) {
-	dbCtx := storage.WithDBScope(ctx, storage.DBScopeNode)
+	dbCtx := storage.WithDBScope(ctx, storage.DBScopeConversation)
 	db, err := ar.orch.dbSrc.DB(dbCtx)
 	if err != nil {
 		return false, err
@@ -561,7 +561,7 @@ func (ar *agentRuntime) hasRuntimeAttempt(ctx context.Context, turnID string) (b
 }
 
 func (ar *agentRuntime) recordRuntimeAttempt(ctx context.Context, turnID, sessionID, clientMsgID string) error {
-	dbCtx := storage.WithDBScope(ctx, storage.DBScopeNode)
+	dbCtx := storage.WithDBScope(ctx, storage.DBScopeConversation)
 	db, err := ar.orch.dbSrc.DB(dbCtx)
 	if err != nil {
 		return err
@@ -807,7 +807,8 @@ func (ar *agentRuntime) handleApprovalRequest(actorID string, slot *harnessSlot,
 	}
 
 	timeout := orch.approvalTimeout()
-	if err := chAdapter.PromptInteraction(ta.ctx, channel.InteractionPrompt{
+	promptCtx := storage.WithRouteMeta(ta.ctx, primary.routeMeta)
+	if err := chAdapter.PromptInteraction(promptCtx, channel.InteractionPrompt{
 		PromptID:       promptID,
 		Target:         primary.conversation.DeliveryTarget(),
 		ReplyToID:      primary.anchor.ProviderMsgID,
@@ -819,7 +820,7 @@ func (ar *agentRuntime) handleApprovalRequest(actorID string, slot *harnessSlot,
 		Meta:           storage.CloneMeta(primary.routeMeta),
 	}); err != nil {
 		if ta.ctx.Err() != nil {
-			cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			cctx, cancel := context.WithTimeout(storage.WithRouteMeta(context.Background(), primary.routeMeta), 5*time.Second)
 			_ = chAdapter.CancelInteraction(cctx, promptID, "turn_ended")
 			cancel()
 		}
@@ -847,13 +848,13 @@ func (ar *agentRuntime) handleApprovalRequest(actorID string, slot *harnessSlot,
 		}
 	case <-tmDone:
 		cleanupApproval()
-		cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cctx, cancel := context.WithTimeout(storage.WithRouteMeta(context.Background(), primary.routeMeta), 5*time.Second)
 		_ = chAdapter.CancelInteraction(cctx, promptID, "timeout")
 		cancel()
 		respond("deny", "Approval request timed out.")
 	case <-ta.ctx.Done():
 		cleanupApproval()
-		cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cctx, cancel := context.WithTimeout(storage.WithRouteMeta(context.Background(), primary.routeMeta), 5*time.Second)
 		_ = chAdapter.CancelInteraction(cctx, promptID, "turn_ended")
 		cancel()
 		respond("deny", "Turn ended before approval was decided.")
@@ -888,7 +889,7 @@ func (ar *agentRuntime) setTypingBestEffort(item wakeupItem, active bool) {
 	if ad == nil || !ad.HasCapability("typing") {
 		return
 	}
-	tctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	tctx, cancel := context.WithTimeout(storage.WithRouteMeta(context.Background(), item.routeMeta), 5*time.Second)
 	defer cancel()
 	meta := storage.CloneMeta(item.routeMeta)
 	if item.anchor.ProviderMsgID != "" {
@@ -917,7 +918,8 @@ func (ar *agentRuntime) reportTurnError(actorID string, participants []wakeupIte
 		if ad == nil {
 			continue
 		}
-		sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		evCtx := storage.WithRouteMeta(context.Background(), it.routeMeta)
+		sctx, cancel := context.WithTimeout(evCtx, 30*time.Second)
 		_, err := ad.Send(sctx, channel.SendRequest{
 			Target:    it.conversation.DeliveryTarget(),
 			Body:      body,
@@ -931,7 +933,6 @@ func (ar *agentRuntime) reportTurnError(actorID string, participants []wakeupIte
 			evName = "harness.error_feedback.failed"
 			payload["error"] = err.Error()
 		}
-		evCtx := storage.WithRouteMeta(context.Background(), it.routeMeta)
 		_, _ = ar.orch.events.Publish(evCtx, evName, ar.id, actorID, "", payload)
 	}
 }

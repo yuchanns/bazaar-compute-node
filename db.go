@@ -13,11 +13,16 @@ import (
 type DBScope string
 
 const (
-	DBScopeNode         DBScope = DBScope(storage.DBScopeNode)
+	// DBScopeNode identifies node-level lifecycle calls such as startup schema migration.
+	DBScopeNode DBScope = DBScope(storage.DBScopeNode)
+	// DBScopeConversation covers conversation-coupled tables (conversations, messages,
+	// message_attachments, drafts, reminders, runtime_attempts, and settings), which share
+	// SQL joins and transactions and therefore always resolve together.
 	DBScopeConversation DBScope = DBScope(storage.DBScopeConversation)
-	DBScopeReminder     DBScope = DBScope(storage.DBScopeReminder)
-	DBScopeAudit        DBScope = DBScope(storage.DBScopeAudit)
-	DBScopePlugin       DBScope = DBScope(storage.DBScopePlugin)
+	// DBScopeAudit covers the audit_events table.
+	DBScopeAudit DBScope = DBScope(storage.DBScopeAudit)
+	// DBScopePlugin covers plugin storage tables (plugin_kv, plugin_docs, plugin_doc_indexes).
+	DBScopePlugin DBScope = DBScope(storage.DBScopePlugin)
 )
 
 // ErrRouteRequired may be returned by a multi-tenant DBSource when ctx carries no routing metadata.
