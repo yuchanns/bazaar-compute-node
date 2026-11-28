@@ -1092,3 +1092,228 @@ func TestConcurrentInboundCheckAndSendSerialization(t *testing.T) {
 		}
 	}
 }
+
+func TestBroadcastDraftIsolatedFromSingleConversationDraft(t *testing.T) {
+	ctx := context.Background()
+	st, _ := newTestStore(t)
+
+	rA, err := st.RecordInbound(ctx, "ag-1", "tg-1", "bot-tg", channel.InboundEvent{
+		ConversationKey: "telegram:1:9501",
+		Kind:            conversation.KindDM,
+		ProviderMsgID:   "tg-iso-1",
+		SenderID:        "9501",
+		SenderHandle:    "iso_alice",
+		Body:            "hello on tg",
+	}, conversation.ReviewApproved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rB, err := st.RecordInbound(ctx, "ag-1", "lark-1", "bot-lark", channel.InboundEvent{
+		ConversationKey: "lark:1:ou_9501",
+		Kind:            conversation.KindDM,
+		ProviderMsgID:   "lark-iso-1",
+		SenderID:        "ou_9501",
+		SenderHandle:    "iso_alice",
+		Body:            "hello on lark",
+	}, conversation.ReviewApproved)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sentBodies := make(map[string]string)
+	tr := &fakeTransport{
+		sendFn: func(_ context.Context, chID string, req channel.SendRequest) (channel.SendResult, error) {
+			sentBodies[chID] = req.Body
+			return channel.SendResult{Status: "sent", IDs: []string{"iso-out-" + chID}}, nil
+		},
+	}
+
+	// 1. Hold a broadcast draft targeting dm:@iso_alice (spans both A and B).
+	out1, err := st.SendMessage(ctx, conversation.SendInput{
+		AgentID:   "ag-1",
+		AgentName: "bot",
+		RawTarget: "dm:@iso_alice",
+		Body:      "broadcast message",
+	}, tr)
+	if err != nil || out1.Status != "freshness_hold" {
+		t.Fatalf("expected broadcast hold 1, got %+v err=%v", out1, err)
+	}
+
+	// 2. Separately hold a revised single-target draft addressed only to A's canonical target!
+	// First send another inbound to A so A also holds on the single-target draft.
+	if _, err := st.RecordInbound(ctx, "ag-1", "tg-1", "bot-tg", channel.InboundEvent{
+		ConversationKey: "telegram:1:9501",
+		Kind:            conversation.KindDM,
+		ProviderMsgID:   "tg-iso-2",
+		SenderID:        "9501",
+		SenderHandle:    "iso_alice",
+		Body:            "extra note on tg",
+	}, conversation.ReviewApproved); err != nil {
+		t.Fatal(err)
+	}
+	singleHold, err := st.SendMessage(ctx, conversation.SendInput{
+		AgentID:   "ag-1",
+		AgentName: "bot",
+		RawTarget: rA.Conversation.CanonicalTarget(),
+		Body:      "single-target message for A only",
+	}, tr)
+	if err != nil || singleHold.Status != "freshness_hold" {
+		t.Fatalf("expected single-target hold on A, got %+v err=%v", singleHold, err)
+	}
+
+	// 3. Observe B's freshness via ReadHistory, then send the broadcast draft unchanged!
+	if _, err := st.ReadHistory(ctx, "ag-1", "", rB.Conversation.CanonicalTarget(), "", 10, conversation.ReviewApproved); err != nil {
+		t.Fatal(err)
+	}
+	outSend, err := st.SendMessage(ctx, conversation.SendInput{
+		AgentID:   "ag-1",
+		AgentName: "bot",
+		RawTarget: "dm:@iso_alice",
+		SendDraft: true,
+	}, tr)
+	if err != nil || outSend.Status != conversation.DeliverySent {
+		t.Fatalf("expected broadcast --send-draft to succeed, got %+v err=%v", outSend, err)
+	}
+	if sentBodies["tg-1"] != "broadcast message" || sentBodies["lark-1"] != "broadcast message" {
+		t.Fatalf("broadcast draft was corrupted by single-target draft! got %+v", sentBodies)
+	}
+
+	// 4. Single-target draft for A must STILL be intact and sendable independently!
+	outSingle, err := st.SendMessage(ctx, conversation.SendInput{
+		AgentID:   "ag-1",
+		AgentName: "bot",
+		RawTarget: rA.Conversation.CanonicalTarget(),
+		SendDraft: true,
+	}, tr)
+	if err != nil || outSingle.Status != conversation.DeliverySent || sentBodies["tg-1"] != "single-target message for A only" {
+		t.Fatalf("expected independent single-target draft on A to remain intact, got out=%+v bodies=%+v err=%v", outSingle, sentBodies, err)
+	}
+}
+
+func TestSearchAndProviderIDLikeEscapingSpecialCharacters(t *testing.T) {
+	ctx := context.Background()
+	st, _ := newTestStore(t)
+
+	// Insert messages containing LIKE metacharacters (%, _, !, \) to verify literal matching via ESCAPE '!'.
+	r1, err := st.RecordInbound(ctx, "ag-1", "tg-1", "bot1", channel.InboundEvent{
+		ConversationKey: "telegram:1:9601",
+		Kind:            conversation.KindDM,
+		ProviderMsgID:   "esc-1",
+		SenderID:        "9601",
+		SenderHandle:    "esc_user",
+		Body:            "discount 100%_real!deal \\path",
+	}, conversation.ReviewApproved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RecordInbound(ctx, "ag-1", "tg-1", "bot1", channel.InboundEvent{
+		ConversationKey: "telegram:1:9601",
+		Kind:            conversation.KindDM,
+		ProviderMsgID:   "esc-2",
+		SenderID:        "9601",
+		SenderHandle:    "esc_user",
+		Body:            "discount 100XXreal!deal",
+	}, conversation.ReviewApproved); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := st.SearchMessages(ctx, conversation.SearchRequest{
+		AgentID: "ag-1",
+		Query:   "100%_real!",
+	})
+	if err != nil {
+		t.Fatalf("search with special chars: %v", err)
+	}
+	if len(res.Hits) != 1 || res.Hits[0].MessageID != r1.Message.ID {
+		t.Fatalf("expected literal match only for 100%%_real!, got %+v", res.Hits)
+	}
+
+	// Verify secondary chunk provider ID lookup works with %, _, ! characters too.
+	if _, err := st.CheckMessages(ctx, "ag-1", ""); err != nil {
+		t.Fatal(err)
+	}
+	tr := &fakeTransport{
+		sendFn: func(context.Context, string, channel.SendRequest) (channel.SendResult, error) {
+			return channel.SendResult{Status: "sent", IDs: []string{"chunk-1", "chunk_2%special!id"}}, nil
+		},
+	}
+	sent, err := st.SendMessage(ctx, conversation.SendInput{
+		AgentID:   "ag-1",
+		AgentName: "bot",
+		RawTarget: r1.Conversation.Target,
+		Body:      "multi-chunk special IDs",
+	}, tr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, err := st.RecordInbound(ctx, "ag-1", "tg-1", "bot1", channel.InboundEvent{
+		ConversationKey: "telegram:1:9601",
+		Kind:            conversation.KindDM,
+		ProviderMsgID:   "esc-3",
+		ReplyToID:       "chunk_2%special!id",
+		SenderID:        "9601",
+		SenderHandle:    "esc_user",
+		Body:            "replying to special chunk id",
+	}, conversation.ReviewApproved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reply.Message.ReplyToID != sent.MessageID {
+		t.Fatalf("expected reply to special secondary chunk ID to resolve to %s, got %q", sent.MessageID, reply.Message.ReplyToID)
+	}
+}
+
+func TestReadHistorySnapshotMatchesReturnedWindowUnderConcurrency(t *testing.T) {
+	ctx := context.Background()
+	st, _ := newTestStore(t)
+
+	seed, err := st.RecordInbound(ctx, "ag-1", "tg-1", "bot1", channel.InboundEvent{
+		ConversationKey: "telegram:1:9701",
+		Kind:            conversation.KindDM,
+		ProviderMsgID:   "snap-seed",
+		SenderID:        "9701",
+		SenderHandle:    "snap_user",
+		Body:            "seed",
+	}, conversation.ReviewApproved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := seed.Conversation.Target
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 64)
+	wg.Go(func() {
+		for i := range 25 {
+			if _, err := st.RecordInbound(ctx, "ag-1", "tg-1", "bot1", channel.InboundEvent{
+				ConversationKey: "telegram:1:9701",
+				Kind:            conversation.KindDM,
+				ProviderMsgID:   fmt.Sprintf("snap-in-%d", i),
+				SenderID:        "9701",
+				SenderHandle:    "snap_user",
+				Body:            fmt.Sprintf("msg-%d", i),
+			}, conversation.ReviewApproved); err != nil {
+				errCh <- err
+				return
+			}
+		}
+	})
+	wg.Go(func() {
+		for range 25 {
+			res, err := st.ReadHistory(ctx, "ag-1", "", target, "", 100, conversation.ReviewApproved)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			// For tail history reads (around==""), SnapshotSeq MUST equal LastSeq of returned Messages!
+			if res.SnapshotSeq != res.LastSeq {
+				errCh <- fmt.Errorf("inconsistent ReadHistory snapshot: SnapshotSeq=%d != LastSeq=%d", res.SnapshotSeq, res.LastSeq)
+				return
+			}
+		}
+	})
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+}

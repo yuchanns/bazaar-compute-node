@@ -126,7 +126,7 @@ func (s *Store) SearchMessages(ctx context.Context, req SearchRequest) (*SearchR
 		args = append(args, *req.BeforeMs)
 	}
 	for _, frag := range fragments {
-		where = append(where, `LOWER(m.body) LIKE LOWER(?) ESCAPE '\'`)
+		where = append(where, `LOWER(m.body) LIKE LOWER(?) ESCAPE '!'`)
 		args = append(args, "%"+escapeLike(frag)+"%")
 	}
 

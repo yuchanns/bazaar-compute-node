@@ -696,7 +696,7 @@ func (s *Store) findMessageByProviderIDQ(ctx context.Context, db *storage.DB, q 
 	likePattern := `%"` + escapeLike(providerMsgID) + `"%`
 	rows, err := querySQL(ctx, db, q,
 		`SELECT `+messageSelectCols+` FROM messages
-		 WHERE conversation_id = ? AND is_outbound = ? AND provider_msg_ids_json LIKE ? ESCAPE '\'
+		 WHERE conversation_id = ? AND is_outbound = ? AND provider_msg_ids_json LIKE ? ESCAPE '!'
 		 ORDER BY seq ASC`,
 		convID, outFlag, likePattern,
 	)
@@ -806,12 +806,14 @@ func normalizeSenderType(raw string) string {
 	}
 }
 
+// escapeLike escapes SQL LIKE wildcards using '!' so ESCAPE '!' works identically across
+// SQLite, PostgreSQL, and MySQL (including MySQL's default backslash-escape mode).
 func escapeLike(s string) string {
 	var b strings.Builder
 	b.Grow(len(s) + 4)
 	for _, r := range s {
-		if r == '\\' || r == '%' || r == '_' {
-			b.WriteByte('\\')
+		if r == '!' || r == '%' || r == '_' {
+			b.WriteByte('!')
 		}
 		b.WriteRune(r)
 	}

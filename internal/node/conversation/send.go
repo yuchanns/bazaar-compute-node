@@ -223,6 +223,48 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 	unlock := s.lockKeys(convKeys)
 	defer unlock()
 
+	// Key drafts by the complete resolved target set (0.3 service.py:1072-1093) so a broadcast
+	// draft for a multi-bot handle is isolated from any individual conversation's draft slot.
+	draftKey := draftScopeKey(targets)
+	var sharedDraft Draft
+	draftReplaced := false
+	if in.SendDraft {
+		existing, gerr := s.getDraftQ(ctx, db, db.SQL, in.AgentID, draftKey)
+		if gerr != nil {
+			return nil, gerr
+		}
+		if existing == nil {
+			return nil, &CommandError{
+				Code:    "NO_DRAFT",
+				Message: fmt.Sprintf("no active draft for target: %s", in.RawTarget),
+			}
+		}
+		sharedDraft = *existing
+	} else {
+		existing, gerr := s.getDraftQ(ctx, db, db.SQL, in.AgentID, draftKey)
+		if gerr != nil {
+			return nil, gerr
+		}
+		draftReplaced = existing != nil
+		var snap int64
+		if len(targets) == 1 {
+			snap, _ = s.FreshnessSnapshot(targets[0].ID)
+		}
+		sharedDraft = Draft{
+			AgentID:        in.AgentID,
+			ConversationID: draftKey,
+			Target:         strings.TrimSpace(in.RawTarget),
+			Body:           in.Body,
+			ReplyToID:      strings.TrimSpace(in.ReplyToID),
+			Attachments:    attSpecs,
+			SnapshotSeq:    snap,
+			UpdatedAt:      s.nowMs(),
+		}
+		if serr := s.saveDraftQ(ctx, db, db.SQL, sharedDraft); serr != nil {
+			return nil, serr
+		}
+	}
+
 	for _, c := range targets {
 		freshConv, gerr := s.getConversationQ(ctx, db, db.SQL, in.AgentID, c.ID)
 		if gerr != nil {
@@ -243,38 +285,9 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 		if derr != nil {
 			return nil, derr
 		}
-		var draft Draft
-		draftReplaced := false
-		if in.SendDraft {
-			existing, gerr := s.getDraftQ(ctx, db, db.SQL, in.AgentID, c.ID)
-			if gerr != nil {
-				return nil, gerr
-			}
-			if existing == nil {
-				return nil, &CommandError{
-					Code:    "NO_DRAFT",
-					Message: fmt.Sprintf("no active draft for target: %s", in.RawTarget),
-				}
-			}
-			draft = *existing
-		} else {
-			existing, _ := s.getDraftQ(ctx, db, db.SQL, in.AgentID, c.ID)
-			draftReplaced = existing != nil
-			snap, _ := s.FreshnessSnapshot(c.ID)
-			draft = Draft{
-				AgentID:        in.AgentID,
-				ConversationID: c.ID,
-				Target:         displayTarget,
-				Body:           in.Body,
-				ReplyToID:      strings.TrimSpace(in.ReplyToID),
-				Attachments:    attSpecs,
-				SnapshotSeq:    snap,
-				UpdatedAt:      s.nowMs(),
-			}
-			if serr := s.saveDraftQ(ctx, db, db.SQL, draft); serr != nil {
-				return nil, serr
-			}
-		}
+		draft := sharedDraft
+		draft.ConversationID = c.ID
+		draft.Target = displayTarget
 
 		// Freshness check strictly on notifying inbound messages (0.3 operations.py:218-285).
 		h, _, ferr := s.checkFreshnessQ(ctx, db, db.SQL, c, displayTarget, draftReplaced)
@@ -319,6 +332,7 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 		firstOutcome *SendOutcome
 		reached      []string
 		firstFailure *CommandError
+		allConfirmed = len(prepared) > 0
 	)
 	for _, p := range prepared {
 		attPaths := make([]string, 0, len(p.draft.Attachments))
@@ -343,8 +357,8 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 			}
 			persisted = msg
 		}
-		if state == DeliverySent || state == DeliveryQueued {
-			_ = s.deleteDraftQ(ctx, db, db.SQL, in.AgentID, p.conv.ID)
+		if state != DeliverySent && state != DeliveryQueued {
+			allConfirmed = false
 		}
 
 		if cmdErr != nil && firstFailure == nil {
@@ -362,6 +376,9 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 			}
 			firstOutcome = out
 		}
+	}
+	if allConfirmed && firstFailure == nil {
+		_ = s.deleteDraftQ(ctx, db, db.SQL, in.AgentID, draftKey)
 	}
 
 	if firstFailure != nil {
@@ -803,6 +820,22 @@ func (s *Store) deleteDraftQ(ctx context.Context, db *storage.DB, q queryRunner,
 		agentID, convID,
 	)
 	return err
+}
+
+// draftScopeKey builds a deterministic storage key for the complete resolved target set,
+// keeping single-conversation drafts on conv.ID and multi-target broadcast drafts isolated.
+func draftScopeKey(targets []Conversation) string {
+	if len(targets) == 1 {
+		return targets[0].ID
+	}
+	ids := make([]string, 0, len(targets))
+	for _, c := range targets {
+		ids = append(ids, c.ID)
+	}
+	slices.Sort(ids)
+	ids = slices.Compact(ids)
+	sum := sha256.Sum256([]byte(strings.Join(ids, ",")))
+	return "set:" + hex.EncodeToString(sum[:20])
 }
 
 func classifySendOutcome(res channel.SendResult, err error) (string, *CommandError) {

@@ -14,6 +14,11 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/storage"
 )
 
+type keyLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
 // Store provides 0.3-faithful persistence and collaboration semantics for conversations,
 // messages, drafts, review states, unread tracking, freshness holds, and search.
 type Store struct {
@@ -21,7 +26,7 @@ type Store struct {
 	clock func() int64
 
 	locksMu sync.Mutex
-	locks   map[string]*sync.Mutex
+	locks   map[string]*keyLockEntry
 
 	freshMu   sync.Mutex
 	freshness map[string]int64
@@ -32,7 +37,7 @@ func NewStore(dbSrc storage.DBSource) *Store {
 	return &Store{
 		dbSrc:     dbSrc,
 		clock:     func() int64 { return time.Now().UTC().UnixMilli() },
-		locks:     make(map[string]*sync.Mutex),
+		locks:     make(map[string]*keyLockEntry),
 		freshness: make(map[string]int64),
 	}
 }
@@ -50,14 +55,30 @@ func (s *Store) nowMs() int64 {
 
 func (s *Store) lockKey(key string) func() {
 	s.locksMu.Lock()
-	mu, ok := s.locks[key]
+	entry, ok := s.locks[key]
 	if !ok {
-		mu = &sync.Mutex{}
-		s.locks[key] = mu
+		entry = &keyLockEntry{}
+		s.locks[key] = entry
 	}
+	entry.refs++
 	s.locksMu.Unlock()
-	mu.Lock()
-	return mu.Unlock
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		s.locksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(s.locks, key)
+		}
+		s.locksMu.Unlock()
+	}
+}
+
+func (s *Store) activeLockCount() int {
+	s.locksMu.Lock()
+	defer s.locksMu.Unlock()
+	return len(s.locks)
 }
 
 // lockKeys locks keys in sorted order to avoid deadlocks when spanning multiple conversations.

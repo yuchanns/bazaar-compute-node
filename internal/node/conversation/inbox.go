@@ -417,7 +417,40 @@ func (s *Store) ReadHistory(
 	if err != nil {
 		return nil, err
 	}
-	displayTarget, err := s.displayTargetQ(ctx, db, db.SQL, *conv)
+
+	// Hold the shared conversation lock and use a single transaction snapshot so RecordInbound
+	// cannot commit between loading the history window and computing the freshness watermark.
+	unlock := s.lockKey("conv:" + conv.ID)
+	defer unlock()
+
+	tx, err := db.SQL.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	freshConv, err := s.getConversationQ(ctx, db, tx, agentID, conv.ID)
+	if err != nil {
+		return nil, err
+	}
+	if freshConv == nil {
+		return nil, &CommandError{
+			Code:    "TARGET_NOT_FOUND",
+			Message: fmt.Sprintf("inbox target does not resolve to an owned session: %s", rawTarget),
+		}
+	}
+	if reviewFilter != "*" {
+		norm, _ := NormalizeReviewStatus(reviewFilter)
+		if freshConv.ReviewStatus != norm {
+			return nil, &CommandError{
+				Code:    "TARGET_NOT_FOUND",
+				Message: fmt.Sprintf("inbox target is not %s: %s", norm, rawTarget),
+			}
+		}
+	}
+	conv = freshConv
+
+	displayTarget, err := s.displayTargetQ(ctx, db, tx, *conv)
 	if err != nil {
 		return nil, err
 	}
@@ -431,7 +464,7 @@ func (s *Store) ReadHistory(
 	around := strings.TrimSpace(aroundMsgID)
 	if around != "" {
 		var anchorSeq int64
-		err := queryRowSQL(ctx, db, db.SQL,
+		err := queryRowSQL(ctx, db, tx,
 			`SELECT seq FROM messages WHERE `+histFilter+` AND id = ?`,
 			conv.ID, around,
 		).Scan(&anchorSeq)
@@ -445,12 +478,12 @@ func (s *Store) ReadHistory(
 			return nil, err
 		}
 		var totalCount, anchorPos int
-		if err := queryRowSQL(ctx, db, db.SQL,
+		if err := queryRowSQL(ctx, db, tx,
 			`SELECT COUNT(*) FROM messages WHERE `+histFilter, conv.ID,
 		).Scan(&totalCount); err != nil {
 			return nil, err
 		}
-		if err := queryRowSQL(ctx, db, db.SQL,
+		if err := queryRowSQL(ctx, db, tx,
 			`SELECT COUNT(*) FROM messages WHERE `+histFilter+` AND seq <= ?`, conv.ID, anchorSeq,
 		).Scan(&anchorPos); err != nil {
 			return nil, err
@@ -459,7 +492,7 @@ func (s *Store) ReadHistory(
 		startPos = min(startPos, max(totalCount-limit+1, 1))
 		offset = startPos - 1
 
-		rows, err := querySQL(ctx, db, db.SQL,
+		rows, err := querySQL(ctx, db, tx,
 			`SELECT `+messageSelectCols+` FROM messages WHERE `+histFilter+` ORDER BY seq ASC LIMIT ? OFFSET ?`,
 			conv.ID, limit, offset,
 		)
@@ -481,7 +514,7 @@ func (s *Store) ReadHistory(
 		}
 		rows.Close()
 	} else {
-		rows, err := querySQL(ctx, db, db.SQL,
+		rows, err := querySQL(ctx, db, tx,
 			`SELECT `+messageSelectCols+` FROM messages WHERE `+histFilter+` ORDER BY seq DESC LIMIT ?`,
 			conv.ID, limit,
 		)
@@ -505,19 +538,21 @@ func (s *Store) ReadHistory(
 		slices.Reverse(msgs)
 	}
 
-	if err := s.loadAttachments(ctx, db, db.SQL, msgs); err != nil {
+	if err := s.loadAttachments(ctx, db, tx, msgs); err != nil {
 		return nil, err
 	}
-	refs, err := s.resolveReferencedMessagesQ(ctx, db, db.SQL, conv.ID, msgs, displayTarget)
+	refs, err := s.resolveReferencedMessagesQ(ctx, db, tx, conv.ID, msgs, displayTarget)
 	if err != nil {
 		return nil, err
 	}
 
 	var oldestSeq, latestSeq int64
-	_ = queryRowSQL(ctx, db, db.SQL,
+	if err := queryRowSQL(ctx, db, tx,
 		`SELECT COALESCE(MIN(seq), 0), COALESCE(MAX(seq), 0) FROM messages WHERE `+histFilter,
 		conv.ID,
-	).Scan(&oldestSeq, &latestSeq)
+	).Scan(&oldestSeq, &latestSeq); err != nil {
+		return nil, err
+	}
 
 	// Update process-local freshness snapshot ONLY — NEVER mutate delivered_seq!
 	s.ObserveFreshness(conv.ID, latestSeq)
