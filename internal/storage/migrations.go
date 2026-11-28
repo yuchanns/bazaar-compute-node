@@ -109,8 +109,9 @@ func coreStatements(dialect Dialect) []string {
 			is_outbound %s NOT NULL DEFAULT 0,
 			delivery_state %s NOT NULL DEFAULT '',
 			error_message %s,
+			metadata_json %s,
 			created_at %s NOT NULL
-		)`, textPK, varKey, varKey, bigInt, varKey, varKey, textWithDefault("[]"), varKey, varKey, textWithDefault(""), varKey, textWithDefault(""), varKey, varKey, bigInt, bigInt, bigInt, bigInt, varKey, textWithDefault(""), bigInt),
+		)`, textPK, varKey, varKey, bigInt, varKey, varKey, textWithDefault("[]"), varKey, varKey, textWithDefault(""), varKey, textWithDefault(""), varKey, varKey, bigInt, bigInt, bigInt, bigInt, varKey, textWithDefault(""), textWithDefault("{}"), bigInt),
 
 		fmt.Sprintf(`%s idx_messages_conv_seq ON messages (conversation_id, seq)`, idxPrefix),
 		fmt.Sprintf(`%s idx_messages_conv_notify ON messages (conversation_id, notifies_runtime, seq)`, idxPrefix),
