@@ -172,10 +172,8 @@ func TestOpenServiceLogWriterRotatesSameSecondAndPreservesLaunchdOutputs(t *test
 		t.Fatal(err)
 	}
 
-	// Simulate day rollover to exercise daily rotation too.
-	w.mu.Lock()
-	w.curDay = "2020-01-01"
-	w.mu.Unlock()
+	// Simulate local midnight rollover to exercise the atomic CAS daily rotation path.
+	w.nextMidnight.Store(time.Now().Add(-time.Second).UnixNano())
 	if _, err := w.Write([]byte("next-day-rotated-payload\n")); err != nil {
 		t.Fatal(err)
 	}

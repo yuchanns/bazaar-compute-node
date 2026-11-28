@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	phuslog "github.com/phuslu/log"
@@ -25,24 +25,24 @@ const (
 var rotatedTimestampRe = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:\.\d+)?$`)
 
 // dailyFileWriter wraps phuslu/log's FileWriter (which handles size rotation, symlinks,
-// and backup cleanup) and calls FileWriter.Rotate() on local calendar day rollover.
+// and backup cleanup) and calls FileWriter.Rotate() lock-free via atomic CAS on local midnight rollover.
 type dailyFileWriter struct {
-	fw *phuslog.FileWriter
+	fw           *phuslog.FileWriter
+	nextMidnight atomic.Int64 // UnixNano of the next local calendar midnight
+}
 
-	mu     sync.Mutex
-	curDay string
+func nextLocalMidnightNano(now time.Time) int64 {
+	loc := now.Local()
+	return time.Date(loc.Year(), loc.Month(), loc.Day()+1, 0, 0, 0, 0, loc.Location()).UnixNano()
 }
 
 func (d *dailyFileWriter) Write(p []byte) (int, error) {
-	today := time.Now().Local().Format("2006-01-02")
-	d.mu.Lock()
-	if d.curDay == "" {
-		d.curDay = today
-	} else if d.curDay != today {
-		_ = d.fw.Rotate()
-		d.curDay = today
+	now := time.Now()
+	if next := d.nextMidnight.Load(); now.UnixNano() >= next {
+		if d.nextMidnight.CompareAndSwap(next, nextLocalMidnightNano(now)) {
+			_ = d.fw.Rotate()
+		}
 	}
-	d.mu.Unlock()
 	return d.fw.Write(p)
 }
 
@@ -81,10 +81,9 @@ func openRotatingFileWriter(cfg bootstrap.LoggingConfig, filename string) (*dail
 	if err := fw.Rotate(); err != nil {
 		return nil, fmt.Errorf("logging: open %s: %w", fw.Filename, err)
 	}
-	return &dailyFileWriter{
-		fw:     fw,
-		curDay: time.Now().Local().Format("2006-01-02"),
-	}, nil
+	d := &dailyFileWriter{fw: fw}
+	d.nextMidnight.Store(nextLocalMidnightNano(time.Now()))
+	return d, nil
 }
 
 func isRotatedArchiveName(name, prefix, ext string) bool {
