@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/node/bcc"
+	"github.com/yuchanns/bazaar-compute-node/internal/node/ipc"
 )
 
 // NodeBCCSubcommand returns the `bcc node` handler pluggable into bcc.CLIOptions.Extra["node"].
@@ -47,7 +48,13 @@ func NodeBCCSubcommand() bcc.SubcommandHandler {
 				Applied        bool   `json:"applied"`
 				UpToDate       bool   `json:"upToDate"`
 			}
-			if err := client.Call(ctx, "node.upgrade", map[string]any{
+			callCtx := ctx
+			if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+				var cancel context.CancelFunc
+				callCtx, cancel = context.WithTimeout(ctx, ipc.UpgradeCallTimeout)
+				defer cancel()
+			}
+			if err := client.Call(callCtx, "node.upgrade", map[string]any{
 				"version": strings.TrimSpace(*version),
 			}, &res); err != nil {
 				fmt.Fprintln(stderr, bcc.FormatError(err))

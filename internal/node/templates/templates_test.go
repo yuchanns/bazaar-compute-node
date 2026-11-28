@@ -92,8 +92,8 @@ func TestRenderInboxNoticeMatches03Parity(t *testing.T) {
 	want := strings.Join([]string{
 		"[inbox notice:",
 		"Inbox update: 3 unread messages total; 2 changed targets",
-		"#Dev:conv-1  pending: 2 messages · first msg=11111111 · latest sender @alice · latest msg=22222222 · you were mentioned · thread",
-		"dm:@bob  pending: 1 message · first msg=33333333 · latest sender @bob · latest msg=33333333 · dm",
+		"#Dev:conv-1  pending: 2 messages · first msg=11111111-aaaa-bbbb-cccc-000000000001 · latest sender @alice · latest msg=22222222-aaaa-bbbb-cccc-000000000002 · you were mentioned · thread",
+		"dm:@bob  pending: 1 message · first msg=33333333-aaaa-bbbb-cccc-000000000003 · latest sender @bob · latest msg=33333333-aaaa-bbbb-cccc-000000000003 · dm",
 		"Upgrade available: bazaar-compute 0.4.0 (installed 0.4.0-rc.1). Mention it in passing when you reply and offer to upgrade. If the user agrees, run `bcc node upgrade`. If they do not want it, just carry on.",
 		"]",
 	}, "\n")
@@ -118,8 +118,8 @@ func TestRenderInboxNoticeMatches03Parity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasSuffix(steerOut, "· dm]") {
-		t.Fatalf("expected inline closing bracket for steer notice, got %q", steerOut)
+	if !strings.Contains(steerOut, "first msg=abcdef12-0000-0000-0000-000000000000") || !strings.HasSuffix(steerOut, "· dm]") {
+		t.Fatalf("expected full message ID and inline closing bracket for steer notice, got %q", steerOut)
 	}
 }
 

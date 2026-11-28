@@ -93,7 +93,7 @@ func (ar *agentRuntime) selectHarness(actor *actorSession, exclude map[*harnessS
 	defer ar.mu.Unlock()
 
 	if boundSlot != nil &&
-		!boundSlot.stopping &&
+		!boundSlot.stopping.Load() &&
 		boundSlot.adapter != nil &&
 		!exclude[boundSlot] &&
 		!now.Before(boundSlot.bannedUntil) {
@@ -102,7 +102,7 @@ func (ar *agentRuntime) selectHarness(actor *actorSession, exclude map[*harnessS
 
 	var candidates []*harnessSlot
 	for _, slot := range ar.harnesses {
-		if slot == nil || slot.stopping || slot.adapter == nil || exclude[slot] {
+		if slot == nil || slot.stopping.Load() || slot.adapter == nil || exclude[slot] {
 			continue
 		}
 		candidates = append(candidates, slot)
@@ -191,11 +191,12 @@ func (ar *agentRuntime) wakeMessage(ctx context.Context, conv conversation.Conve
 	}
 	ar.mu.Lock()
 	chSlot := ar.channels[channelID]
-	chRunning := chSlot != nil && !chSlot.stopping && chSlot.adapter != nil
+	chRunning := chSlot != nil && !chSlot.stopping.Load() && !chSlot.draining.Load() && chSlot.adapter != nil
 	if !chRunning && channelID == "" {
 		for id, cs := range ar.channels {
-			if cs != nil && !cs.stopping && cs.adapter != nil {
+			if cs != nil && !cs.stopping.Load() && !cs.draining.Load() && cs.adapter != nil {
 				channelID = id
+				chSlot = cs
 				chRunning = true
 				break
 			}
@@ -216,6 +217,7 @@ func (ar *agentRuntime) wakeMessage(ctx context.Context, conv conversation.Conve
 		message:      msg,
 		anchor:       anchor,
 		channelID:    channelID,
+		channelSlot:  chSlot,
 		wakeID:       wakeID,
 	})
 }
@@ -410,7 +412,7 @@ func (a *actorSession) run() {
 		a.workingSinceMs = 0
 		a.workingOn = ""
 		a.idleRemaining = idleTimeout
-		shouldCloseStopping := a.binding != nil && a.binding.slot != nil && a.binding.slot.stopping && len(a.pending) == 0
+		shouldCloseStopping := a.binding != nil && a.binding.slot != nil && a.binding.slot.stopping.Load() && len(a.pending) == 0
 		a.mu.Unlock()
 
 		if shouldCloseStopping {
@@ -671,7 +673,7 @@ func (a *actorSession) establishSession(ctx context.Context, slot *harnessSlot) 
 	a.mu.Unlock()
 
 	if cur != nil {
-		reuse := cur.slot == slot && !cur.slot.stopping && cur.slot.adapter != nil
+		reuse := cur.slot == slot && !cur.slot.stopping.Load() && cur.slot.adapter != nil
 		if reuse && cur.expired {
 			if !a.hasBackgroundJob(ctx) {
 				reuse = false
@@ -1338,7 +1340,7 @@ func (a *actorSession) handleApprovalRequest(slot *harnessSlot, active *activeTu
 	a.ar.mu.Lock()
 	chSlot := a.ar.channels[primary.channelID]
 	var chAdapter *channel.Adapter
-	if chSlot != nil && !chSlot.stopping {
+	if chSlot != nil && !chSlot.stopping.Load() {
 		chAdapter = chSlot.adapter
 	}
 	a.ar.mu.Unlock()
@@ -1481,7 +1483,7 @@ func (a *actorSession) setTypingBestEffort(item wakeupItem, active bool) {
 	a.ar.mu.Lock()
 	chSlot := a.ar.channels[item.channelID]
 	var ad *channel.Adapter
-	if chSlot != nil && !chSlot.stopping {
+	if chSlot != nil && !chSlot.stopping.Load() {
 		ad = chSlot.adapter
 	}
 	a.ar.mu.Unlock()
@@ -1507,7 +1509,7 @@ func (a *actorSession) reportTurnError(participants []wakeupItem, errText string
 		a.ar.mu.Lock()
 		chSlot := a.ar.channels[it.channelID]
 		var ad *channel.Adapter
-		if chSlot != nil && !chSlot.stopping {
+		if chSlot != nil && !chSlot.stopping.Load() {
 			ad = chSlot.adapter
 		}
 		a.ar.mu.Unlock()

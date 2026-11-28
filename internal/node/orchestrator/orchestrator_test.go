@@ -21,6 +21,7 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/node/reminder"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/templates"
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
+	"github.com/yuchanns/bazaar-compute-node/internal/plugin/host"
 	"github.com/yuchanns/bazaar-compute-node/internal/storage"
 	"github.com/yuchanns/bazaar-compute-node/internal/upgrade"
 )
@@ -394,7 +395,7 @@ func installFakeHarnessPlugin(t *testing.T, store *plugin.PackageStore) {
 				url = baseUrl .. "/turn",
 				method = "POST",
 				headers = { ["Content-Type"] = "application/json" },
-				body = json.encode({ sessionId = sessionId, turnId = input.turnId, inputText = input.inputText, env = sess.env }),
+				body = json.encode({ sessionId = sessionId, turnId = input.turnId, inputText = input.inputText, attachments = input.attachments, env = sess.env }),
 			})
 			local act = json.decode(res.body)
 			if act.usage then
@@ -833,9 +834,15 @@ func TestHarnessFallbackBanReleaseAndInterruptedDoesNotBan(t *testing.T) {
 	_, _ = orch.HandleControl(t.Context(), "reviews.decide", map[string]any{"agentId": agentID, "conversationId": convs[0].ID, "decision": "approved"})
 
 	// h-primary fails -> banned -> h-backup succeeds with ZERO error message sent to user!
+	// Wait until Turn 1 has actually finished (actor no longer working) so fb-2 starts a fresh
+	// Turn 2 instead of racing with Turn 1's steer window on slower CI runners.
 	waitUntil(t, 5*time.Second, func() bool {
-		return len(h1.turnList()) == 1 && len(h2.turnList()) == 1
-	}, "primary failed and backup executed")
+		if len(h1.turnList()) != 1 || len(h2.turnList()) != 1 {
+			return false
+		}
+		acts := orch.SnapshotActivity(t.Context(), false)
+		return len(acts) == 1 && acts[0].Working == nil
+	}, "primary failed and backup finished turn 1")
 
 	acts := orch.SnapshotActivity(t.Context(), false)
 	if len(acts) != 1 || len(acts[0].Runtimes) != 2 {
@@ -1435,7 +1442,13 @@ func TestSandboxHotReloadRecreatesSessionsWithUpdatedPolicy(t *testing.T) {
 		"kind": "dm", "providerMsgId": "sbx-1", "senderId": "u1", "senderHandle": "u1", "senderType": "human",
 		"body": "turn one", "mentionsAgent": true,
 	})
-	waitUntil(t, 4*time.Second, func() bool { return len(harnSrv.turnList()) == 1 }, "first turn completed")
+	waitUntil(t, 4*time.Second, func() bool {
+		if len(harnSrv.turnList()) != 1 {
+			return false
+		}
+		acts := orch.SnapshotActivity(t.Context(), false)
+		return len(acts) == 1 && acts[0].Working == nil
+	}, "first turn completed")
 	if got := harnSrv.openList()[0]["sandboxPolicy"]; got != config.SandboxDangerFullAccess {
 		t.Fatalf("expected initial sandboxPolicy=danger-full-access, got %v", got)
 	}
@@ -1504,4 +1517,341 @@ func TestHotReloadEnablingHarnessRecoversUnreadMessages(t *testing.T) {
 		t.Fatalf("ApplyConfig(enable harness): %v", err)
 	}
 	waitUntil(t, 4*time.Second, func() bool { return len(harnSrv.turnList()) == 1 }, "unread recovered after harness enabled")
+}
+
+func TestHotReloadFailureRollsBackStagedHarnessesAndPreservesExisting(t *testing.T) {
+	chSrv := newFakeChannelServer(t)
+	harnOrig := newFakeHarnessServer(t)
+	harnStaged := newFakeHarnessServer(t)
+
+	harnOrig.nextAction = func(turn map[string]any) map[string]any {
+		env, _ := turn["env"].(map[string]any)
+		c := &bcc.Client{Endpoint: env["BCN_IPC_ENDPOINT"].(string), Token: env["BCN_SESSION_TOKEN"].(string)}
+		var chk conversation.CheckResult
+		_ = c.Call(context.Background(), bcc.MethodMessageCheck, map[string]any{}, &chk)
+		return map[string]any{"outcome": "completed"}
+	}
+
+	agentID := config.NewAgentID()
+	cfg := config.Config{
+		Version: config.CurrentVersion,
+		Agents: []config.AgentConfig{{
+			ID:        agentID,
+			Name:      "RollbackBot",
+			Mode:      config.ModeSession,
+			Sandbox:   config.SandboxWorkspaceWrite,
+			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnOrig.srv.URL}}},
+		}},
+	}
+	orch, _ := newTestOrchestrator(t, cfg, nil)
+
+	if _, err := orch.ConversationStore().RecordInbound(t.Context(), agentID, "ch-1", "bot-1", conversationInbound("dm:rb1", "rb-seed", "u1"), conversation.ReviewApproved); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := orch.ConversationStore().CheckMessages(t.Context(), agentID, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Attempt a hot reload that replaces h-1 (starts harnStaged) AND adds a missing plugin h-2.
+	// Reload must fail, stop the staged h-1 replacement, and leave the original h-1 active (not stopping).
+	badCfg := cfg
+	badCfg.Agents = []config.AgentConfig{cfg.Agents[0]}
+	badCfg.Agents[0].Harnesses = []config.PluginConfig{
+		{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnStaged.srv.URL}},
+		{ID: "h-2", PluginID: "missing-harness-plugin"},
+	}
+	if err := orch.ApplyConfig(t.Context(), badCfg); err == nil {
+		t.Fatal("expected ApplyConfig to fail when h-2 plugin is not installed")
+	}
+
+	// Original h-1 must still handle new inbound turns cleanly!
+	chSrv.push(map[string]any{
+		"type": "message", "target": "dm:rb1", "conversationKey": "dm:rb1",
+		"kind": "dm", "providerMsgId": "rb-after-fail", "senderId": "u1", "senderHandle": "u1", "senderType": "human",
+		"body": "still alive after failed reload", "mentionsAgent": true,
+	})
+	waitUntil(t, 4*time.Second, func() bool { return len(harnOrig.turnList()) == 1 }, "original harness handled turn after failed reload")
+	if got := len(harnStaged.turnList()); got != 0 {
+		t.Fatalf("expected rolled-back staged harness to receive 0 turns, got %d", got)
+	}
+}
+
+func TestHotReloadRemovingChannelDrainsInFlightSendAndBlocksNewInbound(t *testing.T) {
+	chSrv := newFakeChannelServer(t)
+	harnSrv := newFakeHarnessServer(t)
+
+	turnStarted := make(chan struct{})
+	allowSend := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseSend := func() { releaseOnce.Do(func() { close(allowSend) }) }
+	t.Cleanup(releaseSend)
+	sendErrCh := make(chan error, 1)
+
+	harnSrv.nextAction = func(turn map[string]any) map[string]any {
+		env, _ := turn["env"].(map[string]any)
+		c := &bcc.Client{Endpoint: env["BCN_IPC_ENDPOINT"].(string), Token: env["BCN_SESSION_TOKEN"].(string)}
+		var chk conversation.CheckResult
+		_ = c.Call(context.Background(), bcc.MethodMessageCheck, map[string]any{}, &chk)
+		close(turnStarted)
+		<-allowSend
+		var sendRes bcc.MessageSendResult
+		err := c.Call(context.Background(), bcc.MethodMessageSend, bcc.MessageSendParams{
+			Target: "dm:@u1",
+			Body:   "reply during channel drain",
+		}, &sendRes)
+		sendErrCh <- err
+		return map[string]any{"outcome": "completed"}
+	}
+
+	agentID := config.NewAgentID()
+	cfg := config.Config{
+		Version: config.CurrentVersion,
+		Agents: []config.AgentConfig{{
+			ID:        agentID,
+			Name:      "DrainChanBot",
+			Mode:      config.ModeSession,
+			Sandbox:   config.SandboxWorkspaceWrite,
+			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
+		}},
+	}
+	orch, _ := newTestOrchestrator(t, cfg, nil)
+
+	if _, err := orch.ConversationStore().RecordInbound(t.Context(), agentID, "ch-1", "bot-1", conversationInbound("dm:drain1", "dr-seed", "u1"), conversation.ReviewApproved); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := orch.ConversationStore().CheckMessages(t.Context(), agentID, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	chSrv.push(map[string]any{
+		"type": "message", "target": "dm:drain1", "conversationKey": "dm:drain1",
+		"kind": "dm", "providerMsgId": "dr-1", "senderId": "u1", "senderHandle": "u1", "senderType": "human",
+		"body": "start draining turn", "mentionsAgent": true,
+	})
+	select {
+	case <-turnStarted:
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for active turn to start")
+	}
+
+	// Disable ch-1 while the turn is active: ApplyConfig must block draining while keeping outbound sends working.
+	disabled := false
+	nextCfg := cfg
+	nextCfg.Agents = []config.AgentConfig{cfg.Agents[0]}
+	nextCfg.Agents[0].Channels = []config.PluginConfig{{
+		ID:       "ch-1",
+		PluginID: "chan-fake",
+		Enabled:  &disabled,
+		Options:  map[string]any{"baseUrl": chSrv.srv.URL},
+	}}
+
+	reloadDone := make(chan error, 1)
+	go func() {
+		reloadDone <- orch.ApplyConfig(t.Context(), nextCfg)
+	}()
+
+	// Wait until Activity reflects channel no longer active (marked draining) while reload is still waiting.
+	waitUntil(t, 2*time.Second, func() bool {
+		acts := orch.SnapshotActivity(t.Context(), false)
+		return len(acts) == 1 && len(acts[0].Channels) == 0
+	}, "channel marked draining during reload")
+
+	select {
+	case err := <-reloadDone:
+		t.Fatalf("ApplyConfig returned early before active turn drained: %v", err)
+	default:
+	}
+
+	// New inbound messages arriving on the draining channel must be ignored.
+	chSrv.push(map[string]any{
+		"type": "message", "target": "dm:drain1", "conversationKey": "dm:drain1",
+		"kind": "dm", "providerMsgId": "dr-ignored", "senderId": "u1", "senderHandle": "u1", "senderType": "human",
+		"body": "should be ignored while draining", "mentionsAgent": true,
+	})
+	time.Sleep(150 * time.Millisecond)
+
+	// Allow the active turn to send its reply through the draining channel and finish.
+	releaseSend()
+	if err := <-sendErrCh; err != nil {
+		t.Fatalf("expected outbound message.send to succeed while channel drains, got: %v", err)
+	}
+	select {
+	case err := <-reloadDone:
+		if err != nil {
+			t.Fatalf("ApplyConfig failed: %v", err)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for ApplyConfig to complete after turn finished")
+	}
+
+	sent := chSrv.sentList()
+	if len(sent) != 1 || sent[0]["body"] != "reply during channel drain" {
+		t.Fatalf("expected 1 delivered reply during drain, got %+v", sent)
+	}
+	// Verify the inbound message pushed while draining was never persisted.
+	readRes, err := orch.ConversationStore().ReadHistory(t.Context(), agentID, "", "dm:@u1", "", 20, "*")
+	if err != nil {
+		t.Fatalf("ReadHistory: %v", err)
+	}
+	for _, m := range readRes.Messages {
+		if m.ProviderMsgID == "dr-ignored" {
+			t.Fatalf("expected inbound message on draining channel to be ignored, but found %+v", m)
+		}
+	}
+}
+
+func TestStartupUnreadRecoveryMaterializesPendingAttachments(t *testing.T) {
+	chSrv := newFakeChannelServer(t)
+	harnSrv := newFakeHarnessServer(t)
+	harnSrv.nextAction = func(turn map[string]any) map[string]any {
+		env, _ := turn["env"].(map[string]any)
+		c := &bcc.Client{Endpoint: env["BCN_IPC_ENDPOINT"].(string), Token: env["BCN_SESSION_TOKEN"].(string)}
+		var chk conversation.CheckResult
+		_ = c.Call(context.Background(), bcc.MethodMessageCheck, map[string]any{}, &chk)
+		return map[string]any{"outcome": "completed"}
+	}
+
+	home := t.TempDir()
+	db, err := storage.Open(t.Context(), storage.Target{Driver: storage.DialectSQLite, DSN: ":memory:"})
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.Migrate(t.Context()); err != nil {
+		t.Fatalf("db.Migrate: %v", err)
+	}
+
+	attStore, err := host.NewDiskAttachmentStore(filepath.Join(home, "attachments"))
+	if err != nil {
+		t.Fatalf("NewDiskAttachmentStore: %v", err)
+	}
+	attMeta, err := attStore.PutStream(t.Context(), "report.txt", "text/plain", strings.NewReader("recovered-attachment-body"), host.DefaultMaxAttachmentBytes)
+	if err != nil {
+		t.Fatalf("PutStream: %v", err)
+	}
+
+	agentID := config.NewAgentID()
+	convStore := conversation.NewStore(db)
+	// Message 1 carries a pending attachment (simulating crash after RecordInbound before materializeAttachments).
+	ev1 := conversationInbound("dm:attrec", "att-msg-1", "u1")
+	ev1.Body = "here is the report"
+	ev1.Attachments = []channel.InboundAttachment{{
+		AttachmentID: attMeta.ID,
+		Filename:     "report.txt",
+		ContentType:  "text/plain",
+		SizeBytes:    attMeta.Size,
+		SHA256:       attMeta.SHA256,
+		Status:       "pending",
+	}}
+	rec1, err := convStore.RecordInbound(t.Context(), agentID, "ch-1", "bot-1", ev1, conversation.ReviewApproved)
+	if err != nil {
+		t.Fatalf("RecordInbound msg1: %v", err)
+	}
+	// Message 2 has no attachments and becomes the latest owner trigger message.
+	ev2 := conversationInbound("dm:attrec", "att-msg-2", "u1")
+	ev2.Body = "please review it"
+	if _, err := convStore.RecordInbound(t.Context(), agentID, "ch-1", "bot-1", ev2, conversation.ReviewApproved); err != nil {
+		t.Fatalf("RecordInbound msg2: %v", err)
+	}
+
+	store := plugin.NewPackageStore(home, plugin.HostNode, "0.4.0")
+	installFakeChannelPlugin(t, store)
+	installFakeHarnessPlugin(t, store)
+	cfg := config.Config{
+		Version: config.CurrentVersion,
+		Agents: []config.AgentConfig{{
+			ID:        agentID,
+			Name:      "AttRecoverBot",
+			Mode:      config.ModeSession,
+			Sandbox:   config.SandboxWorkspaceWrite,
+			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
+		}},
+	}
+	if _, err := config.NewFileStore(home).Save(cfg, -1); err != nil {
+		t.Fatalf("Save config: %v", err)
+	}
+
+	zero := 0
+	orch, err := orchestrator.New(orchestrator.Options{
+		HomeDir:              home,
+		HostVersion:          "0.4.0",
+		Store:                store,
+		DBSource:             db,
+		QuotaPollInterval:    -1,
+		VersionCheckInterval: -1,
+		OpenSessionRetries:   &zero,
+		OpenRetryBaseDelay:   10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("orchestrator.New: %v", err)
+	}
+	if err := orch.Start(t.Context()); err != nil {
+		t.Fatalf("orch.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = orch.Stop(context.Background()) })
+
+	waitUntil(t, 4*time.Second, func() bool { return len(harnSrv.turnList()) == 1 }, "recovered turn started")
+
+	turn := harnSrv.turnList()[0]
+	loadedMsg1, loadErr := convStore.GetMessage(t.Context(), agentID, rec1.Message.ID)
+	atts, _ := turn["attachments"].([]any)
+	if len(atts) != 1 {
+		t.Fatalf("expected 1 materialized attachment in recovered turn, got turn=%+v loadedMsg1=%+v (err=%v)", turn, loadedMsg1, loadErr)
+	}
+	matPath, _ := atts[0].(string)
+	data, err := os.ReadFile(matPath)
+	if err != nil {
+		t.Fatalf("read materialized attachment %q: %v", matPath, err)
+	}
+	if string(data) != "recovered-attachment-body" {
+		t.Fatalf("unexpected materialized attachment content: %q", string(data))
+	}
+	if loadErr != nil || loadedMsg1 == nil || len(loadedMsg1.Attachments) != 1 || loadedMsg1.Attachments[0].Status != "ready" {
+		t.Fatalf("expected msg1 attachment status=ready in DB, got %+v (err=%v)", loadedMsg1, loadErr)
+	}
+}
+
+func TestBCCNodeUpgradeAppliesUpgradeCallTimeoutAndSucceeds(t *testing.T) {
+	chSrv := newFakeChannelServer(t)
+	harnSrv := newFakeHarnessServer(t)
+
+	var gotTarget string
+	var gotRemaining time.Duration
+	agentID := config.NewAgentID()
+	cfg := config.Config{
+		Version: config.CurrentVersion,
+		Agents: []config.AgentConfig{{
+			ID:        agentID,
+			Name:      "UpgradeBot",
+			Mode:      config.ModeSession,
+			Sandbox:   config.SandboxWorkspaceWrite,
+			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
+		}},
+	}
+	orch, _ := newTestOrchestrator(t, cfg, func(o *orchestrator.Options) {
+		o.UpgradeRestartFn = func(ctx context.Context, targetVersion string) error {
+			gotTarget = targetVersion
+			if d, ok := ctx.Deadline(); ok {
+				gotRemaining = time.Until(d)
+			}
+			return nil
+		}
+	})
+
+	// Run with deadline-free context (context.Background) to verify upgrade path applies ipc.UpgradeCallTimeout.
+	var outBuf, errBuf strings.Builder
+	code := bcc.RunCLI(context.Background(), &bcc.Client{Endpoint: orch.IPCEndpoint(), Token: orch.AdminToken()},
+		[]string{"node", "upgrade", "--version", "0.4.9"}, nil, &outBuf, &errBuf, bcc.CLIOptions{
+			Extra: map[string]bcc.SubcommandHandler{"node": orchestrator.NodeBCCSubcommand()},
+		})
+	if code != 0 || gotTarget != "0.4.9" || !strings.Contains(outBuf.String(), "Upgraded bcn from 0.4.0 to 0.4.9.") {
+		t.Fatalf("bcc node upgrade failed: code=%d target=%q out=%q err=%q", code, gotTarget, outBuf.String(), errBuf.String())
+	}
+	if gotRemaining <= ipc.DefaultCallTimeout {
+		t.Fatalf("expected upgrade deadline > DefaultCallTimeout (%v), got %v", ipc.DefaultCallTimeout, gotRemaining)
+	}
 }

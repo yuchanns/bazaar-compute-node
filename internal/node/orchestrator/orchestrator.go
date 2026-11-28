@@ -465,11 +465,15 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 	for id, c := range ar.channels {
 		existingChannels[id] = c
 	}
-	ar.cfg = ac
 	ar.mu.Unlock()
 
+	type stagedHarness struct {
+		slot     *harnessSlot
+		priority int
+	}
 	var (
-		nextHarnesses     []*harnessSlot
+		stagedHarnesses   []stagedHarness
+		startedHarnesses  []*harnessSlot
 		retiringHarnesses []*harnessSlot
 		keptHarnesses     = make(map[string]bool)
 		startedNewHarness bool
@@ -478,37 +482,52 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 		if !hcfg.IsEnabled() {
 			continue
 		}
-		if cur, ok := existingHarnesses[hcfg.ID]; ok && pluginConfigsEqual(cur.cfg, hcfg) && !cur.stopping {
-			cur.priority = idx
-			nextHarnesses = append(nextHarnesses, cur)
+		if cur, ok := existingHarnesses[hcfg.ID]; ok && pluginConfigsEqual(cur.cfg, hcfg) && !cur.stopping.Load() {
+			stagedHarnesses = append(stagedHarnesses, stagedHarness{slot: cur, priority: idx})
 			keptHarnesses[hcfg.ID] = true
 			continue
 		}
 		if cur, ok := existingHarnesses[hcfg.ID]; ok {
-			cur.stopping = true
 			retiringHarnesses = append(retiringHarnesses, cur)
 		}
 		ad, err := o.startHarnessPlugin(ar.ctx, ar, hcfg)
 		if err != nil {
+			// Roll back any newly started harness instances before returning so failed reloads
+			// never leak orphan plugin instances or leave existing slots marked stopping.
+			for _, started := range startedHarnesses {
+				if started.adapter != nil {
+					_ = started.adapter.Stop()
+				}
+			}
 			return fmt.Errorf("harness %q (%s): %w", hcfg.ID, hcfg.PluginID, err)
 		}
-		nextHarnesses = append(nextHarnesses, &harnessSlot{
+		slot := &harnessSlot{
 			cfg:      hcfg,
 			adapter:  ad,
 			priority: idx,
-		})
+		}
+		startedHarnesses = append(startedHarnesses, slot)
+		stagedHarnesses = append(stagedHarnesses, stagedHarness{slot: slot, priority: idx})
 		keptHarnesses[hcfg.ID] = true
 		startedNewHarness = true
 	}
 	for id, old := range existingHarnesses {
 		if !keptHarnesses[id] {
-			old.stopping = true
 			retiringHarnesses = append(retiringHarnesses, old)
 		}
 	}
 
+	nextHarnesses := make([]*harnessSlot, 0, len(stagedHarnesses))
 	ar.mu.Lock()
+	for _, st := range stagedHarnesses {
+		st.slot.priority = st.priority
+		nextHarnesses = append(nextHarnesses, st.slot)
+	}
+	for _, old := range retiringHarnesses {
+		old.stopping.Store(true)
+	}
 	ar.harnesses = nextHarnesses
+	ar.cfg.Harnesses = slices.Clone(ac.Harnesses)
 	ar.mu.Unlock()
 
 	// Drain active turns referencing retiring harnesses before stopping them.
@@ -520,8 +539,10 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 		}
 	}
 
-	// 2. Reconcile channels.
+	// 2. Reconcile channels. Stage all newly started channels before committing so a later
+	// channel startup failure rolls back cleanly without leaking instances or mutating live routes.
 	var (
+		stagedChannels   []*channelSlot
 		retiringChannels []*channelSlot
 		keptChannels     = make(map[string]bool)
 		startedNewChan   bool
@@ -530,39 +551,62 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 		if !ccfg.IsEnabled() {
 			continue
 		}
-		if cur, ok := existingChannels[ccfg.ID]; ok && pluginConfigsEqual(cur.cfg, ccfg) && !cur.stopping {
+		if cur, ok := existingChannels[ccfg.ID]; ok && pluginConfigsEqual(cur.cfg, ccfg) && !cur.stopping.Load() && !cur.draining.Load() {
 			keptChannels[ccfg.ID] = true
 			continue
 		}
 		if cur, ok := existingChannels[ccfg.ID]; ok {
-			cur.stopping = true
 			retiringChannels = append(retiringChannels, cur)
 		}
 		cs, err := o.startChannelPlugin(ar.ctx, ar, ccfg)
 		if err != nil {
+			for _, started := range stagedChannels {
+				started.stopping.Store(true)
+				if started.adapter != nil {
+					dctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					_ = started.adapter.Disconnect(dctx)
+					cancel()
+				}
+			}
 			return fmt.Errorf("channel %q (%s): %w", ccfg.ID, ccfg.PluginID, err)
 		}
-		ar.mu.Lock()
-		ar.channels[ccfg.ID] = cs
-		ar.mu.Unlock()
+		stagedChannels = append(stagedChannels, cs)
 		keptChannels[ccfg.ID] = true
 		startedNewChan = true
 	}
 	for id, old := range existingChannels {
 		if !keptChannels[id] {
-			old.stopping = true
-			ar.mu.Lock()
-			if ar.channels[id] == old {
-				delete(ar.channels, id)
-			}
-			ar.mu.Unlock()
 			retiringChannels = append(retiringChannels, old)
 		}
 	}
 
-	// Drain active turns referencing retiring channels before disconnecting them (hot-reload drain!).
+	// Commit newly started channels and mark retiring channels draining BEFORE draining active turns.
+	// Removed/disabled channels remain in ar.channels with draining=true (stopping=false) so in-flight
+	// turns can still deliver outbound sends until drainChannelSlot finishes, while handleChannelEvent
+	// and wakeMessage reject new inbound work on draining channels.
+	ar.mu.Lock()
+	for _, cs := range stagedChannels {
+		ar.channels[cs.cfg.ID] = cs
+	}
 	for _, old := range retiringChannels {
-		o.drainChannelSlot(ctx, ar, old.cfg.ID)
+		old.draining.Store(true)
+	}
+	ar.cfg = ac
+	ar.mu.Unlock()
+
+	for _, cs := range stagedChannels {
+		o.syncChannelWebhook(ar, cs)
+	}
+
+	// Drain active turns referencing retiring channels before tearing down outbound routing and disconnecting them.
+	for _, old := range retiringChannels {
+		o.drainChannelSlot(ctx, ar, old)
+		ar.mu.Lock()
+		old.stopping.Store(true)
+		if ar.channels[old.cfg.ID] == old {
+			delete(ar.channels, old.cfg.ID)
+		}
+		ar.mu.Unlock()
 		// Only unregister the webhook route when the channel was removed/disabled;
 		// reconfigured same-ID channels already registered/updated their replacement route.
 		if !keptChannels[old.cfg.ID] {
@@ -619,11 +663,14 @@ func (o *Orchestrator) drainHarnessSlot(ctx context.Context, ar *agentRuntime, s
 	}
 }
 
-func (o *Orchestrator) drainChannelSlot(ctx context.Context, ar *agentRuntime, channelID string) {
+func (o *Orchestrator) drainChannelSlot(ctx context.Context, ar *agentRuntime, slot *channelSlot) {
 	deadline := time.NewTimer(defaultHotReloadDrainTimeout)
 	defer deadline.Stop()
 	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()
+	matchesSlot := func(p wakeupItem) bool {
+		return p.channelSlot == slot || (p.channelSlot == nil && p.channelID == slot.cfg.ID)
+	}
 	for {
 		busy := false
 		ar.mu.Lock()
@@ -631,7 +678,15 @@ func (o *Orchestrator) drainChannelSlot(ctx context.Context, ar *agentRuntime, c
 			actor.mu.Lock()
 			if actor.active != nil {
 				for _, p := range actor.active.snapshotParticipants() {
-					if p.channelID == channelID {
+					if matchesSlot(p) {
+						busy = true
+						break
+					}
+				}
+			}
+			if !busy {
+				for _, p := range actor.pending {
+					if matchesSlot(p) {
 						busy = true
 						break
 					}
@@ -740,15 +795,22 @@ func (o *Orchestrator) startChannelPlugin(ctx context.Context, ar *agentRuntime,
 		_ = ad.Disconnect(context.Background())
 		return nil, err
 	}
-	routeKey := ar.id + "-" + cfg.ID
-	if ad.HasCapability("webhook") {
+	return slot, nil
+}
+
+func (o *Orchestrator) syncChannelWebhook(ar *agentRuntime, slot *channelSlot) {
+	if slot == nil || slot.adapter == nil {
+		return
+	}
+	routeKey := ar.id + "-" + slot.cfg.ID
+	if slot.adapter.HasCapability("webhook") {
+		ad := slot.adapter
 		o.webhookDisp.Register(routeKey, func(wctx context.Context, req host.WebhookRequest) (host.WebhookResponse, error) {
 			return ad.HandleWebhook(wctx, req)
 		})
 	} else {
 		o.webhookDisp.Unregister(routeKey)
 	}
-	return slot, nil
 }
 
 func (o *Orchestrator) reconcileBridges(ctx context.Context, desired []config.PluginConfig) error {
@@ -846,6 +908,14 @@ func (o *Orchestrator) buildCollectionStore(pluginID string) host.CollectionStor
 }
 
 func (o *Orchestrator) handleChannelEvent(ar *agentRuntime, slot *channelSlot, ev channel.InboundEvent) {
+	if slot == nil || slot.stopping.Load() {
+		return
+	}
+	// While a channel is draining during hot reload, ignore new inbound messages/reconnects
+	// but still accept interaction_response callbacks for open approval prompts on in-flight turns.
+	if slot.draining.Load() && ev.Type != "interaction_response" {
+		return
+	}
 	ctx := ar.ctx
 	switch ev.Type {
 	case "connected":
@@ -933,9 +1003,14 @@ func (o *Orchestrator) materializeAttachments(ctx context.Context, ar *agentRunt
 	if msg == nil || len(msg.Attachments) == 0 || o.attStore == nil {
 		return
 	}
+	o.attMatMu.Lock()
+	defer o.attMatMu.Unlock()
 	for i := range msg.Attachments {
 		att := &msg.Attachments[i]
 		if att.Status == "ready" && att.LocalPath != "" {
+			continue
+		}
+		if att.Status != "" && att.Status != "pending" && att.Status != "downloading" {
 			continue
 		}
 		if att.AttachmentID == "" {
@@ -1011,7 +1086,7 @@ func (o *Orchestrator) sendReviewReplyWithRetry(ctx context.Context, ar *agentRu
 		}
 		ar.mu.Lock()
 		ad := slot.adapter
-		stopping := slot.stopping
+		stopping := slot.stopping.Load()
 		ar.mu.Unlock()
 		if ad == nil || stopping {
 			return
@@ -1090,6 +1165,7 @@ func (o *Orchestrator) handleReminderWake(ctx context.Context, agentID, convID s
 	if err != nil || conv == nil || conv.ReviewStatus != conversation.ReviewApproved {
 		return
 	}
+	o.materializePendingUnreadAttachments(ctx, ar, convID)
 	ar.wakeMessage(ctx, *conv, msg, conv.ChannelID, uuid.NewV7().String())
 }
 
@@ -1102,6 +1178,19 @@ func (o *Orchestrator) recoverAllUnread(ctx context.Context) {
 	o.mu.RUnlock()
 	for _, ar := range agents {
 		o.recoverUnreadForAgent(ctx, ar)
+	}
+}
+
+func (o *Orchestrator) materializePendingUnreadAttachments(ctx context.Context, ar *agentRuntime, convID string) {
+	if ar == nil || o.attStore == nil || o.convStore == nil {
+		return
+	}
+	msgs, err := o.convStore.ListUnreadMessagesWithPendingAttachments(ctx, ar.id, convID)
+	if err != nil {
+		return
+	}
+	for i := range msgs {
+		o.materializeAttachments(ctx, ar, &msgs[i])
 	}
 }
 
@@ -1124,6 +1213,7 @@ func (o *Orchestrator) recoverUnreadForAgent(ctx context.Context, ar *agentRunti
 		if err != nil || conv == nil {
 			continue
 		}
+		o.materializePendingUnreadAttachments(ctx, ar, owner.ConversationID)
 		ar.wakeMessage(ctx, *conv, owner.TriggerMessage, conv.ChannelID, uuid.NewV7().String())
 	}
 }
@@ -1147,6 +1237,7 @@ func (o *Orchestrator) recoverUnreadForConversation(ctx context.Context, agentID
 		if err != nil || conv == nil {
 			return
 		}
+		o.materializePendingUnreadAttachments(ctx, ar, owner.ConversationID)
 		ar.wakeMessage(ctx, *conv, owner.TriggerMessage, conv.ChannelID, uuid.NewV7().String())
 	}
 }
@@ -1181,7 +1272,7 @@ func (t *orchestratorTransport) findChannelAdapter(channelID string) *channel.Ad
 		ar.mu.Lock()
 		cs := ar.channels[channelID]
 		var ad *channel.Adapter
-		if cs != nil && !cs.stopping {
+		if cs != nil && !cs.stopping.Load() {
 			ad = cs.adapter
 		}
 		ar.mu.Unlock()
@@ -1191,7 +1282,7 @@ func (t *orchestratorTransport) findChannelAdapter(channelID string) *channel.Ad
 		ar.mu.Lock()
 		cs := ar.channels[channelID]
 		var ad *channel.Adapter
-		if cs != nil && !cs.stopping {
+		if cs != nil && !cs.stopping.Load() {
 			ad = cs.adapter
 		}
 		ar.mu.Unlock()

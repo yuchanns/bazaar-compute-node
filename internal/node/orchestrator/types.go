@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/node/bcc"
@@ -99,6 +100,7 @@ type Orchestrator struct {
 	upgradeMu sync.Mutex
 	upgrading bool
 	reloadMu  sync.Mutex
+	attMatMu  sync.Mutex
 
 	sendMu        sync.Mutex
 	sendAccepting bool
@@ -119,7 +121,8 @@ type channelSlot struct {
 	cfg      config.PluginConfig
 	adapter  *channel.Adapter
 	identity *channel.Identity
-	stopping bool
+	draining atomic.Bool
+	stopping atomic.Bool
 }
 
 type harnessSlot struct {
@@ -129,7 +132,7 @@ type harnessSlot struct {
 	bannedUntil   time.Time
 	inspected     bool
 	cachedInspect harness.InspectResult
-	stopping      bool
+	stopping      atomic.Bool
 }
 
 type sessionBinding struct {
@@ -145,6 +148,7 @@ type wakeupItem struct {
 	message      conversation.Message
 	anchor       conversation.Message
 	channelID    string
+	channelSlot  *channelSlot
 	wakeID       string
 }
 

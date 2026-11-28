@@ -824,7 +824,7 @@ func (o *Orchestrator) SnapshotActivity(ctx context.Context, refreshQuota bool) 
 			}
 			link := linksCopy[channelLinkKey{agentID: ar.id, channelID: ccfg.ID}]
 			state := "stopped"
-			if _, ok := ar.channels[ccfg.ID]; ok {
+			if cs, ok := ar.channels[ccfg.ID]; ok && cs != nil && !cs.stopping.Load() && !cs.draining.Load() {
 				if link.failures > 0 && !link.connected {
 					state = "reconnecting"
 				} else {

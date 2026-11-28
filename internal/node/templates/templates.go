@@ -21,8 +21,8 @@ var developerInstructionsSource string
 var inboxNoticeSource string
 
 var (
-	devInstructionsTmpl = template.Must(template.New("developer_instructions").Parse(developerInstructionsSource))
-	inboxNoticeTmpl     = template.Must(template.New("inbox_notice").Parse(inboxNoticeSource))
+	devInstructionsTmpl = template.Must(template.New("developer_instructions").Parse(strings.ReplaceAll(developerInstructionsSource, "\r\n", "\n")))
+	inboxNoticeTmpl     = template.Must(template.New("inbox_notice").Parse(strings.ReplaceAll(inboxNoticeSource, "\r\n", "\n")))
 )
 
 // ApprovalNoPersonReason matches 0.3 approval_no_person.tpl verbatim.
@@ -204,9 +204,9 @@ func RenderInboxNotice(in InboxNoticeInput) (string, error) {
 			latestSeq:    latest.Seq,
 			Target:       target,
 			PendingCount: len(changed),
-			FirstID:      shortID(first.MessageID),
+			FirstID:      sanitizeSingleLine(first.MessageID),
 			LatestSender: strings.TrimSpace(strings.TrimPrefix(latest.SenderLabel, "@")),
-			LatestID:     shortID(latest.MessageID),
+			LatestID:     sanitizeSingleLine(latest.MessageID),
 			Flags:        flags,
 		})
 	}
@@ -242,13 +242,6 @@ func RenderRuntimeFailed(errText string, unknown bool) string {
 		return "Execution status is unknown: " + errText
 	}
 	return "Execution failed: " + errText
-}
-
-func shortID(id string) string {
-	if len(id) > 8 {
-		return id[:8]
-	}
-	return id
 }
 
 func sanitizeSingleLine(s string) string {
