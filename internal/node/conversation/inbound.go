@@ -453,6 +453,17 @@ func (s *Store) RecordSystemMessage(
 	agentID, convID, body string,
 	metadata map[string]any,
 ) (*Message, error) {
+	return s.RecordSystemMessageWithTx(ctx, agentID, convID, body, metadata, nil)
+}
+
+// RecordSystemMessageWithTx persists a notifying system message inside a single transaction
+// alongside an optional caller-provided beforeCommit callback (e.g. atomic reminder transition).
+func (s *Store) RecordSystemMessageWithTx(
+	ctx context.Context,
+	agentID, convID, body string,
+	metadata map[string]any,
+	beforeCommit func(db *storage.DB, tx *sql.Tx) error,
+) (*Message, error) {
 	unlock := s.lockKey("conv:" + convID)
 	defer unlock()
 
@@ -472,6 +483,11 @@ func (s *Store) RecordSystemMessage(
 	}
 	if conv == nil {
 		return nil, &CommandError{Code: "SESSION_NOT_FOUND", Message: fmt.Sprintf("unknown thread: %s", convID)}
+	}
+	if beforeCommit != nil {
+		if err := beforeCommit(db, tx); err != nil {
+			return nil, err
+		}
 	}
 	seq, err := s.nextSeqTx(ctx, db, tx, conv.ID)
 	if err != nil {

@@ -89,6 +89,11 @@ type CancelRequest struct {
 	ReminderID          string
 }
 
+type convLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
 // Store owns durable reminder CRUD and optimistic revision transitions, sharing per-conversation
 // locks with Scheduler so a reminder can never be mutated and fired simultaneously.
 type Store struct {
@@ -100,7 +105,7 @@ type Store struct {
 	pokeFn func()
 
 	locksMu sync.Mutex
-	locks   map[string]*sync.Mutex
+	locks   map[string]*convLockEntry
 }
 
 // NewStore creates a reminder Store backed by dbSrc and convStore.
@@ -109,7 +114,7 @@ func NewStore(dbSrc storage.DBSource, convStore *conversation.Store) *Store {
 		dbSrc:     dbSrc,
 		convStore: convStore,
 		clock:     func() int64 { return time.Now().UTC().UnixMilli() },
-		locks:     make(map[string]*sync.Mutex),
+		locks:     make(map[string]*convLockEntry),
 	}
 }
 
@@ -142,14 +147,30 @@ func (s *Store) nowMs() int64 {
 
 func (s *Store) lockConv(convID string) func() {
 	s.locksMu.Lock()
-	mu, ok := s.locks[convID]
+	entry, ok := s.locks[convID]
 	if !ok {
-		mu = &sync.Mutex{}
-		s.locks[convID] = mu
+		entry = &convLockEntry{}
+		s.locks[convID] = entry
 	}
+	entry.refs++
 	s.locksMu.Unlock()
-	mu.Lock()
-	return mu.Unlock
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		s.locksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 && s.locks[convID] == entry {
+			delete(s.locks, convID)
+		}
+		s.locksMu.Unlock()
+	}
+}
+
+func (s *Store) activeLockCount() int {
+	s.locksMu.Lock()
+	defer s.locksMu.Unlock()
+	return len(s.locks)
 }
 
 func (s *Store) db(ctx context.Context) (*storage.DB, error) {
@@ -212,6 +233,19 @@ func (s *Store) Schedule(ctx context.Context, req ScheduleRequest) (*Reminder, e
 
 	unlock := s.lockConv(conv.ID)
 	defer unlock()
+
+	// Recheck approval under the conversation lock in case review status changed concurrently.
+	freshConv, err := s.convStore.GetConversation(ctx, req.AgentID, conv.ID)
+	if err != nil {
+		return nil, err
+	}
+	if freshConv == nil || freshConv.ReviewStatus != conversation.ReviewApproved {
+		return nil, &conversation.CommandError{
+			Code:    "REMINDER_ANCHOR_NOT_FOUND",
+			Message: fmt.Sprintf("Reminder anchor was not found in reach: %s", anchorID),
+		}
+	}
+	conv = freshConv
 
 	db, err := s.db(ctx)
 	if err != nil {
@@ -326,6 +360,15 @@ func (s *Store) Snooze(ctx context.Context, req SnoozeRequest) (*Reminder, error
 	}
 	unlock := s.lockConv(existing.ConversationID)
 	defer unlock()
+
+	if freshConv, cerr := s.convStore.GetConversation(ctx, req.AgentID, existing.ConversationID); cerr != nil {
+		return nil, cerr
+	} else if freshConv == nil || freshConv.ReviewStatus != conversation.ReviewApproved {
+		return nil, &conversation.CommandError{
+			Code:    "REMINDER_NOT_FOUND",
+			Message: fmt.Sprintf("Reminder was not found in reach: %s", remID),
+		}
+	}
 
 	db, err := s.db(ctx)
 	if err != nil {
@@ -444,6 +487,15 @@ func (s *Store) Update(ctx context.Context, req UpdateRequest) (*Reminder, error
 	unlock := s.lockConv(existing.ConversationID)
 	defer unlock()
 
+	if freshConv, cerr := s.convStore.GetConversation(ctx, req.AgentID, existing.ConversationID); cerr != nil {
+		return nil, cerr
+	} else if freshConv == nil || freshConv.ReviewStatus != conversation.ReviewApproved {
+		return nil, &conversation.CommandError{
+			Code:    "REMINDER_NOT_FOUND",
+			Message: fmt.Sprintf("Reminder was not found in reach: %s", remID),
+		}
+	}
+
 	db, err := s.db(ctx)
 	if err != nil {
 		return nil, err
@@ -508,6 +560,15 @@ func (s *Store) Cancel(ctx context.Context, req CancelRequest) (*Reminder, error
 	}
 	unlock := s.lockConv(existing.ConversationID)
 	defer unlock()
+
+	if freshConv, cerr := s.convStore.GetConversation(ctx, req.AgentID, existing.ConversationID); cerr != nil {
+		return nil, cerr
+	} else if freshConv == nil || freshConv.ReviewStatus != conversation.ReviewApproved {
+		return nil, &conversation.CommandError{
+			Code:    "REMINDER_NOT_FOUND",
+			Message: fmt.Sprintf("Reminder was not found in reach: %s", remID),
+		}
+	}
 
 	db, err := s.db(ctx)
 	if err != nil {
@@ -677,6 +738,30 @@ func (s *Store) commitTransition(ctx context.Context, db *storage.DB, expectedRe
 			title = ?, status = ?, fire_at = ?, repeat_rule = ?, tz = ?,
 			revision = ?, last_occurrence_no = ?, fired_at = ?, canceled_at = ?, updated_at = ?
 		 WHERE id = ? AND agent_id = ? AND revision = ?`,
+		r.Title, r.Status, r.FireAt, r.RepeatRule, r.Timezone,
+		r.Revision, r.LastOccurrenceNo, r.FiredAt, r.CanceledAt, r.UpdatedAt,
+		r.ID, r.AgentID, expectedRevision,
+	)
+	if err != nil {
+		return err
+	}
+	if n, raErr := res.RowsAffected(); raErr == nil && n == 0 {
+		return &conversation.CommandError{
+			Code:    "REMINDER_CONFLICT",
+			Message: fmt.Sprintf("reminder %s was modified concurrently", r.ID),
+		}
+	}
+	return nil
+}
+
+func (s *Store) commitTransitionTx(ctx context.Context, db *storage.DB, tx *sql.Tx, expectedRevision int64, r Reminder) error {
+	query := db.Rebind(
+		`UPDATE reminders SET
+			title = ?, status = ?, fire_at = ?, repeat_rule = ?, tz = ?,
+			revision = ?, last_occurrence_no = ?, fired_at = ?, canceled_at = ?, updated_at = ?
+		 WHERE id = ? AND agent_id = ? AND revision = ?`,
+	)
+	res, err := tx.ExecContext(ctx, query,
 		r.Title, r.Status, r.FireAt, r.RepeatRule, r.Timezone,
 		r.Revision, r.LastOccurrenceNo, r.FiredAt, r.CanceledAt, r.UpdatedAt,
 		r.ID, r.AgentID, expectedRevision,

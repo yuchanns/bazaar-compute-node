@@ -366,10 +366,25 @@ func exactLocalFold0(year int, month time.Month, day, hour, minute int, loc *tim
 	if rt.Year() != year || rt.Month() != month || rt.Day() != day || rt.Hour() != hour || rt.Minute() != minute {
 		return time.Time{}, false
 	}
-	// On fall-back DST overlap, ensure we pick the earlier (fold=0) instant matching Python fold=0.
-	earlier := cand.Add(-time.Hour).In(loc)
-	if earlier.Year() == year && earlier.Month() == month && earlier.Day() == day && earlier.Hour() == hour && earlier.Minute() == minute {
-		return earlier, true
+	// On any fall-back DST overlap (1h, 30m such as Australia/Lord_Howe, etc.), determine the
+	// actual offset change across the zone boundary and step back to the earliest (fold=0) instant
+	// matching the requested local wall-clock time.
+	for {
+		start, _ := cand.ZoneBounds()
+		if start.IsZero() {
+			break
+		}
+		_, curOff := cand.Zone()
+		_, prevOff := start.Add(-time.Second).In(loc).Zone()
+		if prevOff <= curOff {
+			break
+		}
+		delta := time.Duration(prevOff-curOff) * time.Second
+		earlier := cand.Add(-delta).In(loc)
+		if earlier.Year() != year || earlier.Month() != month || earlier.Day() != day || earlier.Hour() != hour || earlier.Minute() != minute {
+			break
+		}
+		cand = earlier
 	}
 	return cand, true
 }

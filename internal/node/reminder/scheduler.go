@@ -3,6 +3,8 @@ package reminder
 import (
 	"cmp"
 	"context"
+	"database/sql"
+	"errors"
 	"slices"
 	"sync"
 	"time"
@@ -298,16 +300,28 @@ func (s *Scheduler) materializeOne(ctx context.Context, snap Reminder) (*convers
 		updated.FireAt = nextFireAtMs
 	}
 
-	if err := s.store.commitTransition(ctx, db, cur.Revision, updated); err != nil {
-		return nil, false, err
-	}
-
+	// Commit the reminder state transition and its notifying system message inside ONE atomic
+	// SQL transaction so an error or crash can never advance/fire a reminder without persisting
+	// its notification (nor persist an orphan notification without advancing the reminder).
 	body := RenderFireBody(updated, displayTarget, nextFireAtMs)
-	sysMsg, err := s.store.convStore.RecordSystemMessage(ctx, cur.AgentID, cur.ConversationID, body, map[string]any{
-		"system_message_kind": "reminder",
-		"reminder_id":         cur.ID,
-	})
+	sysMsg, err := s.store.convStore.RecordSystemMessageWithTx(
+		ctx,
+		cur.AgentID,
+		cur.ConversationID,
+		body,
+		map[string]any{
+			"system_message_kind": "reminder",
+			"reminder_id":         cur.ID,
+		},
+		func(txDB *storage.DB, tx *sql.Tx) error {
+			return s.store.commitTransitionTx(ctx, txDB, tx, cur.Revision, updated)
+		},
+	)
 	if err != nil {
+		var cmdErr *conversation.CommandError
+		if errors.As(err, &cmdErr) && cmdErr.Code == "REMINDER_CONFLICT" {
+			return nil, false, nil
+		}
 		return nil, false, err
 	}
 	sysMsg.Target = displayTarget

@@ -345,3 +345,106 @@ func TestSchedulerDriftFreeFiringAnchorResolutionAndCLIEndToEnd(t *testing.T) {
 		t.Fatalf("CLI list mismatch: code=%d out=%q err=%q", code, out, errOut)
 	}
 }
+
+func TestLordHowe30MinDSTOverlapSelectsFold0(t *testing.T) {
+	// Australia/Lord_Howe falls back by 30 minutes on 2026-04-05 at 02:00 (+11:00 -> +10:30),
+	// so 01:45 occurs twice: fold=0 at 2026-04-04T14:45:00Z (+11:00) and fold=1 at 15:15:00Z (+10:30).
+	loc, err := time.LoadLocation("Australia/Lord_Howe")
+	if err != nil {
+		t.Skipf("Australia/Lord_Howe tzdata unavailable: %v", err)
+	}
+	baseMs := time.Date(2026, 4, 4, 10, 0, 0, 0, time.UTC).UnixMilli()
+	gotMs, err := reminder.NextRecurrenceMs(baseMs, "daily@01:45", loc.String())
+	if err != nil {
+		t.Fatalf("NextRecurrenceMs(Australia/Lord_Howe): %v", err)
+	}
+	wantMs := time.Date(2026, 4, 4, 14, 45, 0, 0, time.UTC).UnixMilli()
+	if gotMs != wantMs {
+		t.Fatalf("expected fold=0 instant %s, got %s",
+			reminder.FormatUTCTimestamp(wantMs), reminder.FormatUTCTimestamp(gotMs))
+	}
+}
+
+func TestMaterializeDueCommitsTransitionAndSystemMessageAtomically(t *testing.T) {
+	ctx := context.Background()
+	db, err := storage.Open(ctx, storage.Target{
+		Driver: storage.DialectSQLite,
+		DSN:    filepath.Join(t.TempDir(), "atomic-rem.sqlite3"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	var clk atomic.Int64
+	baseMs := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC).UnixMilli()
+	clk.Store(baseMs)
+
+	cs := conversation.NewStore(db)
+	cs.SetClock(func() int64 { return clk.Load() })
+	rs := reminder.NewStore(db, cs)
+	rs.SetClock(func() int64 { return clk.Load() })
+
+	inb, err := cs.RecordInbound(ctx, "ag-1", "tg-1", "bot1", channel.InboundEvent{
+		ConversationKey: "telegram:1:888",
+		Kind:            conversation.KindDM,
+		ProviderMsgID:   "atom-rem-1",
+		SenderID:        "888",
+		SenderHandle:    "atom_user",
+		Body:            "remind me atomically",
+	}, conversation.ReviewApproved)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	delay := 60
+	rem, err := rs.Schedule(ctx, reminder.ScheduleRequest{
+		AgentID:      "ag-1",
+		Title:        "atomic check",
+		MessageID:    inb.Message.ID,
+		DelaySeconds: &delay,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Inject a failure during system message INSERT so the reminder UPDATE must roll back atomically!
+	if _, err := db.ExecContext(ctx,
+		`CREATE TRIGGER fail_sys_msg BEFORE INSERT ON messages
+		 WHEN NEW.sender_type = 'system'
+		 BEGIN SELECT RAISE(ABORT, 'injected message insert failure'); END;`,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	clk.Store(baseMs + 120_000)
+	sched := reminder.NewScheduler(rs, nil, nil)
+	if err := sched.MaterializeDue(ctx); err == nil {
+		t.Fatal("expected MaterializeDue to fail when system message insert aborts")
+	}
+
+	// Reminder MUST still be scheduled at revision=1, last_occurrence_no=0!
+	rems, err := rs.List(ctx, reminder.ListRequest{AgentID: "ag-1", All: true})
+	if err != nil || len(rems) != 1 {
+		t.Fatalf("list after failed fire: %+v err=%v", rems, err)
+	}
+	if rems[0].ID != rem.ID || rems[0].Status != reminder.StatusScheduled || rems[0].Revision != 1 || rems[0].LastOccurrenceNo != 0 {
+		t.Fatalf("reminder transition was not rolled back atomically: %+v", rems[0])
+	}
+
+	// Drop the trigger and retry: now BOTH transition and system message commit cleanly!
+	if _, err := db.ExecContext(ctx, `DROP TRIGGER fail_sys_msg`); err != nil {
+		t.Fatal(err)
+	}
+	if err := sched.MaterializeDue(ctx); err != nil {
+		t.Fatalf("retry MaterializeDue failed: %v", err)
+	}
+	rems, err = rs.List(ctx, reminder.ListRequest{AgentID: "ag-1", All: true})
+	if err != nil || len(rems) != 1 || rems[0].Status != reminder.StatusFired || rems[0].LastOccurrenceNo != 1 {
+		t.Fatalf("expected fired reminder after retry, got %+v err=%v", rems, err)
+	}
+	checked, err := cs.CheckMessages(ctx, "ag-1", "")
+	if err != nil || len(checked.Messages) != 2 {
+		t.Fatalf("expected inbound + fired system message after retry, got %+v err=%v", checked, err)
+	}
+}
