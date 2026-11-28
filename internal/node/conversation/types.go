@@ -255,6 +255,7 @@ type RecordInboundResult struct {
 	ConversationCreated bool
 	MessageCreated      bool
 	NotifiesRuntime     bool
+	ActivatedCount      int
 	ShouldReviewReply   bool
 	Deduplicated        bool
 }

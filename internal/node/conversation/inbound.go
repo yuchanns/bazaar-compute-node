@@ -276,6 +276,7 @@ func (s *Store) RecordInbound(
 	convDirty := false
 	promotedPendingToApproved := false
 	if !convCreated {
+		hadParent := conv.ParentConversationID != ""
 		if rawTarget != "" && conv.ProviderTarget != rawTarget {
 			conv.ProviderTarget = rawTarget
 			convDirty = true
@@ -304,9 +305,11 @@ func (s *Store) RecordInbound(
 			conv.Following = true
 			convDirty = true
 		}
-		// Inherit parent approval onto an existing untouched pending child (e.g. migrated from 0.3),
-		// checked BEFORE the denied->pending reopen so explicitly denied children still require re-review.
-		if parentConv != nil && parentConv.ReviewStatus == ReviewApproved && conv.ReviewStatus == ReviewPending {
+		// One-time inheritance for an untouched unlinked pending child (e.g. migrated from 0.3)
+		// when first linked to an already-approved parent. Already-linked children that are still
+		// pending (such as explicitly denied children reopened by an earlier message) must NOT be
+		// auto-approved so explicit denials always require re-review.
+		if !hadParent && parentConv != nil && parentConv.ReviewStatus == ReviewApproved && conv.ReviewStatus == ReviewPending {
 			conv.ReviewStatus = ReviewApproved
 			convDirty = true
 			promotedPendingToApproved = true
@@ -321,10 +324,13 @@ func (s *Store) RecordInbound(
 			convDirty = true
 		}
 	}
+	promotedActivated := 0
 	if promotedPendingToApproved {
-		if _, err := s.activatePendingInboundTx(ctx, db, tx, *conv); err != nil {
+		n, err := s.activatePendingInboundTx(ctx, db, tx, *conv)
+		if err != nil {
 			return nil, err
 		}
+		promotedActivated = n
 	}
 
 	// 6. Resolve inbound reply_to_id and edit_of_id to local host message UUIDs.
@@ -454,6 +460,7 @@ func (s *Store) RecordInbound(
 		ConversationCreated: convCreated,
 		MessageCreated:      true,
 		NotifiesRuntime:     notifiesRuntime,
+		ActivatedCount:      promotedActivated,
 		ShouldReviewReply:   notificationRequested && conv.ReviewStatus != ReviewApproved,
 		Deduplicated:        false,
 	}, nil
@@ -617,8 +624,11 @@ func (s *Store) setReviewStatusLocked(
 		return nil, false, 0, nil, &CommandError{Code: "TARGET_NOT_FOUND", Message: fmt.Sprintf("conversation not found: %s", convID)}
 	}
 
+	prev := conv.ReviewStatus
+	transitioningToApproved := prev != ReviewApproved && norm == ReviewApproved
+
 	var pendingChildren []Conversation
-	if norm == ReviewApproved {
+	if transitioningToApproved {
 		pendingChildren, err = s.listPendingChildrenQ(ctx, db, tx, conv.AgentID, conv.ID)
 		if err != nil {
 			return nil, false, 0, nil, err
@@ -636,7 +646,6 @@ func (s *Store) setReviewStatusLocked(
 		}
 	}
 
-	prev := conv.ReviewStatus
 	changed := prev != norm
 	nowMs := s.nowMs()
 	if nowMs > conv.UpdatedAt {

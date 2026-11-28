@@ -366,9 +366,39 @@ func TestParentGroupAutoCreationAndReviewInheritance(t *testing.T) {
 		t.Fatalf("expected denied topic 43 writing again to re-enter pending (not auto-approved), got review=%q notifies=%v",
 			rDeniedAgain.Conversation.ReviewStatus, rDeniedAgain.NotifiesRuntime)
 	}
+	// A second message on reopened topic 43 must STILL stay pending (never bypassing explicit denial).
+	rDeniedSecond, err := st.RecordInbound(ctx, "ag-1", "tg-1", "bot1", channel.InboundEvent{
+		ConversationKey:       "telegram:1:-10055:43",
+		ParentConversationKey: "telegram:1:-10055",
+		ParentDisplayName:     "Forum Group",
+		Kind:                  conversation.KindThread,
+		DisplayName:           "Forum Group / Topic 43",
+		ProviderMsgID:         "tm-denied-3",
+		SenderID:              "u2",
+		SenderHandle:          "bob",
+		Body:                  "second retry after deny",
+		MentionsAgent:         true,
+	}, conversation.ReviewPending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rDeniedSecond.Conversation.ReviewStatus != conversation.ReviewPending || rDeniedSecond.NotifiesRuntime {
+		t.Fatalf("expected second message on previously denied topic 43 to stay pending, got review=%q notifies=%v",
+			rDeniedSecond.Conversation.ReviewStatus, rDeniedSecond.NotifiesRuntime)
+	}
+	// Re-approving an already-approved parent must NOT auto-approve reopened topic 43.
+	if _, reChanged, reAct, err := st.SetReviewStatus(ctx, "ag-1", r1.Conversation.ParentConversationID, conversation.ReviewApproved); err != nil {
+		t.Fatal(err)
+	} else if reChanged || reAct != 0 {
+		t.Fatalf("expected re-approving already-approved parent to be a no-op, got changed=%v activated=%d", reChanged, reAct)
+	}
+	t43After, err := st.GetConversation(ctx, "ag-1", rDenied.Conversation.ID)
+	if err != nil || t43After == nil || t43After.ReviewStatus != conversation.ReviewPending {
+		t.Fatalf("expected reopened topic 43 to remain pending after parent re-approve, got %+v (err=%v)", t43After, err)
+	}
 
-	// A pre-existing untouched pending child under an approved parent inherits approved on next inbound.
-	// (Simulate a migrated 0.3 pending child whose parent was already approved.)
+	// A pre-existing untouched unlinked pending child (e.g. migrated from 0.3) under an approved parent
+	// inherits approved on first link — even via a silent backfill event — and reports ActivatedCount!
 	rExistingPending, err := st.RecordInbound(ctx, "ag-1", "tg-1", "bot1", channel.InboundEvent{
 		ConversationKey: "telegram:1:-10055:77",
 		Kind:            conversation.KindThread,
@@ -391,18 +421,18 @@ func TestParentGroupAutoCreationAndReviewInheritance(t *testing.T) {
 		ParentDisplayName:     "Forum Group",
 		Kind:                  conversation.KindThread,
 		DisplayName:           "Forum Group / Topic 77",
-		ProviderMsgID:         "tm-mig-2",
+		ProviderMsgID:         "tm-mig-silent",
 		SenderID:              "u1",
 		SenderHandle:          "alice",
-		Body:                  "follow-up under approved parent",
-		MentionsAgent:         true,
+		Body:                  "silent quoted backfill",
+		Silent:                true,
 	}, conversation.ReviewPending)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rExistingPromoted.Conversation.ReviewStatus != conversation.ReviewApproved || !rExistingPromoted.NotifiesRuntime {
-		t.Fatalf("expected existing pending topic 77 promoted to approved under approved parent, got review=%q notifies=%v",
-			rExistingPromoted.Conversation.ReviewStatus, rExistingPromoted.NotifiesRuntime)
+	if rExistingPromoted.Conversation.ReviewStatus != conversation.ReviewApproved || rExistingPromoted.NotifiesRuntime || rExistingPromoted.ActivatedCount != 1 {
+		t.Fatalf("expected silent event linking migrated pending topic 77 to promote and activate 1 buffered msg, got review=%q notifies=%v activated=%d",
+			rExistingPromoted.Conversation.ReviewStatus, rExistingPromoted.NotifiesRuntime, rExistingPromoted.ActivatedCount)
 	}
 
 	r2, err := st.RecordInbound(ctx, "ag-1", "tg-1", "bot1", channel.InboundEvent{

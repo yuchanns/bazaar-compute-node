@@ -995,6 +995,8 @@ func (o *Orchestrator) handleChannelEvent(ar *agentRuntime, slot *channelSlot, e
 
 		if rec.NotifiesRuntime {
 			ar.wakeMessage(ctx, rec.Conversation, rec.Message, slot.cfg.ID, "")
+		} else if rec.ActivatedCount > 0 {
+			o.recoverUnreadForConversation(ctx, ar.id, rec.Conversation.ID)
 		}
 	}
 }
