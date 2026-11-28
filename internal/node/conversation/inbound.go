@@ -121,13 +121,17 @@ func (s *Store) RecordInbound(
 			pid := uuid.NewV7().String()
 			pDisplay := strings.TrimSpace(ev.ParentDisplayName)
 			pTarget := DisplayTarget(KindGroup, pid, pDisplay, "", true)
+			pProviderTarget := strings.TrimSpace(ev.ParentTarget)
+			if pProviderTarget == "" {
+				pProviderTarget = parentKey
+			}
 			pCreated := Conversation{
 				ID:              pid,
 				AgentID:         agentID,
 				ChannelID:       channelID,
 				Target:          pTarget,
 				ConversationKey: parentKey,
-				ProviderTarget:  parentKey,
+				ProviderTarget:  pProviderTarget,
 				Kind:            KindGroup,
 				DisplayName:     pDisplay,
 				ChannelIdentity: strings.TrimSpace(channelIdentity),
@@ -140,15 +144,26 @@ func (s *Store) RecordInbound(
 				return nil, err
 			}
 			parentConv = &pCreated
-		} else if pDisplay := strings.TrimSpace(ev.ParentDisplayName); pDisplay != "" && parentConv.DisplayName != pDisplay {
-			parentConv.DisplayName = pDisplay
-			parentConv.Target = DisplayTarget(KindGroup, parentConv.ID, parentConv.DisplayName, "", true)
-			parentConv.UpdatedAt = nowMs
-			if _, err := execSQL(ctx, db, tx,
-				`UPDATE conversations SET display_name = ?, target = ?, updated_at = ? WHERE id = ?`,
-				parentConv.DisplayName, parentConv.Target, parentConv.UpdatedAt, parentConv.ID,
-			); err != nil {
-				return nil, err
+		} else {
+			pDisplay := strings.TrimSpace(ev.ParentDisplayName)
+			pProv := strings.TrimSpace(ev.ParentTarget)
+			displayChanged := pDisplay != "" && parentConv.DisplayName != pDisplay
+			provChanged := pProv != "" && parentConv.ProviderTarget != pProv
+			if displayChanged || provChanged {
+				if displayChanged {
+					parentConv.DisplayName = pDisplay
+					parentConv.Target = DisplayTarget(KindGroup, parentConv.ID, parentConv.DisplayName, "", true)
+				}
+				if provChanged {
+					parentConv.ProviderTarget = pProv
+				}
+				parentConv.UpdatedAt = nowMs
+				if _, err := execSQL(ctx, db, tx,
+					`UPDATE conversations SET display_name = ?, target = ?, provider_target = ?, updated_at = ? WHERE id = ?`,
+					parentConv.DisplayName, parentConv.Target, parentConv.ProviderTarget, parentConv.UpdatedAt, parentConv.ID,
+				); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}

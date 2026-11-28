@@ -29,18 +29,43 @@ func (s *Store) CheckMessages(ctx context.Context, agentID, scopeConvID string) 
 		return nil, err
 	}
 
+	if len(convs) == 0 {
+		return &CheckResult{}, nil
+	}
+
+	// Acquire shared conversation locks in deterministic sorted order and advance every
+	// conversation's delivered_seq inside ONE atomic transaction so a late DB error or
+	// context cancellation never discards messages whose cursor was already committed.
+	convKeys := make([]string, 0, len(convs))
+	for _, conv := range convs {
+		convKeys = append(convKeys, "conv:"+conv.ID)
+	}
+	unlock := s.lockKeys(convKeys)
+	defer unlock()
+
+	tx, err := db.SQL.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	type freshnessUpdate struct {
+		convID  string
+		snapSeq int64
+	}
 	var (
 		allMessages []Message
 		allRefs     []Message
 		seenRefIDs  = make(map[string]struct{})
+		freshness   []freshnessUpdate
 	)
 	for _, conv := range convs {
-		msgs, refs, snapSeq, err := s.checkOneConversation(ctx, db, conv)
+		msgs, refs, snapSeq, err := s.checkOneConversationTx(ctx, db, tx, conv)
 		if err != nil {
 			return nil, err
 		}
 		if snapSeq > 0 {
-			s.ObserveFreshness(conv.ID, snapSeq)
+			freshness = append(freshness, freshnessUpdate{convID: conv.ID, snapSeq: snapSeq})
 		}
 		allMessages = append(allMessages, msgs...)
 		for _, r := range refs {
@@ -49,6 +74,13 @@ func (s *Store) CheckMessages(ctx context.Context, agentID, scopeConvID string) 
 				allRefs = append(allRefs, r)
 			}
 		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	for _, u := range freshness {
+		s.ObserveFreshness(u.convID, u.snapSeq)
 	}
 
 	slices.SortFunc(allMessages, func(a, b Message) int {
@@ -67,16 +99,7 @@ func (s *Store) CheckMessages(ctx context.Context, agentID, scopeConvID string) 
 	}, nil
 }
 
-func (s *Store) checkOneConversation(ctx context.Context, db *storage.DB, conv Conversation) ([]Message, []Message, int64, error) {
-	unlock := s.lockKey("conv:" + conv.ID)
-	defer unlock()
-
-	tx, err := db.SQL.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
+func (s *Store) checkOneConversationTx(ctx context.Context, db *storage.DB, tx *sql.Tx, conv Conversation) ([]Message, []Message, int64, error) {
 	freshConv, err := s.getConversationQ(ctx, db, tx, conv.AgentID, conv.ID)
 	if err != nil || freshConv == nil {
 		return nil, nil, 0, err
@@ -142,9 +165,6 @@ func (s *Store) checkOneConversation(ctx context.Context, db *storage.DB, conv C
 		}
 	}
 
-	if err := tx.Commit(); err != nil {
-		return nil, nil, 0, err
-	}
 	snapSeq := latestSeq
 	if freshConv.DeliveredSeq > snapSeq {
 		snapSeq = freshConv.DeliveredSeq
@@ -641,6 +661,10 @@ func (s *Store) FindKnownSender(ctx context.Context, agentID, token string) (*Kn
 	if err != nil {
 		return nil, err
 	}
+	lowerFunc := "LOWER"
+	if db.Dialect == storage.DialectSQLite {
+		lowerFunc = "unicode_lower"
+	}
 	queries := []struct {
 		sql  string
 		args []any
@@ -649,9 +673,9 @@ func (s *Store) FindKnownSender(ctx context.Context, agentID, token string) (*Kn
 			sql: `SELECT c.channel_id, c.channel_identity, m.sender_id, m.sender_handle, m.sender_name, m.sender_type
 			      FROM messages m JOIN conversations c ON c.id = m.conversation_id
 			      WHERE m.agent_id = ? AND m.is_outbound = 0 AND m.sender_type != 'system'
-			        AND LOWER(m.sender_handle) = LOWER(?)
+			        AND ` + lowerFunc + `(m.sender_handle) = ?
 			      ORDER BY m.created_at DESC, m.seq DESC LIMIT 1`,
-			args: []any{agentID, tok},
+			args: []any{agentID, strings.ToLower(tok)},
 		},
 		{
 			sql: `SELECT c.channel_id, c.channel_identity, m.sender_id, m.sender_handle, m.sender_name, m.sender_type

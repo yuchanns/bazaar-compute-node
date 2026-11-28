@@ -126,6 +126,50 @@ func ValidateAttachments(workspaceDir string, paths []string) ([]AttachmentSpec,
 	return specs, nil
 }
 
+// revalidateDraftAttachments re-checks every attachment saved in a held draft against the
+// current workspace (path confinement, no symlinks, regular file) and verifies its byte size
+// and SHA-256 still match the originally validated snapshot so --send-draft never sends
+// altered content or records mismatched metadata.
+func revalidateDraftAttachments(workspaceDir string, saved []AttachmentSpec) ([]AttachmentSpec, error) {
+	if len(saved) == 0 {
+		return nil, nil
+	}
+	paths := make([]string, 0, len(saved))
+	for _, spec := range saved {
+		p := spec.AbsPath
+		if p == "" && workspaceDir != "" && spec.RelativePath != "" {
+			p = filepath.Join(workspaceDir, filepath.FromSlash(spec.RelativePath))
+		}
+		paths = append(paths, p)
+	}
+	current, err := ValidateAttachments(workspaceDir, paths)
+	if err != nil {
+		return nil, err
+	}
+	if len(current) != len(saved) {
+		return nil, &CommandError{
+			Code:       "INVALID_ATTACHMENTS",
+			Message:    "saved draft attachments changed since the draft was saved",
+			NextAction: "Send a revised message instead of --send-draft.",
+		}
+	}
+	for i, orig := range saved {
+		cur := current[i]
+		if cur.SizeBytes != orig.SizeBytes || cur.SHA256 != orig.SHA256 {
+			label := orig.RelativePath
+			if label == "" {
+				label = orig.Filename
+			}
+			return nil, &CommandError{
+				Code:       "INVALID_ATTACHMENTS",
+				Message:    fmt.Sprintf("saved draft attachment changed since the draft was saved: %s", label),
+				NextAction: "Send a revised message instead of --send-draft.",
+			}
+		}
+	}
+	return current, nil
+}
+
 // SendMessage delivers a message through transport with full 0.3 semantics:
 //   - Two-phase per-conversation locked freshness guard + persistent drafts (`--send-draft`).
 //   - On-demand `dm:@handle` opening towards known human/agent senders, persisting the new
@@ -238,6 +282,13 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 				Code:    "NO_DRAFT",
 				Message: fmt.Sprintf("no active draft for target: %s", in.RawTarget),
 			}
+		}
+		if len(existing.Attachments) > 0 {
+			revalidated, rerr := revalidateDraftAttachments(in.WorkspaceDir, existing.Attachments)
+			if rerr != nil {
+				return nil, rerr
+			}
+			existing.Attachments = revalidated
 		}
 		sharedDraft = *existing
 	} else {

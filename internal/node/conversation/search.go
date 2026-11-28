@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/yuchanns/bazaar-compute-node/internal/storage"
 )
 
 // SearchMessages executes SQL-level message history search with strict 0.3 parity:
@@ -110,12 +112,16 @@ func (s *Store) SearchMessages(ctx context.Context, req SearchRequest) (*SearchR
 		where = append(where, `c.review_status = ?`)
 		args = append(args, reviewFilter)
 	}
+	lowerFunc := "LOWER"
+	if db.Dialect == storage.DialectSQLite {
+		lowerFunc = "unicode_lower"
+	}
 	if sender == "self" {
 		where = append(where, `m.is_outbound = 1`)
 	} else if sender != "" {
 		tok := strings.TrimPrefix(sender, "@")
-		where = append(where, `m.is_outbound = 0 AND (LOWER(m.sender_handle) = LOWER(?) OR m.sender_id = ?)`)
-		args = append(args, tok, tok)
+		where = append(where, `m.is_outbound = 0 AND (`+lowerFunc+`(m.sender_handle) = ? OR m.sender_id = ?)`)
+		args = append(args, strings.ToLower(tok), tok)
 	}
 	if req.AfterMs != nil {
 		where = append(where, `m.created_at >= ?`)
@@ -126,8 +132,8 @@ func (s *Store) SearchMessages(ctx context.Context, req SearchRequest) (*SearchR
 		args = append(args, *req.BeforeMs)
 	}
 	for _, frag := range fragments {
-		where = append(where, `LOWER(m.body) LIKE LOWER(?) ESCAPE '!'`)
-		args = append(args, "%"+escapeLike(frag)+"%")
+		where = append(where, lowerFunc+`(m.body) LIKE ? ESCAPE '!'`)
+		args = append(args, "%"+escapeLike(strings.ToLower(frag))+"%")
 	}
 
 	// Terms eligible for BM25 relevance ranking (matches 0.3: len >= 3; otherwise fall back to time).

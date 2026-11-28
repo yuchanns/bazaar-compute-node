@@ -1317,3 +1317,233 @@ func TestReadHistorySnapshotMatchesReturnedWindowUnderConcurrency(t *testing.T) 
 		t.Fatal(err)
 	}
 }
+
+func TestAutoCreatedParentPreservesParentTarget(t *testing.T) {
+	ctx := context.Background()
+	st, _ := newTestStore(t)
+
+	res, err := st.RecordInbound(ctx, "ag-1", "tg-1", "bot1", channel.InboundEvent{
+		Target:                "group:-100123:topic:42",
+		ConversationKey:       "telegram:1:-100123:42",
+		ParentConversationKey: "telegram:1:-100123:0",
+		ParentTarget:          "group:-100123",
+		ParentDisplayName:     "Engineering",
+		Kind:                  conversation.KindThread,
+		DisplayName:           "Engineering / Deploy",
+		ProviderMsgID:         "topic-msg-1",
+		SenderID:              "501",
+		SenderHandle:          "alice",
+		Body:                  "hello topic",
+		MentionsAgent:         true,
+	}, conversation.ReviewApproved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, err := st.GetConversationByKey(ctx, "ag-1", "tg-1", "telegram:1:-100123:0")
+	if err != nil || parent == nil {
+		t.Fatalf("expected auto-created parent, got %+v err=%v", parent, err)
+	}
+	if parent.ID != res.Conversation.ParentConversationID {
+		t.Fatalf("parent id mismatch: %s vs %s", parent.ID, res.Conversation.ParentConversationID)
+	}
+	if parent.ProviderTarget != "group:-100123" || parent.DeliveryTarget() != "group:-100123" {
+		t.Fatalf("expected parent DeliveryTarget=group:-100123, got ProviderTarget=%q DeliveryTarget=%q", parent.ProviderTarget, parent.DeliveryTarget())
+	}
+
+	var sentTo string
+	tr := &fakeTransport{
+		sendFn: func(_ context.Context, _ string, req channel.SendRequest) (channel.SendResult, error) {
+			sentTo = req.Target
+			return channel.SendResult{Status: "sent", IDs: []string{"p-out-1"}}, nil
+		},
+	}
+	if _, err := st.SendMessage(ctx, conversation.SendInput{
+		AgentID:   "ag-1",
+		AgentName: "bot",
+		RawTarget: parent.CanonicalTarget(),
+		Body:      "hello parent group",
+	}, tr); err != nil {
+		t.Fatal(err)
+	}
+	if sentTo != "group:-100123" {
+		t.Fatalf("expected outbound delivery to group:-100123, got %q", sentTo)
+	}
+}
+
+func TestSendDraftRevalidatesAttachmentsBeforeDelivery(t *testing.T) {
+	ctx := context.Background()
+	st, _ := newTestStore(t)
+
+	ws := t.TempDir()
+	attPath := filepath.Join(ws, "report.txt")
+	if err := os.WriteFile(attPath, []byte("original-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rec, err := st.RecordInbound(ctx, "ag-1", "tg-1", "bot1", channel.InboundEvent{
+		ConversationKey: "telegram:1:9801",
+		Kind:            conversation.KindDM,
+		ProviderMsgID:   "att-1",
+		SenderID:        "9801",
+		SenderHandle:    "att_user",
+		Body:            "send me the report",
+	}, conversation.ReviewApproved)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	called := false
+	tr := &fakeTransport{
+		sendFn: func(context.Context, string, channel.SendRequest) (channel.SendResult, error) {
+			called = true
+			return channel.SendResult{Status: "sent", IDs: []string{"att-out-1"}}, nil
+		},
+	}
+
+	// First send holds on freshness and saves the draft with original SHA-256.
+	hold, err := st.SendMessage(ctx, conversation.SendInput{
+		AgentID:         "ag-1",
+		AgentName:       "bot",
+		WorkspaceDir:    ws,
+		RawTarget:       rec.Conversation.Target,
+		Body:            "attached",
+		AttachmentPaths: []string{attPath},
+	}, tr)
+	if err != nil || hold.Status != "freshness_hold" {
+		t.Fatalf("expected freshness_hold, got %+v err=%v", hold, err)
+	}
+
+	// Mutate the attachment file while draft is waiting.
+	if err := os.WriteFile(attPath, []byte("tampered-bytes!!"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = st.SendMessage(ctx, conversation.SendInput{
+		AgentID:      "ag-1",
+		AgentName:    "bot",
+		WorkspaceDir: ws,
+		RawTarget:    rec.Conversation.Target,
+		SendDraft:    true,
+	}, tr)
+	var cmdErr *conversation.CommandError
+	if !errors.As(err, &cmdErr) || cmdErr.Code != "INVALID_ATTACHMENTS" {
+		t.Fatalf("expected INVALID_ATTACHMENTS on mutated draft attachment, got %v", err)
+	}
+	if called {
+		t.Fatal("transport.Send must not be invoked when draft attachment changed")
+	}
+
+	// Restoring exact original bytes allows --send-draft to succeed.
+	if err := os.WriteFile(attPath, []byte("original-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := st.SendMessage(ctx, conversation.SendInput{
+		AgentID:      "ag-1",
+		AgentName:    "bot",
+		WorkspaceDir: ws,
+		RawTarget:    rec.Conversation.Target,
+		SendDraft:    true,
+	}, tr)
+	if err != nil || out.Status != conversation.DeliverySent || !called {
+		t.Fatalf("expected --send-draft to succeed after restoring original bytes, got %+v err=%v", out, err)
+	}
+}
+
+func TestSearchUnicodeCaseInsensitiveOnSQLite(t *testing.T) {
+	ctx := context.Background()
+	st, _ := newTestStore(t)
+
+	r1, err := st.RecordInbound(ctx, "ag-1", "tg-1", "bot1", channel.InboundEvent{
+		ConversationKey: "telegram:1:9851",
+		Kind:            conversation.KindDM,
+		ProviderMsgID:   "uni-1",
+		SenderID:        "9851",
+		SenderHandle:    "ÜberUser",
+		Body:            "Überprüfung im CAFÉ abgeschlossen",
+	}, conversation.ReviewApproved)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := st.SearchMessages(ctx, conversation.SearchRequest{
+		AgentID: "ag-1",
+		Query:   "überprüfung café",
+		Sender:  "@überuser",
+		Sort:    "relevance",
+	})
+	if err != nil {
+		t.Fatalf("unicode search failed: %v", err)
+	}
+	if len(res.Hits) != 1 || res.Hits[0].MessageID != r1.Message.ID {
+		t.Fatalf("expected 1 Unicode case-folded hit (%s), got %+v", r1.Message.ID, res.Hits)
+	}
+}
+
+func TestCheckMessagesRollsBackAtomicallyOnMidLoopError(t *testing.T) {
+	ctx := context.Background()
+	db, err := storage.Open(ctx, storage.Target{
+		Driver: storage.DialectSQLite,
+		DSN:    filepath.Join(t.TempDir(), "atomic-check.sqlite3"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	var now atomic.Int64
+	now.Store(1_700_000_000_000)
+	st := conversation.NewStore(db)
+	st.SetClock(func() int64 { return now.Add(1000) })
+
+	rA, err := st.RecordInbound(ctx, "ag-1", "tg-1", "bot1", channel.InboundEvent{
+		ConversationKey: "telegram:1:9901",
+		Kind:            conversation.KindDM,
+		ProviderMsgID:   "atom-a",
+		SenderID:        "9901",
+		SenderHandle:    "atom_a",
+		Body:            "msg in A",
+	}, conversation.ReviewApproved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rB, err := st.RecordInbound(ctx, "ag-1", "tg-1", "bot1", channel.InboundEvent{
+		ConversationKey: "telegram:1:9902",
+		Kind:            conversation.KindDM,
+		ProviderMsgID:   "atom-b",
+		SenderID:        "9902",
+		SenderHandle:    "atom_b",
+		Body:            "msg in B",
+	}, conversation.ReviewApproved)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Determine the second conversation in ORDER BY id ASC so a trigger fires AFTER the first
+	// conversation's UPDATE succeeds inside CheckMessages, proving the first UPDATE rolls back too.
+	secondID := rB.Conversation.ID
+	if rA.Conversation.ID > rB.Conversation.ID {
+		secondID = rA.Conversation.ID
+	}
+	if _, err := db.ExecContext(ctx,
+		`CREATE TRIGGER fail_second_check BEFORE UPDATE OF delivered_seq ON conversations
+		 WHEN NEW.id = '`+secondID+`'
+		 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;`,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := st.CheckMessages(ctx, "ag-1", ""); err == nil {
+		t.Fatal("expected CheckMessages to fail on injected trigger")
+	}
+
+	// Drop the trigger and verify BOTH messages are still unread (neither delivered_seq committed!).
+	if _, err := db.ExecContext(ctx, `DROP TRIGGER fail_second_check`); err != nil {
+		t.Fatal(err)
+	}
+	res, err := st.CheckMessages(ctx, "ag-1", "")
+	if err != nil {
+		t.Fatalf("retry CheckMessages failed: %v", err)
+	}
+	if len(res.Messages) != 2 {
+		t.Fatalf("expected both unread messages preserved after atomic rollback, got %d (%+v)", len(res.Messages), res.Messages)
+	}
+}
