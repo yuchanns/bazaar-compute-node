@@ -111,7 +111,7 @@ function CMD.wake(agent_id, actor_id, scope_id, item)
 	return accepted == true
 end
 
-function CMD.session_expired(agent_id, slot_gen, session_id)
+function CMD.session_expired(agent_id, slot_gen, session_id, preserve_thread)
 	local by_agent = actors[agent_id]
 	if not by_agent then
 		return
@@ -121,6 +121,13 @@ function CMD.session_expired(agent_id, slot_gen, session_id)
 		handles[#handles + 1] = h
 	end
 	if #handles == 0 then
+		return
+	end
+
+	if preserve_thread == true then
+		for _, h in ipairs(handles) do
+			pcall(spacenet.call, h, "lua", "expire_slot_binding", slot_gen, true, session_id)
+		end
 		return
 	end
 
@@ -139,7 +146,7 @@ function CMD.session_expired(agent_id, slot_gen, session_id)
 	end
 
 	for _, h in ipairs(handles) do
-		pcall(spacenet.call, h, "lua", "expire_slot_binding", slot_gen)
+		pcall(spacenet.call, h, "lua", "expire_slot_binding", slot_gen, false)
 	end
 end
 

@@ -54,7 +54,7 @@ func (o *Orchestrator) turnTimeout() time.Duration {
 	if o != nil && o.opts.TurnTimeout > 0 {
 		return o.opts.TurnTimeout
 	}
-	return defaultTurnTimeout
+	return 0
 }
 
 func (o *Orchestrator) openSessionRetries() int {
@@ -589,12 +589,16 @@ func (ar *agentRuntime) handleHarnessEvent(actorID string, actorHandle uint32, s
 		})
 
 	case "session_expired":
-		// 0.3 parity (loop.py:782-800): broadcast via .bcn_supervisor to mark ALL sibling
-		// sessions bound to this runtime slot expired when sessionID matches a live binding.
-		orch.notifySessionExpired(ar.id, slot.gen, ev.SessionID)
+		// 0.3 parity (loop.py:782-800): broadcast via .bcn_supervisor.
+		// Instruction/skill refresh expires sibling bindings and clears provider threads;
+		// unexpected process exit (preserveThread=true) expires only the dead session and
+		// keeps provider_thread_id so the next turn reopens and resumes cleanly.
+		preserveThread := ev.PreserveProviderThread()
+		orch.notifySessionExpired(ar.id, slot.gen, ev.SessionID, preserveThread)
 		_, _ = orch.events.Publish(context.Background(), "harness.session_expired", ar.id, actorID, slot.cfg.PluginID, map[string]any{
-			"sessionId": ev.SessionID,
-			"harnessId": slot.cfg.ID,
+			"sessionId":      ev.SessionID,
+			"harnessId":      slot.cfg.ID,
+			"preserveThread": preserveThread,
 		})
 
 	case "turn_started":

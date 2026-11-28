@@ -33,7 +33,6 @@ const (
 	defaultVersionCheckInterval   = 6 * time.Hour
 	defaultOpenSessionRetries     = 3
 	defaultOpenSessionTimeout     = 600 * time.Second
-	defaultTurnTimeout            = 60 * time.Minute
 	defaultBackgroundCheckTimeout = 30 * time.Second
 	defaultReviewReplyAttempts    = 3
 	defaultHotReloadDrainTimeout  = 30 * time.Second
