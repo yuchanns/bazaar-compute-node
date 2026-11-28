@@ -83,11 +83,30 @@ func (s *Scheduler) Start(ctx context.Context) error {
 		}
 	}
 
-	// Materialize overdue reminders immediately on startup before entering the background loop.
+	// Recover persisted unread notifications (e.g., reminders committed before a prior crash/restart
+	// before their wake callback ran), matching 0.3 ReminderScheduler._publish_pending_recovery,
+	// then materialize overdue reminders immediately before entering the background loop.
+	s.recoverPendingNotifications(runCtx)
 	_ = s.MaterializeDue(runCtx)
 
 	go s.loop(runCtx)
 	return nil
+}
+
+func (s *Scheduler) recoverPendingNotifications(ctx context.Context) {
+	if s.wake == nil || s.store == nil || s.store.convStore == nil {
+		return
+	}
+	owners, err := s.store.convStore.ListUnreadOwners(ctx, "")
+	if err != nil {
+		return
+	}
+	for _, owner := range owners {
+		if ctx.Err() != nil {
+			return
+		}
+		s.wake(ctx, owner.AgentID, owner.ConversationID, owner.TriggerMessage)
+	}
 }
 
 // Stop cancels the frontier loop and waits for it to exit cleanly.
@@ -150,9 +169,21 @@ func (s *Scheduler) loop(ctx context.Context) {
 		if remainingMs <= 0 {
 			continue
 		}
-		delay := min(time.Duration(remainingMs)*time.Millisecond, wallClockRecheck)
-		s.sleepOrPoke(ctx, delay)
+		s.sleepOrPoke(ctx, clampWaitDelay(remainingMs))
 	}
+}
+
+// clampWaitDelay applies the wall-clock recheck cap in milliseconds BEFORE converting to
+// time.Duration (nanoseconds) so far-future timestamps (e.g. year 2400) never overflow int64.
+func clampWaitDelay(remainingMs int64) time.Duration {
+	if remainingMs <= 0 {
+		return 0
+	}
+	const capMs = int64(wallClockRecheck / time.Millisecond)
+	if remainingMs > capMs {
+		remainingMs = capMs
+	}
+	return time.Duration(remainingMs) * time.Millisecond
 }
 
 func (s *Scheduler) sleepOrPoke(ctx context.Context, d time.Duration) {

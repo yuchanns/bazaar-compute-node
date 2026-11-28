@@ -448,3 +448,78 @@ func TestMaterializeDueCommitsTransitionAndSystemMessageAtomically(t *testing.T)
 		t.Fatalf("expected inbound + fired system message after retry, got %+v err=%v", checked, err)
 	}
 }
+
+func TestSchedulerStartRecoversPersistedUnreadReminderWake(t *testing.T) {
+	ctx := context.Background()
+	db, err := storage.Open(ctx, storage.Target{
+		Driver: storage.DialectSQLite,
+		DSN:    filepath.Join(t.TempDir(), "recover-rem.sqlite3"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	var clk atomic.Int64
+	baseMs := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC).UnixMilli()
+	clk.Store(baseMs)
+
+	cs := conversation.NewStore(db)
+	cs.SetClock(func() int64 { return clk.Load() })
+	rs := reminder.NewStore(db, cs)
+	rs.SetClock(func() int64 { return clk.Load() })
+
+	inb, err := cs.RecordInbound(ctx, "ag-1", "tg-1", "bot1", channel.InboundEvent{
+		ConversationKey: "telegram:1:901",
+		Kind:            conversation.KindDM,
+		ProviderMsgID:   "rec-in-1",
+		SenderID:        "901",
+		SenderHandle:    "rec_user",
+		Body:            "remind me before crash",
+	}, conversation.ReviewApproved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Drain initial inbound so only the fired reminder system message will be unread after firing.
+	if _, err := cs.CheckMessages(ctx, "ag-1", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	delay := 30
+	if _, err := rs.Schedule(ctx, reminder.ScheduleRequest{
+		AgentID:      "ag-1",
+		Title:        "crash recovery check",
+		MessageID:    inb.Message.ID,
+		DelaySeconds: &delay,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate firing with nil wake (as if process crashed right after DB commit before wake ran).
+	clk.Store(baseMs + 60_000)
+	firstSched := reminder.NewScheduler(rs, nil, nil)
+	if err := firstSched.MaterializeDue(ctx); err != nil {
+		t.Fatalf("first MaterializeDue: %v", err)
+	}
+
+	// Restart scheduler with a live wake callback: Start must recover and wake the unread reminder!
+	var (
+		mu    sync.Mutex
+		woken []conversation.Message
+	)
+	restarted := reminder.NewScheduler(rs, nil, func(_ context.Context, _, _ string, msg conversation.Message) {
+		mu.Lock()
+		woken = append(woken, msg)
+		mu.Unlock()
+	})
+	if err := restarted.Start(ctx); err != nil {
+		t.Fatalf("restarted Start: %v", err)
+	}
+	restarted.Stop()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(woken) != 1 || woken[0].SenderType != conversation.SenderSystem || !strings.Contains(woken[0].Body, "crash recovery check") {
+		t.Fatalf("expected startup recovery to wake persisted reminder notification, got %+v", woken)
+	}
+}
