@@ -26,7 +26,7 @@ func buildOutdatedZip(t *testing.T, id, version string) (string, []byte, string)
 	}
 	zw := zip.NewWriter(f)
 	w1, _ := zw.Create("plugin.toml")
-	_, _ = w1.Write([]byte("id = \"" + id + "\"\nname = \"Demo\"\nkind = \"bridge\"\nversion = \"" + version + "\"\napi_version = 1\nmin_host_version = \"0.4.0\"\nmain = \"index.lua\"\n"))
+	_, _ = w1.Write([]byte("id = \"" + id + "\"\nname = \"Demo\"\nkind = \"bridge\"\nversion = \"" + version + "\"\napi_version = 1\nmin_host_version = \"" + HostVersion + "\"\nmain = \"index.lua\"\n"))
 	w2, _ := zw.Create("index.lua")
 	_, _ = w2.Write([]byte(`return { start = function() end, stop = function() end }`))
 	_ = zw.Close()
