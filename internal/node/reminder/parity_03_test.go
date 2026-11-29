@@ -52,14 +52,28 @@ func TestReminderISO8601AuditEventsAndArgValidation03Parity(t *testing.T) {
 		}
 	}
 
-	// Naive fire-at (missing timezone) must still fail with INVALID_FIRE_AT.
+	// Naive fire-at (missing timezone) fails with REMINDER_TIME_REQUIRED (0.3 dispatch.py, F20).
 	if _, err := reminder.ParseFireAt("2026-12-01T09:00:00"); err == nil {
 		t.Fatal("expected naive ParseFireAt without timezone to fail")
 	} else {
 		var cmdErr *conversation.CommandError
-		if !errors.As(err, &cmdErr) || cmdErr.Code != "INVALID_FIRE_AT" {
-			t.Fatalf("expected INVALID_FIRE_AT, got %v", err)
+		if !errors.As(err, &cmdErr) || cmdErr.Code != "REMINDER_TIME_REQUIRED" {
+			t.Fatalf("expected REMINDER_TIME_REQUIRED, got %v", err)
 		}
+	}
+	// Lowercase 't' and surrounding whitespace are rejected per 0.3 reminder_schedule.py:174-188 (F20).
+	for _, bad := range []string{"2026-12-01t09:00+08:00", " 2026-12-01T09:00+08:00 "} {
+		if _, err := reminder.ParseFireAt(bad); err == nil {
+			t.Fatalf("expected ParseFireAt(%q) to fail", bad)
+		}
+	}
+	// RenderFireBody preserves HTML characters verbatim without escaping (0.3 ensure_ascii=False, F25).
+	body := reminder.RenderFireBody(reminder.Reminder{
+		ID:    "01950000-0000-7000-8000-000000000001",
+		Title: `Check <prod> & "logs"`,
+	}, "dm:@alice", 0)
+	if !strings.Contains(body, `"Check <prod> & \"logs\""`) {
+		t.Fatalf("expected RenderFireBody without HTML escaping (F25), got %q", body)
 	}
 
 	// 2. Audit events emitted across the full reminder lifecycle.

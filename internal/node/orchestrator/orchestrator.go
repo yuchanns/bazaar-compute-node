@@ -160,6 +160,7 @@ func New(opts Options) (*Orchestrator, error) {
 		_, _ = o.events.Publish(ctx, eventName, agentID, convID, "", payload)
 	})
 	o.remScheduler = reminder.NewScheduler(o.remStore, o.wheel, o.handleReminderWake)
+	o.remScheduler.SetLogger(o.logger)
 	if opts.RouteEnumerator != nil {
 		o.remScheduler.SetRouteEnumerator(opts.RouteEnumerator)
 	}
@@ -183,7 +184,7 @@ func New(opts Options) (*Orchestrator, error) {
 	// Override message.send so outbound transport is strictly scoped to claims.AgentID
 	// (preventing cross-agent channel collisions when multiple agents share default channel IDs like "telegram-1").
 	o.ipcServer.RegisterNoTimeout(bcc.MethodMessageSend, o.handleIPCMessageSend)
-	reminder.RegisterIPC(o.ipcServer, o.remStore)
+	o.remDispatcher = reminder.RegisterIPC(o.ipcServer, o.remStore)
 	o.registerNodeIPC()
 	o.registerBCCHTTP()
 
@@ -340,6 +341,9 @@ func (o *Orchestrator) Stop(ctx context.Context) error {
 	drainCtx, drainCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	_ = o.drainMessageSends(drainCtx)
 	_ = o.bccDispatcher.Drain(drainCtx)
+	if o.remDispatcher != nil {
+		_ = o.remDispatcher.Drain(drainCtx)
+	}
 	drainCancel()
 
 	// Remove agent and bridge routing ONLY after in-flight sends have finished draining.

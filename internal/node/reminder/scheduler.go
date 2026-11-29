@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"log/slog"
 	"slices"
 	"sync"
 	"time"
@@ -33,6 +34,7 @@ type Scheduler struct {
 	wheel           *timerwheel.Wheel
 	wake            WakeFunc
 	routeEnumerator RouteEnumerator
+	logger          *slog.Logger
 
 	mu       sync.Mutex
 	running  bool
@@ -48,12 +50,33 @@ func NewScheduler(store *Store, wheel *timerwheel.Wheel, wake WakeFunc) *Schedul
 		store:  store,
 		wheel:  wheel,
 		wake:   wake,
+		logger: slog.Default(),
 		pokeCh: make(chan struct{}, 1),
 	}
 	if store != nil {
 		store.SetPoke(s.Poke)
 	}
 	return s
+}
+
+// SetLogger overrides the logger used by Scheduler for failure diagnostics.
+func (s *Scheduler) SetLogger(l *slog.Logger) {
+	if l == nil {
+		return
+	}
+	s.mu.Lock()
+	s.logger = l
+	s.mu.Unlock()
+}
+
+func (s *Scheduler) log() *slog.Logger {
+	s.mu.Lock()
+	l := s.logger
+	s.mu.Unlock()
+	if l != nil {
+		return l
+	}
+	return slog.Default()
 }
 
 // SetRouteEnumerator configures an optional multi-tenant route enumerator used during startup
@@ -125,52 +148,66 @@ func (s *Scheduler) Start(ctx context.Context) error {
 		break
 	}
 
+	failStart := func(err error) error {
+		cancel()
+		s.mu.Lock()
+		if s.doneCh == done {
+			s.doneCh = nil
+			s.cancel = nil
+			s.running = false
+			s.stopping = false
+		}
+		s.mu.Unlock()
+		close(done)
+		return err
+	}
+
 	if s.wheel != nil {
 		if err := s.wheel.Start(); err != nil {
-			cancel()
-			s.mu.Lock()
-			if s.doneCh == done {
-				s.doneCh = nil
-				s.cancel = nil
-				s.running = false
-				s.stopping = false
-			}
-			s.mu.Unlock()
-			close(done)
-			return err
+			return failStart(err)
 		}
 	}
 
 	// Recover persisted unread notifications (e.g., reminders committed before a prior crash/restart
 	// before their wake callback ran), matching 0.3 ReminderScheduler._publish_pending_recovery,
 	// then materialize overdue reminders immediately before entering the background loop.
-	s.recoverPendingNotifications(runCtx)
-	_ = s.MaterializeDue(runCtx)
+	// 0.3 parity (F22 / scheduler.py:167-169,275-278): propagate startup recovery/materialization failures
+	// (only ignoring ErrRouteRequired when multi-tenant mode has no RouteEnumerator yet).
+	if err := s.recoverPendingNotifications(runCtx); err != nil && !errors.Is(err, storage.ErrRouteRequired) {
+		return failStart(err)
+	}
+	if err := s.MaterializeDue(runCtx); err != nil && !errors.Is(err, storage.ErrRouteRequired) {
+		return failStart(err)
+	}
 
 	go s.loop(runCtx, done)
 	return nil
 }
 
-func (s *Scheduler) recoverPendingNotifications(ctx context.Context) {
+func (s *Scheduler) recoverPendingNotifications(ctx context.Context) error {
 	if s.wake == nil || s.store == nil || s.store.convStore == nil {
-		return
+		return nil
 	}
-	ctxs, _, err := s.routeContexts(ctx)
+	ctxs, hasEnum, err := s.routeContexts(ctx)
 	if err != nil {
-		return
+		return err
 	}
 	for _, rctx := range ctxs {
 		owners, err := s.store.convStore.ListUnreadOwners(rctx, "")
 		if err != nil {
-			continue
+			if errors.Is(err, storage.ErrRouteRequired) && !hasEnum {
+				return err
+			}
+			return err
 		}
 		for _, owner := range owners {
 			if ctx.Err() != nil {
-				return
+				return ctx.Err()
 			}
 			s.wake(rctx, owner.AgentID, owner.ConversationID, owner.TriggerMessage)
 		}
 	}
+	return nil
 }
 
 // Stop cancels the frontier loop and waits for it to exit cleanly.
@@ -216,6 +253,10 @@ func (s *Scheduler) loop(ctx context.Context, done chan struct{}) {
 				s.sleepOrPoke(ctx, wallClockRecheck)
 				continue
 			}
+			s.log().Error("reminder scheduler cycle failed during due materialization",
+				slog.String("source", "reminder.scheduler"),
+				slog.String("error", err.Error()),
+			)
 			s.sleepOrPoke(ctx, cycleRetryDelay)
 			continue
 		}
@@ -228,6 +269,10 @@ func (s *Scheduler) loop(ctx context.Context, done chan struct{}) {
 				s.sleepOrPoke(ctx, wallClockRecheck)
 				continue
 			}
+			s.log().Error("reminder scheduler cycle failed during frontier lookup",
+				slog.String("source", "reminder.scheduler"),
+				slog.String("error", err.Error()),
+			)
 			s.sleepOrPoke(ctx, cycleRetryDelay)
 			continue
 		}
@@ -391,109 +436,185 @@ func (s *Scheduler) materializeDueForContext(ctx context.Context) error {
 		if firstErr != nil {
 			return firstErr
 		}
-		if len(due) < dueBatchSize || len(fired) == 0 {
+		// Match 0.3 scheduler.py:287-305 (R5): keep draining full batches even if a batch
+		// consisted solely of auto-canceled unusable reminders (len(fired) == 0).
+		if len(due) < dueBatchSize {
 			return nil
 		}
 	}
 }
 
 func (s *Scheduler) materializeOne(ctx context.Context, snap Reminder) (*conversation.Message, bool, error) {
-	unlock := s.store.lockConv(snap.ConversationID)
-	defer unlock()
-
-	db, err := s.store.db(ctx)
-	if err != nil {
-		return nil, false, err
-	}
-	cur, err := s.store.getByID(ctx, db, snap.AgentID, snap.ConversationID, snap.ID)
-	if err != nil || cur == nil {
-		return nil, false, err
-	}
-	if cur.Status != StatusScheduled || cur.Revision != snap.Revision || cur.FireAt != snap.FireAt || cur.FireAt <= 0 {
-		return nil, false, nil
-	}
-	scheduledForMs := cur.FireAt
-	firedAtMs := s.store.nowMs()
-	if firedAtMs < scheduledForMs {
-		return nil, false, nil
-	}
-
-	var nextFireAtMs int64
-	if cur.RepeatRule != "" {
-		nextFireAtMs, err = NextRecurrenceMs(scheduledForMs, cur.RepeatRule, cur.Timezone)
-		if err != nil {
-			_ = s.cancelUnusable(ctx, db, *cur, firedAtMs)
-			return nil, false, nil
-		}
-	}
-
-	// Verify anchor message & conversation still exist (auto-cancel unusable reminder if missing).
-	anchor, err := s.store.convStore.GetMessage(ctx, cur.AgentID, cur.AnchorMessageID)
-	if err != nil {
-		return nil, false, err
-	}
-	conv, err := s.store.convStore.GetConversation(ctx, cur.AgentID, cur.ConversationID)
-	if err != nil {
-		return nil, false, err
-	}
-	if anchor == nil || anchor.IsOutbound || conv == nil {
-		_ = s.cancelUnusable(ctx, db, *cur, firedAtMs)
-		return nil, false, nil
-	}
-
-	displayTarget := conv.Target
-	if proj, derr := s.store.convStore.DisplayTargetFor(ctx, *conv); derr == nil && proj != "" {
-		displayTarget = proj
-	}
-
-	updated := *cur
-	updated.Revision = cur.Revision + 1
-	updated.LastOccurrenceNo = cur.LastOccurrenceNo + 1
-	updated.FiredAt = firedAtMs
-	updated.UpdatedAt = max(firedAtMs, cur.UpdatedAt)
-	if cur.RepeatRule == "" {
-		updated.Status = StatusFired
-		updated.FireAt = 0
-	} else {
-		updated.Status = StatusScheduled
-		updated.FireAt = nextFireAtMs
-	}
-
-	// Commit the reminder state transition and its notifying system message inside ONE atomic
-	// SQL transaction so an error or crash can never advance/fire a reminder without persisting
-	// its notification (nor persist an orphan notification without advancing the reminder).
-	body := RenderFireBody(updated, displayTarget, nextFireAtMs)
-	sysMsg, err := s.store.convStore.RecordSystemMessageWithTx(
-		ctx,
-		cur.AgentID,
-		cur.ConversationID,
-		body,
-		map[string]any{
-			"system_message_kind": "reminder",
-			"reminder_id":         cur.ID,
-		},
-		func(txDB *storage.DB, tx *sql.Tx) error {
-			return s.store.commitTransitionTx(ctx, txDB, tx, cur.Revision, updated)
-		},
+	var (
+		sysMsg         *conversation.Message
+		updated        Reminder
+		scheduledForMs int64
+		anchor         *conversation.Message
+		conv           *conversation.Conversation
+		canceledItem   *Reminder
+		cancelReason   string
+		cancelCause    error
+		firedOK        bool
 	)
-	if err != nil {
-		var cmdErr *conversation.CommandError
-		if errors.As(err, &cmdErr) && cmdErr.Code == "REMINDER_CONFLICT" {
-			return nil, false, nil
+
+	err := func() error {
+		unlock := s.store.lockConv(snap.ConversationID)
+		defer unlock()
+
+		db, err := s.store.db(ctx)
+		if err != nil {
+			return err
 		}
+		cur, err := s.store.getByID(ctx, db, snap.AgentID, snap.ConversationID, snap.ID)
+		if err != nil || cur == nil {
+			return err
+		}
+		if cur.Status != StatusScheduled || cur.Revision != snap.Revision || cur.FireAt != snap.FireAt || cur.FireAt <= 0 {
+			return nil
+		}
+		scheduledForMs = cur.FireAt
+		firedAtMs := s.store.nowMs()
+		if firedAtMs < scheduledForMs {
+			return nil
+		}
+		// Match 0.3 models/reminder.py:9-11 (F21): reject backwards transition time.
+		if firedAtMs < cur.UpdatedAt {
+			return errors.New("reminder transition time cannot move backwards")
+		}
+
+		var nextFireAtMs int64
+		if cur.RepeatRule != "" {
+			nextFireAtMs, err = NextRecurrenceMs(scheduledForMs, cur.RepeatRule, cur.Timezone)
+			if err != nil {
+				retired, cerr := s.cancelUnusableLocked(ctx, db, *cur, firedAtMs)
+				if cerr != nil {
+					return cerr
+				}
+				canceledItem = retired
+				cancelReason = "reminder recurrence is invalid"
+				cancelCause = err
+				return nil
+			}
+		}
+
+		// Verify anchor message & conversation still exist and belong to the reminder's conversation
+		// (0.3 scheduler.py:366-380, R3).
+		anchor, err = s.store.convStore.GetMessage(ctx, cur.AgentID, cur.AnchorMessageID)
+		if err != nil {
+			return err
+		}
+		conv, err = s.store.convStore.GetConversation(ctx, cur.AgentID, cur.ConversationID)
+		if err != nil {
+			return err
+		}
+		if anchor == nil || anchor.IsOutbound || anchor.ConversationID != cur.ConversationID || conv == nil {
+			retired, cerr := s.cancelUnusableLocked(ctx, db, *cur, firedAtMs)
+			if cerr != nil {
+				return cerr
+			}
+			canceledItem = retired
+			cancelReason = "reminder anchor is missing"
+			return nil
+		}
+
+		displayTarget := conv.Target
+		if proj, derr := s.store.convStore.DisplayTargetFor(ctx, *conv); derr == nil && proj != "" {
+			displayTarget = proj
+		}
+
+		updated = *cur
+		updated.Revision = cur.Revision + 1
+		updated.LastOccurrenceNo = cur.LastOccurrenceNo + 1
+		updated.FiredAt = firedAtMs
+		updated.UpdatedAt = firedAtMs
+		if cur.RepeatRule == "" {
+			updated.Status = StatusFired
+			updated.FireAt = 0
+		} else {
+			updated.Status = StatusScheduled
+			updated.FireAt = nextFireAtMs
+		}
+
+		// Commit the reminder state transition and its notifying system message inside ONE atomic
+		// SQL transaction so an error or crash can never advance/fire a reminder without persisting
+		// its notification (nor persist an orphan notification without advancing the reminder).
+		body := RenderFireBody(updated, displayTarget, nextFireAtMs)
+		msg, err := s.store.convStore.RecordSystemMessageWithTx(
+			ctx,
+			cur.AgentID,
+			cur.ConversationID,
+			body,
+			map[string]any{
+				"system_message_kind": "reminder",
+				"reminder_id":         cur.ID,
+			},
+			func(txDB *storage.DB, tx *sql.Tx) error {
+				return s.store.commitTransitionTx(ctx, txDB, tx, cur.Revision, updated)
+			},
+		)
+		if err != nil {
+			var cmdErr *conversation.CommandError
+			if errors.As(err, &cmdErr) && cmdErr.Code == "REMINDER_CONFLICT" {
+				return nil
+			}
+			return err
+		}
+		msg.Target = displayTarget
+		sysMsg = msg
+		firedOK = true
+		return nil
+	}()
+	if err != nil {
 		return nil, false, err
 	}
-	sysMsg.Target = displayTarget
-	s.store.publishAudit(ctx, "reminder.fired", updated)
+	if canceledItem != nil {
+		s.store.publishAudit(ctx, "reminder.canceled", *canceledItem, auditExtra{
+			state:        "failed",
+			errorKind:    "internal",
+			errorMessage: cancelReason,
+		})
+		attrs := []any{
+			slog.String("source", "reminder.scheduler"),
+			slog.String("agent_id", canceledItem.AgentID),
+			slog.String("owner_thread_id", canceledItem.ConversationID),
+			slog.String("reminder_id", canceledItem.ID),
+			slog.String("anchor_message_id", canceledItem.AnchorMessageID),
+		}
+		if cancelCause != nil {
+			attrs = append(attrs, slog.String("error", cancelCause.Error()))
+		}
+		s.log().Error(cancelReason+"; reminder canceled", attrs...)
+		return nil, false, nil
+	}
+	if !firedOK {
+		return nil, false, nil
+	}
+	s.store.publishAudit(ctx, "reminder.fired", updated, auditExtra{
+		state:          "completed",
+		anchor:         anchor,
+		conv:           conv,
+		scheduledForMs: scheduledForMs,
+		messageID:      sysMsg.ID,
+	})
 	return sysMsg, true, nil
 }
 
-func (s *Scheduler) cancelUnusable(ctx context.Context, db *storage.DB, cur Reminder, atMs int64) error {
+func (s *Scheduler) cancelUnusableLocked(ctx context.Context, db *storage.DB, cur Reminder, atMs int64) (*Reminder, error) {
+	if atMs < cur.UpdatedAt {
+		return nil, errors.New("reminder transition time cannot move backwards")
+	}
 	canceled := cur
 	canceled.Status = StatusCanceled
 	canceled.FireAt = 0
 	canceled.CanceledAt = atMs
 	canceled.Revision = cur.Revision + 1
-	canceled.UpdatedAt = max(atMs, cur.UpdatedAt)
-	return s.store.commitTransition(ctx, db, cur.Revision, canceled)
+	canceled.UpdatedAt = atMs
+	if err := s.store.commitTransition(ctx, db, cur.Revision, canceled); err != nil {
+		var cmdErr *conversation.CommandError
+		if errors.As(err, &cmdErr) && cmdErr.Code == "REMINDER_CONFLICT" {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &canceled, nil
 }

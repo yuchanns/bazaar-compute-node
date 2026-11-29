@@ -103,7 +103,7 @@ func TestReminderDynamicModeVisibilitySnoozeUpdateCancel(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Reject non-positive delay_seconds and blank title.
+	// Reject non-positive delay_seconds and empty title (0.3 permits whitespace-only titles without Cc, F20).
 	zeroDelay := 0
 	if _, err := rs.Schedule(ctx, reminder.ScheduleRequest{
 		AgentID:      "ag-1",
@@ -116,11 +116,19 @@ func TestReminderDynamicModeVisibilitySnoozeUpdateCancel(t *testing.T) {
 	d60 := 60
 	if _, err := rs.Schedule(ctx, reminder.ScheduleRequest{
 		AgentID:      "ag-1",
-		Title:        "   ",
+		Title:        "",
 		MessageID:    r1.Message.ID,
 		DelaySeconds: &d60,
 	}); err == nil {
-		t.Fatal("expected blank title to be rejected")
+		t.Fatal("expected empty title to be rejected")
+	}
+	if _, err := rs.Schedule(ctx, reminder.ScheduleRequest{
+		AgentID:      "ag-1",
+		Title:        "bad\ntitle",
+		MessageID:    r1.Message.ID,
+		DelaySeconds: &d60,
+	}); err == nil {
+		t.Fatal("expected title with Cc control character to be rejected")
 	}
 
 	// Schedule in session mode (conv1).

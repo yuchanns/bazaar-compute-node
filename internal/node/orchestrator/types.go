@@ -76,6 +76,7 @@ type Orchestrator struct {
 	convStore     *conversation.Store
 	remStore      *reminder.Store
 	remScheduler  *reminder.Scheduler
+	remDispatcher *reminder.Dispatcher
 	bccDispatcher *bcc.Dispatcher
 	events        *bridge.EventBus
 	ipcServer     *ipc.Server

@@ -185,7 +185,7 @@ func ParseRepeatRule(raw string) (Recurrence, error) {
 		}, nil
 	}
 	return Recurrence{}, &conversation.CommandError{
-		Code:    "INVALID_REPEAT_RULE",
+		Code:    "REMINDER_REPEAT_INVALID",
 		Message: "repeat rule is invalid",
 	}
 }
@@ -224,36 +224,43 @@ func CanonicalTimezone(raw string) (string, *time.Location, error) {
 	return loc.String(), loc, nil
 }
 
-// ParseFireAt parses an ISO-8601 timestamp requiring "T" (or "t") and an explicit UTC offset,
-// accepting minute-precision timestamps (e.g. `2026-12-01T09:00+08:00`), compact offsets (`+0800`),
-// and comma fractional seconds matching 0.3 Python datetime.fromisoformat parity.
+// ParseFireAt parses an ISO-8601 timestamp requiring uppercase "T" (no trimming) and an explicit UTC offset,
+// matching 0.3 reminder_schedule.py:174-188 (F20).
 func ParseFireAt(raw string) (int64, error) {
-	s := strings.TrimSpace(raw)
-	if !strings.ContainsAny(s, "Tt") {
+	if !strings.Contains(raw, "T") {
 		return 0, &conversation.CommandError{
 			Code:    "REMINDER_TIME_REQUIRED",
 			Message: "fire_at must be an ISO-8601 timestamp with an offset",
 		}
 	}
-	norm := strings.Replace(strings.ReplaceAll(s, ",", "."), "t", "T", 1)
+	norm := strings.ReplaceAll(raw, ",", ".")
+	if strings.HasSuffix(norm, "Z") {
+		norm = norm[:len(norm)-1] + "+00:00"
+	}
 	for _, layout := range []string{
-		time.RFC3339Nano,
-		time.RFC3339,
+		"2006-01-02T15:04:05.999999999-07:00",
+		"2006-01-02T15:04:05-07:00",
 		"2006-01-02T15:04:05.999999999-0700",
 		"2006-01-02T15:04:05-0700",
-		"2006-01-02T15:04Z07:00",
+		"2006-01-02T15:04-07:00",
 		"2006-01-02T15:04-0700",
-		"2006-01-02T15Z07:00",
+		"2006-01-02T15-07:00",
 		"2006-01-02T15-0700",
-		"20060102T150405Z07:00",
+		"20060102T150405.999999999-07:00",
+		"20060102T150405-07:00",
+		"20060102T150405.999999999-0700",
 		"20060102T150405-0700",
+		"20060102T1504-07:00",
+		"20060102T1504-0700",
+		"20060102T15-07:00",
+		"20060102T15-0700",
 	} {
 		if t, err := time.Parse(layout, norm); err == nil {
 			return t.UTC().UnixMilli(), nil
 		}
 	}
 	return 0, &conversation.CommandError{
-		Code:    "INVALID_FIRE_AT",
+		Code:    "REMINDER_TIME_REQUIRED",
 		Message: "fire_at must be an ISO-8601 timestamp with an offset",
 	}
 }
@@ -437,9 +444,10 @@ func exactLocalFold0(year int, month time.Month, day, hour, minute int, loc *tim
 	return cand, true
 }
 
-// ValidateTitle enforces 0.3 reminder title rules (non-empty, non-blank, no Unicode control characters).
+// ValidateTitle enforces 0.3 reminder title rules (non-empty string, no Unicode Cc control characters;
+// whitespace-only titles without Cc are permitted per 0.3 reminder.py:278-283, F20).
 func ValidateTitle(title string) error {
-	if strings.TrimSpace(title) == "" {
+	if title == "" {
 		return &conversation.CommandError{
 			Code:    "REMINDER_TITLE_REQUIRED",
 			Message: "title must be a non-empty string",

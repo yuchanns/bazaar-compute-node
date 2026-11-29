@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/node/bcc"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/config"
@@ -24,17 +25,17 @@ const (
 )
 
 type ScheduleParams struct {
-	Title        string `json:"title"`
-	MessageID    string `json:"messageId"`
-	DelaySeconds *int   `json:"delaySeconds,omitempty"`
-	FireAt       string `json:"fireAt,omitempty"`
-	RepeatRule   string `json:"repeatRule,omitempty"`
-	Timezone     string `json:"timezone,omitempty"`
+	Title        string  `json:"title"`
+	MessageID    string  `json:"messageId"`
+	DelaySeconds *int    `json:"delaySeconds,omitempty"`
+	FireAt       *string `json:"fireAt,omitempty"`
+	RepeatRule   *string `json:"repeatRule,omitempty"`
+	Timezone     *string `json:"timezone,omitempty"`
 }
 
 type ListParams struct {
-	All    bool   `json:"all,omitempty"`
-	Status string `json:"status,omitempty"`
+	All    bool    `json:"all,omitempty"`
+	Status *string `json:"status,omitempty"`
 }
 
 type ListResult struct {
@@ -62,8 +63,64 @@ type SingleResult struct {
 	Reminder Reminder `json:"reminder"`
 }
 
-// RegisterIPC registers all 5 `reminder.*` IPC handlers onto srv.
-func RegisterIPC(srv *ipc.Server, store *Store) {
+// Dispatcher wires reminder IPC handlers onto an ipc.Server with graceful admission control
+// and in-flight draining (mirroring 0.3 ReminderCommandDispatcher, R7/D11).
+type Dispatcher struct {
+	store *Store
+
+	mu        sync.Mutex
+	accepting bool
+	inFlight  int
+	drainedCh chan struct{}
+}
+
+// NewDispatcher creates a reminder IPC Dispatcher (accepting by default).
+func NewDispatcher(store *Store) *Dispatcher {
+	return &Dispatcher{
+		store:     store,
+		accepting: true,
+	}
+}
+
+// StartAccepting enables handling of incoming reminder IPC commands.
+func (d *Dispatcher) StartAccepting() {
+	d.mu.Lock()
+	d.accepting = true
+	d.mu.Unlock()
+}
+
+// StopAccepting rejects new reminder IPC commands with SERVICE_NOT_READY.
+func (d *Dispatcher) StopAccepting() {
+	d.mu.Lock()
+	d.accepting = false
+	d.mu.Unlock()
+}
+
+// Drain stops accepting new reminder commands and waits until all in-flight commands finish or ctx expires.
+func (d *Dispatcher) Drain(ctx context.Context) error {
+	d.mu.Lock()
+	d.accepting = false
+	if d.inFlight == 0 {
+		d.mu.Unlock()
+		return nil
+	}
+	if d.drainedCh == nil {
+		d.drainedCh = make(chan struct{})
+	}
+	ch := d.drainedCh
+	d.mu.Unlock()
+
+	select {
+	case <-ch:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Register binds all 5 `reminder.*` IPC handlers onto srv without artificial RPC deadlines.
+func (d *Dispatcher) Register(srv *ipc.Server) {
+	store := d.store
 	scope := func(claims ipc.SessionClaims) string {
 		if claims.Mode == config.ModeDangerousIndividual {
 			return ""
@@ -86,54 +143,103 @@ func RegisterIPC(srv *ipc.Server, store *Store) {
 		}
 		return &ipc.RPCError{Code: "REMINDER_FAILED", Message: err.Error()}
 	}
+	wrap := func(fn ipc.Handler) ipc.Handler {
+		return func(ctx context.Context, claims ipc.SessionClaims, raw json.RawMessage) (any, error) {
+			d.mu.Lock()
+			if !d.accepting {
+				d.mu.Unlock()
+				return nil, &ipc.RPCError{
+					Code:    "SERVICE_NOT_READY",
+					Message: "reminder command service is not accepting requests",
+				}
+			}
+			if strings.TrimSpace(claims.AgentID) == "" {
+				d.mu.Unlock()
+				return nil, &ipc.RPCError{
+					Code:    "SESSION_REQUIRED",
+					Message: "authenticated agent session is required",
+				}
+			}
+			d.inFlight++
+			d.mu.Unlock()
+			defer func() {
+				d.mu.Lock()
+				d.inFlight--
+				if d.inFlight == 0 && d.drainedCh != nil {
+					close(d.drainedCh)
+					d.drainedCh = nil
+				}
+				d.mu.Unlock()
+			}()
 
-	srv.RegisterNoTimeout(MethodSchedule, func(ctx context.Context, claims ipc.SessionClaims, raw json.RawMessage) (any, error) {
+			res, err := fn(ctx, claims, raw)
+			if err != nil {
+				return nil, mapErr(err)
+			}
+			return res, nil
+		}
+	}
+
+	srv.RegisterNoTimeout(MethodSchedule, wrap(func(ctx context.Context, claims ipc.SessionClaims, raw json.RawMessage) (any, error) {
+		evaluatedAtMs := store.nowMs()
 		var p ScheduleParams
 		if len(raw) > 0 {
 			if err := json.Unmarshal(raw, &p); err != nil {
 				return nil, &ipc.RPCError{Code: "INVALID_COMMAND", Message: err.Error()}
 			}
 		}
-		r, err := store.Schedule(ctx, ScheduleRequest{
+		req := ScheduleRequest{
 			AgentID:             claims.AgentID,
 			ScopeConversationID: scope(claims),
 			Title:               p.Title,
 			MessageID:           p.MessageID,
 			DelaySeconds:        p.DelaySeconds,
-			FireAt:              p.FireAt,
-			RepeatRule:          p.RepeatRule,
-			Timezone:            p.Timezone,
-		})
+			EvaluatedAtMs:       evaluatedAtMs,
+		}
+		if p.FireAt != nil {
+			req.FireAt = *p.FireAt
+			req.FireAtSet = true
+		}
+		if p.RepeatRule != nil {
+			req.RepeatRule = *p.RepeatRule
+			req.RepeatRuleSet = true
+		}
+		if p.Timezone != nil {
+			req.Timezone = *p.Timezone
+			req.TimezoneSet = true
+		}
+		r, err := store.Schedule(ctx, req)
 		if err != nil {
-			return nil, mapErr(err)
+			return nil, err
 		}
 		return SingleResult{Reminder: *r}, nil
-	})
+	}))
 
-	srv.RegisterNoTimeout(MethodList, func(ctx context.Context, claims ipc.SessionClaims, raw json.RawMessage) (any, error) {
+	srv.RegisterNoTimeout(MethodList, wrap(func(ctx context.Context, claims ipc.SessionClaims, raw json.RawMessage) (any, error) {
 		var p ListParams
 		if len(raw) > 0 {
 			if err := json.Unmarshal(raw, &p); err != nil {
 				return nil, &ipc.RPCError{Code: "INVALID_COMMAND", Message: err.Error()}
 			}
 		}
-		var statuses []string
-		if strings.TrimSpace(p.Status) != "" {
-			statuses = []string{p.Status}
-		}
-		list, err := store.List(ctx, ListRequest{
+		req := ListRequest{
 			AgentID:             claims.AgentID,
 			ScopeConversationID: scope(claims),
 			All:                 p.All,
-			Statuses:            statuses,
-		})
+		}
+		if p.Status != nil {
+			req.StatusSet = true
+			req.Statuses = []string{*p.Status}
+		}
+		list, err := store.List(ctx, req)
 		if err != nil {
-			return nil, mapErr(err)
+			return nil, err
 		}
 		return ListResult{Reminders: list}, nil
-	})
+	}))
 
-	srv.RegisterNoTimeout(MethodSnooze, func(ctx context.Context, claims ipc.SessionClaims, raw json.RawMessage) (any, error) {
+	srv.RegisterNoTimeout(MethodSnooze, wrap(func(ctx context.Context, claims ipc.SessionClaims, raw json.RawMessage) (any, error) {
+		evaluatedAtMs := store.nowMs()
 		var p SnoozeParams
 		if len(raw) > 0 {
 			if err := json.Unmarshal(raw, &p); err != nil {
@@ -145,14 +251,16 @@ func RegisterIPC(srv *ipc.Server, store *Store) {
 			ScopeConversationID: scope(claims),
 			ReminderID:          p.ReminderID,
 			By:                  p.By,
+			EvaluatedAtMs:       evaluatedAtMs,
 		})
 		if err != nil {
-			return nil, mapErr(err)
+			return nil, err
 		}
 		return SingleResult{Reminder: *r}, nil
-	})
+	}))
 
-	srv.RegisterNoTimeout(MethodUpdate, func(ctx context.Context, claims ipc.SessionClaims, raw json.RawMessage) (any, error) {
+	srv.RegisterNoTimeout(MethodUpdate, wrap(func(ctx context.Context, claims ipc.SessionClaims, raw json.RawMessage) (any, error) {
+		evaluatedAtMs := store.nowMs()
 		var p UpdateParams
 		if len(raw) > 0 {
 			if err := json.Unmarshal(raw, &p); err != nil {
@@ -167,14 +275,16 @@ func RegisterIPC(srv *ipc.Server, store *Store) {
 			InDuration:          p.In,
 			Cadence:             p.Cadence,
 			Title:               p.Title,
+			EvaluatedAtMs:       evaluatedAtMs,
 		})
 		if err != nil {
-			return nil, mapErr(err)
+			return nil, err
 		}
 		return SingleResult{Reminder: *r}, nil
-	})
+	}))
 
-	srv.RegisterNoTimeout(MethodCancel, func(ctx context.Context, claims ipc.SessionClaims, raw json.RawMessage) (any, error) {
+	srv.RegisterNoTimeout(MethodCancel, wrap(func(ctx context.Context, claims ipc.SessionClaims, raw json.RawMessage) (any, error) {
+		evaluatedAtMs := store.nowMs()
 		var p CancelParams
 		if len(raw) > 0 {
 			if err := json.Unmarshal(raw, &p); err != nil {
@@ -185,12 +295,20 @@ func RegisterIPC(srv *ipc.Server, store *Store) {
 			AgentID:             claims.AgentID,
 			ScopeConversationID: scope(claims),
 			ReminderID:          p.ReminderID,
+			EvaluatedAtMs:       evaluatedAtMs,
 		})
 		if err != nil {
-			return nil, mapErr(err)
+			return nil, err
 		}
 		return SingleResult{Reminder: *r}, nil
-	})
+	}))
+}
+
+// RegisterIPC registers all 5 `reminder.*` IPC handlers onto srv and returns the Dispatcher.
+func RegisterIPC(srv *ipc.Server, store *Store) *Dispatcher {
+	d := NewDispatcher(store)
+	d.Register(srv)
+	return d
 }
 
 // FormatScheduled renders `bcc reminder schedule` output matching 0.3 reminder_schedule.tpl.
@@ -244,7 +362,19 @@ func FormatMutation(verb string, r Reminder, includeNext bool) string {
 	return fmt.Sprintf("Reminder %s: #%s", verb, r.ID)
 }
 
-func parseReminderFlags(fs *flag.FlagSet, args []string, stderr io.Writer) (exitCode int, ok bool) {
+func parseReminderFlags(fs *flag.FlagSet, args []string, stdout, stderr io.Writer) (exitCode int, ok bool) {
+	// Route --help/-h usage text to stdout while keeping parse errors on stderr (0.3 Click parity, R14).
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if a == "-h" || a == "--help" || a == "-help" {
+			fs.SetOutput(stdout)
+			fs.Usage()
+			return 0, false
+		}
+	}
+	fs.SetOutput(stderr)
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0, false
@@ -268,32 +398,37 @@ func CLISubcommand() bcc.SubcommandHandler {
 		switch args[0] {
 		case "schedule":
 			fs := flag.NewFlagSet("bcc reminder schedule", flag.ContinueOnError)
-			fs.SetOutput(stderr)
 			title := fs.String("title", "", "Required short description of what the Reminder is about.")
 			messageID := fs.String("message-id", "", "Required full UUID of the local inbound anchor message.")
 			delaySec := fs.Int("delay-seconds", 0, "Fire this many seconds from evaluation time.")
 			fireAt := fs.String("fire-at", "", "Absolute ISO-8601 timestamp with offset.")
 			repeat := fs.String("repeat", "", "Recurrence rule: every:15m | daily@09:00 | weekly:mon,fri@09:00.")
 			tz := fs.String("tz", "", "IANA timezone for calendar recurrence.")
-			if code, ok := parseReminderFlags(fs, args[1:], stderr); !ok {
+			if code, ok := parseReminderFlags(fs, args[1:], stdout, stderr); !ok {
 				return code
 			}
-			var delayPtr *int
+			params := ScheduleParams{
+				Title:     *title,
+				MessageID: *messageID,
+			}
 			fs.Visit(func(f *flag.Flag) {
-				if f.Name == "delay-seconds" {
+				switch f.Name {
+				case "delay-seconds":
 					v := *delaySec
-					delayPtr = &v
+					params.DelaySeconds = &v
+				case "fire-at":
+					v := *fireAt
+					params.FireAt = &v
+				case "repeat":
+					v := *repeat
+					params.RepeatRule = &v
+				case "tz":
+					v := *tz
+					params.Timezone = &v
 				}
 			})
 			var res SingleResult
-			if err := client.Call(ctx, MethodSchedule, ScheduleParams{
-				Title:        *title,
-				MessageID:    *messageID,
-				DelaySeconds: delayPtr,
-				FireAt:       *fireAt,
-				RepeatRule:   *repeat,
-				Timezone:     *tz,
-			}, &res); err != nil {
+			if err := client.Call(ctx, MethodSchedule, params, &res); err != nil {
 				fmt.Fprintln(stderr, bcc.FormatError(err))
 				return 1
 			}
@@ -302,17 +437,20 @@ func CLISubcommand() bcc.SubcommandHandler {
 
 		case "list":
 			fs := flag.NewFlagSet("bcc reminder list", flag.ContinueOnError)
-			fs.SetOutput(stderr)
 			all := fs.Bool("all", false, "Include canceled reminders.")
 			status := fs.String("status", "", "Comma-separated statuses (scheduled,fired,canceled).")
-			if code, ok := parseReminderFlags(fs, args[1:], stderr); !ok {
+			if code, ok := parseReminderFlags(fs, args[1:], stdout, stderr); !ok {
 				return code
 			}
+			params := ListParams{All: *all}
+			fs.Visit(func(f *flag.Flag) {
+				if f.Name == "status" {
+					v := *status
+					params.Status = &v
+				}
+			})
 			var res ListResult
-			if err := client.Call(ctx, MethodList, ListParams{
-				All:    *all,
-				Status: *status,
-			}, &res); err != nil {
+			if err := client.Call(ctx, MethodList, params, &res); err != nil {
 				fmt.Fprintln(stderr, bcc.FormatError(err))
 				return 1
 			}
@@ -321,10 +459,9 @@ func CLISubcommand() bcc.SubcommandHandler {
 
 		case "snooze":
 			fs := flag.NewFlagSet("bcc reminder snooze", flag.ContinueOnError)
-			fs.SetOutput(stderr)
 			id := fs.String("id", "", "Reminder id (full UUID).")
 			by := fs.String("by", "", "Snooze duration, e.g. 30m, 2h, 1d.")
-			if code, ok := parseReminderFlags(fs, args[1:], stderr); !ok {
+			if code, ok := parseReminderFlags(fs, args[1:], stdout, stderr); !ok {
 				return code
 			}
 			var res SingleResult
@@ -340,18 +477,15 @@ func CLISubcommand() bcc.SubcommandHandler {
 
 		case "update":
 			fs := flag.NewFlagSet("bcc reminder update", flag.ContinueOnError)
-			fs.SetOutput(stderr)
 			id := fs.String("id", "", "Reminder id (full UUID).")
 			fireAt := fs.String("fire-at", "", "New absolute next fire time.")
 			inDur := fs.String("in", "", "New relative next fire time, e.g. 30m, 2h.")
 			cadence := fs.String("cadence", "", "New recurrence rule.")
-			repeatAlias := fs.String("repeat", "", "Alias for --cadence.")
 			title := fs.String("title", "", "New reminder title.")
-			if code, ok := parseReminderFlags(fs, args[1:], stderr); !ok {
+			if code, ok := parseReminderFlags(fs, args[1:], stdout, stderr); !ok {
 				return code
 			}
 			params := UpdateParams{ReminderID: *id}
-			var sawCadence, sawRepeat bool
 			fs.Visit(func(f *flag.Flag) {
 				switch f.Name {
 				case "fire-at":
@@ -361,25 +495,13 @@ func CLISubcommand() bcc.SubcommandHandler {
 					v := *inDur
 					params.In = &v
 				case "cadence":
-					sawCadence = true
 					v := *cadence
-					params.Cadence = &v
-				case "repeat":
-					sawRepeat = true
-					v := *repeatAlias
 					params.Cadence = &v
 				case "title":
 					v := *title
 					params.Title = &v
 				}
 			})
-			if sawCadence && sawRepeat {
-				fmt.Fprintln(stderr, bcc.FormatError(&ipc.RPCError{
-					Code:    "REMINDER_UPDATE_FAILED",
-					Message: "--cadence and --repeat cannot be combined",
-				}))
-				return 1
-			}
 			var res SingleResult
 			if err := client.Call(ctx, MethodUpdate, params, &res); err != nil {
 				fmt.Fprintln(stderr, bcc.FormatError(err))
@@ -390,9 +512,8 @@ func CLISubcommand() bcc.SubcommandHandler {
 
 		case "cancel":
 			fs := flag.NewFlagSet("bcc reminder cancel", flag.ContinueOnError)
-			fs.SetOutput(stderr)
 			id := fs.String("id", "", "Reminder id (full UUID).")
-			if code, ok := parseReminderFlags(fs, args[1:], stderr); !ok {
+			if code, ok := parseReminderFlags(fs, args[1:], stdout, stderr); !ok {
 				return code
 			}
 			var res SingleResult
