@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -64,22 +65,44 @@ type InboundEvent struct {
 	Meta                  map[string]any      `json:"meta,omitempty"`
 }
 
+// DeliveredPart represents a single visible message part emitted immediately by a channel
+// plugin during send() before the next part is transmitted (0.3 ChannelSender on_message parity).
+type DeliveredPart struct {
+	Index            int      `json:"index"`
+	ID               string   `json:"id,omitempty"`
+	Status           string   `json:"status,omitempty"` // sent | queued | unknown | failed
+	ProviderMsgID    string   `json:"providerMsgId,omitempty"`
+	ProviderMsgIDs   []string `json:"providerMsgIds,omitempty"`
+	ProviderThreadID string   `json:"providerThreadId,omitempty"`
+	Body             string   `json:"body,omitempty"`
+	AttachmentPaths  []string `json:"attachmentPaths,omitempty"`
+	Error            string   `json:"error,omitempty"`
+}
+
 // SendRequest is passed to a channel plugin's send() export.
 type SendRequest struct {
-	Target          string         `json:"target"`
-	TargetKind      string         `json:"targetKind,omitempty"`
-	Body            string         `json:"body"`
-	ReplyToID       string         `json:"replyToId,omitempty"`
-	AttachmentIDs   []string       `json:"attachmentIds,omitempty"`
-	AttachmentPaths []string       `json:"attachmentPaths,omitempty"`
-	Meta            map[string]any `json:"meta,omitempty"`
+	Target          string              `json:"target"`
+	TargetKind      string              `json:"targetKind,omitempty"`
+	Body            string              `json:"body"`
+	ReplyToID       string              `json:"replyToId,omitempty"`
+	AttachmentIDs   []string            `json:"attachmentIds,omitempty"`
+	AttachmentPaths []string            `json:"attachmentPaths,omitempty"`
+	AttemptID       string                    `json:"attemptId,omitempty"`
+	TimeoutMs       int64                     `json:"timeoutMs,omitempty"`
+	ResumeFromIndex int                       `json:"resumeFromIndex,omitempty"`
+	Meta            map[string]any            `json:"meta,omitempty"`
+	OnDelivery      func(DeliveredPart) error `json:"-"`
 }
 
 // SendResult is returned by a channel plugin's send() export.
 type SendResult struct {
-	Status string   `json:"status,omitempty"` // sent | queued | partial | unknown | failed
-	IDs    []string `json:"ids,omitempty"`
-	Error  string   `json:"error,omitempty"`
+	Status           string   `json:"status,omitempty"` // sent | queued | partial | unknown | failed
+	IDs              []string `json:"ids,omitempty"`
+	ProviderThreadID string   `json:"providerThreadId,omitempty"`
+	Error            string   `json:"error,omitempty"`
+	Retryable        *bool    `json:"retryable,omitempty"`
+	RetryAfterMs     int64    `json:"retryAfterMs,omitempty"`
+	NextPartIndex    int      `json:"nextPartIndex,omitempty"`
 }
 
 // SendOutcomeError represents a non-terminal or ambiguous channel send outcome
@@ -93,6 +116,42 @@ type SendOutcomeError struct {
 }
 
 func (e *SendOutcomeError) Error() string { return e.Message }
+
+// SendFailedError represents a failed channel send attempt with explicit retry metadata
+// for core ChannelRetryPolicy (0.3 sending.py parity).
+type SendFailedError struct {
+	Message       string
+	Retryable     bool
+	RetryAfterMs  int64
+	NextPartIndex int
+	PartialIDs    []string
+}
+
+func (e *SendFailedError) Error() string { return e.Message }
+
+// TurnEvent represents a harness turn lifecycle or progress event delivered to
+// channel plugins that declare the "turn_events" capability (0.3 CHANNEL_TURN parity).
+type TurnEvent struct {
+	Target            string         `json:"target"`
+	TargetKind        string         `json:"targetKind,omitempty"`
+	ReplyToID         string         `json:"replyToId,omitempty"`
+	SessionID         string         `json:"sessionId,omitempty"`
+	TurnID            string         `json:"turnId,omitempty"`
+	ProviderSessionID string         `json:"providerSessionId,omitempty"`
+	ProviderThreadID  string         `json:"providerThreadId,omitempty"`
+	Type              string         `json:"type"`
+	Model             string         `json:"model,omitempty"`
+	Text              string         `json:"text,omitempty"`
+	ToolName          string         `json:"toolName,omitempty"`
+	ToolCallID        string         `json:"toolCallId,omitempty"`
+	Error             string         `json:"error,omitempty"`
+	FailureReason     string         `json:"failureReason,omitempty"`
+	Reconcile         bool           `json:"reconcile,omitempty"`
+	Details           map[string]any `json:"details,omitempty"`
+	Usage             map[string]any `json:"usage,omitempty"`
+	Metadata          map[string]any `json:"metadata,omitempty"`
+	Meta              map[string]any `json:"meta,omitempty"`
+}
 
 // InteractionAction represents one button/choice in a generic channel interaction card.
 type InteractionAction struct {
@@ -200,7 +259,7 @@ func (a *Adapter) Connect(ctx context.Context, onEvent func(InboundEvent)) error
 
 	_, err := a.inst.CallWithCallback(ctx, "connect", func(raw any) {
 		var ev InboundEvent
-		if decodeAny(raw, &ev) == nil && ev.Type != "" {
+		if decodeAny(normalizeLuaEmptyArrayFields(raw, "attachments"), &ev) == nil && ev.Type != "" {
 			if ev.Error != "" {
 				ev.Error = a.inst.Redact(ev.Error)
 			}
@@ -224,14 +283,68 @@ func (a *Adapter) Connect(ctx context.Context, onEvent func(InboundEvent)) error
 
 // Send delivers a message through the channel plugin.
 func (a *Adapter) Send(ctx context.Context, req SendRequest) (SendResult, error) {
-	raw, err := a.inst.Call(ctx, "send", structToMap(req))
+	var (
+		raw        any
+		err        error
+		persistMu  sync.Mutex
+		persistErr error
+	)
+	if req.OnDelivery != nil {
+		cb := req.OnDelivery
+		callCtx, cancelCall := context.WithCancel(ctx)
+		defer cancelCall()
+		raw, err = a.inst.CallWithCallbackE(callCtx, "send", func(rawPart any) error {
+			var part DeliveredPart
+			if decodeAny(normalizeLuaEmptyArrayFields(rawPart, "providerMsgIds", "attachmentPaths"), &part) != nil {
+				return nil
+			}
+			if part.Error != "" {
+				part.Error = a.inst.Redact(part.Error)
+			}
+			if cbErr := cb(part); cbErr != nil {
+				persistMu.Lock()
+				if persistErr == nil {
+					persistErr = cbErr
+				}
+				persistMu.Unlock()
+				cancelCall()
+				return cbErr
+			}
+			return nil
+		}, structToMap(req))
+	} else {
+		raw, err = a.inst.Call(ctx, "send", structToMap(req))
+	}
 	if err != nil {
+		persistMu.Lock()
+		pErr := persistErr
+		persistMu.Unlock()
+		if pErr != nil {
+			return SendResult{Status: "failed", Error: pErr.Error()}, pErr
+		}
 		redacted := a.inst.Redact(err.Error())
-		return SendResult{Status: "failed", Error: redacted}, errors.New(redacted)
+		// 0.3 parity (sending.py:139-145): an unclassified exception, connection reset,
+		// or timeout thrown during a non-idempotent send() has unknown delivery state
+		// and MUST NOT be blindly retried by the host.
+		return SendResult{Status: "unknown", Error: redacted}, &SendOutcomeError{
+			Code:       "SEND_UNKNOWN",
+			Status:     "unknown",
+			Message:    redacted,
+			NextAction: "Delivery outcome is unknown. Do not blindly retry the complete send command; confirm whether the message arrived before retrying.",
+		}
+	}
+	if raw == nil {
+		return SendResult{Status: "sent"}, nil
 	}
 	var res SendResult
-	if err := decodeAny(raw, &res); err != nil {
-		return SendResult{Status: "sent"}, nil
+	if err := decodeAny(normalizeLuaEmptyArrayFields(raw, "ids"), &res); err != nil {
+		msg := a.inst.Redact(fmt.Sprintf("channel %s returned invalid send result: %v", a.InstanceID, err))
+		return SendResult{Status: "unknown", Error: msg}, &SendOutcomeError{
+			Code:       "SEND_UNKNOWN",
+			Status:     "unknown",
+			Message:    msg,
+			NextAction: "Delivery outcome is unknown. Do not blindly retry the complete send command; confirm whether the message arrived before retrying.",
+		}
 	}
 	if res.Error != "" {
 		res.Error = a.inst.Redact(res.Error)
@@ -245,11 +358,42 @@ func (a *Adapter) Send(ctx context.Context, req SendRequest) (SendResult, error)
 		if msg == "" {
 			msg = "channel plugin reported delivery failure"
 		}
-		return res, fmt.Errorf("channel %s send failed: %s", a.InstanceID, msg)
+		retryable := false
+		if res.Retryable != nil {
+			retryable = *res.Retryable
+		} else if res.RetryAfterMs > 0 {
+			retryable = true
+		}
+		return res, &SendFailedError{
+			Message:      fmt.Sprintf("channel %s send failed: %s", a.InstanceID, msg),
+			Retryable:    retryable,
+			RetryAfterMs: res.RetryAfterMs,
+		}
 	case "partial":
 		msg := strings.TrimSpace(res.Error)
 		if msg == "" {
 			msg = fmt.Sprintf("channel %s reported partial delivery", a.InstanceID)
+		}
+		// When a plugin explicitly signals a retryable not_sent failure on a later
+		// operation with NextPartIndex > 0, expose SendFailedError so SendWithRetry can
+		// independently retry ONLY that operation (passing ResumeFromIndex) without ever
+		// replaying already-delivered parts (0.3 sending.py per-operation retry parity).
+		// Match failed/error precedence: explicit retryable=false always refuses retry
+		// even if retryAfterMs is also set.
+		retryable := false
+		if res.Retryable != nil {
+			retryable = *res.Retryable
+		} else if res.RetryAfterMs > 0 {
+			retryable = true
+		}
+		if res.NextPartIndex > 0 && retryable {
+			return res, &SendFailedError{
+				Message:       msg,
+				Retryable:     true,
+				RetryAfterMs:  res.RetryAfterMs,
+				NextPartIndex: res.NextPartIndex,
+				PartialIDs:    slices.Clone(res.IDs),
+			}
 		}
 		return res, &SendOutcomeError{
 			Code:       "SEND_PARTIAL",
@@ -287,16 +431,13 @@ func (a *Adapter) Disconnect(ctx context.Context) error {
 	return stopErr
 }
 
-// SetTyping updates typing status (or read marker when meta carries messageId) when the channel supports "typing".
-func (a *Adapter) SetTyping(ctx context.Context, target string, active bool, meta ...map[string]any) error {
-	if !a.HasCapability("typing") {
+// NotifyTurnEvent delivers a turn lifecycle or progress event to the channel plugin
+// when it declares the "turn_events" capability (0.3 CHANNEL_TURN parity).
+func (a *Adapter) NotifyTurnEvent(ctx context.Context, ev TurnEvent) error {
+	if !a.HasCapability("turn_events") {
 		return nil
 	}
-	if len(meta) > 0 && len(meta[0]) > 0 {
-		_, err := a.inst.Call(ctx, "setTyping", target, active, meta[0])
-		return err
-	}
-	_, err := a.inst.Call(ctx, "setTyping", target, active)
+	_, err := a.inst.Call(ctx, "onTurnEvent", structToMap(ev))
 	return err
 }
 
@@ -390,6 +531,31 @@ func (a *Adapter) HandleWebhook(ctx context.Context, req host.WebhookRequest) (h
 		}
 	}
 	return res, nil
+}
+
+// normalizeLuaEmptyArrayFields converts empty Lua tables (decoded as empty Go maps
+// map[string]any{}) on known slice fields into empty []any{} slices so json.Unmarshal
+// never rejects unmarked Lua empty tables such as `local ids = {}`.
+func normalizeLuaEmptyArrayFields(raw any, fields ...string) any {
+	m, ok := raw.(map[string]any)
+	if !ok || len(m) == 0 {
+		return raw
+	}
+	var cloned map[string]any
+	for _, f := range fields {
+		if v, exists := m[f]; exists {
+			if sub, isMap := v.(map[string]any); isMap && len(sub) == 0 {
+				if cloned == nil {
+					cloned = maps.Clone(m)
+				}
+				cloned[f] = []any{}
+			}
+		}
+	}
+	if cloned != nil {
+		return cloned
+	}
+	return raw
 }
 
 func decodeAny(in any, dst any) error {

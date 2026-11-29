@@ -249,7 +249,7 @@ func allowedCapabilities(k Kind) map[string]bool {
 	switch k {
 	case KindChannel:
 		return map[string]bool{
-			"typing":             true,
+			"turn_events":        true,
 			"interactive_prompt": true,
 			"dm_resolve":         true,
 			"conversation_key":   true,
@@ -262,6 +262,7 @@ func allowedCapabilities(k Kind) map[string]bool {
 			"approval":         true,
 			"background_check": true,
 			"quota":            true,
+			"reconcile":        true,
 		}
 	case KindBridge:
 		return map[string]bool{}
@@ -608,6 +609,7 @@ func (p Permissions) IsEmpty() bool {
 		!p.Webhook &&
 		!p.Attachments &&
 		len(p.HostAPI) == 0 &&
+		!p.Crypto &&
 		len(p.PrivateHosts) == 0 &&
 		!p.Cache &&
 		!p.Env

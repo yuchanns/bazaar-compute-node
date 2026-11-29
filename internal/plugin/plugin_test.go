@@ -476,7 +476,7 @@ version = "0.4.0"
 api_version = 1
 min_host_version = "0.4.0"
 main = "index.lua"
-capabilities = ["typing"]
+capabilities = ["turn_events"]
 `),
 			"index.lua":   []byte(`return { connect = function() end, send = function() end, disconnect = function() end }`),
 		})
@@ -487,8 +487,8 @@ capabilities = ["typing"]
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := plugin.CompileAndVerifyArchive(ctx, arc); err == nil || !strings.Contains(err.Error(), "setTyping") {
-			t.Fatalf("expected missing setTyping export error, got: %v", err)
+		if _, err := plugin.CompileAndVerifyArchive(ctx, arc); err == nil || !strings.Contains(err.Error(), "onTurnEvent") {
+			t.Fatalf("expected missing onTurnEvent export error, got: %v", err)
 		}
 	})
 

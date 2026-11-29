@@ -22,6 +22,8 @@ import (
 	"text/template"
 	"time"
 	"unicode/utf16"
+
+	"github.com/yuchanns/bazaar-compute-node/internal/node/ipc"
 )
 
 //go:embed *.tmpl
@@ -30,11 +32,12 @@ var serviceTemplateFS embed.FS
 var serviceTemplates = template.Must(template.ParseFS(serviceTemplateFS, "*.tmpl"))
 
 const (
-	LaunchdLabel       = "io.github.yuchanns.bazaar-compute"
-	LegacyLaunchdLabel = "xyz.bazaarcompute.bcn"
-	SystemdUnit        = "bcn.service"
-	WindowsTask        = "BazaarComputeNode"
-	ManagedMarker      = "Managed by bazaar-compute-node."
+	LaunchdLabel          = "io.github.yuchanns.bazaar-compute"
+	LegacyLaunchdLabel    = "xyz.bazaarcompute.bcn"
+	LegacyV03LaunchdLabel = "io.github.yuchanns.bazaar-compute-node"
+	SystemdUnit           = "bcn.service"
+	WindowsTask           = "BazaarComputeNode"
+	ManagedMarker         = "Managed by bazaar-compute-node."
 
 	windowsStopAttempts = 100
 	windowsStopInterval = 50 * time.Millisecond
@@ -480,25 +483,121 @@ func parseUnixEnv(content string) map[string]string {
 	out := make(map[string]string)
 	scanner := bufio.NewScanner(strings.NewReader(content))
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+		// Preserve trailing spaces (e.g. `FOO=alpha\ ` or `FOO='alpha ' # comment`);
+		// only trim CR and leading horizontal whitespace.
+		line := strings.TrimLeft(strings.TrimSuffix(scanner.Text(), "\r"), " \t")
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		line = strings.TrimPrefix(line, "export ")
-		k, v, ok := strings.Cut(line, "=")
+		// Strip optional leading `export` keyword separated by POSIX whitespace (space or tab).
+		if strings.HasPrefix(line, "export") && len(line) > len("export") && (line[len("export")] == ' ' || line[len("export")] == '\t') {
+			line = strings.TrimLeft(line[len("export"):], " \t")
+		}
+		k, rawVal, ok := strings.Cut(line, "=")
 		if !ok {
 			continue
 		}
 		k = strings.TrimSpace(k)
-		v = strings.TrimSpace(v)
-		if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
-			v = v[1 : len(v)-1]
+		if k == "" {
+			continue
 		}
-		if k != "" {
-			out[k] = v
-		}
+		out[k] = parsePOSIXEnvValue(strings.TrimLeft(rawVal, " \t"))
 	}
 	return out
+}
+
+// parsePOSIXEnvValue parses a single POSIX shell assignment RHS supporting concatenated
+// single/double quoted segments (e.g. `'alpha'\''beta'`), POSIX double-quote escapes
+// (only `"`, `\`, `$`, `` ` `` — preserving literal `\n`/`\t`/`\r`), backslash-escaped
+// whitespace, and unquoted `#` trailing comments without stripping quoted/escaped spaces.
+func parsePOSIXEnvValue(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	const (
+		stateUnquoted = iota
+		stateSingle
+		stateDouble
+	)
+	state := stateUnquoted
+	lastKeepLen := 0
+	atWordBoundary := true
+	n := len(raw)
+	for i := 0; i < n; i++ {
+		ch := raw[i]
+		switch state {
+		case stateUnquoted:
+			switch ch {
+			case '\'':
+				state = stateSingle
+				atWordBoundary = false
+			case '"':
+				state = stateDouble
+				atWordBoundary = false
+			case '\\':
+				if i+1 < n {
+					i++
+					b.WriteByte(raw[i])
+					lastKeepLen = b.Len()
+				} else {
+					b.WriteByte('\\')
+					lastKeepLen = b.Len()
+				}
+				atWordBoundary = false
+			case '#':
+				// Unquoted '#' starts a comment only at a POSIX shell word boundary
+				// (start of value or preceded by unquoted, unescaped whitespace).
+				if atWordBoundary {
+					return b.String()[:lastKeepLen]
+				}
+				b.WriteByte(ch)
+				lastKeepLen = b.Len()
+				atWordBoundary = false
+			case ' ', '\t':
+				b.WriteByte(ch)
+				atWordBoundary = true
+			default:
+				b.WriteByte(ch)
+				lastKeepLen = b.Len()
+				atWordBoundary = false
+			}
+		case stateSingle:
+			if ch == '\'' {
+				state = stateUnquoted
+			} else {
+				b.WriteByte(ch)
+				lastKeepLen = b.Len()
+			}
+			atWordBoundary = false
+		case stateDouble:
+			switch ch {
+			case '"':
+				state = stateUnquoted
+			case '\\':
+				if i+1 < n {
+					next := raw[i+1]
+					switch next {
+					case '"', '\\', '$', '`':
+						b.WriteByte(next)
+						i++
+					default:
+						b.WriteByte('\\')
+					}
+				} else {
+					b.WriteByte('\\')
+				}
+				lastKeepLen = b.Len()
+			default:
+				b.WriteByte(ch)
+				lastKeepLen = b.Len()
+			}
+			atWordBoundary = false
+		}
+	}
+	res := b.String()
+	if state == stateUnquoted {
+		return res[:lastKeepLen]
+	}
+	return res
 }
 
 var (
@@ -1156,6 +1255,23 @@ func stopWindowsServiceWithInfo(userHome string, info windowsTaskInfo) error {
 	if err != nil {
 		return err
 	}
+	// Request graceful daemon shutdown over local admin IPC before terminating via schtasks/taskkill
+	// so in-flight sends drain, node.stopped flushes, and SQLite closes cleanly.
+	if homeDir != "" && (len(initialPIDs) > 0 || info.Exists) {
+		graceCtx, graceCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		online, _ := ipc.CallAdmin(graceCtx, homeDir, "node.shutdown", nil, nil)
+		graceCancel()
+		if online {
+			graceDeadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(graceDeadline) {
+				pids, pidErr := managedWindowsProcessIDs(targets)
+				if pidErr == nil && len(pids) == 0 {
+					break
+				}
+				time.Sleep(windowsStopInterval)
+			}
+		}
+	}
 	if info.Exists {
 		_, _ = runNativeCmd("schtasks", "/End", "/TN", windowsTaskFullName())
 	}
@@ -1267,57 +1383,66 @@ func isLaunchdNotLoaded(out string, err error) bool {
 		strings.Contains(combined, "exit status 3")
 }
 
-// MigrateLegacyDarwinService unloads and removes a BCN-managed pre-rename macOS
-// launchd plist (LegacyLaunchdLabel) so a newly installed canonical service does not
-// collide with an already-running legacy daemon. If unloading cannot be confirmed,
-// the legacy plist is preserved and an error is returned.
+// MigrateLegacyDarwinService unloads and removes BCN-managed pre-rename macOS
+// launchd plists (both earlier 0.4 LegacyLaunchdLabel and 0.3 LegacyV03LaunchdLabel)
+// so a newly installed canonical service does not collide with an already-running legacy daemon.
+// If unloading cannot be confirmed, the legacy plist is preserved and an error is returned.
 func MigrateLegacyDarwinService(userHome string, runner func(name string, args ...string) (string, error)) (bool, error) {
-	legacyPath := launchdPlistPath(userHome, LegacyLaunchdLabel)
-	data, err := os.ReadFile(legacyPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
-		return false, fmt.Errorf("read legacy macOS plist %s: %w", legacyPath, err)
-	}
-	if !IsManagedContent(data) {
-		return false, nil
-	}
 	if runner == nil {
 		runner = runNativeCmd
 	}
-	target := launchdTargetFor(LegacyLaunchdLabel)
-	_, bootoutErr := runner("launchctl", "bootout", target)
+	migratedAny := false
+	for _, legacyLabel := range []string{LegacyLaunchdLabel, LegacyV03LaunchdLabel} {
+		legacyPath := launchdPlistPath(userHome, legacyLabel)
+		data, err := os.ReadFile(legacyPath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return migratedAny, fmt.Errorf("read legacy macOS plist %s: %w", legacyPath, err)
+		}
+		isOwn := IsManagedContent(data)
+		if !isOwn && legacyLabel == LegacyV03LaunchdLabel {
+			// 0.3 plists did not include 0.4's ManagedMarker comment; match the canonical 0.3 label tag.
+			isOwn = bytes.Contains(data, []byte("<string>"+LegacyV03LaunchdLabel+"</string>"))
+		}
+		if !isOwn {
+			continue
+		}
+		target := launchdTargetFor(legacyLabel)
+		_, bootoutErr := runner("launchctl", "bootout", target)
 
-	unloaded := false
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		out, perr := runner("launchctl", "print", target)
-		if perr != nil {
-			if isLaunchdNotLoaded(out, perr) {
-				unloaded = true
+		unloaded := false
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			out, perr := runner("launchctl", "print", target)
+			if perr != nil {
+				if isLaunchdNotLoaded(out, perr) {
+					unloaded = true
+					break
+				}
+				if bootoutErr != nil {
+					return migratedAny, fmt.Errorf("unload legacy macOS service %s: %w (verify failed: %v)", legacyLabel, bootoutErr, perr)
+				}
+				return migratedAny, fmt.Errorf("verify legacy macOS service %s unload: %w", legacyLabel, perr)
+			}
+			if !time.Now().Before(deadline) {
 				break
 			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if !unloaded {
 			if bootoutErr != nil {
-				return false, fmt.Errorf("unload legacy macOS service %s: %w (verify failed: %v)", LegacyLaunchdLabel, bootoutErr, perr)
+				return migratedAny, fmt.Errorf("unload legacy macOS service %s: %w", legacyLabel, bootoutErr)
 			}
-			return false, fmt.Errorf("verify legacy macOS service %s unload: %w", LegacyLaunchdLabel, perr)
+			return migratedAny, fmt.Errorf("unload legacy macOS service %s: service is still loaded after bootout", legacyLabel)
 		}
-		if !time.Now().Before(deadline) {
-			break
+		if err := os.Remove(legacyPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return migratedAny, fmt.Errorf("remove legacy macOS plist %s: %w", legacyPath, err)
 		}
-		time.Sleep(50 * time.Millisecond)
+		migratedAny = true
 	}
-	if !unloaded {
-		if bootoutErr != nil {
-			return false, fmt.Errorf("unload legacy macOS service %s: %w", LegacyLaunchdLabel, bootoutErr)
-		}
-		return false, fmt.Errorf("unload legacy macOS service %s: service is still loaded after bootout", LegacyLaunchdLabel)
-	}
-	if err := os.Remove(legacyPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return false, fmt.Errorf("remove legacy macOS plist %s: %w", legacyPath, err)
-	}
-	return true, nil
+	return migratedAny, nil
 }
 
 // Install writes the native user-service definition and registers it with the OS service manager.

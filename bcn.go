@@ -266,12 +266,16 @@ func (n *Node) Stop(ctx context.Context) error {
 	return n.stopOrchestrator(ctx)
 }
 
-// Run starts the Node, blocks until ctx is canceled, and performs graceful Stop before returning.
+// Run starts the Node, blocks until ctx is canceled or node.shutdown is requested,
+// and performs graceful Stop before returning.
 func (n *Node) Run(ctx context.Context) error {
 	if err := n.Start(ctx); err != nil {
 		return err
 	}
-	<-ctx.Done()
+	select {
+	case <-ctx.Done():
+	case <-n.orch.ShutdownChan():
+	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	return n.Stop(shutdownCtx)
@@ -353,6 +357,14 @@ func (n *Node) SpaceNet() *spacenet.Node {
 		return nil
 	}
 	return n.orch.SpaceNet()
+}
+
+// ShutdownChan is closed when a graceful shutdown is requested via the node.shutdown control RPC.
+func (n *Node) ShutdownChan() <-chan struct{} {
+	if n == nil || n.orch == nil {
+		return nil
+	}
+	return n.orch.ShutdownChan()
 }
 
 // Agents returns a concise status summary of all running agents.

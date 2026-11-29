@@ -2,8 +2,11 @@ package orchestrator
 
 import (
 	"context"
+	"errors"
+	"flag"
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/node/bcc"
 )
@@ -17,6 +20,18 @@ func NodeBCCSubcommand() bcc.SubcommandHandler {
 		}
 		switch args[0] {
 		case "version":
+			fs := flag.NewFlagSet("bcc node version", flag.ContinueOnError)
+			fs.SetOutput(stdout)
+			if err := fs.Parse(args[1:]); err != nil {
+				if errors.Is(err, flag.ErrHelp) {
+					return 0
+				}
+				return 2
+			}
+			if fs.NArg() > 0 {
+				fmt.Fprintf(stderr, "Error: unexpected arguments: %s\nCode: INVALID_COMMAND\n", strings.Join(fs.Args(), " "))
+				return 2
+			}
 			var res struct {
 				Version string `json:"version"`
 			}
@@ -24,7 +39,7 @@ func NodeBCCSubcommand() bcc.SubcommandHandler {
 				fmt.Fprintln(stderr, bcc.FormatError(err))
 				return 1
 			}
-			fmt.Fprintln(stdout, res.Version)
+			fmt.Fprintf(stdout, "This node is running bazaar-compute %s.\n", res.Version)
 			return 0
 
 		default:

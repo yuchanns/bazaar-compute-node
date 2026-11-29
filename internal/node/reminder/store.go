@@ -96,6 +96,9 @@ type convLockEntry struct {
 	refs int
 }
 
+// AuditFunc emits 0.3 reminder.{scheduled,snoozed,updated,canceled,fired} audit events.
+type AuditFunc func(ctx context.Context, eventName, agentID, convID string, payload map[string]any)
+
 // Store owns durable reminder CRUD and optimistic revision transitions, sharing per-conversation
 // locks with Scheduler so a reminder can never be mutated and fired simultaneously.
 type Store struct {
@@ -103,7 +106,8 @@ type Store struct {
 	convStore *conversation.Store
 	clock     func() int64
 
-	pokeFn atomic.Pointer[func()]
+	pokeFn  atomic.Pointer[func()]
+	auditFn atomic.Pointer[AuditFunc]
 
 	locksMu sync.Mutex
 	locks   map[string]*convLockEntry
@@ -139,6 +143,33 @@ func (s *Store) poke() {
 	if fn := s.pokeFn.Load(); fn != nil && *fn != nil {
 		(*fn)()
 	}
+}
+
+// SetAuditFunc registers a callback invoked on reminder lifecycle transitions.
+func (s *Store) SetAuditFunc(fn AuditFunc) {
+	if fn == nil {
+		s.auditFn.Store(nil)
+		return
+	}
+	s.auditFn.Store(&fn)
+}
+
+func (s *Store) publishAudit(ctx context.Context, eventName string, r Reminder) {
+	fn := s.auditFn.Load()
+	if fn == nil || *fn == nil {
+		return
+	}
+	(*fn)(ctx, eventName, r.AgentID, r.ConversationID, map[string]any{
+		"reminderId":       r.ID,
+		"anchorMessageId":  r.AnchorMessageID,
+		"title":            r.Title,
+		"status":           r.Status,
+		"fireAt":           r.FireAt,
+		"repeatRule":       r.RepeatRule,
+		"timezone":         r.Timezone,
+		"revision":         r.Revision,
+		"lastOccurrenceNo": r.LastOccurrenceNo,
+	})
 }
 
 func (s *Store) nowMs() int64 {
@@ -191,17 +222,21 @@ func scanReminder(scanner interface{ Scan(...any) error }) (Reminder, error) {
 
 // CanonicalUUID validates and normalizes a full hyphenated UUID reference (0.3 canonical_id_reference).
 func CanonicalUUID(raw string) (string, error) {
+	return canonicalUUIDWithCode(raw, "REMINDER_NOT_FOUND")
+}
+
+func canonicalUUIDWithCode(raw, code string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return "", &conversation.CommandError{Code: "INVALID_ID", Message: "id reference must be a non-empty string"}
+		return "", &conversation.CommandError{Code: code, Message: "id reference must be a non-empty string"}
 	}
 	parsed, err := uuid.Parse(trimmed)
 	if err != nil {
-		return "", &conversation.CommandError{Code: "INVALID_ID", Message: "id reference must be a canonical full UUID"}
+		return "", &conversation.CommandError{Code: code, Message: "id reference must be a canonical full UUID"}
 	}
 	canon := parsed.String()
 	if canon != strings.ToLower(trimmed) {
-		return "", &conversation.CommandError{Code: "INVALID_ID", Message: "full UUID references must use canonical hyphenated form"}
+		return "", &conversation.CommandError{Code: code, Message: "full UUID references must use canonical hyphenated form"}
 	}
 	return canon, nil
 }
@@ -211,7 +246,7 @@ func (s *Store) Schedule(ctx context.Context, req ScheduleRequest) (*Reminder, e
 	if err := ValidateTitle(req.Title); err != nil {
 		return nil, err
 	}
-	anchorID, err := CanonicalUUID(req.MessageID)
+	anchorID, err := canonicalUUIDWithCode(req.MessageID, "REMINDER_ANCHOR_NOT_FOUND")
 	if err != nil {
 		return nil, err
 	}
@@ -284,6 +319,7 @@ func (s *Store) Schedule(ctx context.Context, req ScheduleRequest) (*Reminder, e
 	}
 
 	s.poke()
+	s.publishAudit(ctx, "reminder.scheduled", r)
 	return &r, nil
 }
 
@@ -396,7 +432,7 @@ func (s *Store) Snooze(ctx context.Context, req SnoozeRequest) (*Reminder, error
 	}
 	if baseMs > math.MaxInt64-durMs {
 		return nil, &conversation.CommandError{
-			Code:    "INVALID_DURATION",
+			Code:    "REMINDER_TIME_REQUIRED",
 			Message: "snooze duration exceeds representable timestamp range",
 		}
 	}
@@ -411,6 +447,7 @@ func (s *Store) Snooze(ctx context.Context, req SnoozeRequest) (*Reminder, error
 		return nil, err
 	}
 	s.poke()
+	s.publishAudit(ctx, "reminder.snoozed", updated)
 	return &updated, nil
 }
 
@@ -436,7 +473,7 @@ func (s *Store) Update(ctx context.Context, req UpdateRequest) (*Reminder, error
 	}
 	if provided != 1 {
 		return nil, &conversation.CommandError{
-			Code:    "INVALID_UPDATE",
+			Code:    "REMINDER_UPDATE_FAILED",
 			Message: "exactly one reminder update option must be provided",
 		}
 	}
@@ -461,7 +498,7 @@ func (s *Store) Update(ctx context.Context, req UpdateRequest) (*Reminder, error
 		}
 		if ms <= atMs {
 			return nil, &conversation.CommandError{
-				Code:    "INVALID_FIRE_AT",
+				Code:    "REMINDER_UPDATE_FAILED",
 				Message: "next_fire_at_ms must be in the future",
 			}
 		}
@@ -473,7 +510,7 @@ func (s *Store) Update(ctx context.Context, req UpdateRequest) (*Reminder, error
 		}
 		if atMs > math.MaxInt64-durMs {
 			return nil, &conversation.CommandError{
-				Code:    "INVALID_DURATION",
+				Code:    "REMINDER_UPDATE_FAILED",
 				Message: "duration exceeds representable timestamp range",
 			}
 		}
@@ -553,6 +590,7 @@ func (s *Store) Update(ctx context.Context, req UpdateRequest) (*Reminder, error
 		return nil, err
 	}
 	s.poke()
+	s.publishAudit(ctx, "reminder.updated", updated)
 	return &updated, nil
 }
 
@@ -611,6 +649,7 @@ func (s *Store) Cancel(ctx context.Context, req CancelRequest) (*Reminder, error
 		return nil, err
 	}
 	s.poke()
+	s.publishAudit(ctx, "reminder.canceled", updated)
 	return &updated, nil
 }
 

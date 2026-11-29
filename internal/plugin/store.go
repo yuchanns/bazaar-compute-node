@@ -33,6 +33,7 @@ var (
 	ErrApprovalDenied       = errors.New("plugin: permission approval denied by user")
 	ErrApprovalHashMismatch = errors.New("plugin: --approve-hash does not match requested permissions")
 	ErrNoPendingApproval    = errors.New("plugin: no pending approval for this plugin")
+	ErrDowngrade            = errors.New("plugin: refusing downgrade to an older or equal version")
 )
 
 // PermissionOverrides records explicit user-approved local overrides in receipts.json.
@@ -105,15 +106,17 @@ type ApproverFunc func(prompt ApprovalPrompt) (bool, error)
 
 // InstallOptions controls PackageStore.Install behavior.
 type InstallOptions struct {
-	ArchivePath    string
-	Source         string
-	DownloadURL    string
-	AssetName      string
-	ExpectedID     string
-	ExpectedSHA256 string
-	ApproveHash    string
-	PendingOnly    bool
-	Approver       ApproverFunc
+	ArchivePath        string
+	Source             string
+	DownloadURL        string
+	AssetName          string
+	ExpectedID         string
+	ExpectedSHA256     string
+	ExpectedReleaseTag string
+	RequireUpgrade     bool
+	ApproveHash        string
+	PendingOnly        bool
+	Approver           ApproverFunc
 }
 
 // InstallResult summarizes the outcome of Install or Update.
@@ -278,6 +281,9 @@ func (s *PackageStore) Install(ctx context.Context, opts InstallOptions) (*Insta
 	if opts.ExpectedID != "" && m.ID != opts.ExpectedID {
 		return nil, fmt.Errorf("plugin: archive id %q does not match requested plugin %q", m.ID, opts.ExpectedID)
 	}
+	if opts.ExpectedReleaseTag != "" && !ReleaseVersionMatches(opts.ExpectedReleaseTag, m.Version) {
+		return nil, fmt.Errorf("%w: release %q vs manifest %q", ErrVersionTagMismatch, opts.ExpectedReleaseTag, m.Version)
+	}
 	source := normalizeSource(opts.Source, opts.ArchivePath)
 
 	unlock, err := s.lockStore()
@@ -298,6 +304,11 @@ func (s *PackageStore) Install(ctx context.Context, opts InstallOptions) (*Insta
 		}
 		if existing.Kind != m.Kind {
 			return nil, fmt.Errorf("%w: installed as %q, incoming is %q", ErrKindMismatch, existing.Kind, m.Kind)
+		}
+		if opts.RequireUpgrade && existing.Status == StatusApproved && existing.Version != "" {
+			if cmp, cerr := CompareSemver(m.Version, existing.Version); cerr == nil && cmp <= 0 {
+				return nil, fmt.Errorf("%w: installed %s, candidate %s", ErrDowngrade, existing.Version, m.Version)
+			}
 		}
 	}
 
@@ -373,7 +384,11 @@ func (s *PackageStore) Install(ctx context.Context, opts InstallOptions) (*Insta
 		Pending:             nil,
 	}
 	if exists {
-		receipt.Enabled = existing.Enabled
+		// Preserve user's explicit enabled/disabled choice on already-approved plugins,
+		// while enabling a plugin transitioning out of initial --pending staging.
+		if existing.Status == StatusApproved || existing.ApprovedAt != nil {
+			receipt.Enabled = existing.Enabled
+		}
 		receipt.Overrides = existing.Overrides
 		if !needsApproval && existing.ApprovedAt != nil {
 			receipt.ApprovedAt = existing.ApprovedAt
@@ -671,6 +686,13 @@ func (s *PackageStore) Reconcile(ctx context.Context) ([]ReconcileIssue, error) 
 			continue
 		}
 		pkgPath := s.PackagePath(id)
+		bakPath := pkgPath + ".bak"
+		if _, statErr := os.Stat(pkgPath); errors.Is(statErr, os.ErrNotExist) {
+			if _, bakErr := os.Stat(bakPath); bakErr == nil {
+				// Recover an interrupted atomicReplacePackage swap before inspecting.
+				_ = os.Rename(bakPath, pkgPath)
+			}
+		}
 		insp, err := s.InspectArchive(ctx, pkgPath, "")
 		if err != nil {
 			rec.Status = StatusPendingApproval

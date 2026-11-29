@@ -143,7 +143,7 @@ version = "0.4.0"
 api_version = 1
 min_host_version = "0.4.0"
 main = "index.lua"
-capabilities = ["typing", "interactive_prompt", "dm_resolve", "conversation_key"]
+capabilities = ["turn_events", "interactive_prompt", "dm_resolve", "conversation_key"]
 [permissions]
 network = ["127.0.0.1"]
 private_hosts = ["127.0.0.1"]
@@ -185,12 +185,12 @@ private_hosts = ["127.0.0.1"]
 			return json.decode(res.body)
 		end
 
-		function M.setTyping(target, active, meta)
+		function M.onTurnEvent(ev)
 			pcall(http.request, {
 				url = baseUrl .. "/typing",
 				method = "POST",
 				headers = { ["Content-Type"] = "application/json" },
-				body = json.encode({ target = target, active = active, meta = meta }),
+				body = json.encode(ev),
 			})
 		end
 
@@ -799,7 +799,7 @@ func TestMultiAgentChannelIsolationWhenSharingChannelID(t *testing.T) {
 	}
 }
 
-func TestHarnessFallbackBanReleaseAndInterruptedDoesNotBan(t *testing.T) {
+func TestHarnessFallbackBanReleaseCancelledVsInterrupted(t *testing.T) {
 	chSrv := newFakeChannelServer(t)
 	h1 := newFakeHarnessServer(t)
 	h2 := newFakeHarnessServer(t)
@@ -850,8 +850,6 @@ func TestHarnessFallbackBanReleaseAndInterruptedDoesNotBan(t *testing.T) {
 	_, _ = orch.HandleControl(t.Context(), "reviews.decide", map[string]any{"agentId": agentID, "conversationId": convs[0].ID, "decision": "approved"})
 
 	// h-primary fails -> banned -> h-backup succeeds with ZERO error message sent to user!
-	// Wait until Turn 1 has actually finished (actor no longer working) so fb-2 starts a fresh
-	// Turn 2 instead of racing with Turn 1's steer window on slower CI runners.
 	waitUntil(t, 5*time.Second, func() bool {
 		if len(h1.turnList()) != 1 || len(h2.turnList()) != 1 {
 			return false
@@ -871,33 +869,65 @@ func TestHarnessFallbackBanReleaseAndInterruptedDoesNotBan(t *testing.T) {
 		t.Fatalf("expected no error message sent when backup succeeded, got %+v", chSrv.sentList())
 	}
 
-	// Now make h-backup return interrupted -> must NOT ban h-backup and must NOT send error feedback!
+	// 0.3 parity (loop.py:1530-1580, I08): TurnCancelled does NOT ban and does NOT send error feedback.
 	h2.mu.Lock()
 	h2.nextAction = func(turn map[string]any) map[string]any {
 		env, _ := turn["env"].(map[string]any)
 		c := &bcc.Client{Endpoint: env["BCN_IPC_ENDPOINT"].(string), Token: env["BCN_SESSION_TOKEN"].(string)}
 		var chk conversation.CheckResult
 		_ = c.Call(context.Background(), bcc.MethodMessageCheck, map[string]any{}, &chk)
-		return map[string]any{"outcome": "failed", "failureReason": "interrupted", "error": "user cancelled"}
+		return map[string]any{"outcome": "cancelled"}
 	}
 	h2.mu.Unlock()
 
 	chSrv.push(map[string]any{
 		"type": "message", "target": "dm:u1", "conversationKey": "dm:u1",
 		"kind": "dm", "providerMsgId": "fb-2", "senderId": "u1", "senderHandle": "u1", "senderType": "human",
-		"body": "interrupt me", "mentionsAgent": true,
+		"body": "cancel me", "mentionsAgent": true,
 	})
 	waitUntil(t, 5*time.Second, func() bool {
-		return len(h2.turnList()) == 2
-	}, "second turn ran on h-backup")
+		if len(h2.turnList()) != 2 {
+			return false
+		}
+		a := orch.SnapshotActivity(t.Context(), false)
+		return len(a) == 1 && a[0].Working == nil
+	}, "second turn cancelled on h-backup")
 
-	time.Sleep(100 * time.Millisecond)
 	acts2 := orch.SnapshotActivity(t.Context(), false)
 	if acts2[0].Runtimes[1].State != "running" {
-		t.Fatalf("interrupted failure must NEVER ban harness, got state=%q", acts2[0].Runtimes[1].State)
+		t.Fatalf("turn_cancelled must NOT ban harness, got state=%q", acts2[0].Runtimes[1].State)
 	}
 	if len(chSrv.sentList()) != 0 {
-		t.Fatalf("interrupted failure must NEVER send error feedback, got %+v", chSrv.sentList())
+		t.Fatalf("turn_cancelled must NOT send error feedback, got %+v", chSrv.sentList())
+	}
+
+	// 0.3 parity (loop.py:1170-1181, 1530-1580, I08): TurnFailed("interrupted") IS a failure —
+	// it MUST ban the harness, try fallback (or release ban if exhausted), and send error feedback.
+	h2.mu.Lock()
+	h2.nextAction = func(turn map[string]any) map[string]any {
+		env, _ := turn["env"].(map[string]any)
+		c := &bcc.Client{Endpoint: env["BCN_IPC_ENDPOINT"].(string), Token: env["BCN_SESSION_TOKEN"].(string)}
+		var chk conversation.CheckResult
+		_ = c.Call(context.Background(), bcc.MethodMessageCheck, map[string]any{}, &chk)
+		return map[string]any{"outcome": "failed", "failureReason": "interrupted", "error": "provider interrupted"}
+	}
+	h2.mu.Unlock()
+
+	chSrv.push(map[string]any{
+		"type": "message", "target": "dm:u1", "conversationKey": "dm:u1",
+		"kind": "dm", "providerMsgId": "fb-3", "senderId": "u1", "senderHandle": "u1", "senderType": "human",
+		"body": "fail interrupted", "mentionsAgent": true,
+	})
+	waitUntil(t, 5*time.Second, func() bool {
+		return len(chSrv.sentList()) >= 1
+	}, "turn_failed(interrupted) sends error feedback after banning exhausted harness")
+	// Banning h-backup when h-primary was already banned releases bans and retries h-primary
+	// (so h1 runs a 2nd turn and its execution failure is reported to the user).
+	if len(h1.turnList()) < 2 {
+		t.Fatalf("expected ban-release retry on h-primary after h-backup interrupted failure, got h1 turns=%d", len(h1.turnList()))
+	}
+	if body, _ := chSrv.sentList()[0]["body"].(string); !strings.Contains(body, "rate limit exceeded") && !strings.Contains(body, "provider interrupted") {
+		t.Fatalf("expected error feedback after interrupted failure, got %q", body)
 	}
 }
 
@@ -1207,7 +1237,7 @@ func TestDangerFullAccessAutoApprovesWithExplicitScopeAndReminderWakesAgent(t *t
 		[]string{"node", "version"}, nil, &outBuf, &errBuf, bcc.CLIOptions{
 			Extra: map[string]bcc.SubcommandHandler{"node": orchestrator.NodeBCCSubcommand()},
 		})
-	if code != 0 || strings.TrimSpace(outBuf.String()) != "0.4.0" {
+	if code != 0 || strings.TrimSpace(outBuf.String()) != "This node is running bazaar-compute 0.4.0." {
 		t.Fatalf("bcc node version failed: code=%d out=%q err=%q", code, outBuf.String(), errBuf.String())
 	}
 }
@@ -1288,7 +1318,8 @@ func TestIdleTimeoutBackgroundCheckFailSafeAndResumeSessionID(t *testing.T) {
 		return len(a) == 1 && len(a[0].Runtimes) == 1 && !a[0].Runtimes[0].InUse
 	}, "session reaped after idle timeout when no background job")
 
-	// Next message reopens session with persisted resumeSessionId = "prov-thread-1"!
+	// 0.3 parity (loop.py:611-710, I09): idle timeout closes the session and clears provider context,
+	// so the next message opens a FRESH session (empty resumeSessionId) rather than resuming old context.
 	chSrv.push(map[string]any{
 		"type": "message", "target": "dm:idle1", "conversationKey": "dm:idle1",
 		"kind": "dm", "providerMsgId": "id-3", "senderId": "u1", "senderHandle": "u1", "senderType": "human",
@@ -1298,8 +1329,8 @@ func TestIdleTimeoutBackgroundCheckFailSafeAndResumeSessionID(t *testing.T) {
 		return len(harnSrv.openList()) == 2
 	}, "second openSession invoked")
 
-	if got := harnSrv.openList()[1]["resumeSessionId"]; got != "prov-thread-1" {
-		t.Fatalf("expected resumeSessionId='prov-thread-1' on reopen, got %v", got)
+	if got, _ := harnSrv.openList()[1]["resumeSessionId"].(string); got != "" {
+		t.Fatalf("expected fresh session (empty resumeSessionId) after idle timeout, got %q", got)
 	}
 }
 
@@ -1806,20 +1837,21 @@ func TestStartupUnreadRecoveryMaterializesPendingAttachments(t *testing.T) {
 
 	turn := harnSrv.turnList()[0]
 	loadedMsg1, loadErr := convStore.GetMessage(t.Context(), agentID, rec1.Message.ID)
-	atts, _ := turn["attachments"].([]any)
-	if len(atts) != 1 {
-		t.Fatalf("expected 1 materialized attachment in recovered turn, got turn=%+v loadedMsg1=%+v (err=%v)", turn, loadedMsg1, loadErr)
+	// 0.3 parity (loop.py:1303): unread messages are announced via a content-free inbox notice;
+	// StartTurn must NOT eagerly attach unread attachment paths before `bcc message check` reads them.
+	if atts, _ := turn["attachments"].([]any); len(atts) != 0 {
+		t.Fatalf("expected 0 eager unread attachments in recovered turn StartTurn input, got %+v", atts)
 	}
-	matPath, _ := atts[0].(string)
+	if loadErr != nil || loadedMsg1 == nil || len(loadedMsg1.Attachments) != 1 || loadedMsg1.Attachments[0].Status != "ready" {
+		t.Fatalf("expected msg1 attachment status=ready in DB, got %+v (err=%v)", loadedMsg1, loadErr)
+	}
+	matPath := filepath.Join(home, "workspaces", agentID, filepath.FromSlash(loadedMsg1.Attachments[0].LocalPath))
 	data, err := os.ReadFile(matPath)
 	if err != nil {
 		t.Fatalf("read materialized attachment %q: %v", matPath, err)
 	}
 	if string(data) != "recovered-attachment-body" {
 		t.Fatalf("unexpected materialized attachment content: %q", string(data))
-	}
-	if loadErr != nil || loadedMsg1 == nil || len(loadedMsg1.Attachments) != 1 || loadedMsg1.Attachments[0].Status != "ready" {
-		t.Fatalf("expected msg1 attachment status=ready in DB, got %+v (err=%v)", loadedMsg1, loadErr)
 	}
 }
 
@@ -2285,7 +2317,7 @@ func TestSessionExpiredPreserveThreadVsRefresh(t *testing.T) {
 	}
 }
 
-func TestMidTurnSteerWithoutTurnStartedEvent(t *testing.T) {
+func TestMidTurnSteerGatedOnTurnStartedEvent(t *testing.T) {
 	chSrv := newFakeChannelServer(t)
 	harnSrv := newFakeHarnessServer(t)
 	harnSrv.steerAccepted = true
@@ -2296,16 +2328,20 @@ func TestMidTurnSteerWithoutTurnStartedEvent(t *testing.T) {
 	release := func() { releaseOnce.Do(func() { close(releaseTurn1) }) }
 	defer release()
 
+	var turnNum atomic.Int32
 	harnSrv.nextAction = func(turn map[string]any) map[string]any {
+		n := turnNum.Add(1)
 		env, _ := turn["env"].(map[string]any)
 		c := &bcc.Client{Endpoint: env["BCN_IPC_ENDPOINT"].(string), Token: env["BCN_SESSION_TOKEN"].(string)}
 		var chk conversation.CheckResult
 		_ = c.Call(context.Background(), bcc.MethodMessageCheck, map[string]any{}, &chk)
-		select {
-		case turn1Entered <- struct{}{}:
-		default:
+		if n == 1 {
+			select {
+			case turn1Entered <- struct{}{}:
+			default:
+			}
+			<-releaseTurn1
 		}
-		<-releaseTurn1
 		return map[string]any{"outcome": "completed"}
 	}
 
@@ -2314,7 +2350,7 @@ func TestMidTurnSteerWithoutTurnStartedEvent(t *testing.T) {
 		Version: config.CurrentVersion,
 		Agents: []config.AgentConfig{{
 			ID:        agentID,
-			Name:      "NoTurnStartedSteerBot",
+			Name:      "PreparingSteerGateBot",
 			Mode:      config.ModeSession,
 			Sandbox:   config.SandboxWorkspaceWrite,
 			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
@@ -2334,29 +2370,25 @@ func TestMidTurnSteerWithoutTurnStartedEvent(t *testing.T) {
 	})
 	<-turn1Entered
 
+	// 0.3 parity (loop.py:934, 1154-1156, I10): before TurnStarted transitions PREPARING -> RUNNING,
+	// follow-up messages must NOT steer prematurely; they remain pending for the next turn.
 	chSrv.push(map[string]any{
 		"type": "message", "target": "dm:steer-ns", "conversationKey": "dm:steer-ns",
 		"kind": "dm", "providerMsgId": "ns-2", "senderId": "u1", "senderHandle": "u1", "senderType": "human",
-		"body": "mid-turn steer", "mentionsAgent": true,
+		"body": "queued until running or next turn", "mentionsAgent": true,
 	})
-
-	waitUntil(t, 4*time.Second, func() bool {
-		return len(harnSrv.steerList()) >= 1
-	}, "steerTurn called without explicit turn_started event")
+	time.Sleep(150 * time.Millisecond)
+	if len(harnSrv.steerList()) != 0 {
+		t.Fatalf("expected 0 steer calls before turn_started (PREPARING state), got %+v", harnSrv.steerList())
+	}
 
 	release()
 	waitUntil(t, 4*time.Second, func() bool {
-		events, err := orch.EventBus().Since(t.Context(), 0, 200)
-		if err != nil {
-			return false
-		}
-		for _, ev := range events {
-			if ev.Type == "harness.turn.steer.accepted" {
-				return true
-			}
-		}
-		return false
-	}, "harness.turn.steer.accepted emitted")
+		return len(harnSrv.turnList()) >= 2
+	}, "queued follow-up message drained on turn 2 after turn 1 completed")
+	if len(harnSrv.steerList()) != 0 {
+		t.Fatalf("expected follow-up to run as turn 2 rather than premature steer, got %+v", harnSrv.steerList())
+	}
 }
 
 func TestReusedDeadSessionReconcilesAndResumesOnceWithoutBan(t *testing.T) {

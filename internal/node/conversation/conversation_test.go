@@ -33,6 +33,7 @@ func newTestStore(t *testing.T) (*conversation.Store, *atomic.Int64) {
 }
 
 type fakeTransport struct {
+	mu          sync.Mutex
 	sendFn      func(ctx context.Context, channelID string, req channel.SendRequest) (channel.SendResult, error)
 	resolveDMFn func(ctx context.Context, channelID, query string, contact channel.DMResolveContact) (string, string, error)
 	sendCalls   int
@@ -40,10 +41,13 @@ type fakeTransport struct {
 }
 
 func (f *fakeTransport) Send(ctx context.Context, channelID string, req channel.SendRequest) (channel.SendResult, error) {
+	f.mu.Lock()
 	f.sendCalls++
 	f.lastReq = req
-	if f.sendFn != nil {
-		return f.sendFn(ctx, channelID, req)
+	fn := f.sendFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, channelID, req)
 	}
 	return channel.SendResult{Status: "sent", IDs: []string{"prov-out-1"}}, nil
 }
@@ -1054,10 +1058,13 @@ func TestMultiBotFanOutFreshnessOnlyAdvancesPresentedHold(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	var sentMu sync.Mutex
 	var sentTo []string
 	tr := &fakeTransport{
 		sendFn: func(_ context.Context, chID string, req channel.SendRequest) (channel.SendResult, error) {
+			sentMu.Lock()
 			sentTo = append(sentTo, chID+":"+req.Target)
+			sentMu.Unlock()
 			return channel.SendResult{Status: "sent", IDs: []string{"out-" + chID}}, nil
 		},
 	}
@@ -1251,10 +1258,13 @@ func TestBroadcastDraftIsolatedFromSingleConversationDraft(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	var sentMu sync.Mutex
 	sentBodies := make(map[string]string)
 	tr := &fakeTransport{
 		sendFn: func(_ context.Context, chID string, req channel.SendRequest) (channel.SendResult, error) {
+			sentMu.Lock()
 			sentBodies[chID] = req.Body
+			sentMu.Unlock()
 			return channel.SendResult{Status: "sent", IDs: []string{"iso-out-" + chID}}, nil
 		},
 	}

@@ -123,7 +123,7 @@ func TestServiceTemplatesAndEnvFile(t *testing.T) {
 		"Description=Bazaar Compute Node",
 		"WorkingDirectory=/home/alice/.bcn",
 		`Environment="BCN_HOME=/home/alice/.bcn"`,
-		`ExecStart="/usr/local/bin/bcn" run --home "/home/alice/.bcn" --env-file "/home/alice/.config/bcn/runtime.env" --config "/home/alice/.bcn/config.04.toml"`,
+		`ExecStart=:"/usr/local/bin/bcn" run --home "/home/alice/.bcn" --env-file "/home/alice/.config/bcn/runtime.env" --config "/home/alice/.bcn/config.04.toml"`,
 		"Restart=always",
 		"RestartSec=5",
 		"KillSignal=SIGTERM",

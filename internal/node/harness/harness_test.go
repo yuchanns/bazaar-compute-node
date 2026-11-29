@@ -143,11 +143,11 @@ capabilities = ["inspect", "quota", "steer", "approval", "background_check"]
 	)
 
 	// 1. Inspect (bare string + struct model) & ReadQuota (remainingPct alias).
-	insp, err := ad.Inspect(ctx)
+	insp, err := ad.Inspect(ctx, "")
 	if err != nil || !insp.Available || len(insp.Models) != 2 || insp.Models[0].ID != "model-a" || !insp.Models[1].Default {
 		t.Fatalf("unexpected inspect: %+v err=%v", insp, err)
 	}
-	quota, err := ad.ReadQuota(ctx)
+	quota, err := ad.ReadQuota(ctx, "")
 	if err != nil || quota == nil || len(quota.Windows) != 1 || quota.Windows[0].RemainingPercent != 82.5 {
 		t.Fatalf("unexpected quota: %+v err=%v", quota, err)
 	}

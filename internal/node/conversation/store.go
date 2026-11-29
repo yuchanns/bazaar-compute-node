@@ -11,7 +11,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/yuchanns/bazaar-compute-node/internal/node/channel"
 	"github.com/yuchanns/bazaar-compute-node/internal/storage"
+	"github.com/yuchanns/bazaar-compute-node/internal/timerwheel"
 )
 
 type keyLockEntry struct {
@@ -28,8 +30,10 @@ type draftMapKey struct {
 // Store provides 0.3-faithful persistence and collaboration semantics for conversations,
 // messages, in-memory drafts, review states, unread tracking, freshness holds, and search.
 type Store struct {
-	dbSrc storage.DBSource
-	clock func() int64
+	dbSrc       storage.DBSource
+	clock       func() int64
+	wheel       *timerwheel.Wheel
+	retryPolicy *channel.RetryPolicy
 
 	locksMu sync.Mutex
 	locks   map[string]*keyLockEntry
@@ -57,6 +61,24 @@ func (s *Store) SetClock(fn func() int64) {
 	if fn != nil {
 		s.clock = fn
 	}
+}
+
+// SetTimerWheel configures the shared hierarchical TimerWheel for channel send retries.
+func (s *Store) SetTimerWheel(w *timerwheel.Wheel) {
+	s.wheel = w
+}
+
+// SetRetryPolicy overrides the default 0.3 ChannelRetryPolicy (3 attempts, 250ms..4s, 600s).
+func (s *Store) SetRetryPolicy(p channel.RetryPolicy) {
+	cp := p
+	s.retryPolicy = &cp
+}
+
+func (s *Store) sendRetryPolicy() channel.RetryPolicy {
+	if s.retryPolicy != nil {
+		return *s.retryPolicy
+	}
+	return channel.LongRetryPolicy()
 }
 
 func (s *Store) nowMs() int64 {
@@ -586,6 +608,33 @@ func (s *Store) attachMessagesQ(ctx context.Context, db *storage.DB, q queryRunn
 		}
 	}
 	return nil
+}
+
+// GetAttachment fetches a single persisted attachment record by row ID or opaque attachment ID.
+func (s *Store) GetAttachment(ctx context.Context, attID string) (Attachment, bool, error) {
+	db, err := s.db(ctx)
+	if err != nil {
+		return Attachment{}, false, err
+	}
+	var a Attachment
+	err = queryRowSQL(ctx, db, db.SQL,
+		`SELECT id, message_id, conversation_id, attachment_id, filename, content_type,
+		        size_bytes, sha256, local_path, status, error_reason, created_at
+		 FROM message_attachments
+		 WHERE id = ? OR attachment_id = ?
+		 LIMIT 1`,
+		attID, attID,
+	).Scan(
+		&a.ID, &a.MessageID, &a.ConversationID, &a.AttachmentID, &a.Filename, &a.ContentType,
+		&a.SizeBytes, &a.SHA256, &a.LocalPath, &a.Status, &a.ErrorReason, &a.CreatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Attachment{}, false, nil
+	}
+	if err != nil {
+		return Attachment{}, false, err
+	}
+	return a, true, nil
 }
 
 // UpdateAttachment updates status, local path, size, sha256, and error reason for an attachment.

@@ -740,7 +740,9 @@ func downloadAsset(ctx context.Context, hc *http.Client, dlURL, assetName string
 		return "", nil, "", err
 	}
 	req.Header.Set("User-Agent", "bazaar-compute-node")
-	resp, err := hc.Do(req)
+	dlClient := *hc
+	dlClient.Timeout = 0 // Avoid aborting slow binary downloads on a short whole-body timeout.
+	resp, err := dlClient.Do(req)
 	if err != nil {
 		return "", nil, "", fmt.Errorf("upgrade: download %s: %w", dlURL, err)
 	}

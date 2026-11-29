@@ -24,8 +24,8 @@ function M.disconnect()
   connected = false
 end
 
-function M.setTyping(target, active)
-  return { target = target, active = active }
+function M.onTurnEvent(ev)
+  return { target = ev and ev.target or "", type = ev and ev.type or "" }
 end
 
 function M.handleWebhook(req)

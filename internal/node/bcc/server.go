@@ -79,14 +79,15 @@ func (d *Dispatcher) Drain(ctx context.Context) error {
 	}
 }
 
-// Register binds all message, inbox, and thread IPC handlers on srv.
+// Register binds all message, inbox, and thread IPC handlers on srv without artificial RPC deadlines
+// (matching 0.3 bcc timeout=None so large attachment uploads/retries are never cut off mid-flight).
 func (d *Dispatcher) Register(srv *ipc.Server) {
-	srv.Register(MethodInboxCheck, d.wrap(d.handleInboxCheck))
-	srv.Register(MethodMessageCheck, d.wrap(d.handleMessageCheck))
-	srv.Register(MethodMessageRead, d.wrap(d.handleMessageRead))
-	srv.Register(MethodMessageSend, d.wrap(d.handleMessageSend))
-	srv.Register(MethodMessageSearch, d.wrap(d.handleMessageSearch))
-	srv.Register(MethodThreadUnfollow, d.wrap(d.handleThreadUnfollow))
+	srv.RegisterNoTimeout(MethodInboxCheck, d.wrap(d.handleInboxCheck))
+	srv.RegisterNoTimeout(MethodMessageCheck, d.wrap(d.handleMessageCheck))
+	srv.RegisterNoTimeout(MethodMessageRead, d.wrap(d.handleMessageRead))
+	srv.RegisterNoTimeout(MethodMessageSend, d.wrap(d.handleMessageSend))
+	srv.RegisterNoTimeout(MethodMessageSearch, d.wrap(d.handleMessageSearch))
+	srv.RegisterNoTimeout(MethodThreadUnfollow, d.wrap(d.handleThreadUnfollow))
 }
 
 func (d *Dispatcher) wrap(fn ipc.Handler) ipc.Handler {

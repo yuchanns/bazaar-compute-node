@@ -13,7 +13,9 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 	"uuid"
 
 	"github.com/yuchanns/spacenet"
@@ -80,6 +82,7 @@ func New(opts Options) (*Orchestrator, error) {
 		agents:        make(map[string]*agentRuntime),
 		bridges:       make(map[string]*bridgeSlot),
 		notices:       make(map[string]string),
+		shutdownCh:    make(chan struct{}),
 		sendAccepting: true,
 		approvals:     make(map[string]*pendingApproval),
 	}
@@ -144,11 +147,15 @@ func New(opts Options) (*Orchestrator, error) {
 		o.activity.nowFunc = opts.NowFunc
 		o.convStore.SetClock(func() int64 { return opts.NowFunc().UnixMilli() })
 	}
+	o.convStore.SetTimerWheel(o.wheel)
 
 	o.remStore = reminder.NewStore(opts.DBSource, o.convStore)
 	if opts.NowFunc != nil {
 		o.remStore.SetClock(func() int64 { return opts.NowFunc().UnixMilli() })
 	}
+	o.remStore.SetAuditFunc(func(ctx context.Context, eventName, agentID, convID string, payload map[string]any) {
+		_, _ = o.events.Publish(ctx, eventName, agentID, convID, "", payload)
+	})
 	o.remScheduler = reminder.NewScheduler(o.remStore, o.wheel, o.handleReminderWake)
 	if opts.RouteEnumerator != nil {
 		o.remScheduler.SetRouteEnumerator(opts.RouteEnumerator)
@@ -172,7 +179,7 @@ func New(opts Options) (*Orchestrator, error) {
 	o.bccDispatcher.Register(o.ipcServer)
 	// Override message.send so outbound transport is strictly scoped to claims.AgentID
 	// (preventing cross-agent channel collisions when multiple agents share default channel IDs like "telegram-1").
-	o.ipcServer.Register(bcc.MethodMessageSend, o.handleIPCMessageSend)
+	o.ipcServer.RegisterNoTimeout(bcc.MethodMessageSend, o.handleIPCMessageSend)
 	reminder.RegisterIPC(o.ipcServer, o.remStore)
 	o.registerNodeIPC()
 	o.registerBCCHTTP()
@@ -216,6 +223,19 @@ func (o *Orchestrator) EventBus() *bridge.EventBus { return o.events }
 // SpaceNet exposes the orchestrator's shared SpaceNet actor runtime.
 func (o *Orchestrator) SpaceNet() *spacenet.Node { return o.spaceNet }
 
+// ShutdownChan is closed when a graceful shutdown is requested via node.shutdown control RPC.
+func (o *Orchestrator) ShutdownChan() <-chan struct{} { return o.shutdownCh }
+
+// RequestShutdown signals the hosting process loop to perform a graceful shutdown.
+func (o *Orchestrator) RequestShutdown() {
+	if o == nil || o.shutdownCh == nil {
+		return
+	}
+	o.shutdownOnce.Do(func() {
+		close(o.shutdownCh)
+	})
+}
+
 // Start starts IPC and schedulers, reconciles initial agents & bridges,
 // and recovers unread messages.
 func (o *Orchestrator) Start(ctx context.Context) error {
@@ -247,7 +267,9 @@ func (o *Orchestrator) Start(ctx context.Context) error {
 		o.Stop(context.Background())
 		return fmt.Errorf("orchestrator: load config: %w", err)
 	}
-	if err := o.ApplyConfig(runCtx, initialCfg); err != nil {
+	// Initial node startup isolates per-agent/channel/harness/bridge plugin failures so one broken
+	// plugin degrades cleanly instead of aborting the whole node (0.3 test_isolation.py:41 parity).
+	if err := o.applyConfig(runCtx, initialCfg, true); err != nil {
 		o.Stop(context.Background())
 		return fmt.Errorf("orchestrator: apply initial config: %w", err)
 	}
@@ -267,11 +289,38 @@ func (o *Orchestrator) Start(ctx context.Context) error {
 		"version": o.hostVersion(),
 		"runId":   o.events.RunID(),
 	})
+	o.healthWg.Go(func() {
+		o.runNodeHealthLoop(runCtx)
+	})
 	return nil
+}
+
+func (o *Orchestrator) runNodeHealthLoop(ctx context.Context) {
+	for {
+		if err := o.wheel.Sleep(ctx, defaultNodeHealthInterval); err != nil {
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		o.mu.RLock()
+		ready := o.ready
+		agentCount := len(o.agents)
+		bridgeCount := len(o.bridges)
+		o.mu.RUnlock()
+		_, _ = o.events.Publish(ctx, "node.health", "", "", "", map[string]any{
+			"version":     o.hostVersion(),
+			"runId":       o.events.RunID(),
+			"ready":       ready,
+			"agentCount":  agentCount,
+			"bridgeCount": bridgeCount,
+		})
+	}
 }
 
 // Stop gracefully drains in-flight commands, stops watchers/bridges/agents, and releases all resources.
 func (o *Orchestrator) Stop(ctx context.Context) error {
+	o.stopping.Store(true)
 	o.mu.Lock()
 	o.ready = false
 	cancel := o.cancel
@@ -310,9 +359,16 @@ func (o *Orchestrator) Stop(ctx context.Context) error {
 	}
 	o.mu.Unlock()
 
+	// Publish node.stopped BEFORE stopping bridges so Starlink/bridge plugins can flush the
+	// shutdown event before their stop() hook executes (0.3 SL-H2 parity).
+	_, _ = o.events.Publish(context.Background(), "node.stopped", "", "", "", map[string]any{
+		"runId": o.events.RunID(),
+	})
+
 	if cancel != nil {
 		cancel()
 	}
+	o.healthWg.Wait()
 
 	stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer stopCancel()
@@ -342,9 +398,6 @@ func (o *Orchestrator) Stop(ctx context.Context) error {
 	if o.ownWheel && o.wheel != nil {
 		o.wheel.Close()
 	}
-	_, _ = o.events.Publish(context.Background(), "node.stopped", "", "", "", map[string]any{
-		"runId": o.events.RunID(),
-	})
 	return firstErr
 }
 
@@ -352,6 +405,10 @@ func (o *Orchestrator) Stop(ctx context.Context) error {
 // without restarting unchanged plugin instances. Removed/reconfigured channels and harnesses
 // drain active turns before teardown.
 func (o *Orchestrator) ApplyConfig(ctx context.Context, nextCfg config.Config) error {
+	return o.applyConfig(ctx, nextCfg, false)
+}
+
+func (o *Orchestrator) applyConfig(ctx context.Context, nextCfg config.Config, isolateFaults bool) error {
 	migrated, err := config.Migrate(nextCfg)
 	if err != nil {
 		return err
@@ -378,7 +435,6 @@ func (o *Orchestrator) ApplyConfig(ctx context.Context, nextCfg config.Config) e
 
 	var toRemoveAgents []*agentRuntime
 	o.mu.Lock()
-	o.cfg = migrated
 	for id, ar := range o.agents {
 		if _, keep := desiredAgents[id]; !keep {
 			toRemoveAgents = append(toRemoveAgents, ar)
@@ -401,6 +457,16 @@ func (o *Orchestrator) ApplyConfig(ctx context.Context, nextCfg config.Config) e
 			restartRequired := ar.cfg.Mode != ac.Mode || ar.cfg.Sandbox != ac.Sandbox
 			ar.mu.Unlock()
 			if restartRequired {
+				// 0.3 parity (agent/registry.py restart): drain active turns/queues BEFORE tearing down
+				// an agent on Mode/Sandbox hot-reload, keeping outbound routing intact until drain completes.
+				ar.mu.Lock()
+				for _, cs := range ar.channels {
+					if cs != nil {
+						cs.draining.Store(true)
+					}
+				}
+				ar.mu.Unlock()
+				o.drainAgentRuntime(ctx, ar)
 				o.mu.Lock()
 				delete(o.agents, ac.ID)
 				o.mu.Unlock()
@@ -409,8 +475,21 @@ func (o *Orchestrator) ApplyConfig(ctx context.Context, nextCfg config.Config) e
 			}
 		}
 		if ar == nil {
-			newAR, err := o.startAgentRuntime(runCtx, ac)
+			newAR, err := o.startAgentRuntime(runCtx, ac, isolateFaults)
 			if err != nil {
+				if isolateFaults && ctx.Err() == nil && runCtx.Err() == nil {
+					o.logger.Error("agent failed to start during boot; isolating fault",
+						slog.String("source", "orchestrator"),
+						slog.String("agent_id", ac.ID),
+						slog.String("agent_name", ac.Name),
+						slog.String("error", err.Error()),
+					)
+					_, _ = o.events.Publish(runCtx, "agent.start.failed", ac.ID, "", "", map[string]any{
+						"agentName": ac.Name,
+						"error":     err.Error(),
+					})
+					continue
+				}
 				return fmt.Errorf("orchestrator: start agent %q: %w", ac.Name, err)
 			}
 			o.mu.Lock()
@@ -422,7 +501,16 @@ func (o *Orchestrator) ApplyConfig(ctx context.Context, nextCfg config.Config) e
 				o.recoverUnreadForAgent(runCtx, newAR)
 			}
 		} else {
-			if err := o.reconcileAgentRuntime(runCtx, ar, ac); err != nil {
+			if err := o.reconcileAgentRuntime(runCtx, ar, ac, isolateFaults); err != nil {
+				if isolateFaults && ctx.Err() == nil && runCtx.Err() == nil {
+					o.logger.Error("agent reconcile failed during boot; isolating fault",
+						slog.String("source", "orchestrator"),
+						slog.String("agent_id", ac.ID),
+						slog.String("agent_name", ac.Name),
+						slog.String("error", err.Error()),
+					)
+					continue
+				}
 				return fmt.Errorf("orchestrator: reconcile agent %q: %w", ac.Name, err)
 			}
 		}
@@ -433,6 +521,12 @@ func (o *Orchestrator) ApplyConfig(ctx context.Context, nextCfg config.Config) e
 		return err
 	}
 
+	// Commit o.cfg only after reconciliation succeeds so a failed hot-reload never leaves
+	// in-memory config out of sync with running plugin instances.
+	o.mu.Lock()
+	o.cfg = migrated
+	o.mu.Unlock()
+
 	_, _ = o.events.Publish(context.Background(), "config.applied", "", "", "", map[string]any{
 		"revision": migrated.Revision,
 		"agents":   len(migrated.Agents),
@@ -441,31 +535,33 @@ func (o *Orchestrator) ApplyConfig(ctx context.Context, nextCfg config.Config) e
 	return nil
 }
 
-func (o *Orchestrator) startAgentRuntime(ctx context.Context, ac config.AgentConfig) (*agentRuntime, error) {
+func (o *Orchestrator) startAgentRuntime(ctx context.Context, ac config.AgentConfig, isolateFaults bool) (*agentRuntime, error) {
 	wsDir := filepath.Join(o.opts.HomeDir, "workspaces", ac.ID)
 	if err := os.MkdirAll(wsDir, 0o700); err != nil {
 		return nil, err
 	}
 	arCtx, cancel := context.WithCancel(ctx)
 	ar := &agentRuntime{
-		orch:         o,
-		id:           ac.ID,
-		workspaceDir: wsDir,
-		startedAtMs:  o.now().UnixMilli(),
-		ctx:          arCtx,
-		cancel:       cancel,
-		cfg:          ac,
-		channels:     make(map[string]*channelSlot),
-		notified:     make(map[string]int64),
+		orch:            o,
+		id:              ac.ID,
+		workspaceDir:    wsDir,
+		startedAtMs:     o.now().UnixMilli(),
+		ctx:             arCtx,
+		cancel:          cancel,
+		cfg:             ac,
+		channels:        make(map[string]*channelSlot),
+		failedChannels:  make(map[string]string),
+		failedHarnesses: make(map[string]string),
+		notified:        make(map[string]int64),
 	}
-	if err := o.reconcileAgentRuntime(arCtx, ar, ac); err != nil {
+	if err := o.reconcileAgentRuntime(arCtx, ar, ac, isolateFaults); err != nil {
 		o.stopAgentRuntime(context.Background(), ar)
 		return nil, err
 	}
 	return ar, nil
 }
 
-func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRuntime, ac config.AgentConfig) error {
+func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRuntime, ac config.AgentConfig, isolateFaults bool) error {
 	// 1. Reconcile harnesses first so inbound channel messages always have a harness available.
 	ar.mu.Lock()
 	existingHarnesses := make(map[string]*harnessSlot, len(ar.harnesses))
@@ -487,6 +583,7 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 		startedHarnesses  []*harnessSlot
 		retiringHarnesses []*harnessSlot
 		keptHarnesses     = make(map[string]bool)
+		failedHarnesses   = make(map[string]string)
 		startedNewHarness bool
 	)
 	for idx, hcfg := range ac.Harnesses {
@@ -503,6 +600,21 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 		}
 		ad, err := o.startHarnessPlugin(ar.ctx, ar, hcfg)
 		if err != nil {
+			if isolateFaults && ctx.Err() == nil && ar.ctx.Err() == nil {
+				o.logger.Error("harness plugin failed to start; isolating fault",
+					slog.String("source", "orchestrator"),
+					slog.String("agent_id", ar.id),
+					slog.String("harness_id", hcfg.ID),
+					slog.String("plugin_id", hcfg.PluginID),
+					slog.String("error", err.Error()),
+				)
+				failedHarnesses[hcfg.ID] = err.Error()
+				_, _ = o.events.Publish(ar.ctx, "harness.start.failed", ar.id, "", hcfg.PluginID, map[string]any{
+					"harnessId": hcfg.ID,
+					"error":     err.Error(),
+				})
+				continue
+			}
 			// Roll back any newly started harness instances before returning so failed reloads
 			// never leak orphan plugin instances or leave existing slots marked stopping.
 			for _, started := range startedHarnesses {
@@ -540,6 +652,7 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 		old.stopping.Store(true)
 	}
 	ar.harnesses = nextHarnesses
+	ar.failedHarnesses = failedHarnesses
 	ar.cfg.Harnesses = slices.Clone(ac.Harnesses)
 	ar.mu.Unlock()
 
@@ -559,6 +672,7 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 		stagedChannels   []*channelSlot
 		retiringChannels []*channelSlot
 		keptChannels     = make(map[string]bool)
+		failedChannels   = make(map[string]string)
 		startedNewChan   bool
 	)
 	for _, ccfg := range ac.Channels {
@@ -574,8 +688,24 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 		}
 		cs, err := o.startChannelPlugin(ar.ctx, ar, ccfg)
 		if err != nil {
+			if isolateFaults && ctx.Err() == nil && ar.ctx.Err() == nil {
+				o.logger.Error("channel plugin failed to start; isolating fault",
+					slog.String("source", "orchestrator"),
+					slog.String("agent_id", ar.id),
+					slog.String("channel_id", ccfg.ID),
+					slog.String("plugin_id", ccfg.PluginID),
+					slog.String("error", err.Error()),
+				)
+				failedChannels[ccfg.ID] = err.Error()
+				_, _ = o.events.Publish(ar.ctx, "channel.start.failed", ar.id, "", ccfg.PluginID, map[string]any{
+					"channelId": ccfg.ID,
+					"error":     err.Error(),
+				})
+				continue
+			}
 			for _, started := range stagedChannels {
 				started.stopping.Store(true)
+				started.turnEvents.Close()
 				if started.adapter != nil {
 					dctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 					_ = started.adapter.Disconnect(dctx)
@@ -598,15 +728,69 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 	// Removed/disabled channels remain in ar.channels with draining=true (stopping=false) so in-flight
 	// turns can still deliver outbound sends until drainChannelSlot finishes, while handleChannelEvent
 	// and wakeMessage reject new inbound work on draining channels.
-	ar.mu.Lock()
-	for _, cs := range stagedChannels {
-		ar.channels[cs.cfg.ID] = cs
+	type dupIdentityNotice struct {
+		channelID   string
+		duplicateID string
+		pluginID    string
+		identityID  string
 	}
+	var dupNotices []dupIdentityNotice
+	ar.mu.Lock()
 	for _, old := range retiringChannels {
 		old.draining.Store(true)
 	}
+	for _, cs := range stagedChannels {
+		ar.channels[cs.cfg.ID] = cs
+	}
+	// Check duplicate bot identities across all live channels after staging completes, since
+	// plugins commonly emit "connected" synchronously during Connect() before entering ar.channels.
+	seenIdentities := make(map[string]string, len(ar.channels))
+	liveIDs := make([]string, 0, len(ar.channels))
+	for id, cs := range ar.channels {
+		if cs != nil && !cs.stopping.Load() && !cs.draining.Load() {
+			liveIDs = append(liveIDs, id)
+		}
+	}
+	slices.Sort(liveIDs)
+	for _, id := range liveIDs {
+		cs := ar.channels[id]
+		if cs.identity == nil || strings.TrimSpace(cs.identity.ID) == "" {
+			continue
+		}
+		key := cs.cfg.PluginID + "\x00" + strings.TrimSpace(cs.identity.ID)
+		if firstID, dup := seenIdentities[key]; dup {
+			dupNotices = append(dupNotices, dupIdentityNotice{
+				channelID:   cs.cfg.ID,
+				duplicateID: firstID,
+				pluginID:    cs.cfg.PluginID,
+				identityID:  strings.TrimSpace(cs.identity.ID),
+			})
+		} else {
+			seenIdentities[key] = cs.cfg.ID
+		}
+	}
+	ar.failedChannels = failedChannels
 	ar.cfg = ac
 	ar.mu.Unlock()
+	o.updateAgentActorConfig(ctx, ar.id, ac.IdleTimeoutSeconds)
+	for _, dn := range dupNotices {
+		dupErr := fmt.Sprintf("duplicate bot identity %q already connected on channel %q", dn.identityID, dn.duplicateID)
+		o.logger.Warn("duplicate channel bot identity detected for agent",
+			slog.String("source", "orchestrator"),
+			slog.String("agent_id", ar.id),
+			slog.String("channel_id", dn.channelID),
+			slog.String("duplicate_channel_id", dn.duplicateID),
+			slog.String("plugin_id", dn.pluginID),
+			slog.String("identity_id", dn.identityID),
+		)
+		o.activity.ObserveChannelFailed(ar.id, dn.channelID, "channel.duplicate_identity", dupErr)
+		_, _ = o.events.Publish(ctx, "channel.error", ar.id, "", dn.pluginID, map[string]any{
+			"channelId":          dn.channelID,
+			"duplicateChannelId": dn.duplicateID,
+			"identityId":         dn.identityID,
+			"error":              dupErr,
+		})
+	}
 
 	// Drain active turns referencing retiring channels before tearing down outbound routing and disconnecting them.
 	for _, old := range retiringChannels {
@@ -617,6 +801,8 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 			delete(ar.channels, old.cfg.ID)
 		}
 		ar.mu.Unlock()
+		o.cancelPendingApprovalsForChannel(ar.id, old.cfg.ID, old.gen, "channel_stopped")
+		old.turnEvents.Close()
 		if old.adapter != nil {
 			dctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			_ = old.adapter.Disconnect(dctx)
@@ -673,10 +859,67 @@ func (o *Orchestrator) drainChannelSlot(ctx context.Context, ar *agentRuntime, s
 	}
 }
 
+func (o *Orchestrator) drainAgentRuntime(ctx context.Context, ar *agentRuntime) {
+	if ar == nil {
+		return
+	}
+	deadline := time.NewTimer(defaultHotReloadDrainTimeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		snap := o.snapshotAgentActors(ctx, ar.id)
+		if !snap.busy && len(snap.turns) == 0 {
+			return
+		}
+		select {
+		case <-deadline.C:
+			return
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (o *Orchestrator) cancelPendingApprovalsForChannel(agentID, channelID string, channelGen uint64, reason string) {
+	o.approvalsMu.Lock()
+	var toCancel []*pendingApproval
+	for id, pa := range o.approvals {
+		if pa.agentID == agentID && (channelID == "" || pa.channelID == channelID) && (channelGen == 0 || pa.channelGen == channelGen) {
+			toCancel = append(toCancel, pa)
+			delete(o.approvals, id)
+		}
+	}
+	o.approvalsMu.Unlock()
+	for _, pa := range toCancel {
+		pa.resolve(approvalDecision{approved: false, reason: reason})
+	}
+}
+
+func (o *Orchestrator) cancelPendingApprovalsForSession(agentID, sessionID, reason string) {
+	if strings.TrimSpace(sessionID) == "" {
+		return
+	}
+	o.approvalsMu.Lock()
+	var toCancel []*pendingApproval
+	for id, pa := range o.approvals {
+		if pa.agentID == agentID && pa.sessionID == sessionID {
+			toCancel = append(toCancel, pa)
+			delete(o.approvals, id)
+		}
+	}
+	o.approvalsMu.Unlock()
+	for _, pa := range toCancel {
+		pa.resolve(approvalDecision{approved: false, reason: reason})
+	}
+}
+
 func (o *Orchestrator) stopAgentRuntime(ctx context.Context, ar *agentRuntime) {
 	if ar == nil {
 		return
 	}
+	o.cancelPendingApprovalsForChannel(ar.id, "", 0, "channel_stopped")
 	ar.cancel()
 	o.stopAgentActors(ctx, ar.id)
 	ar.wg.Wait()
@@ -692,6 +935,9 @@ func (o *Orchestrator) stopAgentRuntime(ctx context.Context, ar *agentRuntime) {
 	ar.mu.Unlock()
 
 	for _, cs := range chans {
+		if cs != nil {
+			cs.turnEvents.Close()
+		}
 		if cs != nil && cs.adapter != nil {
 			dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			_ = cs.adapter.Disconnect(dctx)
@@ -768,6 +1014,24 @@ func (o *Orchestrator) startHarnessPlugin(ctx context.Context, ar *agentRuntime,
 		LogSink:          o.pluginLogSink,
 		TimerWheel:       o.wheel,
 		SpaceNet:         o.spaceNet,
+		OnError: func(err error) {
+			if err == nil {
+				return
+			}
+			o.logger.Error("harness plugin background task error",
+				slog.String("source", "orchestrator"),
+				slog.String("agent_id", ar.id),
+				slog.String("harness_id", cfg.ID),
+				slog.String("plugin_id", cfg.PluginID),
+				slog.String("error", err.Error()),
+			)
+			_, _ = o.events.Publish(context.Background(), "plugin.task.error", ar.id, "", cfg.PluginID, map[string]any{
+				"kind":       "harness",
+				"instanceId": instID,
+				"slotId":     cfg.ID,
+				"error":      err.Error(),
+			})
+		},
 	})
 	if err != nil {
 		return nil, err
@@ -808,6 +1072,25 @@ func (o *Orchestrator) startChannelPlugin(ctx context.Context, ar *agentRuntime,
 		LogSink:          o.pluginLogSink,
 		TimerWheel:       o.wheel,
 		SpaceNet:         o.spaceNet,
+		OnError: func(err error) {
+			if err == nil {
+				return
+			}
+			o.logger.Error("channel plugin background task error",
+				slog.String("source", "orchestrator"),
+				slog.String("agent_id", ar.id),
+				slog.String("channel_id", cfg.ID),
+				slog.String("plugin_id", cfg.PluginID),
+				slog.String("error", err.Error()),
+			)
+			o.activity.ObserveChannelFailed(ar.id, cfg.ID, "plugin.task.error", err.Error())
+			_, _ = o.events.Publish(context.Background(), "plugin.task.error", ar.id, "", cfg.PluginID, map[string]any{
+				"kind":       "channel",
+				"instanceId": instID,
+				"slotId":     cfg.ID,
+				"error":      err.Error(),
+			})
+		},
 	})
 	if err != nil {
 		return nil, err
@@ -818,13 +1101,15 @@ func (o *Orchestrator) startChannelPlugin(ctx context.Context, ar *agentRuntime,
 		return nil, err
 	}
 	slot := &channelSlot{
-		gen:     o.kernel.nextID(),
-		cfg:     cfg,
-		adapter: ad,
+		gen:        o.kernel.nextID(),
+		cfg:        cfg,
+		adapter:    ad,
+		turnEvents: newTurnEventDispatcher(ad),
 	}
 	if err := ad.Connect(ctx, func(ev channel.InboundEvent) {
 		o.handleChannelEvent(ar, slot, ev)
 	}); err != nil {
+		slot.turnEvents.Close()
 		_ = ad.Disconnect(context.Background())
 		return nil, err
 	}
@@ -914,6 +1199,23 @@ func (o *Orchestrator) startBridgePlugin(ctx context.Context, cfg config.PluginC
 		LogSink:          o.pluginLogSink,
 		TimerWheel:       o.wheel,
 		SpaceNet:         o.spaceNet,
+		OnError: func(err error) {
+			if err == nil {
+				return
+			}
+			o.logger.Error("bridge plugin background task error",
+				slog.String("source", "orchestrator"),
+				slog.String("bridge_id", cfg.ID),
+				slog.String("plugin_id", cfg.PluginID),
+				slog.String("error", err.Error()),
+			)
+			_, _ = o.events.Publish(context.Background(), "plugin.task.error", "", "", cfg.PluginID, map[string]any{
+				"kind":       "bridge",
+				"instanceId": instID,
+				"slotId":     cfg.ID,
+				"error":      err.Error(),
+			})
+		},
 	})
 	if err != nil {
 		return nil, err
@@ -945,21 +1247,53 @@ func (o *Orchestrator) handleChannelEvent(ar *agentRuntime, slot *channelSlot, e
 	if slot == nil || slot.stopping.Load() {
 		return
 	}
-	// While a channel is draining during hot reload, ignore new inbound messages/reconnects
-	// but still accept interaction_response callbacks for open approval prompts on in-flight turns.
-	if slot.draining.Load() && ev.Type != "interaction_response" {
+	// While a channel is draining during hot reload or the node is stopping, ignore new
+	// inbound messages/reconnects but still accept interaction_response callbacks for open
+	// approval prompts on in-flight turns.
+	if (slot.draining.Load() || o.stopping.Load()) && ev.Type != "interaction_response" {
 		return
 	}
 	routeMeta := storage.RouteMetaFromAnyMap(ev.Meta)
 	ctx := storage.WithRouteMeta(ar.ctx, routeMeta)
 	switch ev.Type {
 	case "connected":
+		var duplicateWith string
 		ar.mu.Lock()
 		if ev.Identity != nil {
 			cp := *ev.Identity
 			slot.identity = &cp
+			if id := strings.TrimSpace(cp.ID); id != "" {
+				for otherID, other := range ar.channels {
+					if other == nil || other == slot || otherID == slot.cfg.ID || other.stopping.Load() || other.draining.Load() || other.cfg.PluginID != slot.cfg.PluginID {
+						continue
+					}
+					if other.identity != nil && strings.TrimSpace(other.identity.ID) == id {
+						duplicateWith = otherID
+						break
+					}
+				}
+			}
 		}
 		ar.mu.Unlock()
+		if duplicateWith != "" {
+			dupErr := fmt.Sprintf("duplicate bot identity %q already connected on channel %q", strings.TrimSpace(ev.Identity.ID), duplicateWith)
+			o.logger.Warn("duplicate channel bot identity detected for agent",
+				slog.String("source", "orchestrator"),
+				slog.String("agent_id", ar.id),
+				slog.String("channel_id", slot.cfg.ID),
+				slog.String("duplicate_channel_id", duplicateWith),
+				slog.String("plugin_id", slot.cfg.PluginID),
+				slog.String("identity_id", strings.TrimSpace(ev.Identity.ID)),
+			)
+			o.activity.ObserveChannelFailed(ar.id, slot.cfg.ID, "channel.duplicate_identity", dupErr)
+			_, _ = o.events.Publish(ctx, "channel.error", ar.id, "", slot.cfg.PluginID, map[string]any{
+				"channelId":          slot.cfg.ID,
+				"duplicateChannelId": duplicateWith,
+				"identityId":         strings.TrimSpace(ev.Identity.ID),
+				"error":              dupErr,
+			})
+			return
+		}
 		o.activity.ObserveChannelConnected(ar.id, slot.cfg.ID, ev.Identity)
 		_, _ = o.events.Publish(ctx, "channel.connected", ar.id, "", slot.cfg.PluginID, map[string]any{
 			"channelId": slot.cfg.ID,
@@ -1014,11 +1348,23 @@ func (o *Orchestrator) handleChannelEvent(ar *agentRuntime, slot *channelSlot, e
 		if rec == nil || !rec.MessageCreated || rec.Deduplicated {
 			return
 		}
+		_, _ = o.events.Publish(ctx, "channel.inbound.persisted", ar.id, rec.Conversation.ID, slot.cfg.PluginID, map[string]any{
+			"channelId":      slot.cfg.ID,
+			"conversationId": rec.Conversation.ID,
+			"messageId":      rec.Message.ID,
+			"target":         rec.Conversation.Target,
+			"reviewStatus":   rec.Conversation.ReviewStatus,
+			"senderId":       rec.Message.SenderID,
+			"senderHandle":   rec.Message.SenderHandle,
+		})
 
 		if rec.Conversation.ReviewStatus != conversation.ReviewApproved {
 			for _, att := range rec.Message.Attachments {
 				if att.Status == "pending" || att.Status == "downloading" {
 					_ = o.convStore.UpdateAttachment(ctx, att.ID, "failed", "", att.SizeBytes, att.SHA256, "Attachment download requires an approved conversation.")
+					if o.attStore != nil && att.AttachmentID != "" {
+						_ = o.attStore.Delete(att.AttachmentID)
+					}
 				}
 			}
 			if rec.ShouldReviewReply {
@@ -1055,8 +1401,9 @@ func (o *Orchestrator) materializeAttachments(ctx context.Context, ar *agentRunt
 	if msg == nil || len(msg.Attachments) == 0 || o.attStore == nil {
 		return
 	}
-	o.attMatMu.Lock()
-	defer o.attMatMu.Unlock()
+	// 0.3 parity (loop.py:573-576): materialize multiple attachments on the same message
+	// concurrently with atomic temp-file-then-rename into each attachment's isolated directory.
+	var wg sync.WaitGroup
 	for i := range msg.Attachments {
 		att := &msg.Attachments[i]
 		if att.Status == "ready" && att.LocalPath != "" {
@@ -1068,110 +1415,258 @@ func (o *Orchestrator) materializeAttachments(ctx context.Context, ar *agentRunt
 		if att.AttachmentID == "" {
 			continue
 		}
-		rc, meta, err := o.attStore.Open(att.AttachmentID)
-		if err != nil {
-			att.Status = "failed"
-			att.ErrorReason = err.Error()
-			_ = o.convStore.UpdateAttachment(ctx, att.ID, "failed", "", att.SizeBytes, att.SHA256, att.ErrorReason)
-			continue
-		}
-		// Isolate each attachment under its own attachment ID directory so multiple attachments
-		// sharing the same filename in one message never overwrite one another.
-		relDir := filepath.Join(".bcn", "attachments", msg.ID, att.ID)
-		dstDir := filepath.Join(ar.workspaceDir, relDir)
-		if err := os.MkdirAll(dstDir, 0o700); err != nil {
-			rc.Close()
-			att.Status = "failed"
-			att.ErrorReason = err.Error()
-			_ = o.convStore.UpdateAttachment(ctx, att.ID, "failed", "", att.SizeBytes, att.SHA256, att.ErrorReason)
-			continue
-		}
-		name := filepath.Base(strings.TrimSpace(att.Filename))
-		if name == "" || name == "." || name == "/" {
-			name = filepath.Base(meta.Filename)
-		}
-		if name == "" || name == "." || name == "/" {
-			name = att.AttachmentID
-		}
-		dstPath := filepath.Join(dstDir, name)
-		f, err := os.OpenFile(dstPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
-		if err != nil {
-			rc.Close()
-			att.Status = "failed"
-			att.ErrorReason = err.Error()
-			_ = o.convStore.UpdateAttachment(ctx, att.ID, "failed", "", att.SizeBytes, att.SHA256, att.ErrorReason)
-			continue
-		}
-		written, copyErr := io.Copy(f, rc)
-		closeErr := f.Close()
-		rc.Close()
-		if copyErr != nil || closeErr != nil {
-			_ = os.Remove(dstPath)
-			errMsg := ""
-			if copyErr != nil {
-				errMsg = copyErr.Error()
-			} else {
-				errMsg = closeErr.Error()
+		wg.Go(func() {
+			o.materializeSingleAttachment(ctx, ar, msg.ID, att)
+		})
+	}
+	wg.Wait()
+}
+
+func (o *Orchestrator) materializeSingleAttachment(ctx context.Context, ar *agentRuntime, msgID string, att *conversation.Attachment) {
+	attKey := att.ID
+	if attKey == "" {
+		attKey = att.AttachmentID
+	}
+	// Deduplicate concurrent materialization of the same attachment (e.g. live inbound
+	// overlapping reconnect unread recovery) while preserving parallelism across distinct attachments.
+	for {
+		done := make(chan struct{})
+		if existing, loaded := o.attInFlight.LoadOrStore(attKey, done); loaded {
+			select {
+			case <-existing.(chan struct{}):
+			case <-ctx.Done():
+				return
 			}
-			att.Status = "failed"
-			att.ErrorReason = errMsg
-			_ = o.convStore.UpdateAttachment(ctx, att.ID, "failed", "", att.SizeBytes, att.SHA256, errMsg)
+			if cur, ok, gerr := o.convStore.GetAttachment(ctx, attKey); gerr == nil && ok {
+				*att = cur
+				if cur.Status == "ready" && cur.LocalPath != "" {
+					return
+				}
+				if cur.Status != "" && cur.Status != "pending" && cur.Status != "downloading" {
+					return
+				}
+			}
 			continue
 		}
-		relPath := filepath.ToSlash(filepath.Join(relDir, name))
-		att.Status = "ready"
-		att.LocalPath = relPath
-		att.SizeBytes = written
-		if meta.SHA256 != "" {
-			att.SHA256 = meta.SHA256
+		defer func() {
+			o.attInFlight.Delete(attKey)
+			close(done)
+		}()
+		break
+	}
+
+	// Recheck durable state after acquiring the per-attachment slot in case another worker
+	// already materialized and deleted the opaque source before we entered.
+	if cur, ok, gerr := o.convStore.GetAttachment(ctx, attKey); gerr == nil && ok {
+		*att = cur
+		if cur.Status == "ready" && cur.LocalPath != "" {
+			return
 		}
-		att.ErrorReason = ""
-		_ = o.convStore.UpdateAttachment(ctx, att.ID, "ready", relPath, written, att.SHA256, "")
+		if cur.Status != "" && cur.Status != "pending" && cur.Status != "downloading" {
+			return
+		}
+	}
+
+	rc, meta, err := o.attStore.Open(att.AttachmentID)
+	if err != nil {
+		if cur, ok, gerr := o.convStore.GetAttachment(ctx, attKey); gerr == nil && ok && cur.Status == "ready" && cur.LocalPath != "" {
+			*att = cur
+			return
+		}
+		att.Status = "failed"
+		att.ErrorReason = err.Error()
+		_ = o.convStore.UpdateAttachment(ctx, att.ID, "failed", "", att.SizeBytes, att.SHA256, att.ErrorReason)
+		return
+	}
+	// Isolate each attachment under its own attachment ID directory so multiple attachments
+	// sharing the same filename in one message never overwrite one another.
+	relDir := filepath.Join(".bcn", "attachments", msgID, att.ID)
+	dstDir := filepath.Join(ar.workspaceDir, relDir)
+	if err := os.MkdirAll(dstDir, 0o700); err != nil {
+		rc.Close()
+		att.Status = "failed"
+		att.ErrorReason = err.Error()
+		_ = o.convStore.UpdateAttachment(ctx, att.ID, "failed", "", att.SizeBytes, att.SHA256, att.ErrorReason)
+		return
+	}
+	name := sanitizeAttachmentFilename(att.Filename, meta.Filename, att.AttachmentID)
+	dstPath := filepath.Join(dstDir, name)
+	tmpFile, err := os.CreateTemp(dstDir, ".bcn-att-*.tmp")
+	if err != nil {
+		rc.Close()
+		att.Status = "failed"
+		att.ErrorReason = err.Error()
+		_ = o.convStore.UpdateAttachment(ctx, att.ID, "failed", "", att.SizeBytes, att.SHA256, att.ErrorReason)
+		return
+	}
+	tmpPath := tmpFile.Name()
+	_ = tmpFile.Chmod(0o600)
+	written, copyErr := io.Copy(tmpFile, rc)
+	closeErr := tmpFile.Close()
+	rc.Close()
+	if copyErr != nil || closeErr != nil {
+		_ = os.Remove(tmpPath)
+		errMsg := ""
+		if copyErr != nil {
+			errMsg = copyErr.Error()
+		} else {
+			errMsg = closeErr.Error()
+		}
+		att.Status = "failed"
+		att.ErrorReason = errMsg
+		_ = o.convStore.UpdateAttachment(ctx, att.ID, "failed", "", att.SizeBytes, att.SHA256, errMsg)
+		return
+	}
+	if renameErr := os.Rename(tmpPath, dstPath); renameErr != nil {
+		_ = os.Remove(tmpPath)
+		att.Status = "failed"
+		att.ErrorReason = renameErr.Error()
+		_ = o.convStore.UpdateAttachment(ctx, att.ID, "failed", "", att.SizeBytes, att.SHA256, att.ErrorReason)
+		return
+	}
+	relPath := filepath.ToSlash(filepath.Join(relDir, name))
+	att.Status = "ready"
+	att.LocalPath = relPath
+	att.SizeBytes = written
+	if meta.SHA256 != "" {
+		att.SHA256 = meta.SHA256
+	}
+	att.ErrorReason = ""
+	if updErr := o.convStore.UpdateAttachment(ctx, att.ID, "ready", relPath, written, att.SHA256, ""); updErr == nil {
+		_ = o.attStore.Delete(att.AttachmentID)
 	}
 }
 
-func (o *Orchestrator) sendReviewReplyWithRetry(ctx context.Context, ar *agentRuntime, slot *channelSlot, target, targetKind, replyToID, body string) {
-	delay := 500 * time.Millisecond
-	for attempt := 0; attempt < defaultReviewReplyAttempts; attempt++ {
-		if ctx.Err() != nil {
-			return
+const maxMaterializedFilenameBytes = 120
+
+func sanitizeAttachmentFilename(candidates ...string) string {
+	for _, raw := range candidates {
+		cleaned := sanitizeSingleAttachmentFilename(raw)
+		if cleaned != "" {
+			return cleaned
 		}
+	}
+	return "attachment"
+}
+
+func sanitizeSingleAttachmentFilename(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	// Strip both POSIX and Windows separators before inspecting the base name.
+	s = strings.ReplaceAll(s, "\\", "/")
+	s = filepath.Base(s)
+	if s == "" || s == "." || s == ".." || s == "/" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r < 0x20 || r == 0x7f:
+			b.WriteByte('_')
+		case strings.ContainsRune(`/:*?"<>|,)]`, r):
+			b.WriteByte('_')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	out := strings.Trim(strings.TrimSpace(b.String()), ".")
+	if out == "" {
+		return ""
+	}
+	// Guard Windows reserved device names (case-insensitive, with or without extension).
+	ext := filepath.Ext(out)
+	stem := strings.TrimSuffix(out, ext)
+	if len(ext) > 16 || !isSafeAttachmentExt(ext) {
+		ext = ""
+		stem = out
+	}
+	if isWindowsReservedDeviceName(stem) {
+		stem = "_" + stem
+	}
+	out = truncateUTF8Bytes(stem, maxMaterializedFilenameBytes-len(ext)) + ext
+	out = strings.Trim(strings.TrimSpace(out), ".")
+	if out == "" {
+		return ""
+	}
+	return out
+}
+
+func isSafeAttachmentExt(ext string) bool {
+	if ext == "" || ext[0] != '.' || len(ext) == 1 {
+		return false
+	}
+	for _, r := range ext[1:] {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func isWindowsReservedDeviceName(stem string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(stem))
+	switch upper {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	default:
+		return false
+	}
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+func (o *Orchestrator) sendReviewReplyWithRetry(ctx context.Context, ar *agentRuntime, slot *channelSlot, target, targetKind, replyToID, body string) {
+	meta := storage.RouteMetaToAnyMap(storage.RouteMetaFromContext(ctx))
+	if meta == nil {
+		meta = make(map[string]any, 1)
+	}
+	meta["reviewReply"] = true
+	req := channel.SendRequest{
+		Target:     target,
+		TargetKind: targetKind,
+		Body:       body,
+		ReplyToID:  replyToID,
+		Meta:       meta,
+	}
+	res, err := channel.SendWithRetry(ctx, o.wheel, channel.LongRetryPolicy(), req, func(aCtx context.Context, aReq channel.SendRequest) (channel.SendResult, error) {
 		ar.mu.Lock()
 		ad := slot.adapter
 		stopping := slot.stopping.Load()
 		ar.mu.Unlock()
 		if ad == nil || stopping {
-			return
-		}
-		meta := storage.RouteMetaToAnyMap(storage.RouteMetaFromContext(ctx))
-		if meta == nil {
-			meta = make(map[string]any, 1)
-		}
-		meta["reviewReply"] = true
-		sctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		_, err := ad.Send(sctx, channel.SendRequest{
-			Target:     target,
-			TargetKind: targetKind,
-			Body:       body,
-			ReplyToID:  replyToID,
-			Meta:       meta,
-		})
-		cancel()
-		if err == nil {
-			return
-		}
-		// Never retry ambiguous/partial delivery outcomes (channel.SendOutcomeError contract).
-		var outcomeErr *channel.SendOutcomeError
-		if errors.As(err, &outcomeErr) {
-			return
-		}
-		if attempt+1 < defaultReviewReplyAttempts {
-			if err := o.wheel.Sleep(ctx, delay); err != nil {
-				return
+			return channel.SendResult{Status: "failed", Error: "channel stopping"}, &channel.SendFailedError{
+				Message:   "channel stopping",
+				Retryable: false,
 			}
-			delay *= 2
 		}
+		return ad.Send(aCtx, aReq)
+	})
+	payload := map[string]any{
+		"channelId": slot.cfg.ID,
+		"target":    target,
+		"status":    res.Status,
 	}
+	if err != nil {
+		payload["error"] = err.Error()
+	}
+	_, _ = o.events.Publish(ctx, "channel.review.replied", ar.id, "", slot.cfg.PluginID, payload)
 }
 
 func (o *Orchestrator) handleInteractionResponse(agentID, channelID string, ev channel.InboundEvent) {
@@ -1432,11 +1927,110 @@ func (o *Orchestrator) handleIPCMessageSend(ctx context.Context, claims ipc.Sess
 		SendDraft:           p.SendDraft,
 		CreatedAtMs:         p.CreatedAtMs,
 	}, &orchestratorTransport{orch: o, agentID: claims.AgentID})
-	if err != nil {
-		if rpcErr, ok := errors.AsType[*ipc.RPCError](err); ok {
-			return nil, rpcErr
+	publishDeliveryAudit := func(d conversation.TargetDeliveryOutcome) {
+		deliveryState := strings.TrimSpace(d.Status)
+		if deliveryState == "" {
+			deliveryState = conversation.DeliveryFailed
 		}
+		actorScope := d.ConversationID
+		if actorScope == "" {
+			actorScope = claims.ActorID
+		}
+		auditBody := d.Body
+		if auditBody == "" && !p.SendDraft {
+			auditBody = p.Body
+		}
+		auditReplyTo := d.ReplyToID
+		if auditReplyTo == "" && !p.SendDraft {
+			auditReplyTo = p.ReplyToID
+		}
+		payload := map[string]any{
+			"conversationId": d.ConversationID,
+			"channelId":      d.ChannelID,
+			"target":         d.Target,
+			"deliveryState":  deliveryState,
+			"messageId":      d.MessageID,
+			"providerIds":    d.ProviderIDs,
+			"replyToId":      auditReplyTo,
+			"body":           auditBody,
+		}
+		if len(d.Attachments) > 0 {
+			attMeta := make([]map[string]any, 0, len(d.Attachments))
+			for _, a := range d.Attachments {
+				attMeta = append(attMeta, map[string]any{
+					"filename":     a.Filename,
+					"contentType":  a.ContentType,
+					"sizeBytes":    a.SizeBytes,
+					"relativePath": a.RelativePath,
+					"sha256":       a.SHA256,
+				})
+			}
+			payload["attachments"] = attMeta
+			payload["attachmentCount"] = len(d.Attachments)
+		} else if len(p.AttachmentPaths) > 0 {
+			payload["attachmentCount"] = len(p.AttachmentPaths)
+		}
+		if d.ErrorCode != "" {
+			payload["code"] = d.ErrorCode
+		}
+		if d.ErrorMessage != "" {
+			payload["error"] = d.ErrorMessage
+		}
+		_, _ = o.events.Publish(ctx, "channel.outbound."+deliveryState, claims.AgentID, actorScope, "", payload)
+		toolPayload := map[string]any{
+			"kind":      "tool_call",
+			"operation": "bcc.message.send",
+			"status":    deliveryState,
+			"arguments": map[string]any{
+				"conversationId": d.ConversationID,
+				"channelId":      d.ChannelID,
+				"target":         d.Target,
+				"messageId":      d.MessageID,
+				"delivery_state": deliveryState,
+			},
+		}
+		if d.ErrorCode != "" {
+			toolPayload["code"] = d.ErrorCode
+		}
+		if d.ErrorMessage != "" {
+			toolPayload["error"] = d.ErrorMessage
+		}
+		_, _ = o.events.Publish(ctx, "tool.bcc.message.send."+deliveryState, claims.AgentID, actorScope, "", toolPayload)
+		if deliveryState == conversation.DeliverySent || deliveryState == conversation.DeliveryQueued {
+			_, _ = o.events.Publish(ctx, "message.sent", claims.AgentID, actorScope, "", map[string]any{
+				"conversationId": d.ConversationID,
+				"channelId":      d.ChannelID,
+				"target":         d.Target,
+				"status":         deliveryState,
+				"messageId":      d.MessageID,
+			})
+		}
+	}
+
+	if err != nil {
+		// 0.3 I03 / R04 parity (service.py:842-899, 936-977): publish one correlated audit pair per
+		// attempted target delivery (and do not misclassify pre-send parameter validation errors as
+		// channel delivery failures when no target transport was attempted).
 		if cmdErr, ok := errors.AsType[*conversation.CommandError](err); ok {
+			if len(cmdErr.Deliveries) > 0 {
+				for _, d := range cmdErr.Deliveries {
+					publishDeliveryAudit(d)
+				}
+			} else if cmdErr.Code == "SEND_FAILED" || cmdErr.Code == "SEND_PARTIAL" || cmdErr.Code == "SEND_UNKNOWN" {
+				deliveryState := conversation.DeliveryFailed
+				switch cmdErr.Code {
+				case "SEND_PARTIAL":
+					deliveryState = conversation.DeliveryPartial
+				case "SEND_UNKNOWN":
+					deliveryState = conversation.DeliveryUnknown
+				}
+				publishDeliveryAudit(conversation.TargetDeliveryOutcome{
+					Target:       p.Target,
+					Status:       deliveryState,
+					ErrorCode:    cmdErr.Code,
+					ErrorMessage: cmdErr.Message,
+				})
+			}
 			return nil, &ipc.RPCError{
 				Code:       cmdErr.Code,
 				Message:    cmdErr.Message,
@@ -1444,14 +2038,49 @@ func (o *Orchestrator) handleIPCMessageSend(ctx context.Context, claims ipc.Sess
 				NextAction: cmdErr.NextAction,
 			}
 		}
+		if rpcErr, ok := errors.AsType[*ipc.RPCError](err); ok {
+			return nil, rpcErr
+		}
 		return nil, &ipc.RPCError{Code: "COMMAND_FAILED", Message: err.Error()}
 	}
-	if outcome != nil && outcome.Status != "freshness_hold" {
-		_, _ = o.events.Publish(ctx, "message.sent", claims.AgentID, claims.ActorID, "", map[string]any{
-			"target":    outcome.Target,
-			"status":    outcome.Status,
-			"messageId": outcome.MessageID,
-		})
+	if outcome != nil {
+		if outcome.Status == "freshness_hold" && outcome.FreshnessHold != nil {
+			hold := outcome.FreshnessHold
+			_, _ = o.events.Publish(ctx, "bcc.send.freshness_hold", claims.AgentID, hold.ConversationID, "", map[string]any{
+				"target":              hold.Target,
+				"snapshot_seq":        hold.SnapshotSeq,
+				"current_inbound_seq": hold.CurrentInboundSeq,
+				"shown":               len(hold.Messages),
+				"total":               hold.NewerTotal,
+				"draft_replaced":      hold.DraftReplaced,
+			})
+			_, _ = o.events.Publish(ctx, "tool.bcc.message.send.freshness_hold", claims.AgentID, hold.ConversationID, "", map[string]any{
+				"kind":      "tool_call",
+				"operation": "bcc.message.send",
+				"status":    "freshness_hold",
+				"arguments": map[string]any{
+					"target":         hold.Target,
+					"shown":          len(hold.Messages),
+					"total":          hold.NewerTotal,
+					"draft_replaced": hold.DraftReplaced,
+				},
+			})
+		} else if len(outcome.Deliveries) > 0 {
+			for _, d := range outcome.Deliveries {
+				publishDeliveryAudit(d)
+			}
+		} else {
+			deliveryState := strings.TrimSpace(outcome.Status)
+			if deliveryState == "" {
+				deliveryState = conversation.DeliverySent
+			}
+			publishDeliveryAudit(conversation.TargetDeliveryOutcome{
+				Target:      outcome.Target,
+				Status:      deliveryState,
+				MessageID:   outcome.MessageID,
+				ProviderIDs: outcome.ProviderIDs,
+			})
+		}
 	}
 	return bcc.MessageSendResult{
 		Text:    bcc.FormatSendOutcome(outcome),
@@ -1470,9 +2099,16 @@ func (t *orchestratorTransport) Send(ctx context.Context, channelID string, req 
 			req.Meta = storage.RouteMetaToAnyMap(meta)
 		}
 	}
-	// Stream any workspace attachments through DiskAttachmentStore so Lua channel plugins upload via opaque attachmentIds!
+	// Stream any workspace attachments through DiskAttachmentStore so Lua channel plugins upload via opaque attachmentIds,
+	// and remove temporary staged copies once the send attempt finishes.
+	var stagedIDs []string
 	if len(req.AttachmentPaths) > 0 && t.orch.attStore != nil {
-		ids := make([]string, 0, len(req.AttachmentPaths))
+		stagedIDs = make([]string, 0, len(req.AttachmentPaths))
+		defer func() {
+			for _, id := range stagedIDs {
+				_ = t.orch.attStore.Delete(id)
+			}
+		}()
 		for _, p := range req.AttachmentPaths {
 			f, err := os.Open(p)
 			if err != nil {
@@ -1483,9 +2119,9 @@ func (t *orchestratorTransport) Send(ctx context.Context, channelID string, req 
 			if putErr != nil {
 				return channel.SendResult{Status: "failed", Error: putErr.Error()}, putErr
 			}
-			ids = append(ids, meta.ID)
+			stagedIDs = append(stagedIDs, meta.ID)
 		}
-		req.AttachmentIDs = append(req.AttachmentIDs, ids...)
+		req.AttachmentIDs = append(req.AttachmentIDs, stagedIDs...)
 	}
 	return ad.Send(ctx, req)
 }
@@ -1504,10 +2140,10 @@ func (t *orchestratorTransport) ResolveDM(ctx context.Context, channelID, query 
 }
 
 func (o *Orchestrator) registerNodeIPC() {
-	o.ipcServer.Register("node.version", func(_ context.Context, _ ipc.SessionClaims, _ json.RawMessage) (any, error) {
+	o.ipcServer.RegisterNoTimeout("node.version", func(_ context.Context, _ ipc.SessionClaims, _ json.RawMessage) (any, error) {
 		return map[string]any{"version": o.hostVersion()}, nil
 	})
-	o.ipcServer.Register("control.call", func(ctx context.Context, claims ipc.SessionClaims, raw json.RawMessage) (any, error) {
+	o.ipcServer.RegisterWithTimeout("control.call", ipc.DefaultAdminCallTimeout, func(ctx context.Context, claims ipc.SessionClaims, raw json.RawMessage) (any, error) {
 		if !claims.IsAdmin {
 			return nil, &ipc.RPCError{Code: "FORBIDDEN", Message: "admin token is required for control.call"}
 		}
@@ -1633,6 +2269,10 @@ func (o *Orchestrator) HandleControl(ctx context.Context, method string, params 
 			"bridges":     bridges,
 		}, nil
 
+	case "node.shutdown":
+		o.RequestShutdown()
+		return map[string]any{"ok": true}, nil
+
 	case "plugins.list":
 		receipts, err := o.opts.PluginSource.ListPlugins(ctx)
 		if err != nil {
@@ -1689,6 +2329,16 @@ func (o *Orchestrator) HandleControl(ctx context.Context, method string, params 
 		conv, changed, activated, err := o.convStore.SetReviewStatus(ctx, agentID, convID, decision)
 		if err != nil {
 			return nil, err
+		}
+		if conv != nil {
+			_, _ = o.events.Publish(ctx, "channel.session.reviewed", conv.AgentID, conv.ID, "", map[string]any{
+				"conversationId": conv.ID,
+				"target":         conv.Target,
+				"decision":       decision,
+				"reviewStatus":   conv.ReviewStatus,
+				"changed":        changed,
+				"activated":      activated,
+			})
 		}
 		if conv != nil && conv.ReviewStatus == conversation.ReviewApproved && activated > 0 {
 			o.mu.RLock()

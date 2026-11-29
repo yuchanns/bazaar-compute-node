@@ -37,7 +37,8 @@ func (o *Orchestrator) registerBCCHTTP() {
 			_, _ = io.WriteString(w, "Error: invalid or missing session token\nCode: UNAUTHORIZED\n")
 			return
 		}
-		if _, ok := o.ipcServer.ValidateToken(token); !ok {
+		claims, ok := o.ipcServer.ValidateToken(token)
+		if !ok {
 			w.Header().Set("X-BCN-Exit-Code", "1")
 			w.Header().Set("X-BCN-Stream", "stderr")
 			w.WriteHeader(http.StatusUnauthorized)
@@ -99,6 +100,7 @@ func (o *Orchestrator) registerBCCHTTP() {
 		var stdoutBuf, stderrBuf bytes.Buffer
 		exitCode := bcc.RunCLI(r.Context(), client, args, bytes.NewReader(stdinBytes), &stdoutBuf, &stderrBuf, bcc.CLIOptions{
 			WorkDir: workDir,
+			Mode:    claims.Mode,
 			Extra: map[string]bcc.SubcommandHandler{
 				"reminder": reminder.CLISubcommand(),
 				"node":     NodeBCCSubcommand(),
@@ -164,7 +166,7 @@ if [ "${1:-}" = "message" ] && [ "${2:-}" = "send" ]; then
 fi
 for arg in "$@"; do
   case "$arg" in
-    -h|--help|--send-draft)
+    -h|--help|--send-draft|--send-draft=true|--send-draft=1)
       want_stdin=0
       ;;
   esac
@@ -231,7 +233,7 @@ $uri = "http://" + $endpoint + "/bcc"
 Add-Type -AssemblyName System.Net.Http
 $utf8 = [System.Text.Encoding]::UTF8
 $client = New-Object System.Net.Http.HttpClient
-$client.Timeout = [TimeSpan]::FromMinutes(6)
+$client.Timeout = [System.Threading.Timeout]::InfiniteTimeSpan
 try {
     $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Post, $uri)
     $req.Headers.TryAddWithoutValidation("X-BCN-Token-B64", [Convert]::ToBase64String($utf8.GetBytes($env:BCN_SESSION_TOKEN))) | Out-Null
@@ -239,7 +241,7 @@ try {
 
     $wantStdin = ($args.Count -ge 2 -and $args[0] -eq "message" -and $args[1] -eq "send")
     foreach ($a in $args) {
-        if ($a -eq "-h" -or $a -eq "--help" -or $a -eq "--send-draft") {
+        if ($a -eq "-h" -or $a -eq "--help" -or $a -eq "--send-draft" -or $a -eq "--send-draft=true" -or $a -eq "--send-draft=1") {
             $wantStdin = $false
         }
         $req.Headers.TryAddWithoutValidation("X-BCN-Arg-B64", [Convert]::ToBase64String($utf8.GetBytes([string]$a))) | Out-Null

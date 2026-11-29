@@ -130,10 +130,8 @@ func (g *PathGuard) Resolve(targetPath string) (string, error) {
 		return resolved, nil
 	}
 
-	for _, root := range g.allowedRoots {
-		if isWithinRoot(resolved, root) {
-			return resolved, nil
-		}
+	if g.matchesAnyRoot(resolved) {
+		return resolved, nil
 	}
 	return "", fmt.Errorf("host.fs: path %q escapes approved read-only roots", targetPath)
 }
@@ -179,10 +177,8 @@ func (g *PathGuard) ResolveNoFollow(targetPath string) (string, error) {
 		}
 		return joined, nil
 	}
-	for _, root := range g.allowedRoots {
-		if isWithinRoot(joined, root) {
-			return joined, nil
-		}
+	if g.matchesAnyRoot(joined) {
+		return joined, nil
 	}
 	return "", fmt.Errorf("host.fs: path %q escapes approved read-only roots", targetPath)
 }
@@ -192,12 +188,24 @@ func (g *PathGuard) CheckAllowedRoot(resolvedPath string) error {
 	if g == nil || len(g.allowedRoots) == 0 {
 		return errors.New("host.fs: filesystem access is not permitted")
 	}
-	for _, root := range g.allowedRoots {
-		if isWithinRoot(resolvedPath, root) {
-			return nil
-		}
+	if g.matchesAnyRoot(resolvedPath) {
+		return nil
 	}
 	return fmt.Errorf("host.fs: path %q escapes approved read-only roots", resolvedPath)
+}
+
+func (g *PathGuard) matchesAnyRoot(resolvedPath string) bool {
+	for _, root := range g.allowedRoots {
+		if isWithinRoot(resolvedPath, root) {
+			return true
+		}
+		// Re-resolve roots that did not exist when PathGuard was initialized (for example
+		// ~/.claude created later or macOS /tmp -> /private/tmp symlinked ancestors).
+		if liveRoot, err := resolveExistingOrParent(root); err == nil && liveRoot != root && isWithinRoot(resolvedPath, liveRoot) {
+			return true
+		}
+	}
+	return false
 }
 
 func expandHome(p, homeDir string) string {

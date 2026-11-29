@@ -5,6 +5,7 @@ local spacenet = require "spacenet"
 require "spacenet.manager"
 
 local actors = {}          -- [agentID] = { [actorID] = handle }
+local agent_configs = {}   -- [agentID] = { idleTimeoutSec, steerDebounceMs, turnTimeoutMs }
 local spawning = {}        -- [agentID .. "\0" .. actorID] = { waiters = { co, ... } }
 local pending_spawns = {}  -- [spawnID] = { co = co, handle = nil }
 local stopping_agents = {} -- [agentID] = true
@@ -67,7 +68,7 @@ local function get_or_spawn_actor(agent_id, actor_id, scope_id)
 	end
 	pending_spawns[sid] = nil
 
-	local ok = pcall(spacenet.call, h, "lua", "init", agent_id, actor_id, scope_id)
+	local ok = pcall(spacenet.call, h, "lua", "init", agent_id, actor_id, scope_id, agent_configs[agent_id])
 	if not ok or stopping_agents[agent_id] then
 		pcall(spacenet.call, h, "lua", "stop")
 		spawning[key] = nil
@@ -93,6 +94,20 @@ function CMD.actor_ready(spawn_id, handle)
 		p.handle = handle
 		spacenet.wakeup(p.co)
 	end
+end
+
+function CMD.update_agent_config(agent_id, cfg)
+	if not agent_id or agent_id == "" then
+		return false
+	end
+	agent_configs[agent_id] = cfg
+	local by_agent = actors[agent_id]
+	if by_agent then
+		for _, h in pairs(by_agent) do
+			pcall(spacenet.send, h, "lua", "update_config", cfg)
+		end
+	end
+	return true
 end
 
 function CMD.wake(agent_id, actor_id, scope_id, item)
@@ -156,6 +171,7 @@ function CMD.snapshot_agent(agent_id)
 	local in_use_slots = {}
 	local earliest_since = 0
 	local earliest_conv = ""
+	local any_busy = false
 
 	if by_agent then
 		local handles = {}
@@ -170,6 +186,9 @@ function CMD.snapshot_agent(agent_id)
 				end
 				if snap.activeTurnId and snap.activeTurnId ~= "" then
 					turns[#turns + 1] = snap.activeTurnId
+				end
+				if snap.busy then
+					any_busy = true
 				end
 				if snap.workingSinceMs and snap.workingSinceMs > 0 then
 					if earliest_since == 0 or snap.workingSinceMs < earliest_since then
@@ -190,6 +209,7 @@ function CMD.snapshot_agent(agent_id)
 		inUseSlots = in_use_list,
 		workingSinceMs = earliest_since,
 		workingOn = earliest_conv,
+		busy = any_busy,
 	}
 end
 
@@ -287,6 +307,7 @@ function CMD.stop_agent(agent_id)
 		end
 	end
 
+	agent_configs[agent_id] = nil
 	stopping_agents[agent_id] = nil
 	return true
 end

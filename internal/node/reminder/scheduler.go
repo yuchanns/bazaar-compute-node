@@ -391,7 +391,7 @@ func (s *Scheduler) materializeDueForContext(ctx context.Context) error {
 		if firstErr != nil {
 			return firstErr
 		}
-		if len(due) < dueBatchSize {
+		if len(due) < dueBatchSize || len(fired) == 0 {
 			return nil
 		}
 	}
@@ -484,6 +484,7 @@ func (s *Scheduler) materializeOne(ctx context.Context, snap Reminder) (*convers
 		return nil, false, err
 	}
 	sysMsg.Target = displayTarget
+	s.store.publishAudit(ctx, "reminder.fired", updated)
 	return sysMsg, true, nil
 }
 

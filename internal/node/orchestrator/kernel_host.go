@@ -55,10 +55,9 @@ type turnAttempt struct {
 	sessionToken string
 	ctx          context.Context
 	cancel       context.CancelFunc
-	startDone    chan struct{}
+	startWg      sync.WaitGroup
 
 	primary wakeupItem
-	started atomic.Bool
 
 	mu           sync.Mutex
 	participants map[string]wakeupItem
@@ -77,6 +76,30 @@ func (ta *turnAttempt) addParticipants(items []wakeupItem) {
 	ta.mu.Unlock()
 }
 
+func (ta *turnAttempt) allParticipants() []wakeupItem {
+	ta.mu.Lock()
+	defer ta.mu.Unlock()
+	if len(ta.participants) == 0 {
+		if ta.primary.conversation.ID != "" {
+			return []wakeupItem{ta.primary}
+		}
+		return nil
+	}
+	out := make([]wakeupItem, 0, len(ta.participants))
+	if ta.primary.conversation.ID != "" {
+		if p, ok := ta.participants[ta.primary.conversation.ID]; ok {
+			out = append(out, p)
+		}
+	}
+	for convID, it := range ta.participants {
+		if convID == ta.primary.conversation.ID {
+			continue
+		}
+		out = append(out, it)
+	}
+	return out
+}
+
 func (ta *turnAttempt) primaryParticipant() (wakeupItem, bool) {
 	if ta.primary.conversation.ID == "" {
 		return wakeupItem{}, false
@@ -89,18 +112,27 @@ type actorSessionKey struct {
 	actorID string
 }
 
+type sessionApprovalRoute struct {
+	agentID   string
+	actorID   string
+	sessionID string
+	turnID    string
+	primary   wakeupItem
+}
+
 type kernelState struct {
 	orch *Orchestrator
 
 	readyOnce sync.Once
 	readyCh   chan struct{}
 
-	seq         atomic.Uint64
-	items       sync.Map // uint64 -> wakeupItem
-	slots       sync.Map // uint64 -> *harnessSlot
-	timers      sync.Map // uint64 -> *kernelTimer
-	attempts    sync.Map // uint64 -> *turnAttempt
-	actorRoutes sync.Map // actorSessionKey -> map[string]string
+	seq           atomic.Uint64
+	items         sync.Map // uint64 -> wakeupItem
+	slots         sync.Map // uint64 -> *harnessSlot
+	timers        sync.Map // uint64 -> *kernelTimer
+	attempts      sync.Map // uint64 -> *turnAttempt
+	actorRoutes   sync.Map // actorSessionKey -> map[string]string
+	sessionRoutes sync.Map // sessionID -> sessionApprovalRoute
 
 	activeMu       sync.RWMutex
 	activeAttempts map[actorSessionKey]*turnAttempt
@@ -397,25 +429,6 @@ func (h *bcnHostService) Dispatch(actor *spnrt.Actor, msg *spnrt.Message) error 
 		h.reply(actor, source, session, scrubToken(asString(argAt(args, 0)), asString(argAt(args, 1))))
 		return nil
 
-	case "get_idle_timeout":
-		agentID := asString(argAt(args, 0))
-		sec := 0
-		if ar := h.kernel.orch.lookupAgent(agentID); ar != nil {
-			ar.mu.Lock()
-			sec = ar.cfg.IdleTimeoutSeconds
-			ar.mu.Unlock()
-		}
-		h.reply(actor, source, session, sec)
-		return nil
-
-	case "get_steer_debounce_ms":
-		h.reply(actor, source, session, h.kernel.orch.steerDebounce().Milliseconds())
-		return nil
-
-	case "get_turn_timeout_ms":
-		h.reply(actor, source, session, h.kernel.orch.turnTimeout().Milliseconds())
-		return nil
-
 	case "is_slot_stopping":
 		slot := h.kernel.lookupSlot(asUint64(argAt(args, 1)))
 		stopping := slot == nil || slot.stopping.Load() || slot.adapter == nil
@@ -505,7 +518,7 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 			return []any{map[string]any{"skip": true}, stringMapToAny(prevNotices)}
 		}
 		ctx := h.kernel.actorCtx(ar.ctx, agentID, actorID)
-		text, unreadMsgs, nextNotices, err := ar.buildTurnNotice(ctx, scopeID, prevNotices)
+		text, nextNotices, err := ar.buildTurnNotice(ctx, scopeID, prevNotices)
 		if err != nil || text == "" {
 			return []any{map[string]any{"skip": true}, stringMapToAny(prevNotices)}
 		}
@@ -520,27 +533,13 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 			return []any{map[string]any{"skip": true}, stringMapToAny(prevNotices)}
 		}
 
-		attPaths, attDetails := ar.collectReadyAttachments(unreadMsgs)
-		pathsAny := make([]any, len(attPaths))
-		for i, p := range attPaths {
-			pathsAny[i] = p
-		}
-		detailsAny := make([]any, len(attDetails))
-		for i, d := range attDetails {
-			detailsAny[i] = map[string]any{
-				"path":      d.Path,
-				"mediaType": d.MediaType,
-				"filename":  d.Filename,
-			}
-		}
-		_ = actorID
+		// 0.3 parity (loop.py:1310): keep StartTurn strictly content-free; the agent retrieves
+		// attachment paths only after explicitly reading unread messages via bcc message check/read.
 		return []any{map[string]any{
 			"skip":        false,
 			"turnId":      turnID,
 			"clientMsgId": clientMsgID,
 			"text":        text,
-			"attPaths":    pathsAny,
-			"attDetails":  detailsAny,
 		}, stringMapToAny(nextNotices)}
 
 	case "select_harness":
@@ -577,17 +576,26 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 		actorID := asString(argAt(args, 1))
 		scopeID := asString(argAt(args, 2))
 		slotGen := asUint64(argAt(args, 3))
+		resumeThreadID := asString(argAt(args, 4))
 
 		ar := o.lookupAgent(agentID)
 		slot := h.kernel.lookupSlot(slotGen)
 		if ar == nil || slot == nil {
-			return []any{false, "harness slot unavailable"}
+			return []any{false, "harness slot unavailable", "unavailable", false}
 		}
 		ctx, cancel := h.opCtx(h.kernel.actorCtx(ar.ctx, agentID, actorID))
 		defer cancel()
-		res, err := ar.openHarnessSession(ctx, actorID, scopeID, source, slot)
+		res, err := ar.openHarnessSession(ctx, actorID, scopeID, source, slot, resumeThreadID)
 		if err != nil {
-			return []any{false, err.Error()}
+			reason := "unavailable"
+			reconcile := false
+			if sf, ok := errors.AsType[*harness.SessionFailureError](err); ok {
+				if sf.Reason != "" {
+					reason = sf.Reason
+				}
+				reconcile = sf.Reconcile
+			}
+			return []any{false, err.Error(), reason, reconcile}
 		}
 		return []any{true, map[string]any{
 			"sessionId":        res.sessionID,
@@ -596,6 +604,61 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 			"slotId":           slot.cfg.ID,
 			"slotGen":          int64(slot.gen),
 			"slotPluginId":     slot.cfg.PluginID,
+		}}
+
+	case "reconcile_session":
+		agentID := asString(argAt(args, 0))
+		actorID := asString(argAt(args, 1))
+		slotGen := asUint64(argAt(args, 2))
+		sessionID := asString(argAt(args, 3))
+		turnID := asString(argAt(args, 4))
+
+		ar := o.lookupAgent(agentID)
+		slot := h.kernel.lookupSlot(slotGen)
+		if ar == nil || slot == nil || slot.adapter == nil {
+			return []any{map[string]any{
+				"supported":     false,
+				"status":        "failed",
+				"failureReason": "unavailable",
+				"error":         "harness slot unavailable",
+				"reconcile":     false,
+			}}
+		}
+		if !slot.adapter.HasCapability("reconcile") {
+			return []any{map[string]any{
+				"supported": false,
+				"status":    "unsupported",
+			}}
+		}
+		ctx, cancel := h.opCtx(h.kernel.actorCtx(ar.ctx, agentID, actorID))
+		defer cancel()
+		res, err := ar.reconcileHarnessSession(ctx, actorID, slot, sessionID, turnID)
+		if err != nil {
+			reason := "internal"
+			reconcile := false
+			if sf, ok := errors.AsType[*harness.SessionFailureError](err); ok {
+				if sf.Reason != "" {
+					reason = sf.Reason
+				}
+				reconcile = sf.Reconcile
+			}
+			return []any{map[string]any{
+				"supported":     true,
+				"status":        "failed",
+				"failureReason": reason,
+				"error":         err.Error(),
+				"reconcile":     reconcile,
+			}}
+		}
+		return []any{map[string]any{
+			"supported":        true,
+			"status":           res.Status,
+			"sessionId":        res.SessionID,
+			"providerThreadId": res.ResolvedProviderThreadID(),
+			"recoveredTurn":    res.RecoveredTurn,
+			"failureReason":    res.FailureReason,
+			"error":            res.Error,
+			"reconcile":        res.Reconcile,
 		}}
 
 	case "record_runtime_attempt":
@@ -617,6 +680,7 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 		turnID := asString(argAt(args, 4))
 		sessionToken := asString(argAt(args, 5))
 		primaryItemID := asUint64(argAt(args, 6))
+		participantItemIDs := asUint64Slice(argAt(args, 7))
 
 		ar := o.lookupAgent(agentID)
 		slot := h.kernel.lookupSlot(slotGen)
@@ -635,6 +699,17 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 			turnCtx, turnCancel = context.WithCancel(baseCtx)
 		}
 		primary, _ := h.kernel.loadItem(primaryItemID)
+		parts := map[string]wakeupItem{}
+		if primary.conversation.ID != "" {
+			parts[primary.conversation.ID] = primary
+		}
+		for _, it := range h.kernel.loadItems(participantItemIDs) {
+			if it.conversation.ID != "" {
+				if _, exists := parts[it.conversation.ID]; !exists {
+					parts[it.conversation.ID] = it
+				}
+			}
+		}
 		attemptID := h.kernel.nextID()
 		ta := &turnAttempt{
 			id:           attemptID,
@@ -646,46 +721,69 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 			sessionToken: sessionToken,
 			ctx:          turnCtx,
 			cancel:       turnCancel,
-			startDone:    make(chan struct{}),
 			primary:      primary,
-			participants: map[string]wakeupItem{primary.conversation.ID: primary},
+			participants: parts,
 		}
 		h.kernel.attempts.Store(attemptID, ta)
 		h.kernel.setActiveAttempt(agentID, actorID, ta)
+		if sessionID != "" && primary.conversation.ID != "" {
+			h.kernel.sessionRoutes.Store(sessionID, sessionApprovalRoute{
+				agentID:   agentID,
+				actorID:   actorID,
+				sessionID: sessionID,
+				turnID:    turnID,
+				primary:   primary,
+			})
+		}
 		return []any{int64(attemptID)}
 
 	case "start_turn":
 		attemptID := asUint64(argAt(args, 0))
 		text := asString(argAt(args, 1))
-		attPaths := asStringSlice(argAt(args, 2))
-		attDetails := decodeTurnAttachments(argAt(args, 3))
 
 		raw, ok := h.kernel.attempts.Load(attemptID)
 		if !ok {
 			return []any{false, "turn attempt closed", "interrupted", false}
 		}
 		ta := raw.(*turnAttempt)
-		ta.started.Store(true)
-		defer close(ta.startDone)
+		ta.startWg.Add(1)
+		defer ta.startWg.Done()
 
 		if ta.slot == nil || ta.slot.adapter == nil {
 			return []any{false, "harness adapter unavailable", "unavailable", true}
 		}
 		_, err := ta.slot.adapter.StartTurn(ta.ctx, ta.sessionID, harness.TurnInput{
-			TurnID:            ta.turnID,
-			InputText:         text,
-			Attachments:       attPaths,
-			AttachmentDetails: attDetails,
+			TurnID:    ta.turnID,
+			InputText: text,
 		})
 		if err != nil {
 			reconcile := ta.slot.adapter.ConsumeReconcile(ta.sessionID)
 			reason := "execution"
-			if errors.Is(err, context.Canceled) {
+			msg := err.Error()
+			if sf, ok := errors.AsType[*harness.SessionFailureError](err); ok {
+				if sf.Reason != "" {
+					reason = sf.Reason
+				}
+				if sf.Message != "" {
+					msg = sf.Message
+				}
+				if sf.Reconcile {
+					reconcile = true
+				}
+			} else if f, ok := ta.slot.adapter.ConsumeFailure(ta.sessionID); ok && f.Reason != "" {
+				reason = f.Reason
+				if f.Message != "" {
+					msg = f.Message
+				}
+				if f.Reconcile {
+					reconcile = true
+				}
+			} else if errors.Is(err, context.Canceled) {
 				reason = "interrupted"
 			} else if errors.Is(err, context.DeadlineExceeded) {
 				reason = "timeout"
 			}
-			return []any{false, scrubToken(err.Error(), ta.sessionToken), reason, reconcile}
+			return []any{false, scrubToken(msg, ta.sessionToken), reason, reconcile}
 		}
 		return []any{true, "", "", false}
 
@@ -694,7 +792,8 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 		if raw, ok := h.kernel.attempts.Load(attemptID); ok {
 			ta := raw.(*turnAttempt)
 			if ta.slot != nil && ta.slot.adapter != nil {
-				cctx, cancel := context.WithTimeout(h.kernel.actorCtx(context.Background(), ta.agentID, ta.actorID), 5*time.Second)
+				// 0.3 parity (A7): allow >= 15s for Codex/Claude Code cancel graceful tail (5s + 3s).
+				cctx, cancel := context.WithTimeout(h.kernel.actorCtx(context.Background(), ta.agentID, ta.actorID), 15*time.Second)
 				_ = ta.slot.adapter.CancelTurn(cctx, ta.sessionID, ta.turnID)
 				cancel()
 			}
@@ -709,15 +808,28 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 			// Cancel turnCtx BEFORE unwinding so turn-scoped pending approvals invoke
 			// CancelInteraction and clean up immediately.
 			ta.cancel()
-			if waitUnwind && ta.started.Load() {
+			if waitUnwind {
+				done := make(chan struct{})
+				go func() {
+					ta.startWg.Wait()
+					close(done)
+				}()
 				unwind := time.NewTimer(300 * time.Millisecond)
 				select {
-				case <-ta.startDone:
+				case <-done:
 				case <-unwind.C:
 				}
 				unwind.Stop()
 			}
 			h.kernel.clearActiveAttempt(ta.agentID, ta.actorID, ta)
+			pluginID := ""
+			if ta.slot != nil {
+				pluginID = ta.slot.cfg.PluginID
+			}
+			_, _ = o.events.Publish(h.kernel.actorCtx(context.Background(), ta.agentID, ta.actorID), "harness.stream.closed", ta.agentID, ta.actorID, pluginID, map[string]any{
+				"sessionId": ta.sessionID,
+				"turnId":    ta.turnID,
+			})
 		}
 		return []any{true}
 
@@ -804,16 +916,34 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 		if o.activity != nil && sessionID != "" {
 			o.activity.MarkSessionClosed(sessionID)
 		}
+		if sessionID != "" {
+			h.kernel.sessionRoutes.Delete(sessionID)
+			o.cancelPendingApprovalsForSession(agentID, sessionID, "session_closed")
+		}
 		slot := h.kernel.lookupSlot(slotGen)
 		if slot != nil && slot.adapter != nil {
 			evCtx := h.kernel.actorCtx(context.Background(), agentID, actorID)
-			closeCtx, cancel := context.WithTimeout(evCtx, 30*time.Second)
-			_ = slot.adapter.CloseSession(closeCtx, sessionID)
-			cancel()
-			_, _ = o.events.Publish(evCtx, "harness.session.stopped", agentID, actorID, pluginID, map[string]any{
+			_, _ = o.events.Publish(evCtx, "harness.session.stopping", agentID, actorID, pluginID, map[string]any{
 				"sessionId": sessionID,
 				"harnessId": slotID,
 			})
+			closeBase, baseCancel := h.opCtx(evCtx)
+			closeCtx, cancel := context.WithTimeout(closeBase, defaultCloseSessionTimeout)
+			closeErr := slot.adapter.CloseSession(closeCtx, sessionID)
+			cancel()
+			baseCancel()
+			if closeErr != nil {
+				_, _ = o.events.Publish(evCtx, "harness.session.stop.failed", agentID, actorID, pluginID, map[string]any{
+					"sessionId": sessionID,
+					"harnessId": slotID,
+					"error":     closeErr.Error(),
+				})
+			} else {
+				_, _ = o.events.Publish(evCtx, "harness.session.stopped", agentID, actorID, pluginID, map[string]any{
+					"sessionId": sessionID,
+					"harnessId": slotID,
+				})
+			}
 		}
 		return []any{true}
 
@@ -893,23 +1023,19 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 		}
 		return []any{slot.adapter.ConsumeReconcile(sessionID)}
 
-	case "clear_provider_thread":
+	case "announce_turn_terminal":
 		agentID := asString(argAt(args, 0))
-		actorID := asString(argAt(args, 1))
-		harnessID := asString(argAt(args, 2))
-		if ar := o.lookupAgent(agentID); ar != nil {
-			ar.saveProviderThreadID(h.kernel.actorCtx(context.Background(), agentID, actorID), actorID, harnessID, "")
-		}
-		return []any{true}
-
-	case "set_typing":
-		agentID := asString(argAt(args, 0))
-		itemID := asUint64(argAt(args, 1))
-		active := asBool(argAt(args, 2))
-		if ar := o.lookupAgent(agentID); ar != nil {
-			if item, ok := h.kernel.loadItem(itemID); ok {
-				ar.setTypingBestEffort(item, active)
-			}
+		partIDs := asUint64Slice(argAt(args, 1))
+		evMap := toStringMap(argAt(args, 2))
+		if ar := o.lookupAgent(agentID); ar != nil && evMap != nil {
+			ar.announceTurnEvent(h.kernel.loadItems(partIDs), harness.Event{
+				Type:          asString(evMap["type"]),
+				SessionID:     asString(evMap["sessionId"]),
+				TurnID:        asString(evMap["turnId"]),
+				Error:         asString(evMap["error"]),
+				FailureReason: asString(evMap["failureReason"]),
+				Reconcile:     asBool(evMap["reconcile"]),
+			})
 		}
 		return []any{true}
 
@@ -917,10 +1043,11 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 		agentID := asString(argAt(args, 0))
 		actorID := asString(argAt(args, 1))
 		partIDs := asUint64Slice(argAt(args, 2))
-		errText := asString(argAt(args, 3))
-		unknown := asBool(argAt(args, 4))
+		failureReason := asString(argAt(args, 3))
+		errText := asString(argAt(args, 4))
+		unknown := asBool(argAt(args, 5))
 		if ar := o.lookupAgent(agentID); ar != nil {
-			ar.reportTurnError(actorID, h.kernel.loadItems(partIDs), errText, unknown)
+			ar.reportTurnError(actorID, h.kernel.loadItems(partIDs), failureReason, errText, unknown)
 		}
 		return []any{true}
 
@@ -945,6 +1072,7 @@ type agentActorsSnapshot struct {
 	inUseSlots     map[string]struct{}
 	workingSinceMs int64
 	workingOn      string
+	busy           bool
 }
 
 func (o *Orchestrator) lookupAgent(agentID string) *agentRuntime {
@@ -975,6 +1103,19 @@ func (o *Orchestrator) supervisorSend(cmd string, args ...any) {
 	sendArgs = append(sendArgs, cmd)
 	sendArgs = append(sendArgs, args...)
 	_ = o.spaceNet.Send(kernelSupervisorName, sendArgs...)
+}
+
+func (o *Orchestrator) updateAgentActorConfig(ctx context.Context, agentID string, idleTimeoutSec int) {
+	if o == nil || o.spaceNet == nil || strings.TrimSpace(agentID) == "" {
+		return
+	}
+	uctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_, _ = o.supervisorCall(uctx, "update_agent_config", agentID, map[string]any{
+		"idleTimeoutSec":  idleTimeoutSec,
+		"steerDebounceMs": o.steerDebounce().Milliseconds(),
+		"turnTimeoutMs":   o.turnTimeout().Milliseconds(),
+	})
 }
 
 func (o *Orchestrator) wakeActor(ctx context.Context, agentID, actorID, scopeID string, item wakeupItem) bool {
@@ -1030,6 +1171,7 @@ func (o *Orchestrator) snapshotAgentActors(ctx context.Context, agentID string) 
 	}
 	out.workingSinceMs = asInt64(m["workingSinceMs"])
 	out.workingOn = asString(m["workingOn"])
+	out.busy = asBool(m["busy"])
 	return out
 }
 
@@ -1260,33 +1402,6 @@ func normalizeSeriValue(v any) any {
 		if ks, ok := k.(string); ok {
 			out[ks] = normalizeSeriValue(val)
 		}
-	}
-	return out
-}
-
-func decodeTurnAttachments(v any) []harness.TurnAttachment {
-	m, ok := v.(map[any]any)
-	if !ok || len(m) == 0 {
-		return nil
-	}
-	keys := make([]int64, 0, len(m))
-	for k := range m {
-		if idx, ok := k.(int64); ok && idx >= 1 {
-			keys = append(keys, idx)
-		}
-	}
-	slices.Sort(keys)
-	out := make([]harness.TurnAttachment, 0, len(keys))
-	for _, idx := range keys {
-		entry := toStringMap(m[idx])
-		if entry == nil {
-			continue
-		}
-		out = append(out, harness.TurnAttachment{
-			Path:      asString(entry["path"]),
-			MediaType: asString(entry["mediaType"]),
-			Filename:  asString(entry["filename"]),
-		})
 	}
 	return out
 }

@@ -621,6 +621,17 @@ func (m *ProcessManager) registerMetatable(s *moelua.State) error {
 		if err != nil {
 			return 0, err
 		}
+		var commands []string
+		if arg := luatask.Arg(args, 1); !arg.IsNil() {
+			if arg.IsTable() {
+				tbl := s.TableOf(arg)
+				for i := int64(1); i <= int64(tbl.Len()); i++ {
+					if str, ok := s.ToString(tbl.GetInt(i)); ok && strings.TrimSpace(str) != "" {
+						commands = append(commands, str)
+					}
+				}
+			}
+		}
 		callCtx := p.mgr.loop.CurrentCallContext()
 		opID, resolve := p.mgr.loop.NewAsyncOp()
 		go func() {
@@ -632,7 +643,7 @@ func (m *ProcessManager) registerMetatable(s *moelua.State) error {
 				return
 			default:
 			}
-			has := hasDetachedChildren(callCtx, p.pid)
+			has := hasDetachedChildren(callCtx, p.pid, commands)
 			luatask.ResolveValue(resolve, func(*moelua.State) (moelua.Value, error) {
 				return moelua.Bool(has), nil
 			})
@@ -665,6 +676,12 @@ func (m *ProcessManager) registerMetatable(s *moelua.State) error {
 		if err != nil {
 			return moelua.Nil(), err
 		}
+		// Never signal after the process has already exited and been reaped (prevents PID reuse hazards).
+		select {
+		case <-p.done:
+			return moelua.Nil(), nil
+		default:
+		}
 		sigName, _ := luatask.ArgString(s, args, 1)
 		if sigName == "" {
 			sigName = "SIGTERM"
@@ -680,6 +697,12 @@ func (m *ProcessManager) registerMetatable(s *moelua.State) error {
 		p, err := checkProc(s, args, "kill")
 		if err != nil {
 			return moelua.Nil(), err
+		}
+		select {
+		case <-p.done:
+			p.closeStreams()
+			return moelua.Nil(), nil
+		default:
 		}
 		_ = p.killTree()
 		p.closeStreams()
@@ -748,7 +771,12 @@ func (m *ProcessManager) CloseAll() {
 	for _, p := range list {
 		_ = p.killTree()
 		p.closeStreams()
-		<-p.done
+		waitTimer := time.NewTimer(5 * time.Second)
+		select {
+		case <-p.done:
+		case <-waitTimer.C:
+		}
+		waitTimer.Stop()
 	}
 }
 

@@ -23,8 +23,9 @@ import (
 //go:embed lua/bootstrap.lua
 var bootstrapLuaSrc string
 
-// DefaultMemoryLimit is the default per-instance moelua Arena memory budget (32 MiB).
-const DefaultMemoryLimit int64 = 32 << 20
+// DefaultMemoryLimit is the default per-instance moelua Arena memory budget (64 MiB),
+// providing sufficient headroom to decode up to 16 MiB host JSON/ACP payloads into Lua tables.
+const DefaultMemoryLimit int64 = 64 << 20
 
 // DefaultLoadTimeout bounds top-level module evaluation during startup so an
 // allocation-free infinite loop cannot stall the host indefinitely.
@@ -382,6 +383,18 @@ func (i *Instance) Call(ctx context.Context, exportName string, goArgs ...any) (
 // CallWithCallback invokes an exported Lua function passing a Go event callback as the final
 // Lua function argument (used for connect(ctx, config, emit), openSession(..., emit), watch(..., emit)).
 func (i *Instance) CallWithCallback(ctx context.Context, exportName string, onEvent func(event any), goArgs ...any) (any, error) {
+	if onEvent == nil {
+		return i.CallWithCallbackE(ctx, exportName, nil, goArgs...)
+	}
+	return i.CallWithCallbackE(ctx, exportName, func(event any) error {
+		onEvent(event)
+		return nil
+	}, goArgs...)
+}
+
+// CallWithCallbackE invokes exportName with a trailing Lua callback function whose Go error
+// return value propagates synchronously back to Lua (raising an error to abort further work).
+func (i *Instance) CallWithCallbackE(ctx context.Context, exportName string, onEvent func(event any) error, goArgs ...any) (any, error) {
 	if i.closed.Load() {
 		return nil, ErrInstanceClosed
 	}
@@ -391,7 +404,9 @@ func (i *Instance) CallWithCallback(ctx context.Context, exportName string, onEv
 			if err != nil {
 				return moelua.Nil(), err
 			}
-			onEvent(val)
+			if cbErr := onEvent(val); cbErr != nil {
+				return moelua.Nil(), cbErr
+			}
 		}
 		return moelua.Nil(), nil
 	})

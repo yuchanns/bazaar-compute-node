@@ -146,10 +146,68 @@ func exitSignalName(_ *exec.ExitError) string {
 	return ""
 }
 
-// hasDetachedChildren checks whether any child worker of rootPID has spawned live
-// grandchild processes (depth >= 2) via Toolhelp32, avoiding false positives on direct
-// worker processes (e.g. a per-session supervisor spawning its worker child).
-func hasDetachedChildren(_ context.Context, rootPID int) bool {
+const windowsACPCommandPrefix = "try { $OutputEncoding = [System.Text.UTF8Encoding]::new($false); [Console]::OutputEncoding = $OutputEncoding } catch {}; "
+
+func readWindowsProcessArgs(pid uint32) ([]string, bool) {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return nil, false
+	}
+	defer windows.CloseHandle(h)
+
+	buf := make([]byte, 4096)
+	var retLen uint32
+	err = windows.NtQueryInformationProcess(
+		h,
+		windows.ProcessCommandLineInformation,
+		unsafe.Pointer(&buf[0]),
+		uint32(len(buf)),
+		&retLen,
+	)
+	if err != nil && retLen > uint32(len(buf)) && retLen <= 1<<20 {
+		buf = make([]byte, retLen)
+		err = windows.NtQueryInformationProcess(
+			h,
+			windows.ProcessCommandLineInformation,
+			unsafe.Pointer(&buf[0]),
+			uint32(len(buf)),
+			&retLen,
+		)
+	}
+	if err != nil || len(buf) < int(unsafe.Sizeof(windows.NTUnicodeString{})) {
+		return nil, false
+	}
+	ustr := (*windows.NTUnicodeString)(unsafe.Pointer(&buf[0]))
+	raw := strings.TrimSpace(ustr.String())
+	if raw == "" {
+		return nil, false
+	}
+	cmdPtr, err := windows.UTF16PtrFromString(raw)
+	if err != nil {
+		return nil, false
+	}
+	var argc int32
+	argv, err := windows.CommandLineToArgv(cmdPtr, &argc)
+	if err != nil || argv == nil || argc <= 0 {
+		return nil, false
+	}
+	defer windows.LocalFree(windows.Handle(unsafe.Pointer(argv)))
+	out := make([]string, 0, argc)
+	for i := range int(argc) {
+		out = append(out, windows.UTF16ToString(argv[i][:]))
+	}
+	return out, true
+}
+
+func isACPWorkerProcess(pid uint32) bool {
+	args, ok := readWindowsProcessArgs(pid)
+	return ok && len(args) >= 3 && args[1] == "acp" && args[2] == "--worker"
+}
+
+// hasDetachedChildren checks whether rootPID has live background command grandchildren on
+// Windows while excluding stdio MCP servers launched under an `acp --worker` child
+// (matching 0.3 contrib-antigravity/transport.py:39-92).
+func hasDetachedChildren(_ context.Context, rootPID int, commands []string) bool {
 	if rootPID <= 0 {
 		return false
 	}
@@ -173,10 +231,45 @@ func hasDetachedChildren(_ context.Context, rootPID int) bool {
 			break
 		}
 	}
-	for _, directChild := range children[uint32(rootPID)] {
-		if len(children[directChild]) > 0 {
-			return true
+
+	if len(commands) > 0 {
+		want := make(map[string]struct{}, len(commands)*2)
+		for _, c := range commands {
+			want[c] = struct{}{}
+			want[windowsACPCommandPrefix+c] = struct{}{}
 		}
+		for _, directChild := range children[uint32(rootPID)] {
+			for _, grandchild := range children[directChild] {
+				args, ok := readWindowsProcessArgs(grandchild)
+				if !ok || len(args) != 3 || !strings.EqualFold(args[1], "-Command") {
+					continue
+				}
+				if _, matched := want[args[2]]; matched {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	for _, directChild := range children[uint32(rootPID)] {
+		grandchildren := children[directChild]
+		if len(grandchildren) == 0 {
+			continue
+		}
+		if isACPWorkerProcess(directChild) {
+			// Under an ACP worker, stdio MCP servers are direct children of the worker.
+			// Only count PowerShell command grandchildren carrying the ACP UTF-8 wrapper
+			// (or explicit -Command shells) when no tracked command list was supplied.
+			for _, grandchild := range grandchildren {
+				args, ok := readWindowsProcessArgs(grandchild)
+				if ok && len(args) == 3 && strings.EqualFold(args[1], "-Command") && strings.HasPrefix(args[2], windowsACPCommandPrefix) {
+					return true
+				}
+			}
+			continue
+		}
+		return true
 	}
 	return false
 }

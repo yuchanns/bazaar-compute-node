@@ -10,6 +10,9 @@ local spawn_id = tonumber(...)
 local agent_id = ""
 local actor_id = ""
 local scope_id = ""
+local idle_timeout_sec = 0
+local steer_debounce_ms = 3000
+local turn_timeout_ms = 0
 
 local stopped = false
 local loop_started = false
@@ -115,10 +118,10 @@ local function matches_active_turn(cur, ev)
 	if not cur or not ev then
 		return false
 	end
-	if ev.sessionId and ev.sessionId ~= "" and cur.sessionId and cur.sessionId ~= "" and ev.sessionId ~= cur.sessionId then
+	if not ev.sessionId or ev.sessionId == "" or not cur.sessionId or cur.sessionId == "" or ev.sessionId ~= cur.sessionId then
 		return false
 	end
-	if ev.turnId and ev.turnId ~= "" and cur.turnId and cur.turnId ~= "" and ev.turnId ~= cur.turnId then
+	if not ev.turnId or ev.turnId == "" or not cur.turnId or cur.turnId == "" or ev.turnId ~= cur.turnId then
 		return false
 	end
 	return true
@@ -243,7 +246,7 @@ local function arm_steer_debounce(my_seq)
 	if my_seq ~= debounce_seq or stopped or not in_turn or #mid_pending == 0 then
 		return
 	end
-	local delay_ms = host_call("get_steer_debounce_ms")
+	local delay_ms = steer_debounce_ms
 	if not delay_ms or delay_ms <= 0 then
 		delay_ms = 3000
 	end
@@ -269,7 +272,8 @@ local function arm_steer_debounce(my_seq)
 	end
 end
 
-local function establish_session(slot_gen)
+local function establish_session(slot_gen, resume_thread_id)
+	local final_resume = resume_thread_id or ""
 	local cur = binding
 	if cur then
 		local stopping = host_call("is_slot_stopping", agent_id, cur.slotGen)
@@ -280,14 +284,17 @@ local function establish_session(slot_gen)
 			end
 		end
 		if reuse then
-			return cur, nil, true
+			return cur, nil, "", false, true
+		end
+		if final_resume == "" and cur.slotGen == slot_gen and cur.expired and cur.processDead then
+			final_resume = cur.providerThreadId or ""
 		end
 		close_session()
 	end
 
-	local ok, res_or_err = host_call("open_session", agent_id, actor_id, scope_id, slot_gen)
+	local ok, res_or_err, fail_reason, fail_reconcile = host_call("open_session", agent_id, actor_id, scope_id, slot_gen, final_resume)
 	if not ok then
-		return nil, tostring(res_or_err or "harness session failed to open"), false
+		return nil, tostring(res_or_err or "harness session failed to open"), tostring(fail_reason or "unavailable"), fail_reconcile == true, false
 	end
 	binding = {
 		sessionId = res_or_err.sessionId,
@@ -298,7 +305,15 @@ local function establish_session(slot_gen)
 		slotPluginId = res_or_err.slotPluginId or "",
 		expired = false,
 	}
-	return binding, nil, false
+	return binding, nil, "", false, false
+end
+
+local function collect_participant_ids(parts)
+	local ids = {}
+	for _, it in pairs(parts) do
+		ids[#ids + 1] = it.itemId
+	end
+	return ids
 end
 
 local function execute_turn(batch)
@@ -316,8 +331,6 @@ local function execute_turn(batch)
 	local turn_id = prep.turnId
 	local client_msg_id = prep.clientMsgId
 	local text = prep.text
-	local att_paths = prep.attPaths
-	local att_details = prep.attDetails
 
 	local participants = {}
 	local redundant_ids = {}
@@ -334,12 +347,23 @@ local function execute_turn(batch)
 	end
 
 	local function release_all_participants()
-		local ids = {}
-		for _, it in pairs(participants) do
-			ids[#ids + 1] = it.itemId
-		end
+		local ids = collect_participant_ids(participants)
 		if #ids > 0 then
 			host_send("release_items", ids)
+		end
+	end
+
+	local function announce_terminal(parts, term_ev)
+		local ids = collect_participant_ids(parts)
+		if #ids > 0 and term_ev and term_ev.type then
+			host_call("announce_turn_terminal", agent_id, ids, {
+				type = term_ev.type,
+				sessionId = term_ev.sessionId or "",
+				turnId = term_ev.turnId or turn_id,
+				error = term_ev.error or "",
+				failureReason = term_ev.failureReason or "",
+				reconcile = term_ev.reconcile == true,
+			})
 		end
 	end
 
@@ -352,6 +376,7 @@ local function execute_turn(batch)
 
 	local attempted = {}
 	local reconcile_retried = {}
+	local pending_resume_thread = ""
 	local recorded = false
 
 	while slot and slot.slotGen and slot.slotGen > 0 do
@@ -363,7 +388,8 @@ local function execute_turn(batch)
 			attempted[#attempted + 1] = slot.slotGen
 		end
 
-		local b, est_err, reused_session = establish_session(slot.slotGen)
+		local b, est_err, est_reason, est_reconcile, reused_session = establish_session(slot.slotGen, pending_resume_thread)
+		pending_resume_thread = ""
 		if stopped then
 			if b then
 				close_session()
@@ -395,6 +421,8 @@ local function execute_turn(batch)
 			attemptId = nil,
 			running = false,
 			providerStarted = false,
+			reconciling = false,
+			reconciledTerminal = nil,
 			finished = false,
 			terminal = nil,
 			participants = {},
@@ -406,14 +434,16 @@ local function execute_turn(batch)
 		end
 		active = cur
 
+		local fallback_reopen_same_slot = false
+
 		if est_err then
 			cur.terminal = {
 				type = "turn_failed",
 				sessionId = session_id,
 				turnId = turn_id,
 				error = host_call("scrub_token", est_err, session_token),
-				failureReason = "unavailable",
-				reconcile = false,
+				failureReason = est_reason ~= "" and est_reason or "unavailable",
+				reconcile = est_reconcile == true,
 			}
 			cur.finished = true
 		else
@@ -425,101 +455,251 @@ local function execute_turn(batch)
 				session_id,
 				turn_id,
 				session_token,
-				primary.itemId
+				primary.itemId,
+				collect_participant_ids(cur.participants)
 			)
 			cur.attemptId = attempt_id
 
-			host_call("set_typing", agent_id, primary.itemId, true)
-			host_call("publish_event", "harness.turn.requested", agent_id, actor_id, slot.slotPluginId or "", {
-				sessionId = session_id,
-				turnId = turn_id,
-				harnessId = slot.slotId,
-			})
-
-			-- 0.3 parity (loop.py): a turn becomes steerable as soon as start_turn is launched,
-			-- without requiring harnesses to emit an explicit turn_started event first.
-			cur.running = true
-
 			local start_returned = false
-			spacenet.fork(function()
-				local ok, err_msg, reason, reconcile = host_call("start_turn", attempt_id, text, att_paths, att_details)
-				start_returned = true
-				if not ok then
+			local function launch_start_turn()
+				start_returned = false
+				host_call("publish_event", "harness.turn.requested", agent_id, actor_id, slot.slotPluginId or "", {
+					sessionId = session_id,
+					turnId = turn_id,
+					harnessId = slot.slotId,
+				})
+				spacenet.fork(function()
+					local ok, err_msg, reason, reconcile = host_call("start_turn", attempt_id, text)
+					start_returned = true
+					if not ok then
+						if not cur.finished then
+							cur.terminal = {
+								type = "turn_failed",
+								sessionId = session_id,
+								turnId = turn_id,
+								error = err_msg or "turn failed",
+								failureReason = reason or "execution",
+								reconcile = reconcile == true,
+							}
+							cur.finished = true
+						end
+					end
+					if cur.finished and cur.waitCo then
+						local co = cur.waitCo
+						cur.waitCo = nil
+						spacenet.wakeup(co)
+					end
+				end)
+			end
+
+			local active_turn_timeout_ms = turn_timeout_ms
+			local turn_deadline_ms = 0
+			local turn_tid = nil
+			local function arm_turn_timeout(delay_ms)
+				if turn_tid and turn_tid > 0 then
+					host_send("timer_cancel", turn_tid)
+					turn_tid = nil
+				end
+				if cur.finished or stopped or not delay_ms or delay_ms <= 0 then
+					return
+				end
+				local tid = host_call("timer_create", delay_ms)
+				if not tid or tid <= 0 then
+					return
+				end
+				if cur.finished or stopped then
+					host_send("timer_cancel", tid)
+					return
+				end
+				turn_tid = tid
+				spacenet.fork(function()
+					local st = host_call("timer_wait", tid)
+					if st == "fired" and turn_tid == tid and not cur.finished then
+						host_call("cancel_turn", attempt_id)
+						if not cur.finished then
+							cur.terminal = {
+								type = "turn_failed",
+								sessionId = session_id,
+								turnId = turn_id,
+								error = "turn execution timed out",
+								failureReason = "timeout",
+								reconcile = true,
+							}
+							cur.finished = true
+						end
+						if cur.waitCo then
+							local co = cur.waitCo
+							cur.waitCo = nil
+							spacenet.wakeup(co)
+						end
+					end
+				end)
+			end
+			if not cur.finished and not stopped and active_turn_timeout_ms and active_turn_timeout_ms > 0 then
+				turn_deadline_ms = (host_call("now_ms") or 0) + active_turn_timeout_ms
+				arm_turn_timeout(active_turn_timeout_ms)
+			end
+
+			local start_reconcile_used = false
+			launch_start_turn()
+
+			while true do
+				while not cur.finished and not stopped do
+					cur.waitCo = coroutine.running()
+					spacenet.wait()
+					cur.waitCo = nil
+				end
+
+				if stopped then
 					if not cur.finished then
+						host_call("cancel_turn", attempt_id)
 						cur.terminal = {
-							type = "turn_failed",
+							type = "turn_cancelled",
 							sessionId = session_id,
 							turnId = turn_id,
-							error = err_msg or "turn failed",
-							failureReason = reason or "execution",
-							reconcile = reconcile == true,
 						}
 						cur.finished = true
 					end
+					break
 				end
-				if cur.finished and cur.waitCo then
-					local co = cur.waitCo
-					cur.waitCo = nil
-					spacenet.wakeup(co)
-				end
-			end)
 
-			local turn_timeout_ms = host_call("get_turn_timeout_ms")
-			local turn_tid = nil
-			if not cur.finished and not stopped and turn_timeout_ms and turn_timeout_ms > 0 then
-				turn_tid = host_call("timer_create", turn_timeout_ms)
-				if turn_tid and turn_tid > 0 then
-					if cur.finished or stopped then
-						host_send("timer_cancel", turn_tid)
-						turn_tid = nil
+				local t = cur.terminal
+				if not t or t.type ~= "turn_failed" then
+					break
+				end
+
+				local r_lower = string.lower(tostring(t.failureReason or ""))
+				local t_reconcile = (t.reconcile == true)
+				if not t_reconcile and b then
+					t_reconcile = host_call("consume_reconcile", agent_id, slot.slotGen, b.sessionId) == true
+					if t_reconcile then
+						t.reconcile = true
+					end
+				end
+
+				-- 0.3 parity (loop.py:1396-1440): pre-start unavailable/connection_lost triggers
+				-- one reconcile_session(session, nil) + start_turn retry without banning.
+				if
+					not cur.providerStarted
+					and not start_reconcile_used
+					and (r_lower == "unavailable" or r_lower == "connection_lost")
+				then
+					start_reconcile_used = true
+					host_call("publish_event", "harness.turn.unavailable", agent_id, actor_id, slot.slotPluginId or "", {
+						sessionId = session_id,
+						turnId = turn_id,
+						attempt = 1,
+						failureReason = r_lower,
+						error = host_call("scrub_token", tostring(t.error or ""), session_token),
+					})
+					local rec = host_call("reconcile_session", agent_id, actor_id, slot.slotGen, session_id, "")
+					if rec and rec.supported then
+						if rec.status == "confirmed" then
+							if rec.recoveredTurn then
+								cur.terminal = {
+									type = "turn_failed",
+									sessionId = session_id,
+									turnId = turn_id,
+									error = "Unwritten turn unexpectedly recovered a stream",
+									failureReason = "internal",
+									reconcile = false,
+								}
+								break
+							end
+							if binding and rec.providerThreadId and rec.providerThreadId ~= "" then
+								binding.providerThreadId = rec.providerThreadId
+							end
+							cur.finished = false
+							cur.terminal = nil
+							launch_start_turn()
+						else
+							cur.terminal = {
+								type = "turn_failed",
+								sessionId = session_id,
+								turnId = turn_id,
+								error = rec.error and rec.error ~= "" and rec.error or t.error,
+								failureReason = rec.failureReason and rec.failureReason ~= "" and rec.failureReason or t.failureReason,
+								reconcile = rec.reconcile == true,
+							}
+							break
+						end
+					elseif reused_session and t_reconcile and not reconcile_retried[slot.slotGen] then
+						-- Fallback for harness plugins without the reconcile capability:
+						-- close and reopen the dead reused session once without banning.
+						fallback_reopen_same_slot = true
+						break
 					else
-						spacenet.fork(function()
-							local st = host_call("timer_wait", turn_tid)
-							if st == "fired" and not cur.finished then
-								host_call("cancel_turn", attempt_id)
-								if not cur.finished then
+						break
+					end
+				-- 0.3 parity (loop.py:1458-1488): mid-turn failure with needs_reconciliation
+				-- (and reason != "interrupted") reconciles with turnId to re-attach the live turn.
+				elseif t_reconcile and r_lower ~= "interrupted" then
+					cur.reconciling = true
+					cur.reconciledTerminal = nil
+					local rec = host_call("reconcile_session", agent_id, actor_id, slot.slotGen, session_id, turn_id)
+					cur.reconciling = false
+					if not rec or not rec.supported then
+						break
+					end
+					if rec.status == "confirmed" and rec.recoveredTurn then
+						if binding and rec.providerThreadId and rec.providerThreadId ~= "" then
+							binding.providerThreadId = rec.providerThreadId
+						end
+						if cur.reconciledTerminal ~= nil then
+							cur.terminal = cur.reconciledTerminal
+							cur.reconciledTerminal = nil
+							cur.finished = true
+						else
+							if turn_deadline_ms > 0 then
+								local rem_ms = turn_deadline_ms - (host_call("now_ms") or 0)
+								if rem_ms <= 0 then
+									host_call("cancel_turn", attempt_id)
 									cur.terminal = {
 										type = "turn_failed",
 										sessionId = session_id,
 										turnId = turn_id,
 										error = "turn execution timed out",
 										failureReason = "timeout",
-										reconcile = true,
+										reconcile = false,
 									}
 									cur.finished = true
+									break
 								end
-								if cur.waitCo then
-									local co = cur.waitCo
-									cur.waitCo = nil
-									spacenet.wakeup(co)
-								end
+								cur.terminal = nil
+								cur.finished = false
+								cur.running = true
+								cur.providerStarted = true
+								arm_turn_timeout(rem_ms)
+							else
+								cur.terminal = nil
+								cur.finished = false
+								cur.running = true
+								cur.providerStarted = true
 							end
-						end)
+						end
+					else
+						cur.reconciledTerminal = nil
+						if rec.status == "failed" then
+							cur.terminal = {
+								type = "turn_failed",
+								sessionId = session_id,
+								turnId = turn_id,
+								error = rec.error and rec.error ~= "" and rec.error or t.error,
+								failureReason = rec.failureReason and rec.failureReason ~= "" and rec.failureReason or t.failureReason,
+								reconcile = rec.reconcile == true,
+							}
+						end
+						break
 					end
+				else
+					break
 				end
-			end
-
-			while not cur.finished and not stopped do
-				cur.waitCo = coroutine.running()
-				spacenet.wait()
-				cur.waitCo = nil
 			end
 
 			if turn_tid and turn_tid > 0 then
 				host_send("timer_cancel", turn_tid)
 			end
 
-			if stopped and not cur.finished then
-				host_call("cancel_turn", attempt_id)
-				cur.terminal = {
-					type = "turn_cancelled",
-					sessionId = session_id,
-					turnId = turn_id,
-				}
-				cur.finished = true
-			end
-
-			host_call("set_typing", agent_id, primary.itemId, false)
 			host_call("end_turn_attempt", attempt_id, not start_returned)
 		end
 
@@ -537,21 +717,28 @@ local function execute_turn(batch)
 		local term = cur.terminal or { type = "turn_failed", failureReason = "execution" }
 		local reason_lower = string.lower(tostring(term.failureReason or ""))
 
-		-- Strict 0.3 terminal classification:
-		-- 1. stopped, turn_cancelled, or interrupted -> NEVER ban, NEVER report error.
-		if stopped or term.type == "turn_cancelled" or (term.type == "turn_failed" and reason_lower == "interrupted") then
+		-- Strict 0.3 terminal classification (loop.py:1175, 1530-1581):
+		-- 1. stopped or turn_cancelled -> NEVER ban, NEVER report error; announce terminal once.
+		--    (TurnFailed with failureReason == "interrupted" is a real failure and DOES ban/fallback/report!)
+		if stopped or term.type == "turn_cancelled" then
+			announce_terminal(cur.participants, {
+				type = "turn_cancelled",
+				sessionId = session_id,
+				turnId = turn_id,
+			})
 			release_all_participants()
 			return
 		end
 
-		-- 2. turn_completed -> clear any ban on this slot and return.
+		-- 2. turn_completed -> clear any ban on this slot, announce terminal once, and return.
 		if term.type == "turn_completed" then
 			host_call("clear_harness_ban", agent_id, actor_id, slot.slotGen)
+			announce_terminal(cur.participants, term)
 			release_all_participants()
 			return
 		end
 
-		-- 3. Real failure -> reconcile/close broken session, ban slot, try fallback or report error.
+		-- 3. Real failure -> close broken session, ban slot, try fallback or announce terminal + report error.
 		local err_msg = host_call("scrub_token", tostring(term.error or ""), session_token)
 		if err_msg == "" then
 			err_msg = tostring(term.failureReason or "")
@@ -560,23 +747,14 @@ local function execute_turn(batch)
 		if not needs_reconcile and b then
 			needs_reconcile = host_call("consume_reconcile", agent_id, slot.slotGen, b.sessionId) == true
 		end
-		if needs_reconcile or est_err ~= nil then
+		local saved_thread = b and b.providerThreadId or ""
+		if needs_reconcile or est_err ~= nil or fallback_reopen_same_slot then
 			close_session()
 		end
 
-		-- 0.3 parity (loop.py): if a reused idle session died just before start_turn began
-		-- (raced ahead of async session_expired delivery), reconcile once by closing and
-		-- reopening the same harness slot (resuming its persisted provider_thread_id) before
-		-- banning or reporting an error.
-		if
-			est_err == nil
-			and reused_session
-			and needs_reconcile
-			and not cur.providerStarted
-			and not reconcile_retried[slot.slotGen]
-			and (reason_lower == "connection_lost" or reason_lower == "unavailable")
-		then
+		if fallback_reopen_same_slot and not reconcile_retried[slot.slotGen] then
 			reconcile_retried[slot.slotGen] = true
+			pending_resume_thread = saved_thread
 		else
 			local cur_bound = binding and binding.slotGen or 0
 			local alt = host_call("ban_harness", agent_id, actor_id, slot.slotGen, tostring(term.failureReason or ""), cur_bound, attempted)
@@ -584,11 +762,16 @@ local function execute_turn(batch)
 				close_session()
 				slot = alt
 			else
-				local part_ids = {}
-				for _, it in pairs(cur.participants) do
-					part_ids[#part_ids + 1] = it.itemId
-				end
-				host_call("report_turn_error", agent_id, actor_id, part_ids, err_msg, needs_reconcile)
+				announce_terminal(cur.participants, {
+					type = "turn_failed",
+					sessionId = session_id,
+					turnId = turn_id,
+					error = err_msg,
+					failureReason = reason_lower,
+					reconcile = needs_reconcile,
+				})
+				local part_ids = collect_participant_ids(cur.participants)
+				host_call("report_turn_error", agent_id, actor_id, part_ids, reason_lower, err_msg, needs_reconcile)
 				release_all_participants()
 				return
 			end
@@ -602,7 +785,7 @@ local function run_loop()
 	while not stopped do
 		if #pending == 0 then
 			if binding then
-				local idle_sec = host_call("get_idle_timeout", agent_id)
+				local idle_sec = idle_timeout_sec
 				if stopped then
 					break
 				end
@@ -697,7 +880,7 @@ local function run_loop()
 				mid_pending = {}
 			end
 
-			local idle_sec = host_call("get_idle_timeout", agent_id)
+			local idle_sec = idle_timeout_sec
 			working_since_ms = 0
 			working_on = ""
 			if idle_sec and idle_sec > 0 then
@@ -731,16 +914,48 @@ end
 
 local CMD = {}
 
-function CMD.init(a_id, act_id, sc_id)
+local function apply_actor_config(cfg)
+	if type(cfg) ~= "table" then
+		return
+	end
+	if type(cfg.idleTimeoutSec) == "number" then
+		local prev = idle_timeout_sec
+		idle_timeout_sec = cfg.idleTimeoutSec
+		if prev ~= idle_timeout_sec then
+			if idle_timeout_sec > 0 then
+				idle_remaining_ms = idle_timeout_sec * 1000
+			else
+				idle_remaining_ms = 0
+			end
+			if loop_started and (not stopped) and (not in_turn) and binding then
+				cancel_idle_timer()
+				wake_loop()
+			end
+		end
+	end
+	if type(cfg.steerDebounceMs) == "number" and cfg.steerDebounceMs > 0 then
+		steer_debounce_ms = cfg.steerDebounceMs
+	end
+	if type(cfg.turnTimeoutMs) == "number" then
+		turn_timeout_ms = cfg.turnTimeoutMs
+	end
+end
+
+function CMD.init(a_id, act_id, sc_id, cfg)
 	agent_id = a_id or ""
 	actor_id = act_id or ""
 	scope_id = sc_id or ""
-	local idle_sec = host_call("get_idle_timeout", agent_id)
-	if idle_sec and idle_sec > 0 then
-		idle_remaining_ms = idle_sec * 1000
+	apply_actor_config(cfg)
+	if idle_timeout_sec and idle_timeout_sec > 0 then
+		idle_remaining_ms = idle_timeout_sec * 1000
 	end
 	loop_started = true
 	spacenet.fork(run_loop)
+	return true
+end
+
+function CMD.update_config(cfg)
+	apply_actor_config(cfg)
 	return true
 end
 
@@ -775,15 +990,19 @@ function CMD.harness_event(ev)
 			end
 		end
 	elseif t == "turn_started" then
-		if active and matches_active_turn(active, ev) and not active.finished then
+		if active and matches_active_turn(active, ev) and (not active.finished or active.reconciling) then
 			active.running = true
 			active.providerStarted = true
 		end
 	elseif t == "turn_completed" or t == "turn_failed" or t == "turn_cancelled" then
-		if active and matches_active_turn(active, ev) and not active.finished then
-			active.terminal = ev
-			active.finished = true
-			wake_turn()
+		if active and matches_active_turn(active, ev) then
+			if active.reconciling then
+				active.reconciledTerminal = ev
+			elseif not active.finished then
+				active.terminal = ev
+				active.finished = true
+				wake_turn()
+			end
 		end
 	end
 end
@@ -801,7 +1020,8 @@ function CMD.expire_slot_binding(slot_gen, preserve_thread, expected_session_id)
 		if preserve_thread == true then
 			binding.processDead = true
 		else
-			host_send("clear_provider_thread", agent_id, actor_id, binding.slotId)
+			binding.processDead = false
+			binding.providerThreadId = ""
 		end
 		return true
 	end
@@ -814,11 +1034,18 @@ function CMD.snapshot()
 		activeTurnId = active and active.turnId or "",
 		workingSinceMs = active and working_since_ms or 0,
 		workingOn = active and working_on or "",
+		busy = (in_turn or active ~= nil or #pending > 0 or #mid_pending > 0),
 	}
 end
 
 function CMD.is_harness_busy(slot_gen)
-	return active ~= nil and active.slotGen == slot_gen
+	if active ~= nil and active.slotGen == slot_gen then
+		return true
+	end
+	if binding ~= nil and binding.slotGen == slot_gen and (in_turn or #pending > 0 or #mid_pending > 0) then
+		return true
+	end
+	return false
 end
 
 local function item_matches_channel(it, channel_id, channel_gen)

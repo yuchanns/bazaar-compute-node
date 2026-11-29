@@ -62,6 +62,10 @@ type Handler func(ctx context.Context, claims SessionClaims, params json.RawMess
 const (
 	// DefaultCallTimeout bounds standard local IPC requests.
 	DefaultCallTimeout = 30 * time.Second
+	// NoTimeout disables server-side per-call deadlines (0.3 bcc timeout=None parity).
+	NoTimeout = time.Duration(-1)
+	// DefaultAdminCallTimeout gives admin control RPCs enough room for hot-reload drains.
+	DefaultAdminCallTimeout = 2 * time.Minute
 )
 
 // Server serves local JSON-RPC over a Unix domain socket (Unix) or loopback endpoint (Windows).
@@ -102,9 +106,16 @@ func (s *Server) Register(method string, handler Handler) {
 	s.RegisterWithTimeout(method, DefaultCallTimeout, handler)
 }
 
-// RegisterWithTimeout binds a JSON-RPC method name to handler with an explicit per-request deadline.
+// RegisterNoTimeout binds a JSON-RPC method name to handler with no server-side deadline
+// (matching 0.3 bcc timeout=None so large attachment uploads/retries are never cut off mid-flight).
+func (s *Server) RegisterNoTimeout(method string, handler Handler) {
+	s.RegisterWithTimeout(method, NoTimeout, handler)
+}
+
+// RegisterWithTimeout binds a JSON-RPC method name to handler with an explicit per-request deadline
+// (or NoTimeout to disable the per-request deadline).
 func (s *Server) RegisterWithTimeout(method string, timeout time.Duration, handler Handler) {
-	if timeout <= 0 {
+	if timeout == 0 {
 		timeout = DefaultCallTimeout
 	}
 	s.mu.Lock()
@@ -178,11 +189,15 @@ func (s *Server) CallInProcess(ctx context.Context, token, method string, params
 	if !methodOK {
 		return &RPCError{Code: "METHOD_NOT_FOUND", Message: fmt.Sprintf("unknown IPC method %q", method)}
 	}
-	if timeout <= 0 {
-		timeout = DefaultCallTimeout
+	reqCtx := ctx
+	var cancel context.CancelFunc
+	if timeout != NoTimeout {
+		if timeout <= 0 {
+			timeout = DefaultCallTimeout
+		}
+		reqCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 	if len(claims.RouteMeta) > 0 {
 		reqCtx = storage.WithRouteMeta(reqCtx, claims.RouteMeta)
 	}
@@ -292,12 +307,18 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		return
 	}
 
-	if timeout <= 0 {
-		timeout = DefaultCallTimeout
+	reqCtx := ctx
+	var cancel context.CancelFunc
+	if timeout == NoTimeout {
+		_ = conn.SetDeadline(time.Time{})
+	} else {
+		if timeout <= 0 {
+			timeout = DefaultCallTimeout
+		}
+		_ = conn.SetDeadline(time.Now().Add(timeout))
+		reqCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
 	}
-	_ = conn.SetDeadline(time.Now().Add(timeout))
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 	if len(claims.RouteMeta) > 0 {
 		reqCtx = storage.WithRouteMeta(reqCtx, claims.RouteMeta)
 	}
@@ -381,9 +402,10 @@ func (s *Server) handleHTTPConn(ctx context.Context, conn net.Conn, br *bufio.Re
 	}
 	defer req.Body.Close()
 
-	// Bound HTTP connection lifetime slightly beyond DefaultCallTimeout so in-process IPC methods
-	// can finish and flush their response cleanly.
-	_ = conn.SetDeadline(time.Now().Add(DefaultCallTimeout + 10*time.Second))
+	// Clear the connection deadline after parsing the HTTP request so long-running bcc
+	// commands (e.g. large attachment uploads with retries) are bounded by handler policy
+	// and caller cancellation rather than an arbitrary 40s transport cutoff.
+	_ = conn.SetDeadline(time.Time{})
 
 	rw := &bufferedResponseWriter{}
 	h.ServeHTTP(rw, req.WithContext(ctx))
@@ -445,7 +467,7 @@ func Call(ctx context.Context, endpoint, token, method string, params any, resul
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	} else {
-		_ = conn.SetDeadline(time.Now().Add(DefaultCallTimeout))
+		_ = conn.SetDeadline(time.Time{})
 	}
 
 	stopCancel := context.AfterFunc(ctx, func() {
@@ -567,8 +589,12 @@ func CallAdmin(ctx context.Context, homeDir, controlMethod string, params map[st
 	if err := json.Unmarshal(raw, &info); err != nil || info.Endpoint == "" || info.Token == "" {
 		return false, nil
 	}
-	callCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
+	callCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		callCtx, cancel = context.WithTimeout(ctx, DefaultAdminCallTimeout)
+		defer cancel()
+	}
 	err = Call(callCtx, info.Endpoint, info.Token, "control.call", map[string]any{
 		"method": controlMethod,
 		"params": params,
