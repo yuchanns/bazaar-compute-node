@@ -79,6 +79,8 @@ func TestBCCShimSubprocessE2E(t *testing.T) {
 	}
 	orch, _ := newTestOrchestrator(t, cfg, func(opts *orchestrator.Options) {
 		homeDir = opts.HomeDir
+		// Allow ample headroom for repeated PowerShell subprocess invocations on Windows CI.
+		opts.TurnTimeout = 60 * time.Second
 	})
 
 	chSrv.push(map[string]any{
@@ -332,6 +334,8 @@ func TestBCCWrapperRemovalErrorPropagatesOnAgentRemoval(t *testing.T) {
 	}
 	orch, _ := newTestOrchestrator(t, cfg, func(opts *orchestrator.Options) {
 		homeDir = opts.HomeDir
+		// Allow ample headroom for repeated PowerShell subprocess invocations on Windows CI.
+		opts.TurnTimeout = 60 * time.Second
 	})
 
 	shimDir := filepath.Join(homeDir, "workspaces", "ag-rm-err", ".bcn", "bin")

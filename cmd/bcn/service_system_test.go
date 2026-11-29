@@ -27,7 +27,9 @@ func TestNativeSystemServiceLifecycle(t *testing.T) {
 	}
 
 	tmpRoot := t.TempDir()
-	homeDir := filepath.Join(tmpRoot, "${T} %Q '夜班'", ".bcn")
+	// 0.3 parity: BCN_HOME is the parent directory whose `.bcn` subdir holds node state.
+	bcnHomeEnv := filepath.Join(tmpRoot, "${T} %Q '夜班'")
+	homeDir := filepath.Join(bcnHomeEnv, ".bcn")
 	binDir := filepath.Join(tmpRoot, "bin ${T} %Q")
 	if err := os.MkdirAll(homeDir, 0o700); err != nil {
 		t.Fatalf("mkdir homeDir: %v", err)
@@ -54,7 +56,7 @@ func TestNativeSystemServiceLifecycle(t *testing.T) {
 		}
 		env = append(env, kv)
 	}
-	env = append(env, "BCN_HOME="+homeDir)
+	env = append(env, "BCN_HOME="+bcnHomeEnv)
 
 	runBCN := func(args ...string) string {
 		t.Helper()

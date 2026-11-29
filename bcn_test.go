@@ -58,6 +58,7 @@ func newMultiTenantSQLiteSource(t *testing.T, tenants ...string) *multiTenantSQL
 		if err != nil {
 			t.Fatalf("open tenant %s db: %v", tenant, err)
 		}
+		t.Cleanup(func() { _ = stDB.Close() })
 		// Wrap the already-migrated *sql.DB with sqlitetest.NewDialect() (caller-owned Dialect).
 		pubDB := bcn.NewDB(stDB.SQL, sqlitetest.NewDialect())
 		src.dbs[tenant] = pubDB
@@ -567,6 +568,7 @@ func TestSDKValidationPluginAccessCheckerAndCustomSpaceNet(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = stDB.Close() })
 	pubDB := bcn.NewDB(stDB.SQL, sqlitetest.NewDialect())
 
 	// Missing required options fail fast.
@@ -697,6 +699,7 @@ func TestSDKHandleControlConfigSaveEnforcesInt64ExpectedRevision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = stDB.Close() })
 	pubDB := bcn.NewDB(stDB.SQL, sqlitetest.NewDialect())
 
 	cfgPath := filepath.Join(home, "config.toml")
@@ -815,6 +818,7 @@ func TestSDKMemoryExecOverridesStartupCancellationAndSecretMaskFailClosed(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = stDB1.Close() })
 	blockCh := make(chan struct{})
 	defer close(blockCh)
 	cancelCfg := bcn.DefaultConfig()
@@ -854,6 +858,7 @@ func TestSDKMemoryExecOverridesStartupCancellationAndSecretMaskFailClosed(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = stDB2.Close() })
 	var failLookups atomic.Bool
 	baseSrc, err := bcn.MemoryPluginSource(bcn.PluginSpec{
 		ID:        "secret-bridge",
@@ -914,6 +919,7 @@ main = "index.lua"
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = stDB3.Close() })
 	futureCfg := bcn.DefaultConfig()
 	futureCfg.Bridges = []bcn.PluginConfig{{ID: "b-future", PluginID: "future-bridge"}}
 	futureNode, err := bcn.New(
@@ -942,6 +948,7 @@ func TestSDKApplyConfigRestartsAfterInPlaceOptionsMutation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = stDB.Close() })
 
 	var mu sync.Mutex
 	var seen []string
