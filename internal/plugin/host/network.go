@@ -632,6 +632,33 @@ func (m *WebSocketManager) CloseAll() {
 	}
 }
 
+// wsHeaderCaseTransport preserves exact RFC 6455 Sec-WebSocket-* header casing on the wire.
+// Go's textproto.CanonicalMIMEHeaderKey folds "Sec-WebSocket-Key" to "Sec-Websocket-Key", which
+// strict RFC 6455 servers (such as WeCom's Wwebsvr) reject with HTTP 404.
+type wsHeaderCaseTransport struct {
+	base http.RoundTripper
+}
+
+func (t wsHeaderCaseTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	for _, pair := range [][2]string{
+		{"Sec-Websocket-Key", "Sec-WebSocket-Key"},
+		{"Sec-Websocket-Version", "Sec-WebSocket-Version"},
+		{"Sec-Websocket-Protocol", "Sec-WebSocket-Protocol"},
+		{"Sec-Websocket-Extensions", "Sec-WebSocket-Extensions"},
+	} {
+		if vals, ok := clone.Header[pair[0]]; ok {
+			delete(clone.Header, pair[0])
+			clone.Header[pair[1]] = vals
+		}
+	}
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return base.RoundTrip(clone)
+}
+
 func (m *WebSocketManager) luaConnectStart(s *moelua.State, args []moelua.Value) (int64, error) {
 	if m.guard == nil || !m.guard.Enabled() {
 		return 0, errors.New("host.ws: network access is not permitted")
@@ -706,8 +733,10 @@ func (m *WebSocketManager) luaConnectStart(s *moelua.State, args []moelua.Value)
 		c.ctx, c.cancel = context.WithCancel(m.base)
 		dialCtx, dialCancel := context.WithTimeout(callCtx, dialTimeout)
 		stopBase := context.AfterFunc(c.ctx, dialCancel)
+		httpClient := m.guard.NewHTTPClient(0)
+		httpClient.Transport = wsHeaderCaseTransport{base: httpClient.Transport}
 		dialOpts := &websocket.DialOptions{
-			HTTPClient:   m.guard.NewHTTPClient(0),
+			HTTPClient:   httpClient,
 			HTTPHeader:   headers,
 			Subprotocols: subprotocols,
 		}
