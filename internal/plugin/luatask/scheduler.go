@@ -112,6 +112,26 @@ func ResolveNil(resolve AsyncResolver) {
 //   - (_, _, err != nil): raise err immediately inside Lua without yielding.
 type AsyncStartFunc func(s *moelua.State, args []moelua.Value) (opID int64, immediate []moelua.Value, err error)
 
+// inheritedCallContext preserves request context values (such as tenant route metadata)
+// for forked child tasks that outlive a normally completed parent call, while bounding
+// their cancellation lifetime to the loop context.
+type inheritedCallContext struct {
+	loopCtx context.Context
+	valCtx  context.Context
+}
+
+func (c inheritedCallContext) Deadline() (time.Time, bool) { return c.loopCtx.Deadline() }
+func (c inheritedCallContext) Done() <-chan struct{}       { return c.loopCtx.Done() }
+func (c inheritedCallContext) Err() error                  { return c.loopCtx.Err() }
+func (c inheritedCallContext) Value(key any) any {
+	if c.valCtx != nil {
+		if v := c.valCtx.Value(key); v != nil {
+			return v
+		}
+	}
+	return c.loopCtx.Value(key)
+}
+
 // Loop owns a single *moelua.State hosted on a SpaceNet Actor on the shared worker
 // pool and delegates cooperative coroutine scheduling to the embedded scheduler.lua runtime.
 type Loop struct {
@@ -144,6 +164,7 @@ type Loop struct {
 	activeCallID int64
 	calls        map[int64]func(val any, err error)
 	callCtxs     map[int64]context.Context
+	callReqCtxs  map[int64]context.Context
 	callCleanups map[int64]func()
 	drainPending bool
 
@@ -204,6 +225,7 @@ func New(actor *spnrt.Actor, state *moelua.State, opts Options) (*Loop, error) {
 		onClose:      opts.OnClose,
 		calls:        make(map[int64]func(any, error)),
 		callCtxs:     make(map[int64]context.Context),
+		callReqCtxs:  make(map[int64]context.Context),
 		callCleanups: make(map[int64]func()),
 		doneCh:       make(chan struct{}),
 	}
@@ -226,22 +248,33 @@ func New(actor *spnrt.Actor, state *moelua.State, opts Options) (*Loop, error) {
 		if !ok {
 			return moelua.Nil(), nil
 		}
+		callOK := Arg(args, 1).IsTrue()
+		keepCtx := Arg(args, 2).IsTrue()
+		reqCtx := l.callReqCtxs[cid]
 		delete(l.calls, cid)
-		delete(l.callCtxs, cid)
+		delete(l.callReqCtxs, cid)
 		if cleanup, cok := l.callCleanups[cid]; cok {
 			delete(l.callCleanups, cid)
 			cleanup()
 		}
+		if !keepCtx {
+			delete(l.callCtxs, cid)
+		} else if callOK && reqCtx != nil && reqCtx.Err() == nil {
+			l.callCtxs[cid] = inheritedCallContext{
+				loopCtx: l.ctx,
+				valCtx:  reqCtx,
+			}
+		}
 
-		if !Arg(args, 1).IsTrue() {
+		if !callOK {
 			msg := "luatask: task failed"
-			if ev := Arg(args, 2); !ev.IsNil() {
+			if ev := Arg(args, 3); !ev.IsNil() {
 				msg = s.FormatValue(ev)
 			}
 			cb(nil, WrapError(errors.New(msg)))
 			return moelua.Nil(), nil
 		}
-		resVal := Arg(args, 2)
+		resVal := Arg(args, 3)
 		goRes, convErr := ToGo(s, resVal)
 		if convErr != nil {
 			cb(nil, WrapError(convErr))
@@ -284,6 +317,22 @@ func New(actor *spnrt.Actor, state *moelua.State, opts Options) (*Loop, error) {
 	activePin := state.Pin(goSetActiveCall)
 	defer activePin.Release()
 
+	goReleaseCtx, err := state.TryNewFunc1("luatask.release_ctx", func(_ *moelua.State, args []moelua.Value) (moelua.Value, error) {
+		if v := Arg(args, 0); v.IsInt() {
+			cid := v.Int()
+			if _, active := l.calls[cid]; !active {
+				delete(l.callCtxs, cid)
+				delete(l.callReqCtxs, cid)
+			}
+		}
+		return moelua.Nil(), nil
+	})
+	if err != nil {
+		return failInit(fmt.Errorf("luatask: create release_ctx: %w", WrapError(err)))
+	}
+	releaseCtxPin := state.Pin(goReleaseCtx)
+	defer releaseCtxPin.Release()
+
 	loader, err := state.Load(ch)
 	if err != nil {
 		return failInit(fmt.Errorf("luatask: load scheduler.lua: %w", WrapError(err)))
@@ -291,7 +340,7 @@ func New(actor *spnrt.Actor, state *moelua.State, opts Options) (*Loop, error) {
 	loaderPin := state.Pin(loader)
 	defer loaderPin.Release()
 
-	ctrlVal, err := state.Call1(loader, goFinishCall, goReportErr, goSetActiveCall)
+	ctrlVal, err := state.Call1(loader, goFinishCall, goReportErr, goSetActiveCall, goReleaseCtx)
 	if err != nil {
 		return failInit(fmt.Errorf("luatask: init scheduler.lua: %w", WrapError(err)))
 	}
@@ -409,12 +458,15 @@ func (l *Loop) cleanupWithState(s *moelua.State, closeState bool) {
 		for cid, cb := range l.calls {
 			delete(l.calls, cid)
 			delete(l.callCtxs, cid)
+			delete(l.callReqCtxs, cid)
 			if cleanup, cok := l.callCleanups[cid]; cok {
 				delete(l.callCleanups, cid)
 				cleanup()
 			}
 			cb(nil, ErrLoopClosed)
 		}
+		clear(l.callCtxs)
+		clear(l.callReqCtxs)
 
 		if l.onClose != nil && s != nil {
 			l.onClose(s)
@@ -669,6 +721,7 @@ func (l *Loop) DispatchWithContext(ctx context.Context, fn moelua.Value, args []
 
 	callCtx, callCancel := context.WithCancel(ctx)
 	l.callCtxs[cid] = callCtx
+	l.callReqCtxs[cid] = ctx
 	stopLoopWatch := context.AfterFunc(l.ctx, callCancel)
 	stopWatch := context.AfterFunc(ctx, func() {
 		callCancel()
@@ -696,6 +749,7 @@ func (l *Loop) DispatchWithContext(ctx context.Context, fn moelua.Value, args []
 		if _, ok := l.calls[cid]; ok {
 			delete(l.calls, cid)
 			delete(l.callCtxs, cid)
+			delete(l.callReqCtxs, cid)
 			if cleanup, cok := l.callCleanups[cid]; cok {
 				delete(l.callCleanups, cid)
 				cleanup()

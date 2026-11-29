@@ -11,7 +11,7 @@
 --   close()                         -- close all active/pooled coroutines on VM teardown
 --   task                            -- public bazaar.task module table
 
-local go_finish_call, go_report_error, go_set_active_call = ...
+local go_finish_call, go_report_error, go_set_active_call, go_release_ctx = ...
 
 local raw_create = coroutine.create
 local raw_resume = coroutine.resume
@@ -135,7 +135,9 @@ local timers_api = nil
 
 local coroutine_pool = setmetatable({}, { __mode = "kv" })
 local active_tasks = {} -- [co] = true while in-flight
-local call_ids = {} -- [co] = go_call_id for Go-initiated Instance.Call tasks
+local call_ids = {} -- [co] = go_call_id for Go-initiated Instance.Call root tasks
+local ctx_ids = {} -- [co] = go_call_id inherited by root and forked child tasks
+local ctx_refs = {} -- [ctx_id] = live task count referencing ctx_id
 local pending_ops = {} -- [op_id] = co suspended on Go async host op
 local waiting = {} -- [token] = co for single-waiter bazaar.task.wait
 local multi_waiting = {} -- [token] = { co1, co2, ... } for bazaar.task.multi_wait
@@ -216,6 +218,32 @@ local function clear_wait_cleanup(co)
 	end
 end
 
+local function attach_ctx(co, ctx_id)
+	if ctx_id == nil then
+		return
+	end
+	ctx_ids[co] = ctx_id
+	ctx_refs[ctx_id] = (ctx_refs[ctx_id] or 0) + 1
+end
+
+local function release_ctx(co, notify_go)
+	local ctx_id = ctx_ids[co]
+	if ctx_id == nil then
+		return false
+	end
+	ctx_ids[co] = nil
+	local rem = (ctx_refs[ctx_id] or 1) - 1
+	if rem > 0 then
+		ctx_refs[ctx_id] = rem
+		return true
+	end
+	ctx_refs[ctx_id] = nil
+	if notify_go and go_release_ctx ~= nil then
+		go_release_ctx(ctx_id)
+	end
+	return false
+end
+
 local function finish_task_error(co, err)
 	local cid = call_ids[co]
 	call_ids[co] = nil
@@ -224,8 +252,10 @@ local function finish_task_error(co, err)
 	pcall(raw_close, co)
 	local msg = type(err) == "string" and err or tostring(err)
 	if cid ~= nil then
-		go_finish_call(cid, false, msg)
+		local keep_ctx = release_ctx(co, false)
+		go_finish_call(cid, false, keep_ctx, msg)
 	else
+		release_ctx(co, true)
 		go_report_error(msg)
 	end
 end
@@ -234,14 +264,14 @@ local function step_task(co, ...)
 	if closed or not active_tasks[co] then
 		return
 	end
-	local cid = call_ids[co] or 0
-	if cid ~= 0 and go_set_active_call ~= nil then
-		go_set_active_call(cid)
+	local ctx_id = ctx_ids[co] or 0
+	if ctx_id ~= 0 and go_set_active_call ~= nil then
+		go_set_active_call(ctx_id)
 	end
 	running_thread = co
 	local ok, tag, a1 = raw_resume(co, ...)
 	running_thread = nil
-	if cid ~= 0 and go_set_active_call ~= nil then
+	if ctx_id ~= 0 and go_set_active_call ~= nil then
 		go_set_active_call(0)
 	end
 
@@ -252,6 +282,7 @@ local function step_task(co, ...)
 
 	if tag == YIELD_DONE then
 		active_tasks[co] = nil
+		release_ctx(co, true)
 		if closed then
 			pcall(raw_close, co)
 		else
@@ -273,6 +304,7 @@ local function step_task(co, ...)
 	-- bare coroutine.yield() outside a user coroutine.
 	if raw_status(co) == "dead" then
 		active_tasks[co] = nil
+		release_ctx(co, true)
 		return
 	end
 	finish_task_error(co, "luatask: unexpected coroutine.yield inside plugin task")
@@ -301,8 +333,9 @@ end
 local function finish_dispatch(co, ...)
 	local cid = call_ids[co]
 	call_ids[co] = nil
+	local keep_ctx = release_ctx(co, false)
 	if cid ~= nil then
-		go_finish_call(cid, true, ...)
+		go_finish_call(cid, true, keep_ctx, ...)
 	end
 end
 
@@ -353,6 +386,9 @@ function task.fork(fn, ...)
 	end
 	local co = new_thread(fn)
 	active_tasks[co] = true
+	if running_thread ~= nil then
+		attach_ctx(co, ctx_ids[running_thread])
+	end
 	enqueue_wakeup(co, ...)
 	return co
 end
@@ -863,12 +899,13 @@ end
 
 function control.dispatch(fn, call_id, ...)
 	if closed then
-		go_finish_call(call_id, false, "luatask: scheduler is closed")
+		go_finish_call(call_id, false, false, "luatask: scheduler is closed")
 		return false
 	end
 	local co = new_thread(dispatch_wrapper)
 	active_tasks[co] = true
 	call_ids[co] = call_id
+	attach_ctx(co, call_id)
 	step_task(co, fn, ...)
 	return drain_wakeups()
 end
@@ -931,7 +968,8 @@ function control.cancel_call(call_id, err_msg)
 		end
 	end
 	pcall(raw_close, target_co)
-	go_finish_call(call_id, false, err_msg or "context canceled")
+	local keep_ctx = release_ctx(target_co, false)
+	go_finish_call(call_id, false, keep_ctx, err_msg or "context canceled")
 	return drain_wakeups()
 end
 
@@ -946,6 +984,12 @@ function control.close()
 	for co, cid in pairs(call_ids) do
 		pending_calls[#pending_calls + 1] = cid
 		call_ids[co] = nil
+	end
+	for co in pairs(ctx_ids) do
+		ctx_ids[co] = nil
+	end
+	for cid in pairs(ctx_refs) do
+		ctx_refs[cid] = nil
 	end
 
 	local to_close = {}
@@ -983,7 +1027,7 @@ function control.close()
 		pcall(raw_close, to_close[i])
 	end
 	for i = 1, #pending_calls do
-		go_finish_call(pending_calls[i], false, "luatask: scheduler is closed")
+		go_finish_call(pending_calls[i], false, false, "luatask: scheduler is closed")
 	end
 end
 
