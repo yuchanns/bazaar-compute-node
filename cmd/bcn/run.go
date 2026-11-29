@@ -21,7 +21,6 @@ import (
 func newRunCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {
 	var bootstrapPath string
 	var envFilePath string
-	var webhookAddr string
 
 	cmd := &cobra.Command{
 		Use:   "run",
@@ -104,8 +103,6 @@ func newRunCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {
 				bcn.WithDBSource(db),
 				bcn.WithPluginSource(diskPlugins),
 				bcn.WithAccessChecker(diskPlugins.AccessChecker()),
-				bcn.WithWebhookAddr(strings.TrimSpace(webhookAddr)),
-				bcn.WithBCCBinaryPath(realBinPath),
 				bcn.WithVersionCheckInterval(time.Hour),
 				bcn.WithQuotaPollInterval(15*time.Minute),
 				bcn.WithUpgradeRestartFunc(upgradeRestartFn),
@@ -132,7 +129,6 @@ func newRunCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {
 	}
 	cmd.Flags().StringVar(&bootstrapPath, "bootstrap", "", "Path to optional bootstrap.toml")
 	cmd.Flags().StringVar(&envFilePath, "env-file", "", "Optional .env / runtime.env file to load before starting (defaults to $BCN_ENV_FILE)")
-	cmd.Flags().StringVar(&webhookAddr, "webhook-addr", "", "Optional HTTP listen address for channel webhooks (e.g. 127.0.0.1:8787)")
 	return cmd
 }
 

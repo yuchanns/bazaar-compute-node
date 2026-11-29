@@ -607,16 +607,6 @@ func (s *PackageStore) AccessChecker() host.AccessChecker {
 			}
 			return nil
 
-		case host.AccessWebhook:
-			cp, err := resolvePolicy(req)
-			if err != nil {
-				return err
-			}
-			if !cp.policy.AllowWebhook {
-				return errors.New("host.webhook: webhook permission is not approved")
-			}
-			return nil
-
 		default:
 			return nil
 		}

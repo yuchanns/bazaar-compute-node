@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,10 +29,8 @@ type nodeOptions struct {
 	accessChecker        AccessChecker
 	routeEnumerator      func(ctx context.Context) ([]map[string]any, error)
 	hostModules          map[string]HostModule
-	webhookAddr          string
 	spaceNet             *spacenet.Node
 	spaceNetOptions      []spacenet.Option
-	bccBinaryPath        string
 	versionCheckInterval time.Duration
 	quotaPollInterval    time.Duration
 	upgradeRestartFn     func(ctx context.Context, targetVersion string) error
@@ -95,7 +92,7 @@ func WithPluginSource(src PluginSource) Option {
 
 // WithAccessChecker installs a unified permission check function invoked for plugin startup,
 // module preloading (including custom HostModules), network/private IP access, process execution,
-// filesystem reads, HostAPI scopes, webhooks, and environment secret lookups.
+// filesystem reads, HostAPI scopes, and environment secret lookups.
 // When omitted, all plugin actions are permitted by default.
 func WithAccessChecker(fn AccessChecker) Option {
 	return func(o *nodeOptions) error {
@@ -132,14 +129,6 @@ func WithHostModule(name string, mod HostModule) Option {
 	}
 }
 
-// WithWebhookAddr enables an embedded HTTP listener serving channel webhooks at /webhooks/<routeKey>.
-func WithWebhookAddr(addr string) Option {
-	return func(o *nodeOptions) error {
-		o.webhookAddr = strings.TrimSpace(addr)
-		return nil
-	}
-}
-
 // WithSpaceNet attaches an externally managed *spacenet.Node.
 // The caller's SpaceNet node must be constructed with all contribs returned by SpaceNetContribs().
 func WithSpaceNet(node *spacenet.Node) Option {
@@ -153,14 +142,6 @@ func WithSpaceNet(node *spacenet.Node) Option {
 func WithSpaceNetOptions(opts ...spacenet.Option) Option {
 	return func(o *nodeOptions) error {
 		o.spaceNetOptions = append(o.spaceNetOptions, opts...)
-		return nil
-	}
-}
-
-// WithBCCBinaryPath sets the executable path invoked by generated `bcc` shell shims for external CLI harnesses.
-func WithBCCBinaryPath(path string) Option {
-	return func(o *nodeOptions) error {
-		o.bccBinaryPath = strings.TrimSpace(path)
 		return nil
 	}
 }
@@ -279,7 +260,6 @@ func New(opts ...Option) (*Node, error) {
 	orch, err := orchestrator.New(orchestrator.Options{
 		HomeDir:              o.homeDir,
 		HostVersion:          hostVer,
-		BCCBinaryPath:        o.bccBinaryPath,
 		PluginSource:         toInternalPluginSource(o.pluginSource),
 		AccessChecker:        toInternalAccessChecker(o.accessChecker),
 		DBSource:             &dbSourceAdapter{src: o.dbSource},
@@ -288,7 +268,6 @@ func New(opts ...Option) (*Node, error) {
 		HostModules:          internalHostMods,
 		SpaceNet:             o.spaceNet,
 		SpaceNetOptions:      o.spaceNetOptions,
-		WebhookAddr:          o.webhookAddr,
 		Logger:               o.logger,
 		VersionCheckInterval: verInterval,
 		QuotaPollInterval:    o.quotaPollInterval,
@@ -318,7 +297,7 @@ func (n *Node) stopOrchestrator(ctx context.Context) error {
 	return n.orch.Stop(ctx)
 }
 
-// Start runs optional schema migration, starts IPC/webhooks/config watching/schedulers,
+// Start runs optional schema migration, starts IPC/config watching/schedulers,
 // reconciles initial agents and bridges, and recovers unread messages.
 func (n *Node) Start(ctx context.Context) error {
 	if n == nil || n.orch == nil {
@@ -411,14 +390,6 @@ func (n *Node) AdminToken() string {
 		return ""
 	}
 	return n.orch.AdminToken()
-}
-
-// WebhookHandler returns an http.Handler serving channel webhooks at /webhooks/<routeKey>.
-func (n *Node) WebhookHandler() http.Handler {
-	if n == nil || n.orch == nil {
-		return nil
-	}
-	return n.orch.WebhookHandler()
 }
 
 // SpaceNet returns the underlying *spacenet.Node actor runtime.

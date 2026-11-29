@@ -4,7 +4,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -12,11 +11,10 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/node/config"
 )
 
-func TestBootstrapFileCompatAndRemovedSectionsRejected(t *testing.T) {
+func TestBootstrapFileConfigPath(t *testing.T) {
 	home := t.TempDir()
 	bootPath := filepath.Join(home, "bootstrap.toml")
 
-	// Existing local file bootstrap.toml (e.g. written by bcn-migrate) continues to load cleanly.
 	cfgPath := filepath.Join(home, "config.04.toml")
 	if err := os.WriteFile(bootPath, []byte(`
 [config_source]
@@ -29,52 +27,8 @@ path = "`+filepath.ToSlash(cfgPath)+`"
 	if err != nil {
 		t.Fatalf("Load file bootstrap: %v", err)
 	}
-	if loaded.ConfigSource.Type != "file" || loaded.ConfigSource.Path != filepath.ToSlash(cfgPath) {
+	if loaded.ConfigSource.Path != filepath.ToSlash(cfgPath) {
 		t.Fatalf("unexpected config_source: %+v", loaded.ConfigSource)
-	}
-
-	// Removed plugin config_source and [db_resolver] sections must fail fast with Go SDK guidance.
-	for _, tc := range []struct {
-		name    string
-		doc     string
-		wantSub string
-	}{
-		{
-			name:    "plugin_config_source",
-			doc:     "[config_source]\ntype = \"plugin\"\nplugin = \"my-cfg\"\n",
-			wantSub: "bcn.WithConfigSource",
-		},
-		{
-			name:    "sqlite_db_resolver_rejected",
-			doc:     "[db_resolver]\ntype = \"sqlite\"\ndsn = \"custom.sqlite3\"\n",
-			wantSub: "bcn.WithDBSource",
-		},
-		{
-			name:    "plugin_db_resolver",
-			doc:     "[db_resolver]\ntype = \"plugin\"\nplugin = \"my-db\"\n",
-			wantSub: "bcn.WithDBSource",
-		},
-		{
-			name:    "postgres_cli_rejected",
-			doc:     "[db_resolver]\ntype = \"postgres\"\ndsn = \"postgres://localhost/bcn\"\n",
-			wantSub: "bcn.WithDBSource",
-		},
-		{
-			name:    "mysql_cli_rejected",
-			doc:     "[db_resolver]\ntype = \"mysql\"\ndsn = \"user:pass@tcp(localhost)/bcn\"\n",
-			wantSub: "bcn.WithDBSource",
-		},
-	} {
-		if err := os.WriteFile(bootPath, []byte(tc.doc), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		_, err := bootstrap.Load(home, "")
-		if err == nil {
-			t.Fatalf("%s: expected error, got nil", tc.name)
-		}
-		if !strings.Contains(err.Error(), tc.wantSub) {
-			t.Fatalf("%s: expected error mentioning %q, got %v", tc.name, tc.wantSub, err)
-		}
 	}
 }
 

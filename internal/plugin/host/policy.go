@@ -23,7 +23,6 @@ const (
 	AccessExec        AccessAction = "exec"
 	AccessFSRead      AccessAction = "fs_read"
 	AccessHostAPI     AccessAction = "host_api"
-	AccessWebhook     AccessAction = "webhook"
 	AccessEnv         AccessAction = "env"
 )
 

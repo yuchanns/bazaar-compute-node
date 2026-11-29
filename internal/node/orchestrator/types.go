@@ -3,7 +3,6 @@ package orchestrator
 import (
 	"context"
 	"log/slog"
-	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -43,7 +42,6 @@ const (
 type Options struct {
 	HomeDir         string
 	HostVersion     string
-	BCCBinaryPath   string
 	PluginSource    plugin.Source
 	AccessChecker   host.AccessChecker
 	DBSource        storage.DBSource
@@ -53,7 +51,6 @@ type Options struct {
 	Wheel           *timerwheel.Wheel
 	SpaceNet        *spacenet.Node
 	SpaceNetOptions []spacenet.Option
-	WebhookAddr     string
 	Logger          *slog.Logger
 
 	// Optional overrides for deterministic tests & tuning.
@@ -93,8 +90,6 @@ type Orchestrator struct {
 	activity       *ActivityTracker
 	quotaWatcher   *QuotaWatcher
 	versionWatcher *VersionWatcher
-	webhookDisp    *host.WebhookDispatcher
-	webhookSrv     *http.Server
 	attStore       *host.DiskAttachmentStore
 	kvStore        *storage.PluginKVStore
 	bccShimDir     string

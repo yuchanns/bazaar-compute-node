@@ -8,7 +8,6 @@ import (
 	"io"
 	"log/slog"
 	"math"
-	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -79,7 +78,6 @@ func New(opts Options) (*Orchestrator, error) {
 		convStore:     conversation.NewStore(opts.DBSource),
 		events:        events,
 		activity:      NewActivityTracker(),
-		webhookDisp:   host.NewWebhookDispatcher(),
 		kvStore:       storage.NewPluginKVStore(opts.DBSource),
 		agents:        make(map[string]*agentRuntime),
 		bridges:       make(map[string]*bridgeSlot),
@@ -188,6 +186,7 @@ func New(opts Options) (*Orchestrator, error) {
 	o.ipcServer.Register(bcc.MethodMessageSend, o.handleIPCMessageSend)
 	reminder.RegisterIPC(o.ipcServer, o.remStore)
 	o.registerNodeIPC()
+	o.registerBCCHTTP()
 
 	o.adminToken = o.ipcServer.IssueToken(ipc.SessionClaims{IsAdmin: true})
 	return o, nil
@@ -214,11 +213,6 @@ func (o *Orchestrator) AdminToken() string {
 		return ""
 	}
 	return o.adminToken
-}
-
-// WebhookHandler returns the HTTP handler for /webhooks/<routeKey>.
-func (o *Orchestrator) WebhookHandler() http.Handler {
-	return o.webhookDisp
 }
 
 // ConversationStore exposes the orchestrator's conversation.Store.
@@ -268,24 +262,6 @@ func (o *Orchestrator) Start(ctx context.Context) error {
 	if err := ipc.WriteAdminEndpoint(o.opts.HomeDir, o.ipcServer.Endpoint(), o.adminToken); err != nil {
 		o.Stop(context.Background())
 		return fmt.Errorf("orchestrator: write admin ipc endpoint: %w", err)
-	}
-
-	if addr := strings.TrimSpace(o.opts.WebhookAddr); addr != "" {
-		srv := &http.Server{
-			Addr:              addr,
-			Handler:           o.webhookDisp,
-			ReadHeaderTimeout: 10 * time.Second,
-		}
-		o.webhookSrv = srv
-		go func() {
-			if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				o.logger.Error("webhook server exited with error",
-					slog.String("source", "orchestrator"),
-					slog.String("addr", addr),
-					slog.String("error", err.Error()),
-				)
-			}
-		}()
 	}
 
 	initialCfg, err := o.opts.ConfigSource.Load(runCtx)
@@ -387,11 +363,6 @@ func (o *Orchestrator) Stop(ctx context.Context) error {
 	}
 	for _, ar := range agents {
 		o.stopAgentRuntime(stopCtx, ar)
-	}
-
-	if o.webhookSrv != nil {
-		_ = o.webhookSrv.Shutdown(stopCtx)
-		o.webhookSrv = nil
 	}
 
 	ipc.RemoveAdminEndpoint(o.opts.HomeDir)
@@ -676,10 +647,6 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 	ar.cfg = ac
 	ar.mu.Unlock()
 
-	for _, cs := range stagedChannels {
-		o.syncChannelWebhook(ar, cs)
-	}
-
 	// Drain active turns referencing retiring channels before tearing down outbound routing and disconnecting them.
 	for _, old := range retiringChannels {
 		o.drainChannelSlot(ctx, ar, old)
@@ -689,12 +656,6 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 			delete(ar.channels, old.cfg.ID)
 		}
 		ar.mu.Unlock()
-		// Only unregister the webhook route when the channel was removed/disabled;
-		// reconfigured same-ID channels already registered/updated their replacement route.
-		if !keptChannels[old.cfg.ID] {
-			routeKey := ar.id + "-" + old.cfg.ID
-			o.webhookDisp.Unregister(routeKey)
-		}
 		if old.adapter != nil {
 			dctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			_ = old.adapter.Disconnect(dctx)
@@ -770,7 +731,6 @@ func (o *Orchestrator) stopAgentRuntime(ctx context.Context, ar *agentRuntime) {
 	ar.mu.Unlock()
 
 	for _, cs := range chans {
-		o.webhookDisp.Unregister(ar.id + "-" + cs.cfg.ID)
 		if cs != nil && cs.adapter != nil {
 			dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			_ = cs.adapter.Disconnect(dctx)
@@ -908,35 +868,6 @@ func (o *Orchestrator) startChannelPlugin(ctx context.Context, ar *agentRuntime,
 		return nil, err
 	}
 	return slot, nil
-}
-
-func (o *Orchestrator) syncChannelWebhook(ar *agentRuntime, slot *channelSlot) {
-	if slot == nil || slot.adapter == nil {
-		return
-	}
-	routeKey := ar.id + "-" + slot.cfg.ID
-	if slot.adapter.HasCapability("webhook") {
-		if o.opts.AccessChecker != nil {
-			instID := fmt.Sprintf("agent-%s-channel-%s", ar.id, slot.cfg.ID)
-			if err := o.opts.AccessChecker(host.AccessRequest{
-				PluginID:   slot.cfg.PluginID,
-				PluginKind: string(plugin.KindChannel),
-				InstanceID: instID,
-				Action:     host.AccessWebhook,
-				Target:     routeKey,
-				Workspace:  ar.workspaceDir,
-			}); err != nil {
-				o.webhookDisp.Unregister(routeKey)
-				return
-			}
-		}
-		ad := slot.adapter
-		o.webhookDisp.Register(routeKey, func(wctx context.Context, req host.WebhookRequest) (host.WebhookResponse, error) {
-			return ad.HandleWebhook(wctx, req)
-		})
-	} else {
-		o.webhookDisp.Unregister(routeKey)
-	}
 }
 
 func (o *Orchestrator) reconcileBridges(ctx context.Context, desired []config.PluginConfig) error {
@@ -2167,37 +2098,6 @@ func (o *Orchestrator) mergeConfigSecrets(ctx context.Context, cur, incoming con
 		}
 	}
 	return out, nil
-}
-
-func (o *Orchestrator) ensureBCCShim() (string, error) {
-	binDir := filepath.Join(o.opts.HomeDir, "runtime", "bin")
-	if err := os.MkdirAll(binDir, 0o700); err != nil {
-		return "", err
-	}
-	bcnBin := strings.TrimSpace(o.opts.BCCBinaryPath)
-	if bcnBin == "" {
-		if exe, err := os.Executable(); err == nil {
-			bcnBin = exe
-		}
-	}
-	if bcnBin == "" {
-		return binDir, nil
-	}
-	if runtime.GOOS == "windows" {
-		shimPath := filepath.Join(binDir, "bcc.cmd")
-		content := fmt.Sprintf("@echo off\r\n\"%s\" bcc %%*\r\n", bcnBin)
-		if err := os.WriteFile(shimPath, []byte(content), 0o700); err != nil {
-			return "", err
-		}
-		return binDir, nil
-	}
-	shimPath := filepath.Join(binDir, "bcc")
-	escaped := strings.ReplaceAll(bcnBin, "'", `'\''`)
-	content := fmt.Sprintf("#!/bin/sh\nexec '%s' bcc \"$@\"\n", escaped)
-	if err := os.WriteFile(shimPath, []byte(content), 0o700); err != nil {
-		return "", err
-	}
-	return binDir, nil
 }
 
 func pluginConfigsEqual(a, b config.PluginConfig) bool {

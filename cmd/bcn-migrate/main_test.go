@@ -117,41 +117,6 @@ mode = "session"
 	}
 }
 
-func TestMigrateV03RejectsRemovedPluginBootstrap(t *testing.T) {
-	srcDir := t.TempDir()
-	dstDir := t.TempDir()
-
-	if err := os.WriteFile(filepath.Join(srcDir, "config.toml"), []byte("[[agents]]\nid = \"ag-1\"\nname = \"Legacy\"\n[[agents.channels]]\nid = \"ch-old\"\nkind = \"mock-ch\"\n[[agents.harnesses]]\nid = \"h-old\"\nkind = \"runner\"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	bootPath := filepath.Join(dstDir, "bootstrap.toml")
-	if err := os.WriteFile(bootPath, []byte("[config_source]\ntype = \"plugin\"\nplugin = \"mock-cfg-src\"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	var out1, errOut1 bytes.Buffer
-	cmd1 := NewRootCmd(bytes.NewReader(nil), &out1, &errOut1)
-	cmd1.SetArgs([]string{"--home", dstDir, "--from", srcDir, "--bootstrap", bootPath})
-	err := cmd1.Execute()
-	if err == nil || !strings.Contains(err.Error(), "bcn.WithConfigSource") {
-		t.Fatalf("expected plugin config_source bootstrap to fail with Go SDK guidance, got err=%v", err)
-	}
-	if _, statErr := os.Stat(filepath.Join(dstDir, "config.toml")); !os.IsNotExist(statErr) {
-		t.Fatal("destination config.toml must not be created when bootstrap validation fails")
-	}
-
-	if err := os.WriteFile(bootPath, []byte("[db_resolver]\ntype = \"plugin\"\nplugin = \"mock-db\"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	var out2, errOut2 bytes.Buffer
-	cmd2 := NewRootCmd(bytes.NewReader(nil), &out2, &errOut2)
-	cmd2.SetArgs([]string{"--home", dstDir, "--from", srcDir, "--bootstrap", bootPath, "--db-only"})
-	err = cmd2.Execute()
-	if err == nil || !strings.Contains(err.Error(), "bcn.WithDBSource") {
-		t.Fatalf("expected plugin db_resolver bootstrap to fail with Go SDK guidance, got err=%v", err)
-	}
-}
-
 func TestMigrateV03InPlaceAutoCreatesBootstrapAndIsIdempotent(t *testing.T) {
 	homeDir := t.TempDir()
 

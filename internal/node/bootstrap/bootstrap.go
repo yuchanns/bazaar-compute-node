@@ -222,23 +222,8 @@ func Load(homeDir, overridePath string) (Bootstrap, error) {
 		cfg.Logging.Dir = filepath.Clean(cfg.Logging.Dir)
 	}
 
-	cfg.ConfigSource.Type = strings.ToLower(strings.TrimSpace(cfg.ConfigSource.Type))
-	if cfg.ConfigSource.Type == "" {
-		cfg.ConfigSource.Type = "file"
-	}
-	switch cfg.ConfigSource.Type {
-	case "file":
-		if strings.TrimSpace(cfg.ConfigSource.Path) == "" {
-			cfg.ConfigSource.Path = def.ConfigSource.Path
-		}
-	case "plugin":
-		return Bootstrap{}, errors.New(`bootstrap: config_source type "plugin" is no longer supported; embed bazaar-compute-node as a Go SDK via bcn.WithConfigSource instead`)
-	default:
-		return Bootstrap{}, fmt.Errorf("bootstrap: unsupported config_source type %q (standalone CLI supports \"file\"; use Go SDK bcn.WithConfigSource for custom sources)", cfg.ConfigSource.Type)
-	}
-
-	if md.IsDefined("db_resolver") {
-		return Bootstrap{}, errors.New(`bootstrap: [db_resolver] is not supported in standalone CLI (SQLite is always stored at <home>/node.sqlite3); embed bazaar-compute-node as a Go SDK via bcn.WithDBSource for custom databases`)
+	if strings.TrimSpace(cfg.ConfigSource.Path) == "" {
+		cfg.ConfigSource.Path = def.ConfigSource.Path
 	}
 
 	return cfg, nil

@@ -38,7 +38,6 @@ const (
 	AccessExec        AccessAction = AccessAction(host.AccessExec)
 	AccessFSRead      AccessAction = AccessAction(host.AccessFSRead)
 	AccessHostAPI     AccessAction = AccessAction(host.AccessHostAPI)
-	AccessWebhook     AccessAction = AccessAction(host.AccessWebhook)
 	AccessEnv         AccessAction = AccessAction(host.AccessEnv)
 )
 
