@@ -9,18 +9,24 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin/host"
+	"github.com/yuchanns/bazaar-compute-node/internal/sqlitedialect"
 )
 
 func openInternalTestSQLite(t *testing.T) *DB {
 	t.Helper()
+	d := sqlitedialect.New()
 	db, err := Open(context.Background(), Target{
 		DriverName:   "sqlite",
 		DSN:          "file:" + t.Name() + "?mode=memory&cache=shared",
-		Dialect:      NewSQLiteDialect(),
+		Dialect:      d,
 		MaxOpenConns: 1,
 	})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
+	}
+	if err := d.Migrate(context.Background(), db.SQL); err != nil {
+		_ = db.Close()
+		t.Fatalf("Migrate: %v", err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
 	return db

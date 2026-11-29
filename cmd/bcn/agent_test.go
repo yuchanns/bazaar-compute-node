@@ -16,16 +16,11 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
 )
 
-func TestAgentCommandsHonorBootstrapConfigSource(t *testing.T) {
+func TestAgentCommandsHonorConfigFlag(t *testing.T) {
 	home := t.TempDir()
 	customCfgPath := filepath.Join(t.TempDir(), "custom-business-config.toml")
 
-	bootContent := "[config_source]\ntype = \"file\"\npath = \"" + filepath.ToSlash(customCfgPath) + "\"\n"
-	if err := os.WriteFile(filepath.Join(home, "bootstrap.toml"), []byte(bootContent), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	out, _, err := runCLI(home, "", false, "agent", "add",
+	out, _, err := runCLI(home, "", false, "agent", "--config", customCfgPath, "add",
 		"--name", "CustomSourceBot",
 		"--channel", "mock-ch",
 		"--harness", "mock-h",
@@ -38,7 +33,7 @@ func TestAgentCommandsHonorBootstrapConfigSource(t *testing.T) {
 	}
 
 	if _, err := os.Stat(filepath.Join(home, "config.toml")); !os.IsNotExist(err) {
-		t.Fatalf("expected default config.toml not to be written when bootstrap.toml overrides path")
+		t.Fatalf("expected default config.toml not to be written when --config overrides path")
 	}
 	loadedCfg, err := (&config.FileStore{Path: customCfgPath}).Load()
 	if err != nil {
@@ -48,23 +43,23 @@ func TestAgentCommandsHonorBootstrapConfigSource(t *testing.T) {
 		t.Fatalf("expected default --idle-timeout 0 (0.3 parity), got %+v", loadedCfg.Agents)
 	}
 
-	listOut, _, err := runCLI(home, "", false, "agent", "list")
+	listOut, _, err := runCLI(home, "", false, "agent", "--config", customCfgPath, "list")
 	if err != nil || !strings.Contains(listOut, "CustomSourceBot") {
-		t.Fatalf("agent list did not read custom bootstrap source: out=%q err=%v", listOut, err)
+		t.Fatalf("agent list did not read custom --config source: out=%q err=%v", listOut, err)
 	}
 
-	if _, _, err := runCLI(home, "", false, "agent", "edit", "CustomSourceBot", "--name", "RenamedBot"); err != nil {
+	if _, _, err := runCLI(home, "", false, "agent", "--config", customCfgPath, "edit", "CustomSourceBot", "--name", "RenamedBot"); err != nil {
 		t.Fatalf("agent edit failed: %v", err)
 	}
-	listOut, _, err = runCLI(home, "", false, "agent", "list")
+	listOut, _, err = runCLI(home, "", false, "agent", "--config", customCfgPath, "list")
 	if err != nil || !strings.Contains(listOut, "RenamedBot") {
 		t.Fatalf("agent list missing renamed agent: out=%q err=%v", listOut, err)
 	}
 
-	if _, _, err := runCLI(home, "", false, "agent", "remove", "RenamedBot"); err != nil {
+	if _, _, err := runCLI(home, "", false, "agent", "--config", customCfgPath, "remove", "RenamedBot"); err != nil {
 		t.Fatalf("agent remove failed: %v", err)
 	}
-	listOut, _, err = runCLI(home, "", false, "agent", "list")
+	listOut, _, err = runCLI(home, "", false, "agent", "--config", customCfgPath, "list")
 	if err != nil || !strings.Contains(listOut, "No agents configured.") {
 		t.Fatalf("expected empty agent list after remove, got out=%q err=%v", listOut, err)
 	}

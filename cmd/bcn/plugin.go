@@ -16,14 +16,14 @@ import (
 
 func newPluginCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {
 	var discoveryTopic string
-	var bootstrapPath string
+	var configPath string
 
 	pluginCmd := &cobra.Command{
 		Use:   "plugin",
 		Short: "Manage Bazaar Compute Node plugins and permissions",
 	}
 	pluginCmd.PersistentFlags().StringVar(&discoveryTopic, "topic", "", "GitHub discovery topic override (default "+plugin.DiscoveryTopic+")")
-	pluginCmd.PersistentFlags().StringVar(&bootstrapPath, "bootstrap", "", "Path to optional bootstrap.toml")
+	pluginCmd.PersistentFlags().StringVar(&configPath, "config", "", "Path to optional config.toml")
 
 	getStoreOnly := func() (*plugin.PackageStore, error) {
 		home, err := resolveHome()
@@ -49,7 +49,7 @@ func newPluginCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command
 			topic = strings.TrimSpace(env.DiscoveryTopic)
 		}
 		if topic == "" {
-			if cfg, err := loadConfiguredConfig(ctx, home, bootstrapPath); err == nil && strings.TrimSpace(cfg.DiscoveryTopic) != "" {
+			if cfg, err := loadConfiguredConfig(ctx, home, configPath); err == nil && strings.TrimSpace(cfg.DiscoveryTopic) != "" {
 				topic = strings.TrimSpace(cfg.DiscoveryTopic)
 			}
 		}

@@ -199,21 +199,6 @@ func (ar *agentRuntime) wakeMessage(ctx context.Context, conv conversation.Conve
 	})
 }
 
-func (ar *agentRuntime) nextUpgradeNotice(prevAnnounced string) (available, installed, nextAnnounced string) {
-	orch := ar.orch
-	if orch.versionWatcher == nil {
-		return "", "", prevAnnounced
-	}
-	avail := strings.TrimSpace(orch.versionWatcher.AvailableVersion())
-	if avail == "" {
-		return "", "", ""
-	}
-	if prevAnnounced == avail {
-		return "", "", prevAnnounced
-	}
-	return avail, orch.hostVersion(), avail
-}
-
 func (ar *agentRuntime) buildInboxNoticeMessages(ctx context.Context, msgs []conversation.Message) []templates.InboxNoticeMessage {
 	convCache := make(map[string]conversation.Conversation)
 	targetCache := make(map[string]string)
@@ -246,28 +231,26 @@ func (ar *agentRuntime) buildInboxNoticeMessages(ctx context.Context, msgs []con
 	return out
 }
 
-func (ar *agentRuntime) buildTurnNotice(ctx context.Context, scopeID, prevUpgrade string) (string, []conversation.Message, string, error) {
+func (ar *agentRuntime) buildTurnNotice(ctx context.Context, scopeID string, prevNotices map[string]string) (string, []conversation.Message, map[string]string, error) {
 	summary, err := ar.orch.convStore.UnreadSummary(ctx, ar.id, scopeID, 100)
 	if err != nil {
-		return "", nil, prevUpgrade, err
+		return "", nil, prevNotices, err
 	}
 	if summary == nil || len(summary.Messages) == 0 {
-		return "", nil, prevUpgrade, nil
+		return "", nil, prevNotices, nil
 	}
 	items := ar.buildInboxNoticeMessages(ctx, summary.Messages)
-	avail, installed, nextUpgrade := ar.nextUpgradeNotice(prevUpgrade)
+	pending, nextNotices := ar.orch.pendingNotices(prevNotices)
 	text, err := templates.RenderInboxNotice(templates.InboxNoticeInput{
 		Messages:                items,
 		TotalUnreadCount:        summary.Total,
 		ClosingBracketOnOwnLine: true,
-		Distribution:            "bazaar-compute",
-		UpgradeVersion:          avail,
-		InstalledVersion:        installed,
+		Notices:                 pending,
 	})
 	if err != nil {
-		return "", nil, nextUpgrade, err
+		return "", nil, prevNotices, err
 	}
-	return text, summary.Messages, nextUpgrade, nil
+	return text, summary.Messages, nextNotices, nil
 }
 
 func (ar *agentRuntime) collectReadyAttachments(unreadMsgs []conversation.Message) ([]string, []harness.TurnAttachment) {
@@ -307,11 +290,11 @@ func (ar *agentRuntime) steerActiveHarnessTurn(
 	sessionID, turnID string,
 	items []wakeupItem,
 	itemIDs []uint64,
-	prevUpgrade string,
-) (accepted bool, freshIDs []uint64, nextUpgrade string) {
-	nextUpgrade = prevUpgrade
+	prevNotices map[string]string,
+) (accepted bool, freshIDs []uint64, nextNotices map[string]string) {
+	nextNotices = prevNotices
 	if slot == nil || slot.adapter == nil {
-		return false, nil, nextUpgrade
+		return false, nil, nextNotices
 	}
 
 	fresh := make([]wakeupItem, 0, len(items))
@@ -326,7 +309,7 @@ func (ar *agentRuntime) steerActiveHarnessTurn(
 		}
 	}
 	if len(fresh) == 0 {
-		return true, nil, nextUpgrade
+		return true, nil, nextNotices
 	}
 
 	summary, _ := ar.orch.convStore.UnreadSummary(ctx, ar.id, scopeID, 0)
@@ -338,18 +321,15 @@ func (ar *agentRuntime) steerActiveHarnessTurn(
 	for i, it := range fresh {
 		msgs[i] = it.message
 	}
-	avail, installed, nextUp := ar.nextUpgradeNotice(prevUpgrade)
-	nextUpgrade = nextUp
+	pending, candidateNext := ar.orch.pendingNotices(prevNotices)
 	text, err := templates.RenderInboxNotice(templates.InboxNoticeInput{
 		Messages:                ar.buildInboxNoticeMessages(ctx, msgs),
 		TotalUnreadCount:        total,
 		ClosingBracketOnOwnLine: false,
-		Distribution:            "bazaar-compute",
-		UpgradeVersion:          avail,
-		InstalledVersion:        installed,
+		Notices:                 pending,
 	})
 	if err != nil {
-		return false, freshIDs, nextUpgrade
+		return false, freshIDs, nextNotices
 	}
 
 	steerCtx, cancel := context.WithTimeout(ctx, defaultOpenSessionTimeout)
@@ -358,7 +338,10 @@ func (ar *agentRuntime) steerActiveHarnessTurn(
 	if steerErr != nil {
 		ok = false
 	}
-	return ok, freshIDs, nextUpgrade
+	if ok {
+		nextNotices = candidateNext
+	}
+	return ok, freshIDs, nextNotices
 }
 
 func providerThreadSettingKey(actorID, harnessID string) string {

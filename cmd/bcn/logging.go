@@ -1,28 +1,210 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	"github.com/BurntSushi/toml"
 	phuslog "github.com/phuslu/log"
-
-	"github.com/yuchanns/bazaar-compute-node/internal/node/bootstrap"
 )
 
 const (
-	nodeLogFilename    = "bcn.log"
-	serviceLogFilename = "service.log"
-	rotatedTimeFormat  = "2006-01-02T15-04-05.000000000"
+	nodeLogFilename         = "bcn.log"
+	serviceLogFilename      = "service.log"
+	rotatedTimeFormat       = "2006-01-02T15-04-05.000000000"
+	defaultLogMaxSizeBytes  = int64(20 * 1024 * 1024) // 20 MiB
+	defaultLogRetentionDays = 7
 )
 
-var rotatedTimestampRe = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:\.\d+)?$`)
+var (
+	rotatedTimestampRe = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:\.\d+)?$`)
+	byteSizeRe         = regexp.MustCompile(`(?i)^\s*([0-9]+(?:\.[0-9]+)?)\s*(b|kb|kib|k|mb|mib|m|gb|gib|g)?\s*$`)
+)
+
+// LoggingConfig configures CLI rotating local log files (daily + size-capped),
+// optionally declared under [logging] in config.toml.
+type LoggingConfig struct {
+	Dir           string `toml:"dir,omitempty"`
+	Level         string `toml:"level,omitempty"`
+	Format        string `toml:"format,omitempty"`
+	MaxSize       string `toml:"max_size,omitempty"`
+	RetentionDays int    `toml:"retention_days,omitempty"`
+}
+
+func defaultLoggingConfig(homeDir string) LoggingConfig {
+	return LoggingConfig{
+		Dir:           filepath.Join(homeDir, "logs"),
+		Level:         "info",
+		Format:        "json",
+		MaxSize:       "20MiB",
+		RetentionDays: defaultLogRetentionDays,
+	}
+}
+
+func (c LoggingConfig) slogLevel() (slog.Level, error) {
+	return parseLogLevel(c.Level)
+}
+
+func (c LoggingConfig) maxSizeBytes() (int64, error) {
+	return parseByteSize(c.MaxSize)
+}
+
+func parseLogLevel(raw string) (slog.Level, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "info":
+		return slog.LevelInfo, nil
+	case "debug":
+		return slog.LevelDebug, nil
+	case "warn", "warning":
+		return slog.LevelWarn, nil
+	case "error":
+		return slog.LevelError, nil
+	default:
+		return slog.LevelInfo, fmt.Errorf("invalid log level %q (expected debug, info, warn, or error)", raw)
+	}
+}
+
+func parseLogFormat(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "json":
+		return "json", nil
+	case "text":
+		return "text", nil
+	default:
+		return "", fmt.Errorf("invalid log format %q (expected json or text)", raw)
+	}
+}
+
+func parseByteSize(raw string) (int64, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return defaultLogMaxSizeBytes, nil
+	}
+	m := byteSizeRe.FindStringSubmatch(s)
+	if m == nil {
+		return 0, fmt.Errorf("invalid max_size %q (expected e.g. 20MB, 20MiB, 512KB, or bytes)", raw)
+	}
+	val, err := strconv.ParseFloat(m[1], 64)
+	if err != nil || val <= 0 {
+		return 0, fmt.Errorf("max_size %q must be positive", raw)
+	}
+	var mult float64
+	switch strings.ToLower(m[2]) {
+	case "", "b":
+		mult = 1
+	case "k", "kb":
+		mult = 1000
+	case "kib":
+		mult = 1024
+	case "m", "mb":
+		mult = 1000 * 1000
+	case "mib":
+		mult = 1024 * 1024
+	case "g", "gb":
+		mult = 1000 * 1000 * 1000
+	case "gib":
+		mult = 1024 * 1024 * 1024
+	default:
+		return 0, fmt.Errorf("unsupported size unit in %q", raw)
+	}
+	bytes := val * mult
+	if !(bytes >= 1 && bytes <= float64(1<<50)) {
+		return 0, fmt.Errorf("max_size %q out of range", raw)
+	}
+	return int64(bytes), nil
+}
+
+func expandHomeDir(p string) string {
+	if p == "~" {
+		if uHome, err := os.UserHomeDir(); err == nil {
+			return uHome
+		}
+		return p
+	}
+	if strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		if uHome, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(uHome, p[2:])
+		}
+	}
+	return p
+}
+
+// loadCLILoggingConfig reads optional [logging] (and legacy top-level log_level) from config.toml,
+// falling back to zero-config local defaults under <home>/logs.
+func loadCLILoggingConfig(homeDir, configPath string) (LoggingConfig, error) {
+	def := defaultLoggingConfig(homeDir)
+	p := resolveConfigPath(homeDir, configPath)
+	raw, err := os.ReadFile(p)
+	if errors.Is(err, os.ErrNotExist) {
+		return def, nil
+	}
+	if err != nil {
+		return LoggingConfig{}, fmt.Errorf("logging: read %s: %w", p, err)
+	}
+	var doc struct {
+		LogLevel string        `toml:"log_level"`
+		Logging  LoggingConfig `toml:"logging"`
+	}
+	doc.Logging = def
+	doc.Logging.Level = ""
+	md, err := toml.Decode(string(raw), &doc)
+	if err != nil {
+		return LoggingConfig{}, fmt.Errorf("logging: decode %s: %w", p, err)
+	}
+	cfg := doc.Logging
+	switch {
+	case strings.TrimSpace(cfg.Level) != "":
+		cfg.Level = strings.ToLower(strings.TrimSpace(cfg.Level))
+	case strings.TrimSpace(doc.LogLevel) != "":
+		cfg.Level = strings.ToLower(strings.TrimSpace(doc.LogLevel))
+	default:
+		cfg.Level = def.Level
+	}
+	if _, err := parseLogLevel(cfg.Level); err != nil {
+		return LoggingConfig{}, fmt.Errorf("logging: %w", err)
+	}
+	if strings.TrimSpace(cfg.Format) == "" {
+		cfg.Format = def.Format
+	}
+	format, err := parseLogFormat(cfg.Format)
+	if err != nil {
+		return LoggingConfig{}, fmt.Errorf("logging: %w", err)
+	}
+	cfg.Format = format
+	if strings.TrimSpace(cfg.MaxSize) == "" {
+		cfg.MaxSize = def.MaxSize
+	}
+	if _, err := parseByteSize(cfg.MaxSize); err != nil {
+		return LoggingConfig{}, fmt.Errorf("logging: %w", err)
+	}
+	if md.IsDefined("logging", "retention_days") {
+		if cfg.RetentionDays < 1 {
+			return LoggingConfig{}, fmt.Errorf("logging: retention_days must be >= 1 (got %d)", cfg.RetentionDays)
+		}
+	} else if cfg.RetentionDays <= 0 {
+		cfg.RetentionDays = def.RetentionDays
+	}
+	cfg.Dir = strings.TrimSpace(cfg.Dir)
+	if cfg.Dir == "" {
+		cfg.Dir = def.Dir
+	} else {
+		cfg.Dir = expandHomeDir(cfg.Dir)
+		if !filepath.IsAbs(cfg.Dir) {
+			cfg.Dir = filepath.Join(homeDir, cfg.Dir)
+		}
+		cfg.Dir = filepath.Clean(cfg.Dir)
+	}
+	return cfg, nil
+}
 
 // dailyFileWriter wraps phuslu/log's FileWriter (which handles size rotation, symlinks,
 // and backup cleanup) and calls FileWriter.Rotate() lock-free via atomic CAS on local midnight rollover.
@@ -50,18 +232,18 @@ func (d *dailyFileWriter) Close() error {
 	return d.fw.Close()
 }
 
-func openRotatingFileWriter(cfg bootstrap.LoggingConfig, filename string) (*dailyFileWriter, error) {
+func openRotatingFileWriter(cfg LoggingConfig, filename string) (*dailyFileWriter, error) {
 	dir := strings.TrimSpace(cfg.Dir)
 	if dir == "" {
 		return nil, fmt.Errorf("logging: dir is required")
 	}
-	maxBytes, err := cfg.MaxSizeBytes()
+	maxBytes, err := cfg.maxSizeBytes()
 	if err != nil {
 		return nil, err
 	}
 	retentionDays := cfg.RetentionDays
 	if retentionDays <= 0 {
-		retentionDays = bootstrap.DefaultLogRetentionDays
+		retentionDays = defaultLogRetentionDays
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("logging: create log dir %s: %w", dir, err)
@@ -138,12 +320,12 @@ func newRetentionCleaner(retentionDays int) func(filename string, maxBackups int
 }
 
 // openNodeLogger constructs a standard *slog.Logger backed by phuslu/log's rotating FileWriter.
-func openNodeLogger(cfg bootstrap.LoggingConfig) (*slog.Logger, io.Closer, error) {
-	lvl, err := cfg.SlogLevel()
+func openNodeLogger(cfg LoggingConfig) (*slog.Logger, io.Closer, error) {
+	lvl, err := cfg.slogLevel()
 	if err != nil {
 		return nil, nil, err
 	}
-	format, err := bootstrap.ParseLogFormat(cfg.Format)
+	format, err := parseLogFormat(cfg.Format)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -162,6 +344,6 @@ func openNodeLogger(cfg bootstrap.LoggingConfig) (*slog.Logger, io.Closer, error
 }
 
 // openServiceLogWriter opens a rotating service.log writer for `bcn service supervise`.
-func openServiceLogWriter(cfg bootstrap.LoggingConfig) (io.WriteCloser, error) {
+func openServiceLogWriter(cfg LoggingConfig) (io.WriteCloser, error) {
 	return openRotatingFileWriter(cfg, serviceLogFilename)
 }

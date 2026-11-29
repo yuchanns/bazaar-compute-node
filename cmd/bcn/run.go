@@ -13,13 +13,11 @@ import (
 	"github.com/spf13/cobra"
 
 	bcn "github.com/yuchanns/bazaar-compute-node"
-	"github.com/yuchanns/bazaar-compute-node/internal/node/bootstrap"
 	"github.com/yuchanns/bazaar-compute-node/internal/service"
-	"github.com/yuchanns/bazaar-compute-node/internal/upgrade"
 )
 
 func newRunCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {
-	var bootstrapPath string
+	var configPath string
 	var envFilePath string
 
 	cmd := &cobra.Command{
@@ -48,64 +46,34 @@ func newRunCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {
 					}
 				}
 			}
-			boot, err := bootstrap.Load(home, bootstrapPath)
+
+			cfgPath := resolveConfigPath(home, configPath)
+			logCfg, err := loadCLILoggingConfig(home, cfgPath)
 			if err != nil {
 				return err
 			}
-			nodeLogger, logCloser, err := openNodeLogger(boot.Logging)
+			nodeLogger, logCloser, err := openNodeLogger(logCfg)
 			if err != nil {
 				return fmt.Errorf("open node log: %w", err)
 			}
 			defer func() { _ = logCloser.Close() }()
 
-			sigCtx, stopSig := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+			ctx, stopSig := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stopSig()
-			ctx, cancelRun := context.WithCancel(sigCtx)
-			defer cancelRun()
 
 			db, err := openBCNSQLite(ctx, filepath.Join(home, "node.sqlite3"))
 			if err != nil {
 				return err
 			}
 
-			realBinPath := strings.TrimSpace(os.Getenv("BCN_BINARY_PATH"))
-			if realBinPath == "" {
-				if exe, exeErr := os.Executable(); exeErr == nil {
-					realBinPath = exe
-				}
-			}
-
-			supervised := strings.TrimSpace(os.Getenv("BCN_SUPERVISED")) == "1"
-			upgradeRestartFn := func(uctx context.Context, targetVersion string) error {
-				res, err := upgrade.Apply(uctx, upgrade.Options{
-					CurrentVersion: HostVersion,
-					TargetTag:      targetVersion,
-					TargetPath:     realBinPath,
-				})
-				if err != nil {
-					return err
-				}
-				// Only trigger exit-based restart when running under a supervisor so a foreground
-				// `bcn run` process is never shut down without a supervisor to relaunch the upgraded binary.
-				if res.Applied && supervised {
-					time.AfterFunc(250*time.Millisecond, cancelRun)
-				}
-				return nil
-			}
-
 			diskPlugins := newDiskPluginSource(home, HostVersion)
 
 			node, err := bcn.New(
 				bcn.WithHomeDir(home),
-				bcn.WithHostVersion(HostVersion),
 				bcn.WithLogger(nodeLogger),
-				bcn.WithConfigSource(bcn.NewFileConfigSource(boot.ConfigSource.Path)),
+				bcn.WithConfigSource(bcn.NewFileConfigSource(cfgPath)),
 				bcn.WithDBSource(db),
 				bcn.WithPluginSource(diskPlugins),
-				bcn.WithAccessChecker(diskPlugins.AccessChecker()),
-				bcn.WithVersionCheckInterval(time.Hour),
-				bcn.WithQuotaPollInterval(15*time.Minute),
-				bcn.WithUpgradeRestartFunc(upgradeRestartFn),
 			)
 			if err != nil {
 				_ = db.Close()
@@ -117,8 +85,11 @@ func newRunCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {
 				return err
 			}
 
+			stopVersionWatcher := startUpgradeNoticeWatcher(ctx, node, HostVersion, time.Hour)
+			defer stopVersionWatcher()
+
 			ui := newCLIUI(env, cmd.OutOrStdout())
-			printRunSummary(ui, home, boot.Logging.Dir, node)
+			printRunSummary(ui, home, logCfg.Dir, node)
 			<-ctx.Done()
 
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -127,7 +98,7 @@ func newRunCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&bootstrapPath, "bootstrap", "", "Path to optional bootstrap.toml")
+	cmd.Flags().StringVar(&configPath, "config", "", "Path to optional config.toml (default $BCN_CONFIG or <home>/config.toml)")
 	cmd.Flags().StringVar(&envFilePath, "env-file", "", "Optional .env / runtime.env file to load before starting (defaults to $BCN_ENV_FILE)")
 	return cmd
 }

@@ -27,7 +27,7 @@ type PluginInfo struct {
 	InstanceID string
 }
 
-// AccessAction identifies the category of plugin action evaluated by an AccessChecker.
+// AccessAction identifies the category of plugin action evaluated by a PluginAccessChecker.
 type AccessAction string
 
 const (
@@ -50,17 +50,12 @@ type AccessRequest struct {
 	Workspace string
 }
 
-// AccessChecker decides whether a plugin action is permitted.
-// Returning nil permits the action; returning a non-nil error rejects it.
-// When omitted from bcn.New, all plugin actions are permitted by default.
-type AccessChecker func(req AccessRequest) error
-
-func toInternalAccessChecker(fn AccessChecker) host.AccessChecker {
-	if fn == nil {
+func toInternalPluginAccessChecker(checker PluginAccessChecker) host.AccessChecker {
+	if checker == nil {
 		return nil
 	}
 	return func(req host.AccessRequest) error {
-		return fn(AccessRequest{
+		return checker.CheckAccess(AccessRequest{
 			Plugin: PluginInfo{
 				ID:         req.PluginID,
 				Kind:       PluginKind(req.PluginKind),
@@ -85,8 +80,8 @@ type HostAsyncFunc func(ctx context.Context, info PluginInfo, args []any) (any, 
 
 // HostModule defines a custom Go-backed Lua module exposed via require("<name>") inside
 // sandboxed Lua plugin VMs (registered via WithHostModule).
-// Access control, if needed, is configured uniformly via WithAccessChecker (AccessModule)
-// or checked directly inside the Go callbacks using info.
+// Access control, if needed, is enforced via PluginAccessChecker (AccessModule) on the
+// PluginSource or checked directly inside the Go callbacks using info.
 type HostModule struct {
 	// Sync registers non-blocking Go functions exposed as fields on the module table.
 	Sync map[string]HostSyncFunc

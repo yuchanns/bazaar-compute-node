@@ -16,9 +16,9 @@
     <string>--env-file</string>
     <string>{{.EnvFile}}</string>
 {{- end}}
-{{- if .Bootstrap}}
-    <string>--bootstrap</string>
-    <string>{{.Bootstrap}}</string>
+{{- if .Config}}
+    <string>--config</string>
+    <string>{{.Config}}</string>
 {{- end}}
   </array>
   <key>EnvironmentVariables</key>

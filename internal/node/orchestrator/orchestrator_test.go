@@ -26,7 +26,6 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin/host"
 	"github.com/yuchanns/bazaar-compute-node/internal/storage/sqlitetest"
-	"github.com/yuchanns/bazaar-compute-node/internal/upgrade"
 )
 
 func installInlinePlugin(t *testing.T, store *plugin.PackageStore, manifestJSON, luaCode string) {
@@ -540,12 +539,10 @@ func newTestOrchestrator(t *testing.T, cfg config.Config, mutateOpts func(*orche
 		AccessChecker:        store.AccessChecker(),
 		DBSource:             db,
 		SteerDebounce:        80 * time.Millisecond,
-		ApprovalTimeout:      2 * time.Second,
-		TurnTimeout:          10 * time.Second,
-		QuotaPollInterval:    -1,
-		VersionCheckInterval: -1,
-		OpenSessionRetries:   &zero,
-		OpenRetryBaseDelay:   10 * time.Millisecond,
+		ApprovalTimeout:    2 * time.Second,
+		TurnTimeout:        10 * time.Second,
+		OpenSessionRetries: &zero,
+		OpenRetryBaseDelay: 10 * time.Millisecond,
 	}
 	if mutateOpts != nil {
 		mutateOpts(&opts)
@@ -1156,11 +1153,7 @@ func TestDangerFullAccessAutoApprovesWithExplicitScopeAndReminderWakesAgent(t *t
 			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
 		}},
 	}
-	orch, _ := newTestOrchestrator(t, cfg, func(o *orchestrator.Options) {
-		o.VersionCheckFn = func(context.Context) (*upgrade.Result, error) {
-			return &upgrade.Result{CurrentVersion: "0.4.0", LatestVersion: "0.4.9", UpToDate: false}, nil
-		}
-	})
+	orch, _ := newTestOrchestrator(t, cfg, nil)
 
 	// Seed an approved inbound message + schedule a short reminder anchored to it.
 	rec, err := orch.ConversationStore().RecordInbound(t.Context(), agentID, "ch-1", "bot-1", conversationInbound("dm:u1", "rem-anchor-1", "human-1"), conversation.ReviewApproved)
@@ -1190,15 +1183,15 @@ func TestDangerFullAccessAutoApprovesWithExplicitScopeAndReminderWakesAgent(t *t
 		t.Fatalf("expected explicit scoped decision 'approve:session' (never bare 'approve'), got %v", got)
 	}
 
-	// Verify node.check_updates & node.info control methods work cleanly via Admin IPC.
+	// Verify node.info control method works cleanly via Admin IPC.
 	var info map[string]any
 	if err := ipc.Call(t.Context(), orch.IPCEndpoint(), orch.AdminToken(), "control.call", map[string]any{
-		"method": "node.check_updates",
+		"method": "node.info",
 	}, &info); err != nil {
-		t.Fatalf("control.call node.check_updates: %v", err)
+		t.Fatalf("control.call node.info: %v", err)
 	}
-	if info["availableVersion"] != "0.4.9" {
-		t.Fatalf("expected availableVersion=0.4.9, got %+v", info)
+	if info["version"] != "0.4.0" {
+		t.Fatalf("expected version=0.4.0, got %+v", info)
 	}
 
 	// Verify `bcc node version` subcommand over IPC.
@@ -1375,9 +1368,7 @@ write_only = true
 		HostVersion:          "0.4.0",
 		PluginSource:         store,
 		AccessChecker:        store.AccessChecker(),
-		DBSource:             db,
-		QuotaPollInterval:    -1,
-		VersionCheckInterval: -1,
+		DBSource:      db,
 	})
 	if err != nil {
 		t.Fatalf("orchestrator.New: %v", err)
@@ -1734,9 +1725,6 @@ func TestStartupUnreadRecoveryMaterializesPendingAttachments(t *testing.T) {
 		t.Fatalf("storage.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	if err := db.Migrate(t.Context()); err != nil {
-		t.Fatalf("db.Migrate: %v", err)
-	}
 
 	attStore, err := host.NewDiskAttachmentStore(filepath.Join(home, "attachments"))
 	if err != nil {
@@ -1795,11 +1783,9 @@ func TestStartupUnreadRecoveryMaterializesPendingAttachments(t *testing.T) {
 		HostVersion:          "0.4.0",
 		PluginSource:         store,
 		AccessChecker:        store.AccessChecker(),
-		DBSource:             db,
-		QuotaPollInterval:    -1,
-		VersionCheckInterval: -1,
-		OpenSessionRetries:   &zero,
-		OpenRetryBaseDelay:   10 * time.Millisecond,
+		DBSource:           db,
+		OpenSessionRetries: &zero,
+		OpenRetryBaseDelay: 10 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("orchestrator.New: %v", err)
@@ -1830,45 +1816,102 @@ func TestStartupUnreadRecoveryMaterializesPendingAttachments(t *testing.T) {
 	}
 }
 
-func TestBCCNodeUpgradeAppliesUpgradeCallTimeoutAndSucceeds(t *testing.T) {
+func TestHostNoticeDeliveredOncePerSessionAndReDeliveredOnChange(t *testing.T) {
 	chSrv := newFakeChannelServer(t)
 	harnSrv := newFakeHarnessServer(t)
 
-	var gotTarget string
-	var gotRemaining time.Duration
+	var (
+		mu      sync.Mutex
+		prompts []string
+	)
+	harnSrv.nextAction = func(turn map[string]any) map[string]any {
+		input, _ := turn["inputText"].(string)
+		mu.Lock()
+		prompts = append(prompts, input)
+		mu.Unlock()
+		return map[string]any{"events": []map[string]any{{"type": "turn_completed"}}}
+	}
+
 	agentID := config.NewAgentID()
 	cfg := config.Config{
 		Version: config.CurrentVersion,
 		Agents: []config.AgentConfig{{
 			ID:        agentID,
-			Name:      "UpgradeBot",
+			Name:      "NoticeBot",
 			Mode:      config.ModeSession,
 			Sandbox:   config.SandboxWorkspaceWrite,
 			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
 			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
 		}},
 	}
-	orch, _ := newTestOrchestrator(t, cfg, func(o *orchestrator.Options) {
-		o.UpgradeRestartFn = func(ctx context.Context, targetVersion string) error {
-			gotTarget = targetVersion
-			if d, ok := ctx.Deadline(); ok {
-				gotRemaining = time.Until(d)
-			}
-			return nil
-		}
-	})
+	orch, _ := newTestOrchestrator(t, cfg, nil)
 
-	// Run with deadline-free context (context.Background) to verify upgrade path applies ipc.UpgradeCallTimeout.
-	var outBuf, errBuf strings.Builder
-	code := bcc.RunCLI(context.Background(), &bcc.Client{Endpoint: orch.IPCEndpoint(), Token: orch.AdminToken()},
-		[]string{"node", "upgrade", "--version", "0.4.9"}, nil, &outBuf, &errBuf, bcc.CLIOptions{
-			Extra: map[string]bcc.SubcommandHandler{"node": orchestrator.NodeBCCSubcommand()},
-		})
-	if code != 0 || gotTarget != "0.4.9" || !strings.Contains(outBuf.String(), "Upgraded bcn from 0.4.0 to 0.4.9.") {
-		t.Fatalf("bcc node upgrade failed: code=%d target=%q out=%q err=%q", code, gotTarget, outBuf.String(), errBuf.String())
+	// Approve conversation via an initial seeded message, then mark it read.
+	if _, err := orch.ConversationStore().RecordInbound(t.Context(), agentID, "ch-1", "bot-1", conversationInbound("dm:u-notice", "seed-1", "alice"), conversation.ReviewApproved); err != nil {
+		t.Fatalf("seed inbound: %v", err)
 	}
-	if gotRemaining <= ipc.DefaultCallTimeout {
-		t.Fatalf("expected upgrade deadline > DefaultCallTimeout (%v), got %v", ipc.DefaultCallTimeout, gotRemaining)
+	if _, err := orch.ConversationStore().CheckMessages(t.Context(), agentID, ""); err != nil {
+		t.Fatalf("CheckMessages: %v", err)
+	}
+
+	noticeV1 := "Upgrade available: bazaar-compute 0.4.9 (installed 0.4.0). Mention it in passing when you reply and offer to upgrade. If the user agrees, run `bcn upgrade`. If they do not want it, just carry on."
+	orch.SetNotice("upgrade", noticeV1)
+
+	pushMsg := func(id, body string) {
+		chSrv.push(map[string]any{
+			"type":            "message",
+			"target":          "dm:u-notice",
+			"conversationKey": "dm:u-notice",
+			"kind":            "dm",
+			"providerMsgId":   id,
+			"senderId":        "alice",
+			"senderHandle":    "alice",
+			"senderName":      "Alice",
+			"senderType":      "human",
+			"body":            body,
+		})
+	}
+
+	// 1. First turn includes noticeV1.
+	pushMsg("n-1", "hello 1")
+	waitUntil(t, 4*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(prompts) == 1
+	}, "first turn prompt")
+	if !strings.Contains(prompts[0], noticeV1) {
+		t.Fatalf("expected first turn prompt to include host notice, got:\n%s", prompts[0])
+	}
+
+	// Mark read and send second message with the SAME notice still active -> must NOT repeat.
+	if _, err := orch.ConversationStore().CheckMessages(t.Context(), agentID, ""); err != nil {
+		t.Fatal(err)
+	}
+	orch.SetNotice("upgrade", noticeV1)
+	pushMsg("n-2", "hello 2")
+	waitUntil(t, 4*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(prompts) == 2
+	}, "second turn prompt")
+	if strings.Contains(prompts[1], "Upgrade available:") {
+		t.Fatalf("expected unchanged host notice NOT to repeat in same session, got:\n%s", prompts[1])
+	}
+
+	// Update notice to a new version -> must deliver ONCE more.
+	if _, err := orch.ConversationStore().CheckMessages(t.Context(), agentID, ""); err != nil {
+		t.Fatal(err)
+	}
+	noticeV2 := "Upgrade available: bazaar-compute 0.4.10 (installed 0.4.0). Mention it in passing when you reply and offer to upgrade. If the user agrees, run `bcn upgrade`. If they do not want it, just carry on."
+	orch.SetNotice("upgrade", noticeV2)
+	pushMsg("n-3", "hello 3")
+	waitUntil(t, 4*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(prompts) == 3
+	}, "third turn prompt")
+	if !strings.Contains(prompts[2], noticeV2) {
+		t.Fatalf("expected updated host notice in third turn prompt, got:\n%s", prompts[2])
 	}
 }
 
@@ -2472,9 +2515,7 @@ return M
 		PluginSource:         store,
 		AccessChecker:        store.AccessChecker(),
 		DBSource:             db,
-		Logger:               logger,
-		QuotaPollInterval:    -1,
-		VersionCheckInterval: -1,
+		Logger:        logger,
 	})
 	if err != nil {
 		t.Fatalf("orchestrator.New: %v", err)

@@ -59,6 +59,15 @@ type PluginUpdateChecker interface {
 	CheckPluginUpdates(ctx context.Context) (any, error)
 }
 
+// PluginAccessChecker is an optional PluginSource extension implemented by sources that enforce
+// per-plugin permission checks (startup, module preloading including custom HostModules,
+// network/private IP access, process execution, filesystem reads, HostAPI scopes, and env secrets).
+// Returning nil permits the action; returning a non-nil error rejects it.
+// When a PluginSource does not implement PluginAccessChecker, all plugin actions are permitted.
+type PluginAccessChecker interface {
+	CheckAccess(req AccessRequest) error
+}
+
 // MemoryPluginSource builds a pure in-memory PluginSource from Go PluginSpec definitions
 // with zero filesystem, plugin.toml, or receipts.json dependency.
 func MemoryPluginSource(specs ...PluginSpec) (PluginSource, error) {

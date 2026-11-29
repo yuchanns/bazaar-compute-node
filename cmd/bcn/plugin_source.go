@@ -11,14 +11,17 @@ import (
 )
 
 // diskPluginSource adapts BCN's local disk ~/.bcn/plugins/ PackageStore to the root SDK's
-// PluginSource, PluginUpdateChecker, and strict receipts/manifest AccessChecker contracts.
+// PluginSource, PluginUpdateChecker, and PluginAccessChecker contracts.
 type diskPluginSource struct {
 	store *plugin.PackageStore
+	check host.AccessChecker
 }
 
 func newDiskPluginSource(homeDir, hostVersion string) *diskPluginSource {
+	store := plugin.NewPackageStore(homeDir, plugin.HostNode, hostVersion)
 	return &diskPluginSource{
-		store: plugin.NewPackageStore(homeDir, plugin.HostNode, hostVersion),
+		store: store,
+		check: store.AccessChecker(),
 	}
 }
 
@@ -57,11 +60,11 @@ func (s *diskPluginSource) LoadPlugin(ctx context.Context, id string) (*bcn.Plug
 		Version:        m.Version,
 		MinHostVersion: m.MinHostVersion,
 		Main:           m.Main,
-		Capabilities:  slices.Clone(m.Capabilities),
-		Files:         files,
-		WriteOnly:     m.WriteOnlyFields(),
-		Collections:   cols,
-		ExecOverrides: execOverrides,
+		Capabilities:   slices.Clone(m.Capabilities),
+		Files:          files,
+		WriteOnly:      m.WriteOnlyFields(),
+		Collections:    cols,
+		ExecOverrides:  execOverrides,
 	}, nil
 }
 
@@ -91,22 +94,20 @@ func (s *diskPluginSource) CheckPluginUpdates(ctx context.Context) (any, error) 
 	return s.store.CheckPluginUpdates(ctx)
 }
 
-func (s *diskPluginSource) AccessChecker() bcn.AccessChecker {
-	inner := s.store.AccessChecker()
-	return func(req bcn.AccessRequest) error {
-		return inner(host.AccessRequest{
-			PluginID:   req.Plugin.ID,
-			PluginKind: string(req.Plugin.Kind),
-			InstanceID: req.Plugin.InstanceID,
-			Action:     host.AccessAction(req.Action),
-			Target:     req.Target,
-			Host:       req.Host,
-			Workspace:  req.Workspace,
-		})
-	}
+func (s *diskPluginSource) CheckAccess(req bcn.AccessRequest) error {
+	return s.check(host.AccessRequest{
+		PluginID:   req.Plugin.ID,
+		PluginKind: string(req.Plugin.Kind),
+		InstanceID: req.Plugin.InstanceID,
+		Action:     host.AccessAction(req.Action),
+		Target:     req.Target,
+		Host:       req.Host,
+		Workspace:  req.Workspace,
+	})
 }
 
 var (
 	_ bcn.PluginSource        = (*diskPluginSource)(nil)
 	_ bcn.PluginUpdateChecker = (*diskPluginSource)(nil)
+	_ bcn.PluginAccessChecker = (*diskPluginSource)(nil)
 )

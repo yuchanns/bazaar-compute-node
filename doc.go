@@ -3,8 +3,8 @@
 // Core packages in github.com/yuchanns/bazaar-compute-node carry zero SQL drivers,
 // zero ORM dependencies, zero file-logging side effects, and zero implicit disk
 // plugin loading. Host applications inject their own logger, configuration source,
-// database pool/router, plugin source (via WithPluginSource), optional permission
-// checker (via WithAccessChecker), and custom Go-backed Lua host modules
+// database pool/router, plugin source (via WithPluginSource, optionally implementing
+// PluginAccessChecker and PluginUpdateChecker), and custom Go-backed Lua host modules
 // (via WithHostModule).
 //
 // Basic usage:

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"sync"
 
-	"github.com/yuchanns/bazaar-compute-node/internal/node/bootstrap"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/config"
 )
 
@@ -95,14 +94,14 @@ func StaticConfigSource(cfg Config) ConfigSource {
 // with automatic live-reload polling and revision-checked atomic writes.
 func NewFileConfigSource(path string) ConfigSource {
 	return &fileConfigSource{
-		inner: &bootstrap.FileConfigSource{
+		inner: &config.FileConfigSource{
 			Store: &config.FileStore{Path: path},
 		},
 	}
 }
 
 type fileConfigSource struct {
-	inner *bootstrap.FileConfigSource
+	inner *config.FileConfigSource
 }
 
 func (f *fileConfigSource) Load(ctx context.Context) (Config, error) {
@@ -158,7 +157,7 @@ type configSourceAdapter struct {
 	closeErr  error
 }
 
-var _ bootstrap.ConfigSource = (*configSourceAdapter)(nil)
+var _ config.ConfigSource = (*configSourceAdapter)(nil)
 
 func (a *configSourceAdapter) Load(ctx context.Context) (config.Config, error) {
 	cfg, err := a.src.Load(ctx)

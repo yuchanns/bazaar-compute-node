@@ -276,13 +276,12 @@ return {
 
 ## 6. 作为 Go SDK 嵌入宿主服务（`package bcn`）
 
-需要自定义配置中心、外部/多租户数据库、编译期嵌入插件或自定义 Go 宿主模块的服务，可直接引入根模块 `github.com/yuchanns/bazaar-compute-node`（不再通过 `bootstrap.toml` 加载基础设施插件）：
+需要自定义配置中心、外部/多租户数据库、编译期嵌入插件或自定义 Go 宿主模块的服务，可直接引入根模块 `github.com/yuchanns/bazaar-compute-node`：
 
-- **核心零 SQL 驱动绑定**：通过 `bcn.WithDBSource` 注入任意 `*sql.DB` 连接池与 `bcn.Dialect`（内置零驱动 `SQLiteDialect`、`PostgresDialect`、`MySQLDialect`、`NoMigrate(d)`，或自定义 `Dialect` / `TextSearchDialect`）。
+- **核心零 SQL 驱动、零内嵌方言与零建表迁移**：通过 `bcn.WithDBSource` 注入任意 `*sql.DB` 连接池及调用方实现的 `bcn.Dialect`（仅 4 个纯语法方法 + 可选 `bcn.TextSearchDialect`），表结构迁移完全由宿主自行管理。
 - **多租户路由透传**：渠道插件可在 `emit({ type = "message", ..., meta = { tenant = "acme" } })` 中附带路由元数据，BCN 会沿会话存储、SpaceNet Actor、`bcc` IPC 会话到出站 `send(req)`（`req.meta`）全链路透传；`DBSource.DB(ctx)` 可通过 `bcn.RouteMetaFromContext(ctx)` 与 `bcn.DBScopeFromContext(ctx)` 按租户动态选库（无路由时返回 `bcn.ErrRouteRequired`）。
-- **可插拔插件源（`bcn.WithPluginSource`）**：传入任意 `PluginSource` 实现按插件 ID 提供 Lua 代码与元数据——开箱提供 `bcn.MemoryPluginSource(specs...)`（纯内存零 `plugin.toml`/零磁盘）与 `bcn.FSPluginSource(embedFS)`（支持 `//go:embed`、`os.DirFS` 等任意 `io/fs.FS`），也可自定义加载器；省略时默认空内存源，绝不隐式读取 `~/.bcn/plugins/`。
-- **可选统一权限检查器（`bcn.WithAccessChecker`）**：SDK 模式下默认不强加安装审批与 `[permissions]` 样板；需要精细鉴权时注入一个 `bcn.AccessChecker` 函数即可统一管控启动、模块导入、网络域名、私网 IP、子进程、文件读取、HostAPI 与环境变量（独立 `bcn` CLI 会显式注入基于 `receipts.json` 与清单的严格检查器）。
-- **自定义 Go 宿主 Lua 模块（`bcn.WithHostModule`）**：向 Lua 插件通过 `require("<module>")` 暴露 Go 函数（禁止占用保留命名空间 `bazaar.*`），支持同步（`Sync`）与协程挂起异步（`Async`）绑定；访问控制统一通过 `WithAccessChecker`（`AccessModule`）或在回调内根据 `PluginInfo` 判断。
+- **可插拔插件源与可选权限策略（`bcn.WithPluginSource`）**：传入任意 `PluginSource` 实现按插件 ID 提供 Lua 代码与元数据——开箱提供 `bcn.MemoryPluginSource(specs...)`（纯内存零 `plugin.toml`/零磁盘）与 `bcn.FSPluginSource(embedFS)`（支持 `//go:embed`、`os.DirFS` 等任意 `io/fs.FS`），也可自定义加载器；省略时默认空内存源，绝不隐式读取 `~/.bcn/plugins/`。如需精细权限校验，在 `PluginSource` 上一并实现可选接口 `bcn.PluginAccessChecker` 即可统一管控启动、模块导入、网络域名、私网 IP、子进程、文件读取、HostAPI 与环境变量（未实现时默认放行；独立 `bcn` CLI 由其本地插件源实现严格的 `receipts.json` + 清单校验）。
+- **自定义 Go 宿主 Lua 模块（`bcn.WithHostModule`）**：向 Lua 插件通过 `require("<module>")` 暴露 Go 函数（禁止占用保留命名空间 `bazaar.*`），支持同步（`Sync`）与协程挂起异步（`Async`）绑定；访问控制统一通过 `PluginAccessChecker`（`AccessModule`）或在回调内根据 `PluginInfo` 判断。
 
 ---
 

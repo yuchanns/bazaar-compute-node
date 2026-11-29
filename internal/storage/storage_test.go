@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin/host"
+	"github.com/yuchanns/bazaar-compute-node/internal/sqlitedialect"
 	"github.com/yuchanns/bazaar-compute-node/internal/storage"
 	"github.com/yuchanns/bazaar-compute-node/internal/storage/sqlitetest"
 )
@@ -33,50 +34,21 @@ func TestSQLiteRelativeDSN(t *testing.T) {
 	}
 }
 
-func TestDialectSyntaxHelpers(t *testing.T) {
-	pg := &storage.DB{Dialect: storage.NewPostgresDialect()}
-	got := pg.Rebind(`SELECT * FROM plugin_kv WHERE k = '?' AND plugin_id = ? AND instance_id = ?`)
-	want := `SELECT * FROM plugin_kv WHERE k = '?' AND plugin_id = $1 AND instance_id = $2`
-	if got != want {
-		t.Fatalf("postgres rebind: got %q, want %q", got, want)
-	}
-	if !pg.SupportsForUpdate() {
-		t.Fatal("expected postgres SupportsForUpdate=true")
-	}
-	if pg.LowerExpr("m.body") != "LOWER(m.body)" {
-		t.Fatalf("unexpected postgres LowerExpr: %q", pg.LowerExpr("m.body"))
-	}
-	pgUpsert := pg.UpsertSQL("settings", []string{"agent_id", "k", "v"}, []string{"agent_id", "k"}, []string{"v"})
-	if !strings.Contains(pgUpsert, "ON CONFLICT(agent_id, k) DO UPDATE SET v = excluded.v") {
-		t.Fatalf("unexpected postgres upsert: %s", pgUpsert)
-	}
-
-	my := &storage.DB{Dialect: storage.NewMySQLDialect()}
-	if !my.SupportsForUpdate() {
-		t.Fatal("expected mysql SupportsForUpdate=true")
-	}
-	myUpsert := my.UpsertSQL("settings", []string{"agent_id", "k", "v"}, []string{"agent_id", "k"}, []string{"v"})
-	if !strings.Contains(myUpsert, "ON DUPLICATE KEY UPDATE v = VALUES(v)") {
-		t.Fatalf("unexpected mysql upsert: %s", myUpsert)
-	}
-
-	sq := storage.NewSQLiteDialect()
+func TestSQLiteDialectSyntaxHelpers(t *testing.T) {
+	sq := sqlitedialect.New()
 	if sq.SupportsForUpdate() {
 		t.Fatal("expected sqlite SupportsForUpdate=false")
 	}
 	if sq.LowerExpr("m.body") != "unicode_lower(m.body)" {
 		t.Fatalf("unexpected sqlite LowerExpr: %q", sq.LowerExpr("m.body"))
 	}
-	sqBuiltin := &storage.SQLiteDialect{UseBuiltinLower: true}
+	upsert := sq.UpsertSQL("settings", []string{"agent_id", "k", "v"}, []string{"agent_id", "k"}, []string{"v"})
+	if !strings.Contains(upsert, "ON CONFLICT(agent_id, k) DO UPDATE SET v = excluded.v") {
+		t.Fatalf("unexpected sqlite upsert: %s", upsert)
+	}
+	sqBuiltin := &sqlitedialect.Dialect{UseBuiltinLower: true}
 	if sqBuiltin.LowerExpr("m.body") != "LOWER(m.body)" {
 		t.Fatalf("unexpected sqlite UseBuiltinLower LowerExpr: %q", sqBuiltin.LowerExpr("m.body"))
-	}
-	wrapped := storage.NoMigrate(sq)
-	if _, ok := wrapped.(storage.TextSearchDialect); !ok {
-		t.Fatal("NoMigrate must preserve optional TextSearchDialect capability")
-	}
-	if err := wrapped.Migrate(context.Background(), nil); err != nil {
-		t.Fatalf("NoMigrate.Migrate should be no-op, got %v", err)
 	}
 }
 
@@ -198,15 +170,19 @@ func TestSQLiteMigrationsPluginKVCollectionsAndPoolInvalidation(t *testing.T) {
 	pm := storage.NewPoolManager(resolver, 4)
 	defer pm.Close()
 
-	db1, err := pm.DB(storage.WithDBScope(ctx, storage.DBScopeNode))
+	db1, err := pm.DB(storage.WithDBScope(ctx, storage.DBScopePlugin))
 	if err != nil {
 		t.Fatalf("open db1: %v", err)
 	}
-	if got, _ := seenScope.Load().(storage.DBScope); got != storage.DBScopeNode {
-		t.Fatalf("expected DBScopeNode in resolver ctx, got %q", got)
+	if got, _ := seenScope.Load().(storage.DBScope); got != storage.DBScopePlugin {
+		t.Fatalf("expected DBScopePlugin in resolver ctx, got %q", got)
 	}
-	// Migrations must be idempotent.
-	if err := db1.Migrate(ctx); err != nil {
+	// Run standalone SQLite migrations explicitly (and verify idempotency).
+	sd := db1.Dialect.(*sqlitedialect.Dialect)
+	if err := sd.Migrate(ctx, db1.SQL); err != nil {
+		t.Fatalf("first migrate failed: %v", err)
+	}
+	if err := sd.Migrate(ctx, db1.SQL); err != nil {
 		t.Fatalf("second migrate failed: %v", err)
 	}
 
@@ -287,6 +263,9 @@ func TestSQLiteMigrationsPluginKVCollectionsAndPoolInvalidation(t *testing.T) {
 	db2, err := pm.DB(ctx)
 	if err != nil {
 		t.Fatalf("open rotated db2: %v", err)
+	}
+	if err := db2.Dialect.(*sqlitedialect.Dialect).Migrate(ctx, db2.SQL); err != nil {
+		t.Fatalf("migrate rotated db2: %v", err)
 	}
 	if db2 == db1 {
 		t.Fatal("expected fresh pool after Invalidate")
@@ -465,7 +444,7 @@ func TestMigrateUpgradesExistingTablesWithMissingColumns(t *testing.T) {
 	defer db.Close()
 
 	// Second Migrate must remain strictly idempotent.
-	if err := db.Migrate(ctx); err != nil {
+	if err := db.Dialect.(*sqlitedialect.Dialect).Migrate(ctx, db.SQL); err != nil {
 		t.Fatalf("second Migrate failed: %v", err)
 	}
 

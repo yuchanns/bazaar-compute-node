@@ -60,16 +60,18 @@ func (o *Orchestrator) registerBCCHTTP() {
 
 		rawArgs := r.Header.Values("X-BCN-Arg-B64")
 		args := make([]string, 0, len(rawArgs))
-		for _, enc := range rawArgs {
-			dec, err := base64.StdEncoding.DecodeString(strings.TrimSpace(enc))
-			if err != nil {
-				w.Header().Set("X-BCN-Exit-Code", "2")
-				w.Header().Set("X-BCN-Stream", "stderr")
-				w.WriteHeader(http.StatusBadRequest)
-				_, _ = io.WriteString(w, "Error: invalid X-BCN-Arg-B64 header\nCode: INVALID_REQUEST\n")
-				return
+		for _, hdrVal := range rawArgs {
+			for _, enc := range strings.Split(hdrVal, ",") {
+				dec, err := base64.StdEncoding.DecodeString(strings.TrimSpace(enc))
+				if err != nil {
+					w.Header().Set("X-BCN-Exit-Code", "2")
+					w.Header().Set("X-BCN-Stream", "stderr")
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = io.WriteString(w, "Error: invalid X-BCN-Arg-B64 header\nCode: INVALID_REQUEST\n")
+					return
+				}
+				args = append(args, string(dec))
 			}
-			args = append(args, string(dec))
 		}
 
 		stdinBytes, err := io.ReadAll(io.LimitReader(r.Body, maxBCCStdinBytes+1))

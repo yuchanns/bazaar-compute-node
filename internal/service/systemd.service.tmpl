@@ -7,7 +7,7 @@ After=network-online.target
 Type=simple
 WorkingDirectory={{.HomeDirRaw}}
 Environment={{.HomeEnv}}
-ExecStart={{.BinaryPath}} service supervise --home {{.HomeDir}}{{if .EnvFile}} --env-file {{.EnvFile}}{{end}}{{if .Bootstrap}} --bootstrap {{.Bootstrap}}{{end}}
+ExecStart={{.BinaryPath}} service supervise --home {{.HomeDir}}{{if .EnvFile}} --env-file {{.EnvFile}}{{end}}{{if .Config}} --config {{.Config}}{{end}}
 Restart=always
 RestartSec=3
 

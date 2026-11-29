@@ -62,8 +62,6 @@ type Handler func(ctx context.Context, claims SessionClaims, params json.RawMess
 const (
 	// DefaultCallTimeout bounds standard local IPC requests.
 	DefaultCallTimeout = 30 * time.Second
-	// UpgradeCallTimeout bounds long-running release download and binary swap operations (`bcc upgrade`).
-	UpgradeCallTimeout = 5 * time.Minute
 )
 
 // Server serves local JSON-RPC over a Unix domain socket (Unix) or loopback endpoint (Windows).
@@ -383,9 +381,9 @@ func (s *Server) handleHTTPConn(ctx context.Context, conn net.Conn, br *bufio.Re
 	}
 	defer req.Body.Close()
 
-	// Extend connection deadline to UpgradeCallTimeout so long-running commands (e.g. bcc node upgrade)
-	// can complete while still bounded by per-method IPC contexts inside CallInProcess.
-	_ = conn.SetDeadline(time.Now().Add(UpgradeCallTimeout + 10*time.Second))
+	// Bound HTTP connection lifetime slightly beyond DefaultCallTimeout so in-process IPC methods
+	// can finish and flush their response cleanly.
+	_ = conn.SetDeadline(time.Now().Add(DefaultCallTimeout + 10*time.Second))
 
 	rw := &bufferedResponseWriter{}
 	h.ServeHTTP(rw, req.WithContext(ctx))

@@ -11,7 +11,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/yuchanns/bazaar-compute-node/cmd/bcn-migrate/internal/v03"
-	"github.com/yuchanns/bazaar-compute-node/internal/node/bootstrap"
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
 	"github.com/yuchanns/bazaar-compute-node/internal/upgrade"
 )
@@ -44,7 +43,7 @@ func main() {
 // NewRootCmd constructs the standalone bcn-migrate CLI for offline, read-only import
 // of 0.2/0.3 BCN conversations, messages, reminders, runtime attempts, settings, and config into 0.4.
 func NewRootCmd(in io.Reader, out, errOut io.Writer) *cobra.Command {
-	var homeDir, fromDir, sourceDB, envFile, bootstrapPath, agentID string
+	var homeDir, fromDir, sourceDB, envFile, configPath, agentID string
 	var dryRun, dbOnly, forceConfig, copyWorkspaces bool
 	var pluginMaps, channelMaps []string
 
@@ -94,11 +93,6 @@ func NewRootCmd(in io.Reader, out, errOut io.Writer) *cobra.Command {
 				cmap[strings.TrimSpace(k)] = strings.TrimSpace(v)
 			}
 
-			boot, err := bootstrap.Load(toDir, bootstrapPath)
-			if err != nil {
-				return err
-			}
-
 			installed := loadInstalledPlugins(toDir)
 
 			rep, err := v03.Run(cmd.Context(), v03.Options{
@@ -106,8 +100,7 @@ func NewRootCmd(in io.Reader, out, errOut io.Writer) *cobra.Command {
 				ToDir:            toDir,
 				SourceDBPath:     sourceDB,
 				EnvFile:          envFile,
-				TargetConfigPath: boot.ConfigSource.Path,
-				BootstrapPath:    bootstrapPath,
+				TargetConfigPath: configPath,
 				AgentID:          agentID,
 				DryRun:           dryRun,
 				DBOnly:           dbOnly,
@@ -132,9 +125,6 @@ func NewRootCmd(in io.Reader, out, errOut io.Writer) *cobra.Command {
 			}
 			if rep.ConfigPath != "" {
 				fmt.Fprintf(w, "  Config:        %s\n", rep.ConfigPath)
-			}
-			if rep.BootstrapCreated != "" {
-				fmt.Fprintf(w, "  Bootstrap:     %s\n", rep.BootstrapCreated)
 			}
 			fmt.Fprintf(w, "  Conversations: %s\n", formatImportCounts(rep.ConversationsCreated, rep.ConversationsUpdated, rep.ConversationsSkipped, ""))
 			fmt.Fprintf(w, "  Messages:      %s\n", formatImportCounts(rep.MessagesCreated, rep.MessagesUpdated, rep.MessagesSkipped, fmt.Sprintf("%d legacy handoffs dropped", rep.HandoffsDropped)))
@@ -169,7 +159,7 @@ func NewRootCmd(in io.Reader, out, errOut io.Writer) *cobra.Command {
 	cmd.Flags().StringVar(&fromDir, "from", "", "Source 0.2/0.3 BCN directory (defaults to --home / ~/.bcn)")
 	cmd.Flags().StringVar(&sourceDB, "source-db", "", "Optional explicit source SQLite database file (defaults to sqlite.name from 0.3 config.toml or <from>/bcn.sqlite3)")
 	cmd.Flags().StringVar(&envFile, "env-file", "", "Optional 0.3 .env / runtime.env file to expand *_env credentials into 0.4 config.toml (when omitted, *_env options are preserved as-is)")
-	cmd.Flags().StringVar(&bootstrapPath, "bootstrap", "", "Optional path to 0.4 bootstrap.toml selecting the destination config path")
+	cmd.Flags().StringVar(&configPath, "config", "", "Optional explicit destination 0.4 config.toml path (default <home>/config.toml)")
 	cmd.Flags().StringVar(&agentID, "agent-id", "", "Optional owning destination agent ID for v0.2 databases when multiple agents are configured")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Inspect source data and print migration summary without writing anything")
 	cmd.Flags().BoolVar(&dbOnly, "db-only", false, "Import SQLite history/reminders only; skip config.toml migration")

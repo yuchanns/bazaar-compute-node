@@ -494,20 +494,20 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 		actorID := asString(argAt(args, 1))
 		scopeID := asString(argAt(args, 2))
 		batchIDs := asUint64Slice(argAt(args, 3))
-		prevUpgrade := asString(argAt(args, 4))
+		prevNotices := asStringMap(argAt(args, 4))
 
 		ar := o.lookupAgent(agentID)
 		if ar == nil || len(batchIDs) == 0 {
-			return []any{map[string]any{"skip": true}, prevUpgrade}
+			return []any{map[string]any{"skip": true}, stringMapToAny(prevNotices)}
 		}
 		items := h.kernel.loadItems(batchIDs)
 		if len(items) == 0 {
-			return []any{map[string]any{"skip": true}, prevUpgrade}
+			return []any{map[string]any{"skip": true}, stringMapToAny(prevNotices)}
 		}
 		ctx := h.kernel.actorCtx(ar.ctx, agentID, actorID)
-		text, unreadMsgs, nextUpgrade, err := ar.buildTurnNotice(ctx, scopeID, prevUpgrade)
+		text, unreadMsgs, nextNotices, err := ar.buildTurnNotice(ctx, scopeID, prevNotices)
 		if err != nil || text == "" {
-			return []any{map[string]any{"skip": true}, nextUpgrade}
+			return []any{map[string]any{"skip": true}, stringMapToAny(prevNotices)}
 		}
 
 		primary := items[0]
@@ -517,7 +517,7 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 		}
 		turnID := "turn-" + clientMsgID
 		if exists, herr := ar.hasRuntimeAttempt(ctx, turnID); herr == nil && exists {
-			return []any{map[string]any{"skip": true}, nextUpgrade}
+			return []any{map[string]any{"skip": true}, stringMapToAny(prevNotices)}
 		}
 
 		attPaths, attDetails := ar.collectReadyAttachments(unreadMsgs)
@@ -541,7 +541,7 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 			"text":        text,
 			"attPaths":    pathsAny,
 			"attDetails":  detailsAny,
-		}, nextUpgrade}
+		}, stringMapToAny(nextNotices)}
 
 	case "select_harness":
 		agentID := asString(argAt(args, 0))
@@ -729,12 +729,12 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 		sessionID := asString(argAt(args, 4))
 		turnID := asString(argAt(args, 5))
 		itemIDs := asUint64Slice(argAt(args, 6))
-		prevUpgrade := asString(argAt(args, 7))
+		prevNotices := asStringMap(argAt(args, 7))
 
 		ar := o.lookupAgent(agentID)
 		slot := h.kernel.lookupSlot(slotGen)
 		if ar == nil || slot == nil || slot.adapter == nil {
-			return []any{false, 0, nil, prevUpgrade}
+			return []any{false, 0, nil, stringMapToAny(prevNotices)}
 		}
 		ta := h.kernel.getActiveAttempt(agentID, actorID)
 		ctx := h.kernel.actorCtx(ar.ctx, agentID, actorID)
@@ -742,12 +742,12 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 			ctx = ta.ctx
 		}
 		items := h.kernel.loadItems(itemIDs)
-		accepted, freshIDs, nextUpgrade := ar.steerActiveHarnessTurn(ctx, scopeID, slot, sessionID, turnID, items, itemIDs, prevUpgrade)
+		accepted, freshIDs, nextNotices := ar.steerActiveHarnessTurn(ctx, scopeID, slot, sessionID, turnID, items, itemIDs, prevNotices)
 		freshAny := make([]any, len(freshIDs))
 		for i, id := range freshIDs {
 			freshAny[i] = int64(id)
 		}
-		return []any{accepted, len(freshIDs), freshAny, nextUpgrade}
+		return []any{accepted, len(freshIDs), freshAny, stringMapToAny(nextNotices)}
 
 	case "record_steer_outcome":
 		agentID := asString(argAt(args, 0))
@@ -1185,6 +1185,28 @@ func asStringSlice(v any) []string {
 	default:
 		return nil
 	}
+}
+
+func asStringMap(v any) map[string]string {
+	m := toStringMap(v)
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(m))
+	for k, val := range m {
+		if s := asString(val); s != "" {
+			out[k] = s
+		}
+	}
+	return out
+}
+
+func stringMapToAny(m map[string]string) map[string]any {
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
 }
 
 func toStringMap(v any) map[string]any {

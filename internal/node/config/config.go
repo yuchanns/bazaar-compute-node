@@ -248,6 +248,72 @@ func EncodeTOML(cfg Config) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+// encodeTOMLPreservingExtras serializes cfg while retaining any host-owned top-level keys or
+// tables (such as CLI [logging] configuration) already present in existingRaw.
+func encodeTOMLPreservingExtras(cfg Config, existingRaw []byte) ([]byte, error) {
+	mainBytes, err := EncodeTOML(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if len(bytes.TrimSpace(existingRaw)) == 0 {
+		return mainBytes, nil
+	}
+	var existing map[string]any
+	if _, err := toml.Decode(string(existingRaw), &existing); err != nil {
+		return mainBytes, nil
+	}
+	delete(existing, "version")
+	delete(existing, "revision")
+	delete(existing, "discovery_topic")
+	delete(existing, "agents")
+	delete(existing, "bridges")
+	if len(existing) == 0 {
+		return mainBytes, nil
+	}
+	scalars := make(map[string]any)
+	tables := make(map[string]any)
+	for k, v := range existing {
+		if isTOMLTableValue(v) {
+			tables[k] = v
+		} else {
+			scalars[k] = v
+		}
+	}
+	var out bytes.Buffer
+	if len(scalars) > 0 {
+		if err := toml.NewEncoder(&out).Encode(scalars); err != nil {
+			return nil, fmt.Errorf("config: encode extra scalars: %w", err)
+		}
+	}
+	out.Write(mainBytes)
+	if len(tables) > 0 {
+		if out.Len() > 0 && out.Bytes()[out.Len()-1] != '\n' {
+			out.WriteByte('\n')
+		}
+		out.WriteByte('\n')
+		if err := toml.NewEncoder(&out).Encode(tables); err != nil {
+			return nil, fmt.Errorf("config: encode extra tables: %w", err)
+		}
+	}
+	return out.Bytes(), nil
+}
+
+func isTOMLTableValue(v any) bool {
+	switch x := v.(type) {
+	case map[string]any:
+		return true
+	case []map[string]any:
+		return true
+	case []any:
+		for _, elem := range x {
+			if isTOMLTableValue(elem) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // MaskSecrets returns a shallow copy of options with writeOnly keys masked as "***".
 func MaskSecrets(opts map[string]any, writeOnlyFields []string) map[string]any {
 	if len(opts) == 0 {
@@ -329,16 +395,25 @@ func (s *FileStore) Save(cfg Config, expectedRevision int64) (Config, error) {
 	}
 	defer unlock()
 
-	cur, err := s.Load()
-	if err != nil {
-		return Config{}, err
+	curRaw, readErr := os.ReadFile(s.Path)
+	var cur Config
+	switch {
+	case errors.Is(readErr, os.ErrNotExist):
+		cur = Default()
+	case readErr != nil:
+		return Config{}, fmt.Errorf("config: read %s: %w", s.Path, readErr)
+	default:
+		cur, err = ParseTOML(curRaw)
+		if err != nil {
+			return Config{}, err
+		}
 	}
 	if expectedRevision >= 0 && cur.Revision != expectedRevision {
 		return Config{}, fmt.Errorf("%w: expected %d, current %d", ErrRevisionConflict, expectedRevision, cur.Revision)
 	}
 	cfg.Revision = cur.Revision + 1
 
-	data, err := EncodeTOML(cfg)
+	data, err := encodeTOMLPreservingExtras(cfg, curRaw)
 	if err != nil {
 		return Config{}, err
 	}

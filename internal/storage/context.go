@@ -13,21 +13,17 @@ import (
 type DBScope string
 
 const (
-	// DBScopeNode is used for node-level lifecycle operations such as startup schema migration.
-	DBScopeNode DBScope = "node"
 	// DBScopeConversation covers conversation-coupled tables (conversations, messages,
-	// message_attachments, drafts, reminders, runtime_attempts, and settings), which share
+	// message_attachments, reminders, runtime_attempts, and settings), which share
 	// SQL joins and transactions and therefore must resolve to the same database.
 	DBScopeConversation DBScope = "conversation"
-	// DBScopeAudit covers the append-only audit_events table.
-	DBScopeAudit DBScope = "audit"
 	// DBScopePlugin covers plugin storage tables (plugin_kv, plugin_docs, plugin_doc_indexes).
 	DBScopePlugin DBScope = "plugin"
 )
 
 // ErrRouteRequired may be returned by a dynamic multi-tenant DBSource when a caller
-// (such as startup migration, node-level audit logging, or background recovery) invokes
-// DB(ctx) without route metadata and no default/control database is configured.
+// (such as background recovery) invokes DB(ctx) without route metadata
+// and no default/control database is configured.
 var ErrRouteRequired = errors.New("storage: route metadata required to resolve database")
 
 type routeMetaContextKey struct{}

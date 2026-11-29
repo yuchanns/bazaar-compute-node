@@ -12,7 +12,7 @@ import (
 
 func TestEventBusLoggerLevelClassification(t *testing.T) {
 	var buf bytes.Buffer
-	bus := bridge.NewEventBus(nil)
+	bus := bridge.NewEventBus()
 	bus.SetLogger(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelError})))
 
 	for _, evType := range []string{
@@ -74,5 +74,32 @@ func TestEventBusLoggerLevelClassification(t *testing.T) {
 	warnWant := []string{"channel.disconnected", "harness.pool.banned", "harness.session_expired"}
 	if strings.Join(warnGot, ",") != strings.Join(warnWant, ",") {
 		t.Fatalf("expected warn-level audit events %v, got %v", warnWant, warnGot)
+	}
+}
+
+func TestEventBusInMemoryRingBufferAndSince(t *testing.T) {
+	bus := bridge.NewEventBusWithCapacity(3)
+	for i := range 5 {
+		ev, err := bus.Publish(t.Context(), "node.tick", "ag-1", "", "", map[string]any{"n": i + 1})
+		if err != nil {
+			t.Fatalf("Publish %d: %v", i, err)
+		}
+		if ev.Seq != int64(i+1) {
+			t.Fatalf("expected monotonic seq %d, got %d", i+1, ev.Seq)
+		}
+	}
+	evs, err := bus.Since(t.Context(), 0, 10)
+	if err != nil {
+		t.Fatalf("Since(0): %v", err)
+	}
+	if len(evs) != 3 || evs[0].Seq != 3 || evs[1].Seq != 4 || evs[2].Seq != 5 {
+		t.Fatalf("expected ring buffer to retain last 3 events [3,4,5], got %+v", evs)
+	}
+	after4, err := bus.Since(t.Context(), 4, 10)
+	if err != nil {
+		t.Fatalf("Since(4): %v", err)
+	}
+	if len(after4) != 1 || after4[0].Seq != 5 {
+		t.Fatalf("expected only seq=5 after 4, got %+v", after4)
 	}
 }

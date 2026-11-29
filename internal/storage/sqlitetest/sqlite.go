@@ -12,6 +12,7 @@ import (
 
 	sqlite "modernc.org/sqlite"
 
+	"github.com/yuchanns/bazaar-compute-node/internal/sqlitedialect"
 	"github.com/yuchanns/bazaar-compute-node/internal/storage"
 )
 
@@ -33,7 +34,7 @@ func init() {
 
 var memDBSeq atomic.Uint64
 
-// Target builds a modernc.org/sqlite storage.Target for path (or ":memory:") using SQLiteDialect.
+// Target builds a modernc.org/sqlite storage.Target for path (or ":memory:") using sqlitedialect.
 func Target(dsn string) (storage.Target, error) {
 	dsn = strings.TrimSpace(dsn)
 	if dsn == "" {
@@ -61,7 +62,7 @@ func Target(dsn string) (storage.Target, error) {
 	return storage.Target{
 		DriverName:   "sqlite",
 		DSN:          uri,
-		Dialect:      storage.NewSQLiteDialect(),
+		Dialect:      sqlitedialect.New(),
 		MaxOpenConns: 1,
 		MaxIdleConns: 1,
 		CacheKey:     "sqlite:" + dsn,
@@ -74,5 +75,15 @@ func Open(ctx context.Context, dsn string) (*storage.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	return storage.Open(ctx, t)
+	db, err := storage.Open(ctx, t)
+	if err != nil {
+		return nil, err
+	}
+	if d, ok := t.Dialect.(*sqlitedialect.Dialect); ok {
+		if err := d.Migrate(ctx, db.SQL); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+	}
+	return db, nil
 }

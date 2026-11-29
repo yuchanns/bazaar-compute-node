@@ -10,8 +10,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/yuchanns/bazaar-compute-node/internal/node/bootstrap"
 )
 
 func readRotatedLogContent(t *testing.T, dir, prefix string) ([]string, string) {
@@ -72,7 +70,7 @@ func waitForRotateBackground(t *testing.T, dir, baseName string) {
 
 func TestOpenNodeLoggerJSONAndTextWithSlogFiltering(t *testing.T) {
 	jsonDir := t.TempDir()
-	logger, closer, err := openNodeLogger(bootstrap.LoggingConfig{
+	logger, closer, err := openNodeLogger(LoggingConfig{
 		Dir:           jsonDir,
 		Level:         "warn",
 		Format:        "json",
@@ -110,7 +108,7 @@ func TestOpenNodeLoggerJSONAndTextWithSlogFiltering(t *testing.T) {
 	}
 
 	textDir := t.TempDir()
-	textLogger, textCloser, err := openNodeLogger(bootstrap.LoggingConfig{
+	textLogger, textCloser, err := openNodeLogger(LoggingConfig{
 		Dir:           textDir,
 		Level:         "debug",
 		Format:        "text",
@@ -154,7 +152,7 @@ func TestOpenServiceLogWriterRotatesSameSecondAndPreservesLaunchdOutputs(t *test
 		}
 	}
 
-	w, err := openRotatingFileWriter(bootstrap.LoggingConfig{
+	w, err := openRotatingFileWriter(LoggingConfig{
 		Dir:           dir,
 		MaxSize:       "32B",
 		RetentionDays: 3,
@@ -214,7 +212,7 @@ func TestOpenNodeLoggerFailsFastWhenDestinationUnwritable(t *testing.T) {
 	if err := os.WriteFile(notADir, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := openNodeLogger(bootstrap.LoggingConfig{Dir: notADir}); err == nil {
+	if _, _, err := openNodeLogger(LoggingConfig{Dir: notADir}); err == nil {
 		t.Fatal("expected openNodeLogger to fail fast when log dir is not writable/directory")
 	}
 	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
@@ -223,8 +221,57 @@ func TestOpenNodeLoggerFailsFastWhenDestinationUnwritable(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = os.Chmod(roDir, 0o700) })
-		if _, _, err := openNodeLogger(bootstrap.LoggingConfig{Dir: roDir}); err == nil {
+		if _, _, err := openNodeLogger(LoggingConfig{Dir: roDir}); err == nil {
 			t.Fatal("expected openNodeLogger to fail fast when existing log dir is read-only")
+		}
+	}
+}
+
+func TestLoadCLILoggingConfigFromConfigToml(t *testing.T) {
+	home := t.TempDir()
+
+	// Missing config.toml falls back to defaults.
+	def, err := loadCLILoggingConfig(home, "")
+	if err != nil {
+		t.Fatalf("loadCLILoggingConfig default: %v", err)
+	}
+	if def.Dir != filepath.Join(home, "logs") || def.Level != "info" || def.Format != "json" || def.RetentionDays != 7 {
+		t.Fatalf("unexpected default logging config: %+v", def)
+	}
+
+	// Custom [logging] table inside config.toml overrides defaults and resolves relative dir against home.
+	cfgPath := filepath.Join(home, "config.toml")
+	raw := `version = 1
+[logging]
+dir = "var/logs"
+level = "debug"
+format = "text"
+max_size = "10MB"
+retention_days = 14
+`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	custom, err := loadCLILoggingConfig(home, "")
+	if err != nil {
+		t.Fatalf("loadCLILoggingConfig custom: %v", err)
+	}
+	if custom.Dir != filepath.Join(home, "var", "logs") || custom.Level != "debug" || custom.Format != "text" || custom.RetentionDays != 14 {
+		t.Fatalf("unexpected custom logging config: %+v", custom)
+	}
+
+	// Invalid values fail fast.
+	for _, bad := range []string{
+		"[logging]\nlevel = \"verbose\"\n",
+		"[logging]\nformat = \"xml\"\n",
+		"[logging]\nmax_size = \"nope\"\n",
+		"[logging]\nretention_days = 0\n",
+	} {
+		if err := os.WriteFile(cfgPath, []byte(bad), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadCLILoggingConfig(home, ""); err == nil {
+			t.Fatalf("expected invalid logging config %q to fail", bad)
 		}
 	}
 }

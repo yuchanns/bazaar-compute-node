@@ -19,8 +19,14 @@ type keyLockEntry struct {
 	refs int
 }
 
+type draftMapKey struct {
+	routeKey string
+	agentID  string
+	scopeKey string
+}
+
 // Store provides 0.3-faithful persistence and collaboration semantics for conversations,
-// messages, drafts, review states, unread tracking, freshness holds, and search.
+// messages, in-memory drafts, review states, unread tracking, freshness holds, and search.
 type Store struct {
 	dbSrc storage.DBSource
 	clock func() int64
@@ -30,6 +36,9 @@ type Store struct {
 
 	freshMu   sync.Mutex
 	freshness map[string]int64
+
+	draftsMu sync.Mutex
+	drafts   map[draftMapKey]Draft
 }
 
 // NewStore creates a conversation Store backed by dbSrc.
@@ -39,6 +48,7 @@ func NewStore(dbSrc storage.DBSource) *Store {
 		clock:     func() int64 { return time.Now().UTC().UnixMilli() },
 		locks:     make(map[string]*keyLockEntry),
 		freshness: make(map[string]int64),
+		drafts:    make(map[draftMapKey]Draft),
 	}
 }
 

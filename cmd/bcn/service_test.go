@@ -59,14 +59,13 @@ func TestServiceStatusOnlineAndOffline(t *testing.T) {
 			return daemonProbe{
 				Health: "ready",
 				Info: &nodeInfoResp{
-					Version:          "0.4.0",
-					RunID:            "run-abc",
-					Ready:            true,
-					StartedAtMs:      nowMs,
-					HomeDir:          home,
-					Endpoint:         "unix:///Users/test/.bcn/runtime/bcn.sock",
-					Agents:           1,
-					AvailableVersion: "0.4.1",
+					Version:     "0.4.0",
+					RunID:       "run-abc",
+					Ready:       true,
+					StartedAtMs: nowMs,
+					HomeDir:     home,
+					Endpoint:    "unix:///Users/test/.bcn/runtime/bcn.sock",
+					Agents:      1,
 					Bridges: []orchestrator.BridgeStatus{{
 						ID:       "starlink-1",
 						PluginID: "bridge-starlink",
@@ -104,7 +103,6 @@ func TestServiceStatusOnlineAndOffline(t *testing.T) {
 		"ready",
 		"launchd state=running",
 		"/Users/test/.bcn",
-		"0.4.0 -> 0.4.1 available",
 		"2 enabled, 1 pending approval",
 		"星野爱",
 		"channel-telegram",
@@ -239,10 +237,10 @@ func TestDeprecatedTopLevelServiceShortcuts(t *testing.T) {
 	}
 }
 
-func TestServiceInstallUsesBootstrapLogDir(t *testing.T) {
+func TestServiceInstallUsesConfigLogDir(t *testing.T) {
 	home := t.TempDir()
 	customDir := filepath.Join(t.TempDir(), "custom-bcn-logs")
-	if err := os.WriteFile(filepath.Join(home, "bootstrap.toml"), []byte("[logging]\ndir = "+`"`+filepath.ToSlash(customDir)+`"`+"\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte("version = 1\n[logging]\ndir = "+`"`+filepath.ToSlash(customDir)+`"`+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	var captured service.Spec

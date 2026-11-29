@@ -2,7 +2,12 @@ package orchestrator_test
 
 import (
 	"bytes"
+	"context"
+	"encoding/base64"
 	"errors"
+	"io"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -217,5 +222,41 @@ func TestBCCShimSubprocessE2E(t *testing.T) {
 	code, _, errOut = runBCC(wsDir, map[string]string{"BCN_SESSION_TOKEN": "bad-token"}, "", "message", "check")
 	if code == 0 || !strings.Contains(errOut, "Code: UNAUTHORIZED") {
 		t.Fatalf("expected non-zero + UNAUTHORIZED for bad token, got code=%d stderr=%q", code, errOut)
+	}
+
+	// 6. Comma-folded X-BCN-Arg-B64 header (RFC 9110 §5.3, produced by .NET HttpClient on Windows)
+	// must decode cleanly into separate argv elements.
+	endpoint := env["BCN_IPC_ENDPOINT"]
+	var httpClient *http.Client
+	targetURL := "http://" + strings.TrimPrefix(endpoint, "tcp://") + "/bcc"
+	if runtime.GOOS != "windows" {
+		sockPath := strings.TrimPrefix(endpoint, "unix://")
+		httpClient = &http.Client{
+			Transport: &http.Transport{
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, "unix", sockPath)
+				},
+			},
+		}
+		targetURL = "http://localhost/bcc"
+	} else {
+		httpClient = &http.Client{}
+	}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, targetURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-BCN-Token-B64", base64.StdEncoding.EncodeToString([]byte(env["BCN_SESSION_TOKEN"])))
+	req.Header.Set("X-BCN-CWD-B64", base64.StdEncoding.EncodeToString([]byte(wsDir)))
+	folded := base64.StdEncoding.EncodeToString([]byte("node")) + ", " + base64.StdEncoding.EncodeToString([]byte("version"))
+	req.Header.Set("X-BCN-Arg-B64", folded)
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		t.Fatalf("folded POST /bcc: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.Header.Get("X-BCN-Exit-Code") != "0" || strings.TrimSpace(string(body)) != "0.4.0" {
+		t.Fatalf("comma-folded X-BCN-Arg-B64 failed: status=%d exit=%q body=%q", resp.StatusCode, resp.Header.Get("X-BCN-Exit-Code"), string(body))
 	}
 }

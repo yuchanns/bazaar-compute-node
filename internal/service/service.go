@@ -44,7 +44,7 @@ type Spec struct {
 	HomeDir    string
 	LogDir     string
 	EnvFile    string
-	Bootstrap  string
+	Config     string
 	Force      bool
 }
 
@@ -64,7 +64,7 @@ type SupervisorOptions struct {
 	BinaryPath  string
 	HomeDir     string
 	EnvFile     string
-	Bootstrap   string
+	Config      string
 	ExtraArgs   []string
 	Stdout      io.Writer
 	Stderr      io.Writer
@@ -104,7 +104,7 @@ func RenderLaunchdPlist(spec Spec) (string, error) {
 		"BinaryPath":    xmlEscape(spec.BinaryPath),
 		"HomeDir":       xmlEscape(spec.HomeDir),
 		"EnvFile":       xmlEscape(spec.EnvFile),
-		"Bootstrap":     xmlEscape(spec.Bootstrap),
+		"Config":        xmlEscape(spec.Config),
 		"StdoutLog":     xmlEscape(filepath.Join(spec.LogDir, "service.out.log")),
 		"StderrLog":     xmlEscape(filepath.Join(spec.LogDir, "service.err.log")),
 	}
@@ -120,13 +120,13 @@ func RenderSystemdUnit(spec Spec) (string, error) {
 		"HomeDirRaw":    systemdQuote(spec.HomeDir, false),
 		"HomeEnv":       systemdQuote("BCN_HOME="+spec.HomeDir, true),
 		"EnvFile":       "",
-		"Bootstrap":     "",
+		"Config":        "",
 	}
 	if spec.EnvFile != "" {
 		data["EnvFile"] = systemdQuote(spec.EnvFile, true)
 	}
-	if spec.Bootstrap != "" {
-		data["Bootstrap"] = systemdQuote(spec.Bootstrap, true)
+	if spec.Config != "" {
+		data["Config"] = systemdQuote(spec.Config, true)
 	}
 	return executeServiceTemplate("systemd.service.tmpl", data)
 }
@@ -139,7 +139,7 @@ func RenderWindowsScript(spec Spec) (string, error) {
 		"BinaryPathPS":  esc(spec.BinaryPath),
 		"HomeDirPS":     esc(spec.HomeDir),
 		"EnvFilePS":     esc(spec.EnvFile),
-		"BootstrapPS":   esc(spec.Bootstrap),
+		"ConfigPS":      esc(spec.Config),
 	}
 	return executeServiceTemplate("windows.ps1.tmpl", data)
 }
@@ -564,8 +564,8 @@ func RunSupervisor(ctx context.Context, opts SupervisorOptions) error {
 		}
 
 		args := []string{"run", "--home", opts.HomeDir}
-		if opts.Bootstrap != "" {
-			args = append(args, "--bootstrap", opts.Bootstrap)
+		if opts.Config != "" {
+			args = append(args, "--config", opts.Config)
 		}
 		args = append(args, opts.ExtraArgs...)
 

@@ -13,20 +13,16 @@ import (
 type DBScope string
 
 const (
-	// DBScopeNode identifies node-level lifecycle calls such as startup schema migration.
-	DBScopeNode DBScope = DBScope(storage.DBScopeNode)
 	// DBScopeConversation covers conversation-coupled tables (conversations, messages,
-	// message_attachments, drafts, reminders, runtime_attempts, and settings), which share
+	// message_attachments, reminders, runtime_attempts, and settings), which share
 	// SQL joins and transactions and therefore always resolve together.
 	DBScopeConversation DBScope = DBScope(storage.DBScopeConversation)
-	// DBScopeAudit covers the audit_events table.
-	DBScopeAudit DBScope = DBScope(storage.DBScopeAudit)
 	// DBScopePlugin covers plugin storage tables (plugin_kv, plugin_docs, plugin_doc_indexes).
 	DBScopePlugin DBScope = DBScope(storage.DBScopePlugin)
 )
 
 // ErrRouteRequired may be returned by a multi-tenant DBSource when ctx carries no routing metadata.
-// BCN treats ErrRouteRequired gracefully on startup migration, node-level audit events, and idle background scans.
+// BCN treats ErrRouteRequired gracefully on idle background scans.
 var ErrRouteRequired = storage.ErrRouteRequired
 
 // WithRouteMeta attaches a defensive deep copy of meta to ctx for multi-tenant DBSource routing.
@@ -54,23 +50,14 @@ func DBScopeFromContext(ctx context.Context) DBScope {
 	return DBScope(storage.DBScopeFromContext(ctx))
 }
 
-// Execer is satisfied by *sql.DB, *sql.Tx, and *sql.Conn.
-type Execer interface {
-	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
-	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
-}
-
 // Dialect encapsulates the SQL syntax differences across database engines without binding BCN
-// to any SQL driver or ORM. Callers may use the built-in zero-driver SQLiteDialect, PostgresDialect,
-// or MySQLDialect, wrap one with NoMigrate, or supply a custom Dialect implementation.
+// to any SQL driver, concrete database engine, or schema migration mechanism.
+// Callers provide their own Dialect implementation and manage DDL migrations externally.
 type Dialect interface {
 	Rebind(query string) string
 	LowerExpr(column string) string
 	UpsertSQL(table string, columns, conflictColumns, updateColumns []string) string
-	InsertReturningID(ctx context.Context, exec Execer, query, idColumn string, args ...any) (int64, error)
 	SupportsForUpdate() bool
-	Migrate(ctx context.Context, db *sql.DB) error
 }
 
 // TextSearchDialect is an optional Dialect extension enabling engine-native substring or full-text
@@ -78,112 +65,6 @@ type Dialect interface {
 type TextSearchDialect interface {
 	TextSearchPredicate(tableAlias, column string, fragments []string) (whereClause string, args []any, handled bool)
 }
-
-// NoMigrate wraps d so Migrate is a no-op while preserving all other Dialect methods
-// (including TextSearchDialect when implemented by d).
-func NoMigrate(d Dialect) Dialect {
-	if d == nil {
-		return nil
-	}
-	if ts, ok := d.(TextSearchDialect); ok {
-		return noMigrateTextSearchDialect{Dialect: d, ts: ts}
-	}
-	return noMigrateDialect{Dialect: d}
-}
-
-type noMigrateDialect struct{ Dialect }
-
-func (noMigrateDialect) Migrate(context.Context, *sql.DB) error { return nil }
-
-type noMigrateTextSearchDialect struct {
-	Dialect
-	ts TextSearchDialect
-}
-
-func (noMigrateTextSearchDialect) Migrate(context.Context, *sql.DB) error { return nil }
-
-func (d noMigrateTextSearchDialect) TextSearchPredicate(tableAlias, column string, fragments []string) (string, []any, bool) {
-	return d.ts.TextSearchPredicate(tableAlias, column, fragments)
-}
-
-// SQLiteDialect implements Dialect (and optional FTS5 trigram TextSearchDialect) for SQLite
-// without importing any SQLite driver.
-type SQLiteDialect struct {
-	inner *storage.SQLiteDialect
-}
-
-// NewSQLiteDialect returns a zero-driver SQLite Dialect using unicode_lower() and optional FTS5 trigram acceleration.
-func NewSQLiteDialect() *SQLiteDialect {
-	return &SQLiteDialect{inner: storage.NewSQLiteDialect()}
-}
-
-// WithBuiltinLower configures SQLiteDialect to use SQLite's built-in ASCII LOWER() instead of custom unicode_lower().
-func (d *SQLiteDialect) WithBuiltinLower() *SQLiteDialect {
-	d.inner.UseBuiltinLower = true
-	return d
-}
-
-// WithoutFTS5 disables SQLite FTS5 trigram virtual table creation and query acceleration.
-func (d *SQLiteDialect) WithoutFTS5() *SQLiteDialect {
-	d.inner.DisableFTS5 = true
-	return d
-}
-
-func (d *SQLiteDialect) Rebind(query string) string     { return d.inner.Rebind(query) }
-func (d *SQLiteDialect) LowerExpr(column string) string { return d.inner.LowerExpr(column) }
-func (d *SQLiteDialect) UpsertSQL(table string, columns, conflictColumns, updateColumns []string) string {
-	return d.inner.UpsertSQL(table, columns, conflictColumns, updateColumns)
-}
-func (d *SQLiteDialect) InsertReturningID(ctx context.Context, exec Execer, query, idColumn string, args ...any) (int64, error) {
-	return d.inner.InsertReturningID(ctx, exec, query, idColumn, args...)
-}
-func (d *SQLiteDialect) SupportsForUpdate() bool                    { return d.inner.SupportsForUpdate() }
-func (d *SQLiteDialect) Migrate(ctx context.Context, db *sql.DB) error { return d.inner.Migrate(ctx, db) }
-func (d *SQLiteDialect) TextSearchPredicate(tableAlias, column string, fragments []string) (string, []any, bool) {
-	return d.inner.TextSearchPredicate(tableAlias, column, fragments)
-}
-
-// PostgresDialect implements Dialect for PostgreSQL without importing any PostgreSQL driver.
-type PostgresDialect struct {
-	inner storage.PostgresDialect
-}
-
-// NewPostgresDialect returns a zero-driver PostgreSQL Dialect.
-func NewPostgresDialect() PostgresDialect {
-	return PostgresDialect{inner: storage.NewPostgresDialect()}
-}
-
-func (d PostgresDialect) Rebind(query string) string     { return d.inner.Rebind(query) }
-func (d PostgresDialect) LowerExpr(column string) string { return d.inner.LowerExpr(column) }
-func (d PostgresDialect) UpsertSQL(table string, columns, conflictColumns, updateColumns []string) string {
-	return d.inner.UpsertSQL(table, columns, conflictColumns, updateColumns)
-}
-func (d PostgresDialect) InsertReturningID(ctx context.Context, exec Execer, query, idColumn string, args ...any) (int64, error) {
-	return d.inner.InsertReturningID(ctx, exec, query, idColumn, args...)
-}
-func (d PostgresDialect) SupportsForUpdate() bool                    { return d.inner.SupportsForUpdate() }
-func (d PostgresDialect) Migrate(ctx context.Context, db *sql.DB) error { return d.inner.Migrate(ctx, db) }
-
-// MySQLDialect implements Dialect for MySQL without importing any MySQL driver.
-type MySQLDialect struct {
-	inner storage.MySQLDialect
-}
-
-// NewMySQLDialect returns a zero-driver MySQL Dialect.
-func NewMySQLDialect() MySQLDialect {
-	return MySQLDialect{inner: storage.NewMySQLDialect()}
-}
-
-func (d MySQLDialect) Rebind(query string) string     { return d.inner.Rebind(query) }
-func (d MySQLDialect) LowerExpr(column string) string { return d.inner.LowerExpr(column) }
-func (d MySQLDialect) UpsertSQL(table string, columns, conflictColumns, updateColumns []string) string {
-	return d.inner.UpsertSQL(table, columns, conflictColumns, updateColumns)
-}
-func (d MySQLDialect) InsertReturningID(ctx context.Context, exec Execer, query, idColumn string, args ...any) (int64, error) {
-	return d.inner.InsertReturningID(ctx, exec, query, idColumn, args...)
-}
-func (d MySQLDialect) SupportsForUpdate() bool                    { return d.inner.SupportsForUpdate() }
-func (d MySQLDialect) Migrate(ctx context.Context, db *sql.DB) error { return d.inner.Migrate(ctx, db) }
 
 // DB pairs a caller-provided *sql.DB pool with its SQL Dialect.
 // *DB implements DBSource directly for single-database deployments.
@@ -217,17 +98,6 @@ func (d *DB) Close() error {
 	return d.SQL.Close()
 }
 
-// Migrate runs idempotent BCN schema creation and column upgrades via d.Dialect.
-func (d *DB) Migrate(ctx context.Context) error {
-	if d == nil || d.SQL == nil {
-		return errors.New("bcn: nil *sql.DB")
-	}
-	if d.Dialect == nil {
-		return errors.New("bcn: nil Dialect")
-	}
-	return d.Dialect.Migrate(ctx, d.SQL)
-}
-
 // DBSource resolves the active *DB for ctx (which may carry RouteMeta and DBScope)
 // and releases any owned connection pools when Node.Close is called.
 type DBSource interface {
@@ -253,8 +123,7 @@ type DBTarget struct {
 	CacheKey        string
 }
 
-// OpenDB opens a database connection using a caller-registered database/sql driver, verifies
-// connectivity, and runs target.Dialect.Migrate (wrap Dialect with NoMigrate to skip DDL).
+// OpenDB opens a database connection using a caller-registered database/sql driver and verifies connectivity.
 func OpenDB(ctx context.Context, target DBTarget) (*DB, error) {
 	st, err := storage.Open(ctx, toInternalTarget(target))
 	if err != nil {
@@ -378,13 +247,7 @@ func (a storageDialectAdapter) LowerExpr(col string) string { return a.pub.Lower
 func (a storageDialectAdapter) UpsertSQL(table string, cols, conflictCols, updateCols []string) string {
 	return a.pub.UpsertSQL(table, cols, conflictCols, updateCols)
 }
-func (a storageDialectAdapter) InsertReturningID(ctx context.Context, exec storage.Execer, query, idCol string, args ...any) (int64, error) {
-	return a.pub.InsertReturningID(ctx, exec, query, idCol, args...)
-}
 func (a storageDialectAdapter) SupportsForUpdate() bool { return a.pub.SupportsForUpdate() }
-func (a storageDialectAdapter) Migrate(ctx context.Context, db *sql.DB) error {
-	return a.pub.Migrate(ctx, db)
-}
 
 type storageTextSearchDialectAdapter struct {
 	storageDialectAdapter
@@ -418,11 +281,7 @@ func unwrapPublicDialect(d storage.Dialect) Dialect {
 }
 
 var (
-	_ Dialect           = (*SQLiteDialect)(nil)
-	_ TextSearchDialect = (*SQLiteDialect)(nil)
-	_ Dialect           = PostgresDialect{}
-	_ Dialect           = MySQLDialect{}
-	_ DBSource          = (*DB)(nil)
-	_ DBSource          = DBSourceFunc(nil)
-	_ DBSource          = (*PoolManager)(nil)
+	_ DBSource = (*DB)(nil)
+	_ DBSource = DBSourceFunc(nil)
+	_ DBSource = (*PoolManager)(nil)
 )

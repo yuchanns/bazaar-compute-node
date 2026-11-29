@@ -11,6 +11,7 @@ import (
 
 	sqlite "modernc.org/sqlite"
 
+	"github.com/yuchanns/bazaar-compute-node/internal/sqlitedialect"
 	"github.com/yuchanns/bazaar-compute-node/internal/storage"
 )
 
@@ -54,12 +55,21 @@ func OpenSQLite(ctx context.Context, dsn string) (*storage.DB, error) {
 		}
 		uri = "file:" + (&url.URL{Path: slashed}).EscapedPath() + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
 	}
-	return storage.Open(ctx, storage.Target{
+	dialect := sqlitedialect.New()
+	db, err := storage.Open(ctx, storage.Target{
 		DriverName:   "sqlite",
 		DSN:          uri,
-		Dialect:      storage.NewSQLiteDialect(),
+		Dialect:      dialect,
 		MaxOpenConns: 1,
 		MaxIdleConns: 1,
 		CacheKey:     "migrate-dst",
 	})
+	if err != nil {
+		return nil, err
+	}
+	if err := dialect.Migrate(ctx, db.SQL); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate-v03: migrate sqlite %s: %w", dsn, err)
+	}
+	return db, nil
 }

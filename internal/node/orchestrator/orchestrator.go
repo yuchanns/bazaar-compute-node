@@ -19,7 +19,6 @@ import (
 	"github.com/yuchanns/spacenet"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/node/bcc"
-	"github.com/yuchanns/bazaar-compute-node/internal/node/bootstrap"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/bridge"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/channel"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/config"
@@ -42,7 +41,7 @@ func New(opts Options) (*Orchestrator, error) {
 		return nil, errors.New("orchestrator: DBSource is required")
 	}
 	if opts.ConfigSource == nil {
-		opts.ConfigSource = &bootstrap.FileConfigSource{
+		opts.ConfigSource = &config.FileConfigSource{
 			Store: config.NewFileStore(opts.HomeDir),
 			Wheel: opts.Wheel,
 		}
@@ -66,7 +65,7 @@ func New(opts Options) (*Orchestrator, error) {
 		logger = slog.New(slog.DiscardHandler)
 	}
 
-	events := bridge.NewEventBus(opts.DBSource)
+	events := bridge.NewEventBus()
 	events.SetLogger(logger)
 
 	o := &Orchestrator{
@@ -81,6 +80,7 @@ func New(opts Options) (*Orchestrator, error) {
 		kvStore:       storage.NewPluginKVStore(opts.DBSource),
 		agents:        make(map[string]*agentRuntime),
 		bridges:       make(map[string]*bridgeSlot),
+		notices:       make(map[string]string),
 		sendAccepting: true,
 		approvals:     make(map[string]*pendingApproval),
 	}
@@ -155,17 +155,7 @@ func New(opts Options) (*Orchestrator, error) {
 		o.remScheduler.SetRouteEnumerator(opts.RouteEnumerator)
 	}
 
-	quotaInterval := opts.QuotaPollInterval
-	if quotaInterval == 0 {
-		quotaInterval = defaultQuotaPollInterval
-	}
-	o.quotaWatcher = NewQuotaWatcher(o, o.wheel, quotaInterval)
-
-	verInterval := opts.VersionCheckInterval
-	if verInterval == 0 {
-		verInterval = defaultVersionCheckInterval
-	}
-	o.versionWatcher = NewVersionWatcher(o.wheel, o.hostVersion(), verInterval, opts.VersionCheckFn)
+	o.quotaWatcher = NewQuotaWatcher(o)
 
 	o.bccDispatcher = bcc.NewDispatcher(o.convStore, &orchestratorTransport{orch: o}, bcc.DispatcherOptions{
 		AgentName: o.agentName,
@@ -227,22 +217,11 @@ func (o *Orchestrator) EventBus() *bridge.EventBus { return o.events }
 // SpaceNet exposes the orchestrator's shared SpaceNet actor runtime.
 func (o *Orchestrator) SpaceNet() *spacenet.Node { return o.spaceNet }
 
-// Start runs schema migration, starts IPC/webhooks/config watcher/schedulers,
-// reconciles initial agents & bridges, and recovers unread messages.
+// Start starts IPC, config watcher, and schedulers, reconciles initial agents & bridges,
+// and recovers unread messages.
 func (o *Orchestrator) Start(ctx context.Context) error {
 	if err := o.wheel.Start(); err != nil {
 		return fmt.Errorf("orchestrator: start timerwheel: %w", err)
-	}
-	dbCtx := storage.WithDBScope(ctx, storage.DBScopeNode)
-	db, err := o.dbSrc.DB(dbCtx)
-	if err != nil {
-		if !errors.Is(err, storage.ErrRouteRequired) {
-			return fmt.Errorf("orchestrator: open db: %w", err)
-		}
-	} else {
-		if err := db.Migrate(dbCtx); err != nil {
-			return fmt.Errorf("orchestrator: migrate db: %w", err)
-		}
 	}
 
 	shimDir, err := o.ensureBCCShim()
@@ -287,8 +266,6 @@ func (o *Orchestrator) Start(ctx context.Context) error {
 		o.Stop(context.Background())
 		return fmt.Errorf("orchestrator: start reminder scheduler: %w", err)
 	}
-	o.quotaWatcher.Start(runCtx)
-	o.versionWatcher.Start(runCtx)
 
 	o.mu.Lock()
 	o.ready = true
@@ -320,12 +297,6 @@ func (o *Orchestrator) Stop(ctx context.Context) error {
 		o.bccDispatcher.StopAccepting()
 	}
 
-	if o.versionWatcher != nil {
-		o.versionWatcher.Stop()
-	}
-	if o.quotaWatcher != nil {
-		o.quotaWatcher.Stop()
-	}
 	if o.remScheduler != nil {
 		o.remScheduler.Stop()
 	}
@@ -1540,18 +1511,6 @@ func (o *Orchestrator) registerNodeIPC() {
 	o.ipcServer.Register("node.version", func(_ context.Context, _ ipc.SessionClaims, _ json.RawMessage) (any, error) {
 		return map[string]any{"version": o.hostVersion()}, nil
 	})
-	o.ipcServer.Register("node.available", func(_ context.Context, _ ipc.SessionClaims, _ json.RawMessage) (any, error) {
-		return map[string]any{"available": o.versionWatcher.AvailableVersion()}, nil
-	})
-	o.ipcServer.RegisterWithTimeout("node.upgrade", ipc.UpgradeCallTimeout, func(ctx context.Context, _ ipc.SessionClaims, raw json.RawMessage) (any, error) {
-		var p struct {
-			Version string `json:"version"`
-		}
-		if len(raw) > 0 {
-			_ = json.Unmarshal(raw, &p)
-		}
-		return o.performNodeUpgrade(ctx, p.Version)
-	})
 	o.ipcServer.Register("control.call", func(ctx context.Context, claims ipc.SessionClaims, raw json.RawMessage) (any, error) {
 		if !claims.IsAdmin {
 			return nil, &ipc.RPCError{Code: "FORBIDDEN", Message: "admin token is required for control.call"}
@@ -1574,59 +1533,52 @@ func (o *Orchestrator) registerNodeIPC() {
 	})
 }
 
-func (o *Orchestrator) performNodeUpgrade(ctx context.Context, targetVersion string) (map[string]any, error) {
-	if o.opts.UpgradeRestartFn == nil {
-		return nil, &ipc.RPCError{
-			Code:    "UPGRADE_UNSUPPORTED",
-			Message: "host self-upgrade is not configured; provide WithUpgradeRestartFunc",
+// SetNotice sets or updates an in-memory host notice piggybacked onto the next inbox notice
+// delivered to each agent session. Each distinct non-empty text for key is shown at most once
+// per session; setting an empty text clears any active notice for key.
+func (o *Orchestrator) SetNotice(key, text string) {
+	k := strings.TrimSpace(key)
+	if k == "" {
+		return
+	}
+	t := strings.TrimSpace(text)
+	o.noticeMu.Lock()
+	if t == "" {
+		delete(o.notices, k)
+	} else {
+		if o.notices == nil {
+			o.notices = make(map[string]string)
+		}
+		o.notices[k] = t
+	}
+	o.noticeMu.Unlock()
+}
+
+// pendingNotices returns newly active host notice texts not yet seen in prev,
+// along with the updated announced-notice map matching currently active keys.
+func (o *Orchestrator) pendingNotices(prev map[string]string) ([]string, map[string]string) {
+	o.noticeMu.RLock()
+	if len(o.notices) == 0 {
+		o.noticeMu.RUnlock()
+		return nil, map[string]string{}
+	}
+	keys := make([]string, 0, len(o.notices))
+	for k := range o.notices {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	var pending []string
+	next := make(map[string]string, len(keys))
+	for _, k := range keys {
+		text := o.notices[k]
+		next[k] = text
+		if prev[k] != text {
+			pending = append(pending, text)
 		}
 	}
-	if !o.upgrading.CompareAndSwap(false, true) {
-		return nil, &ipc.RPCError{Code: "UPGRADE_IN_PROGRESS", Message: "a host upgrade is already in progress"}
-	}
-	defer o.upgrading.Store(false)
-
-	target := strings.TrimSpace(targetVersion)
-	if target == "" {
-		target = o.versionWatcher.AvailableVersion()
-	}
-	if target == "" {
-		avail, err := o.versionWatcher.CheckNow(ctx)
-		if err != nil {
-			return nil, err
-		}
-		target = avail
-	}
-	if target == "" {
-		return map[string]any{
-			"currentVersion": o.hostVersion(),
-			"upToDate":       true,
-			"applied":        false,
-		}, nil
-	}
-
-	_, _ = o.events.Publish(ctx, "node.upgrade", "", "", "", map[string]any{
-		"phase":   "started",
-		"version": target,
-	})
-
-	if err := o.opts.UpgradeRestartFn(ctx, target); err != nil {
-		_, _ = o.events.Publish(ctx, "node.upgrade", "", "", "", map[string]any{
-			"phase":   "failed",
-			"version": target,
-			"error":   err.Error(),
-		})
-		return nil, err
-	}
-	_, _ = o.events.Publish(ctx, "node.upgrade", "", "", "", map[string]any{
-		"phase":   "installed",
-		"version": target,
-	})
-	return map[string]any{
-		"currentVersion": o.hostVersion(),
-		"targetVersion":  target,
-		"applied":        true,
-	}, nil
+	o.noticeMu.RUnlock()
+	return pending, next
 }
 
 // SnapshotBridges returns a deterministic status snapshot of all configured bridges.
@@ -1669,37 +1621,21 @@ func (o *Orchestrator) HandleControl(ctx context.Context, method string, params 
 		o.mu.RUnlock()
 		bridges := o.SnapshotBridges()
 		return map[string]any{
-			"version":          o.hostVersion(),
-			"availableVersion": o.versionWatcher.AvailableVersion(),
-			"runId":            o.events.RunID(),
-			"homeDir":          o.opts.HomeDir,
-			"endpoint":         o.IPCEndpoint(),
-			"ready":            ready,
-			"startedAtMs":      startedAt,
-			"goos":             runtime.GOOS,
-			"goarch":           runtime.GOARCH,
-			"hostname":         hostname,
-			"cpuCount":         runtime.NumCPU(),
-			"agents":           agentCount,
-			"agentCount":       agentCount,
-			"bridgeCount":      len(bridges),
-			"bridges":          bridges,
+			"version":     o.hostVersion(),
+			"runId":       o.events.RunID(),
+			"homeDir":     o.opts.HomeDir,
+			"endpoint":    o.IPCEndpoint(),
+			"ready":       ready,
+			"startedAtMs": startedAt,
+			"goos":        runtime.GOOS,
+			"goarch":      runtime.GOARCH,
+			"hostname":    hostname,
+			"cpuCount":    runtime.NumCPU(),
+			"agents":      agentCount,
+			"agentCount":  agentCount,
+			"bridgeCount": len(bridges),
+			"bridges":     bridges,
 		}, nil
-
-	case "node.check_updates":
-		avail, err := o.versionWatcher.CheckNow(ctx)
-		if err != nil {
-			return nil, err
-		}
-		return map[string]any{
-			"currentVersion":   o.hostVersion(),
-			"availableVersion": avail,
-			"upToDate":         avail == "",
-		}, nil
-
-	case "node.upgrade":
-		target, _ := params["version"].(string)
-		return o.performNodeUpgrade(ctx, target)
 
 	case "plugins.list":
 		receipts, err := o.opts.PluginSource.ListPlugins(ctx)

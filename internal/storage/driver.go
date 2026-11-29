@@ -76,8 +76,8 @@ func (d *DB) DB(context.Context) (*DB, error) {
 	return d, nil
 }
 
-// Open opens a single database pool using the caller-registered database/sql driver,
-// verifies connectivity, and runs Dialect.Migrate (wrap Dialect with NoMigrate to skip DDL).
+// Open opens a single database pool using the caller-registered database/sql driver
+// and verifies connectivity. Callers manage schema creation/migrations externally.
 func Open(ctx context.Context, target Target) (*DB, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -110,16 +110,11 @@ func Open(ctx context.Context, target Target) (*DB, error) {
 		return nil, fmt.Errorf("storage: ping %s: %w", target.DriverName, err)
 	}
 
-	db := &DB{
+	return &DB{
 		SQL:     raw,
 		Dialect: target.Dialect,
 		Key:     target.CacheKey,
-	}
-	if err := db.Migrate(ctx); err != nil {
-		_ = raw.Close()
-		return nil, fmt.Errorf("storage: migrate %s: %w", target.DriverName, err)
-	}
-	return db, nil
+	}, nil
 }
 
 // Close closes the underlying *sql.DB connection pool.
@@ -128,17 +123,6 @@ func (d *DB) Close() error {
 		return nil
 	}
 	return d.SQL.Close()
-}
-
-// Migrate delegates schema migration to d.Dialect.
-func (d *DB) Migrate(ctx context.Context) error {
-	if d == nil || d.SQL == nil {
-		return errors.New("storage: nil database")
-	}
-	if d.Dialect == nil {
-		return errors.New("storage: nil database dialect")
-	}
-	return d.Dialect.Migrate(ctx, d.SQL)
 }
 
 // Rebind translates '?' placeholders via d.Dialect.
@@ -168,14 +152,6 @@ func (d *DB) SupportsForUpdate() bool {
 		return false
 	}
 	return d.Dialect.SupportsForUpdate()
-}
-
-// InsertReturningID delegates auto-increment INSERT execution to d.Dialect.
-func (d *DB) InsertReturningID(ctx context.Context, exec Execer, query, idColumn string, args ...any) (int64, error) {
-	if exec == nil {
-		exec = d.SQL
-	}
-	return d.Dialect.InsertReturningID(ctx, exec, query, idColumn, args...)
 }
 
 func (d *DB) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {

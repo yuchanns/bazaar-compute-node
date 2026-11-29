@@ -8,11 +8,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/yuchanns/bazaar-compute-node/internal/node/bootstrap"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/config"
 )
 
-func TestMigrateV03UsesBootstrapConfigSourcePath(t *testing.T) {
+func TestMigrateV03UsesExplicitConfigFlagPath(t *testing.T) {
 	srcDir := t.TempDir()
 	dstDir := t.TempDir()
 
@@ -35,21 +34,16 @@ mode = "session"
 	}
 
 	customCfgPath := filepath.Join(dstDir, "custom", "agents.toml")
-	bootPath := filepath.Join(dstDir, "bootstrap.toml")
-	bootContent := "[config_source]\ntype = \"file\"\npath = " + quoteTOMLString(customCfgPath) + "\n"
-	if err := os.WriteFile(bootPath, []byte(bootContent), 0o600); err != nil {
-		t.Fatal(err)
-	}
 
 	var out, errOut bytes.Buffer
 	cmd := NewRootCmd(bytes.NewReader(nil), &out, &errOut)
-	cmd.SetArgs([]string{"--home", dstDir, "--from", srcDir, "--bootstrap", bootPath})
+	cmd.SetArgs([]string{"--home", dstDir, "--from", srcDir, "--config", customCfgPath})
 	if err := cmd.Execute(); err != nil {
 		t.Fatalf("bcn-migrate failed: %v (stderr=%s)", err, errOut.String())
 	}
 
 	if _, err := os.Stat(filepath.Join(dstDir, "config.toml")); !os.IsNotExist(err) {
-		t.Fatalf("unexpected default config.toml created instead of bootstrap-configured path %s", customCfgPath)
+		t.Fatalf("unexpected default config.toml created instead of --config path %s", customCfgPath)
 	}
 	loaded, err := (&config.FileStore{Path: customCfgPath}).Load()
 	if err != nil {
@@ -63,11 +57,7 @@ mode = "session"
 	}
 }
 
-func quoteTOMLString(p string) string {
-	return `"` + filepath.ToSlash(p) + `"`
-}
-
-func TestMigrateV03ResolvesRelativeBootstrapConfigPathAgainstCWD(t *testing.T) {
+func TestMigrateV03ResolvesRelativeConfigPathAgainstCWD(t *testing.T) {
 	workDir := t.TempDir()
 	t.Chdir(workDir)
 
@@ -91,22 +81,16 @@ mode = "session"
 		t.Fatal(err)
 	}
 
-	bootPath := filepath.Join(dstDir, "bootstrap.toml")
-	bootContent := "[config_source]\ntype = \"file\"\npath = \"settings/agents.toml\"\n"
-	if err := os.WriteFile(bootPath, []byte(bootContent), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
 	var out, errOut bytes.Buffer
 	cmd := NewRootCmd(bytes.NewReader(nil), &out, &errOut)
-	cmd.SetArgs([]string{"--home", dstDir, "--from", srcDir, "--bootstrap", bootPath})
+	cmd.SetArgs([]string{"--home", dstDir, "--from", srcDir, "--config", "settings/agents.toml"})
 	if err := cmd.Execute(); err != nil {
 		t.Fatalf("bcn-migrate failed: %v (stderr=%s)", err, errOut.String())
 	}
 
 	cwdTarget := filepath.Join(workDir, "settings", "agents.toml")
 	if _, err := os.Stat(filepath.Join(dstDir, "settings", "agents.toml")); !os.IsNotExist(err) {
-		t.Fatalf("relative bootstrap config path was unexpectedly rebased beneath dstDir")
+		t.Fatalf("relative --config path was unexpectedly rebased beneath dstDir")
 	}
 	loaded, err := (&config.FileStore{Path: cwdTarget}).Load()
 	if err != nil {
@@ -117,7 +101,7 @@ mode = "session"
 	}
 }
 
-func TestMigrateV03InPlaceAutoCreatesBootstrapAndIsIdempotent(t *testing.T) {
+func TestMigrateV03InPlaceWritesSidecarConfigAndIsIdempotent(t *testing.T) {
 	homeDir := t.TempDir()
 
 	legacyCfg := `
@@ -165,23 +149,22 @@ package = "bazaar-contrib-agents"
 	_ = srcDB.Close()
 
 	sidecarCfgPath := filepath.Join(homeDir, "config.04.toml")
-	bootPath := filepath.Join(homeDir, "bootstrap.toml")
 	nodeDBPath := filepath.Join(homeDir, "node.sqlite3")
 
-	// 1. Dry-run must not create config.04.toml, bootstrap.toml, or node.sqlite3.
+	// 1. Dry-run must not create config.04.toml or node.sqlite3.
 	var dryOut, dryErr bytes.Buffer
 	dryCmd := NewRootCmd(bytes.NewReader(nil), &dryOut, &dryErr)
 	dryCmd.SetArgs([]string{"--home", homeDir, "--dry-run"})
 	if err := dryCmd.Execute(); err != nil {
 		t.Fatalf("dry-run failed: %v (stderr=%s)", err, dryErr.String())
 	}
-	for _, p := range []string{sidecarCfgPath, bootPath, nodeDBPath} {
+	for _, p := range []string{sidecarCfgPath, nodeDBPath} {
 		if _, statErr := os.Stat(p); !os.IsNotExist(statErr) {
 			t.Fatalf("dry-run must not create %s", p)
 		}
 	}
 
-	// 2. Real in-place migration creates config.04.toml + bootstrap.toml and leaves 0.3 config.toml untouched.
+	// 2. Real in-place migration creates config.04.toml and leaves 0.3 config.toml untouched.
 	var out1, errOut1 bytes.Buffer
 	cmd1 := NewRootCmd(bytes.NewReader(nil), &out1, &errOut1)
 	cmd1.SetArgs([]string{"--home", homeDir})
@@ -196,30 +179,18 @@ package = "bazaar-contrib-agents"
 		t.Fatalf("original 0.3 config.toml was modified during in-place migration")
 	}
 
-	// Verify 0.4 bootstrap.Load resolves config.04.toml and node.sqlite3 automatically with zero manual edits.
-	boot, err := bootstrap.Load(homeDir, "")
+	loadedCfg, err := (&config.FileStore{Path: sidecarCfgPath}).Load()
 	if err != nil {
-		t.Fatalf("bootstrap.Load failed: %v", err)
-	}
-	if boot.ConfigSource.Type != "file" || boot.ConfigSource.Path != sidecarCfgPath {
-		t.Fatalf("expected bootstrap config_source -> %s, got %+v", sidecarCfgPath, boot.ConfigSource)
-	}
-	loadedCfg, err := (&config.FileStore{Path: boot.ConfigSource.Path}).Load()
-	if err != nil {
-		t.Fatalf("load config via bootstrap.toml: %v", err)
+		t.Fatalf("load migrated config.04.toml: %v", err)
 	}
 	if len(loadedCfg.Agents) != 1 || loadedCfg.Agents[0].ID != "ag-inplace" || loadedCfg.Agents[0].Name != "InPlaceAgent" {
 		t.Fatalf("unexpected migrated agents in config.04.toml: %+v", loadedCfg.Agents)
 	}
-	if !strings.Contains(out1.String(), "Bootstrap:") {
-		t.Fatalf("expected Bootstrap output line, got:\n%s", out1.String())
+	if !strings.Contains(out1.String(), "--config") {
+		t.Fatalf("expected --config usage hint in warning output, got:\n%s", out1.String())
 	}
 
-	// 3. Re-running in-place migration must remain completely idempotent and leave bootstrap.toml untouched.
-	bootBefore, err := os.ReadFile(bootPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// 3. Re-running in-place migration must remain completely idempotent.
 	var out2, errOut2 bytes.Buffer
 	cmd2 := NewRootCmd(bytes.NewReader(nil), &out2, &errOut2)
 	cmd2.SetArgs([]string{"--home", homeDir})
@@ -228,62 +199,6 @@ package = "bazaar-contrib-agents"
 	}
 	if !strings.Contains(out2.String(), "Agents:        0 migrated (1 skipped)") {
 		t.Fatalf("expected 0 migrated (1 skipped) on re-run, got:\n%s", out2.String())
-	}
-	if strings.Contains(out2.String(), "Bootstrap:") {
-		t.Fatalf("re-run must not report creating bootstrap.toml again:\n%s", out2.String())
-	}
-	bootAfter, err := os.ReadFile(bootPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(bootAfter) != string(bootBefore) {
-		t.Fatalf("bootstrap.toml changed on idempotent re-run")
-	}
-}
-
-func TestMigrateV03InPlacePreservesExistingBootstrapToml(t *testing.T) {
-	homeDir := t.TempDir()
-
-	legacyCfg := `
-[[agents]]
-id = "ag-keep"
-name = "KeepBoot"
-mode = "session"
-  [[agents.channels]]
-  id = "ch-1"
-  kind = "telegram"
-  [[agents.harnesses]]
-  id = "h-1"
-  kind = "codex"
-`
-	if err := os.WriteFile(filepath.Join(homeDir, "config.toml"), []byte(legacyCfg), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	customBoot := "log_level = \"debug\"\n"
-	bootPath := filepath.Join(homeDir, "bootstrap.toml")
-	if err := os.WriteFile(bootPath, []byte(customBoot), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	var out, errOut bytes.Buffer
-	cmd := NewRootCmd(bytes.NewReader(nil), &out, &errOut)
-	cmd.SetArgs([]string{"--home", homeDir})
-	if err := cmd.Execute(); err != nil {
-		t.Fatalf("in-place bcn-migrate with existing bootstrap failed: %v (stderr=%s)", err, errOut.String())
-	}
-
-	gotBoot, err := os.ReadFile(bootPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(gotBoot) != customBoot {
-		t.Fatalf("existing custom bootstrap.toml was overwritten: got %q, want %q", string(gotBoot), customBoot)
-	}
-	if !strings.Contains(out.String(), "was left unchanged") {
-		t.Fatalf("expected warning explaining existing bootstrap.toml was preserved, got:\n%s", out.String())
-	}
-	if _, err := os.Stat(filepath.Join(homeDir, "config.04.toml")); err != nil {
-		t.Fatalf("expected sidecar config.04.toml created: %v", err)
 	}
 }
 

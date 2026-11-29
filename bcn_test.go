@@ -3,7 +3,6 @@ package bcn_test
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -21,8 +20,23 @@ import (
 	bcn "github.com/yuchanns/bazaar-compute-node"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/bcc"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/conversation"
+	"github.com/yuchanns/bazaar-compute-node/internal/sqlitedialect"
 	"github.com/yuchanns/bazaar-compute-node/internal/storage/sqlitetest"
 )
+
+type accessCheckedPluginSource struct {
+	bcn.PluginSource
+	check func(req bcn.AccessRequest) error
+}
+
+func (s *accessCheckedPluginSource) CheckAccess(req bcn.AccessRequest) error {
+	if s.check == nil {
+		return nil
+	}
+	return s.check(req)
+}
+
+var _ bcn.PluginAccessChecker = (*accessCheckedPluginSource)(nil)
 
 type multiTenantSQLiteSource struct {
 	mu      sync.Mutex
@@ -45,11 +59,8 @@ func newMultiTenantSQLiteSource(t *testing.T, tenants ...string) *multiTenantSQL
 		if err != nil {
 			t.Fatalf("open tenant %s db: %v", tenant, err)
 		}
-		// Wrap the already-migrated *sql.DB with bcn.NewSQLiteDialect().
-		pubDB := bcn.NewDB(stDB.SQL, bcn.NewSQLiteDialect())
-		if err := pubDB.Migrate(t.Context()); err != nil {
-			t.Fatalf("migrate tenant %s db: %v", tenant, err)
-		}
+		// Wrap the already-migrated *sql.DB with sqlitedialect (caller-owned Dialect).
+		pubDB := bcn.NewDB(stDB.SQL, sqlitedialect.New())
 		src.dbs[tenant] = pubDB
 	}
 	return src
@@ -247,7 +258,6 @@ return M
 
 	node, err := bcn.New(
 		bcn.WithHomeDir(home),
-		bcn.WithHostVersion("0.4.0"),
 		bcn.WithLogger(logger),
 		bcn.WithConfigSource(bcn.StaticConfigSource(cfg)),
 		bcn.WithDBSource(dbSrc),
@@ -330,8 +340,6 @@ return M
 				},
 			},
 		}),
-		bcn.WithVersionCheckInterval(-1),
-		bcn.WithQuotaPollInterval(-1),
 	)
 	if err != nil {
 		t.Fatalf("bcn.New: %v", err)
@@ -526,25 +534,14 @@ return M
 	}
 }
 
-type migrateSpyDialect struct {
-	bcn.Dialect
-	migrates atomic.Int32
-}
-
-func (d *migrateSpyDialect) Migrate(ctx context.Context, db *sql.DB) error {
-	d.migrates.Add(1)
-	return d.Dialect.Migrate(ctx, db)
-}
-
-func TestSDKValidationNoMigrateAccessCheckerAndCustomSpaceNet(t *testing.T) {
+func TestSDKValidationPluginAccessCheckerAndCustomSpaceNet(t *testing.T) {
 	ctx := t.Context()
 	home := t.TempDir()
 	stDB, err := sqlitetest.Open(ctx, filepath.Join(home, "sdk.sqlite3"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	spy := &migrateSpyDialect{Dialect: bcn.NewSQLiteDialect()}
-	pubDB := bcn.NewDB(stDB.SQL, bcn.NoMigrate(spy))
+	pubDB := bcn.NewDB(stDB.SQL, sqlitedialect.New())
 
 	// Missing required options fail fast.
 	if _, err := bcn.New(); err == nil {
@@ -567,7 +564,7 @@ func TestSDKValidationNoMigrateAccessCheckerAndCustomSpaceNet(t *testing.T) {
 		t.Fatal("expected reserved bazaar.* host module name to fail")
 	}
 
-	// FSPluginSource + WithAccessChecker rejects unauthorized module import at plugin start.
+	// FSPluginSource implementing PluginAccessChecker rejects unauthorized module import at plugin start.
 	unauthFS := fstest.MapFS{
 		"plugin.toml": {Data: []byte(`
 id = "bad-bridge"
@@ -591,23 +588,26 @@ return M
 	if err != nil {
 		t.Fatalf("FSPluginSource: %v", err)
 	}
+	checkedSrc := &accessCheckedPluginSource{
+		PluginSource: fsSrc,
+		check: func(req bcn.AccessRequest) error {
+			if req.Action == bcn.AccessModule && req.Target == "app.secret" && req.Plugin.ID != "other-plugin" {
+				return errors.New("denied app.secret")
+			}
+			return nil
+		},
+	}
 	bridgeCfg := bcn.DefaultConfig()
 	bridgeCfg.Bridges = []bcn.PluginConfig{{ID: "b1", PluginID: "bad-bridge"}}
 	deniedNode, err := bcn.New(
 		bcn.WithHomeDir(t.TempDir()),
 		bcn.WithConfigSource(bcn.StaticConfigSource(bridgeCfg)),
 		bcn.WithDBSource(bcn.DBSourceFunc(func(context.Context) (*bcn.DB, error) { return pubDB, nil })),
-		bcn.WithPluginSource(fsSrc),
+		bcn.WithPluginSource(checkedSrc),
 		bcn.WithHostModule("app.secret", bcn.HostModule{
 			Sync: map[string]bcn.HostSyncFunc{
 				"read": func(context.Context, bcn.PluginInfo, []any) (any, error) { return "secret", nil },
 			},
-		}),
-		bcn.WithAccessChecker(func(req bcn.AccessRequest) error {
-			if req.Action == bcn.AccessModule && req.Target == "app.secret" && req.Plugin.ID != "other-plugin" {
-				return errors.New("denied app.secret")
-			}
-			return nil
 		}),
 	)
 	if err != nil {
@@ -618,13 +618,13 @@ return M
 	}
 	bridges := deniedNode.Bridges()
 	if len(bridges) != 1 || bridges[0].State != "error" {
-		t.Fatalf("expected unauthorized bridge to enter error state under AccessChecker, got %+v", bridges)
+		t.Fatalf("expected unauthorized bridge to enter error state under PluginAccessChecker, got %+v", bridges)
 	}
 	if err := deniedNode.Close(); err != nil {
 		t.Fatalf("deniedNode.Close: %v", err)
 	}
 
-	// Custom SpaceNet + NoMigrate(Dialect) + empty default PluginSource (never touches disk).
+	// Custom SpaceNet + empty default PluginSource (never touches disk) + SetNotice API.
 	contribs, err := bcn.SpaceNetContribs()
 	if err != nil {
 		t.Fatalf("SpaceNetContribs: %v", err)
@@ -647,7 +647,6 @@ return M
 		bcn.WithConfigSource(bcn.StaticConfigSource(bcn.DefaultConfig())),
 		bcn.WithDBSource(pubDB),
 		bcn.WithSpaceNet(snNode),
-		bcn.WithQuotaPollInterval(-1),
 	)
 	if err != nil {
 		t.Fatalf("bcn.New with custom SpaceNet: %v", err)
@@ -655,16 +654,11 @@ return M
 	if err := node.Start(ctx); err != nil {
 		t.Fatalf("node.Start: %v", err)
 	}
-	if got := spy.migrates.Load(); got != 0 {
-		t.Fatalf("NoMigrate(Dialect) must skip Dialect.Migrate, got %d calls", got)
-	}
 	if node.SpaceNet() != snNode {
 		t.Fatal("expected node.SpaceNet() to return caller-provided SpaceNet node")
 	}
-	// Standalone self-upgrade returns UPGRADE_UNSUPPORTED when WithUpgradeRestartFunc is omitted.
-	if _, err := node.HandleControl(ctx, "node.upgrade", map[string]any{"version": "9.9.9"}); err == nil || !strings.Contains(err.Error(), "self-upgrade is not configured") {
-		t.Fatalf("expected node.upgrade to fail as unsupported when WithUpgradeRestartFunc is omitted, got err=%v", err)
-	}
+	node.SetNotice("maintenance", "Planned maintenance tonight at 23:00.")
+	node.SetNotice("maintenance", "")
 	if err := node.Close(); err != nil {
 		t.Fatalf("node.Close: %v", err)
 	}
@@ -677,7 +671,7 @@ func TestSDKHandleControlConfigSaveEnforcesInt64ExpectedRevision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pubDB := bcn.NewDB(stDB.SQL, bcn.NewSQLiteDialect())
+	pubDB := bcn.NewDB(stDB.SQL, sqlitedialect.New())
 
 	cfgPath := filepath.Join(home, "config.toml")
 	node, err := bcn.New(
@@ -815,7 +809,7 @@ func TestSDKMemoryExecOverridesStartupCancellationAndSecretMaskFailClosed(t *tes
 	slowNode, err := bcn.New(
 		bcn.WithHomeDir(home1),
 		bcn.WithConfigSource(bcn.StaticConfigSource(cancelCfg)),
-		bcn.WithDBSource(bcn.NewDB(stDB1.SQL, bcn.NewSQLiteDialect())),
+		bcn.WithDBSource(bcn.NewDB(stDB1.SQL, sqlitedialect.New())),
 		bcn.WithPluginSource(&failingPluginSource{blockCh: blockCh}),
 	)
 	if err != nil {
@@ -856,7 +850,7 @@ func TestSDKMemoryExecOverridesStartupCancellationAndSecretMaskFailClosed(t *tes
 	secNode, err := bcn.New(
 		bcn.WithHomeDir(home2),
 		bcn.WithConfigSource(bcn.StaticConfigSource(secCfg)),
-		bcn.WithDBSource(bcn.NewDB(stDB2.SQL, bcn.NewSQLiteDialect())),
+		bcn.WithDBSource(bcn.NewDB(stDB2.SQL, sqlitedialect.New())),
 		bcn.WithPluginSource(dynSrc),
 	)
 	if err != nil {
@@ -871,7 +865,7 @@ func TestSDKMemoryExecOverridesStartupCancellationAndSecretMaskFailClosed(t *tes
 		t.Fatal("expected config.get to fail closed when PluginSource metadata lookup fails")
 	}
 
-	// 4. FSPluginSource plugin with min_host_version newer than WithHostVersion is rejected at startup.
+	// 4. FSPluginSource plugin with min_host_version newer than built-in bcn.Version is rejected at startup.
 	futureFS := fstest.MapFS{
 		"plugin.toml": {Data: []byte(`
 id = "future-bridge"
@@ -898,9 +892,8 @@ main = "index.lua"
 	futureCfg.Bridges = []bcn.PluginConfig{{ID: "b-future", PluginID: "future-bridge"}}
 	futureNode, err := bcn.New(
 		bcn.WithHomeDir(home3),
-		bcn.WithHostVersion("0.4.0"),
 		bcn.WithConfigSource(bcn.StaticConfigSource(futureCfg)),
-		bcn.WithDBSource(bcn.NewDB(stDB3.SQL, bcn.NewSQLiteDialect())),
+		bcn.WithDBSource(bcn.NewDB(stDB3.SQL, sqlitedialect.New())),
 		bcn.WithPluginSource(futureSrc),
 	)
 	if err != nil {

@@ -14,40 +14,28 @@ import (
 
 	"github.com/yuchanns/bazaar-compute-node/internal/node/orchestrator"
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
+	"github.com/yuchanns/bazaar-compute-node/internal/plugin/host"
 )
 
 // Option configures a Node constructed by New.
 type Option func(*nodeOptions) error
 
 type nodeOptions struct {
-	homeDir              string
-	hostVersion          string
-	logger               *slog.Logger
-	configSource         ConfigSource
-	dbSource             DBSource
-	pluginSource         PluginSource
-	accessChecker        AccessChecker
-	routeEnumerator      func(ctx context.Context) ([]map[string]any, error)
-	hostModules          map[string]HostModule
-	spaceNet             *spacenet.Node
-	spaceNetOptions      []spacenet.Option
-	versionCheckInterval time.Duration
-	quotaPollInterval    time.Duration
-	upgradeRestartFn     func(ctx context.Context, targetVersion string) error
+	homeDir         string
+	logger          *slog.Logger
+	configSource    ConfigSource
+	dbSource        DBSource
+	pluginSource    PluginSource
+	routeEnumerator func(ctx context.Context) ([]map[string]any, error)
+	hostModules     map[string]HostModule
+	spaceNet        *spacenet.Node
+	spaceNetOptions []spacenet.Option
 }
 
 // WithHomeDir sets the Node's local working directory (workspaces, attachments, runtime IPC socket, installed plugins).
 func WithHomeDir(dir string) Option {
 	return func(o *nodeOptions) error {
 		o.homeDir = strings.TrimSpace(dir)
-		return nil
-	}
-}
-
-// WithHostVersion sets the host version reported by the Node and checked against plugin min_host_version.
-func WithHostVersion(version string) Option {
-	return func(o *nodeOptions) error {
-		o.hostVersion = strings.TrimSpace(version)
 		return nil
 	}
 }
@@ -78,25 +66,15 @@ func WithDBSource(src DBSource) Option {
 
 // WithPluginSource sets the PluginSource resolving plugin bundles by ID and listing available plugins.
 // Built-in implementations include MemoryPluginSource and FSPluginSource; callers may also provide
-// any custom PluginSource implementation. When omitted, the Node starts with an empty in-memory
-// PluginSource and never reads ~/.bcn/plugins/ from disk.
+// any custom PluginSource implementation, optionally implementing PluginAccessChecker for permission
+// enforcement and PluginUpdateChecker for update checks. When omitted, the Node starts with an empty
+// in-memory PluginSource and never reads ~/.bcn/plugins/ from disk.
 func WithPluginSource(src PluginSource) Option {
 	return func(o *nodeOptions) error {
 		if src == nil {
 			return errors.New("bcn: WithPluginSource requires a non-nil PluginSource")
 		}
 		o.pluginSource = src
-		return nil
-	}
-}
-
-// WithAccessChecker installs a unified permission check function invoked for plugin startup,
-// module preloading (including custom HostModules), network/private IP access, process execution,
-// filesystem reads, HostAPI scopes, and environment secret lookups.
-// When omitted, all plugin actions are permitted by default.
-func WithAccessChecker(fn AccessChecker) Option {
-	return func(o *nodeOptions) error {
-		o.accessChecker = fn
 		return nil
 	}
 }
@@ -142,32 +120,6 @@ func WithSpaceNet(node *spacenet.Node) Option {
 func WithSpaceNetOptions(opts ...spacenet.Option) Option {
 	return func(o *nodeOptions) error {
 		o.spaceNetOptions = append(o.spaceNetOptions, opts...)
-		return nil
-	}
-}
-
-// WithVersionCheckInterval enables periodic host self-update polling when d > 0.
-// Disabled by default (when omitted or <= 0).
-func WithVersionCheckInterval(d time.Duration) Option {
-	return func(o *nodeOptions) error {
-		o.versionCheckInterval = d
-		return nil
-	}
-}
-
-// WithQuotaPollInterval overrides the harness quota polling interval (negative disables background polling).
-func WithQuotaPollInterval(d time.Duration) Option {
-	return func(o *nodeOptions) error {
-		o.quotaPollInterval = d
-		return nil
-	}
-}
-
-// WithUpgradeRestartFunc registers a host-specific callback invoked when `node.upgrade` is requested.
-// When omitted, `node.upgrade` returns UPGRADE_UNSUPPORTED.
-func WithUpgradeRestartFunc(fn func(ctx context.Context, targetVersion string) error) Option {
-	return func(o *nodeOptions) error {
-		o.upgradeRestartFn = fn
 		return nil
 	}
 }
@@ -247,31 +199,24 @@ func New(opts ...Option) (*Node, error) {
 		}
 	}
 
-	hostVer := o.hostVersion
-	if hostVer == "" {
-		hostVer = "0.4.0-dev"
+	var internalAccess host.AccessChecker
+	if checker, ok := o.pluginSource.(PluginAccessChecker); ok {
+		internalAccess = toInternalPluginAccessChecker(checker)
 	}
 
-	verInterval := o.versionCheckInterval
-	if verInterval <= 0 {
-		verInterval = -1
-	}
 	cfgAdapter := &configSourceAdapter{src: o.configSource}
 	orch, err := orchestrator.New(orchestrator.Options{
-		HomeDir:              o.homeDir,
-		HostVersion:          hostVer,
-		PluginSource:         toInternalPluginSource(o.pluginSource),
-		AccessChecker:        toInternalAccessChecker(o.accessChecker),
-		DBSource:             &dbSourceAdapter{src: o.dbSource},
-		RouteEnumerator:      o.routeEnumerator,
-		ConfigSource:         cfgAdapter,
-		HostModules:          internalHostMods,
-		SpaceNet:             o.spaceNet,
-		SpaceNetOptions:      o.spaceNetOptions,
-		Logger:               o.logger,
-		VersionCheckInterval: verInterval,
-		QuotaPollInterval:    o.quotaPollInterval,
-		UpgradeRestartFn:     o.upgradeRestartFn,
+		HomeDir:         o.homeDir,
+		HostVersion:     Version,
+		PluginSource:    toInternalPluginSource(o.pluginSource),
+		AccessChecker:   internalAccess,
+		DBSource:        &dbSourceAdapter{src: o.dbSource},
+		RouteEnumerator: o.routeEnumerator,
+		ConfigSource:    cfgAdapter,
+		HostModules:     internalHostMods,
+		SpaceNet:        o.spaceNet,
+		SpaceNetOptions: o.spaceNetOptions,
+		Logger:          o.logger,
 	})
 	if err != nil {
 		return nil, err
@@ -297,8 +242,8 @@ func (n *Node) stopOrchestrator(ctx context.Context) error {
 	return n.orch.Stop(ctx)
 }
 
-// Start runs optional schema migration, starts IPC/config watching/schedulers,
-// reconciles initial agents and bridges, and recovers unread messages.
+// Start starts IPC, config watching, schedulers, reconciles initial agents and bridges,
+// and recovers unread messages.
 func (n *Node) Start(ctx context.Context) error {
 	if n == nil || n.orch == nil {
 		return errors.New("bcn: nil Node")
@@ -365,6 +310,16 @@ func (n *Node) ApplyConfig(ctx context.Context, cfg Config) error {
 		return errors.New("bcn: nil Node")
 	}
 	return n.orch.ApplyConfig(ctx, toInternalConfig(cfg))
+}
+
+// SetNotice sets or updates an in-memory host notice piggybacked onto the next inbox notice
+// delivered to each agent session. Each distinct non-empty text for key is shown at most once
+// per session; calling SetNotice with an empty text clears any active notice for key.
+func (n *Node) SetNotice(key, text string) {
+	if n == nil || n.orch == nil {
+		return
+	}
+	n.orch.SetNotice(key, text)
 }
 
 // HandleControl invokes a Node control plane method directly in-process (e.g. "reviews.list", "reviews.decide", "node.info").

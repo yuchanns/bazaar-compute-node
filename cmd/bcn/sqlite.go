@@ -12,6 +12,7 @@ import (
 	sqlite "modernc.org/sqlite"
 
 	bcn "github.com/yuchanns/bazaar-compute-node"
+	"github.com/yuchanns/bazaar-compute-node/internal/sqlitedialect"
 	"github.com/yuchanns/bazaar-compute-node/internal/storage"
 )
 
@@ -60,14 +61,23 @@ func openBCNSQLite(ctx context.Context, dsn string) (*bcn.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	return bcn.OpenDB(ctx, bcn.DBTarget{
+	dialect := sqlitedialect.New()
+	db, err := bcn.OpenDB(ctx, bcn.DBTarget{
 		DriverName:   "sqlite",
 		DSN:          uri,
-		Dialect:      bcn.NewSQLiteDialect(),
+		Dialect:      dialect,
 		MaxOpenConns: 1,
 		MaxIdleConns: 1,
 		CacheKey:     "sqlite:" + dsn,
 	})
+	if err != nil {
+		return nil, err
+	}
+	if err := dialect.Migrate(ctx, db.SQL); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("sqlite: migrate %s: %w", dsn, err)
+	}
+	return db, nil
 }
 
 func openStorageSQLite(ctx context.Context, dsn string) (*storage.DB, error) {
@@ -75,12 +85,21 @@ func openStorageSQLite(ctx context.Context, dsn string) (*storage.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	return storage.Open(ctx, storage.Target{
+	dialect := sqlitedialect.New()
+	db, err := storage.Open(ctx, storage.Target{
 		DriverName:   "sqlite",
 		DSN:          uri,
-		Dialect:      storage.NewSQLiteDialect(),
+		Dialect:      dialect,
 		MaxOpenConns: 1,
 		MaxIdleConns: 1,
 		CacheKey:     "sqlite:" + dsn,
 	})
+	if err != nil {
+		return nil, err
+	}
+	if err := dialect.Migrate(ctx, db.SQL); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("sqlite: migrate %s: %w", dsn, err)
+	}
+	return db, nil
 }
