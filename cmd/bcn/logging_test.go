@@ -191,6 +191,7 @@ func TestOpenRotatingFileWriterRotatesSameSecondAndPreservesLaunchdOutputs(t *te
 	if err := w.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
+	waitForRotateBackground(t, dir, "service.log")
 
 	waitForCondition(t, 2*time.Second, func() bool {
 		_, err := os.Stat(expired)

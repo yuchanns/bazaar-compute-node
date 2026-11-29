@@ -367,7 +367,16 @@ func (i *Instance) Call(ctx context.Context, exportName string, goArgs ...any) (
 	case <-ctx.Done():
 		// 0.3 parity (F80): cancelling a single call cancels only this call's coroutine
 		// via DispatchWithContext without terminating the entire plugin instance or
-		// disrupting sibling sessions/connect loops.
+		// disrupting sibling sessions/connect loops. Briefly wait for the loop's
+		// cancelCallOnLoop completion so per-call context propagation settles cleanly.
+		settle := time.NewTimer(150 * time.Millisecond)
+		defer settle.Stop()
+		select {
+		case <-resCh:
+		case <-settle.C:
+		case <-i.ctx.Done():
+			return nil, ErrInstanceClosed
+		}
 		return nil, ctx.Err()
 	case <-i.ctx.Done():
 		return nil, ErrInstanceClosed
