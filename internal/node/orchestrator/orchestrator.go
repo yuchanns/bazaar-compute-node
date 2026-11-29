@@ -43,7 +43,6 @@ func New(opts Options) (*Orchestrator, error) {
 	if opts.ConfigSource == nil {
 		opts.ConfigSource = &config.FileConfigSource{
 			Store: config.NewFileStore(opts.HomeDir),
-			Wheel: opts.Wheel,
 		}
 	}
 	if opts.PluginSource == nil {
@@ -217,7 +216,7 @@ func (o *Orchestrator) EventBus() *bridge.EventBus { return o.events }
 // SpaceNet exposes the orchestrator's shared SpaceNet actor runtime.
 func (o *Orchestrator) SpaceNet() *spacenet.Node { return o.spaceNet }
 
-// Start starts IPC, config watcher, and schedulers, reconciles initial agents & bridges,
+// Start starts IPC and schedulers, reconciles initial agents & bridges,
 // and recovers unread messages.
 func (o *Orchestrator) Start(ctx context.Context) error {
 	if err := o.wheel.Start(); err != nil {
@@ -252,15 +251,6 @@ func (o *Orchestrator) Start(ctx context.Context) error {
 		o.Stop(context.Background())
 		return fmt.Errorf("orchestrator: apply initial config: %w", err)
 	}
-
-	_ = o.opts.ConfigSource.Watch(runCtx, func(updated config.Config) {
-		if err := o.ApplyConfig(runCtx, updated); err != nil {
-			o.logger.Error("live config reload failed",
-				slog.String("source", "orchestrator"),
-				slog.String("error", err.Error()),
-			)
-		}
-	})
 
 	if err := o.remScheduler.Start(runCtx); err != nil {
 		o.Stop(context.Background())

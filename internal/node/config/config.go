@@ -248,72 +248,6 @@ func EncodeTOML(cfg Config) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// encodeTOMLPreservingExtras serializes cfg while retaining any host-owned top-level keys or
-// tables (such as CLI [logging] configuration) already present in existingRaw.
-func encodeTOMLPreservingExtras(cfg Config, existingRaw []byte) ([]byte, error) {
-	mainBytes, err := EncodeTOML(cfg)
-	if err != nil {
-		return nil, err
-	}
-	if len(bytes.TrimSpace(existingRaw)) == 0 {
-		return mainBytes, nil
-	}
-	var existing map[string]any
-	if _, err := toml.Decode(string(existingRaw), &existing); err != nil {
-		return mainBytes, nil
-	}
-	delete(existing, "version")
-	delete(existing, "revision")
-	delete(existing, "discovery_topic")
-	delete(existing, "agents")
-	delete(existing, "bridges")
-	if len(existing) == 0 {
-		return mainBytes, nil
-	}
-	scalars := make(map[string]any)
-	tables := make(map[string]any)
-	for k, v := range existing {
-		if isTOMLTableValue(v) {
-			tables[k] = v
-		} else {
-			scalars[k] = v
-		}
-	}
-	var out bytes.Buffer
-	if len(scalars) > 0 {
-		if err := toml.NewEncoder(&out).Encode(scalars); err != nil {
-			return nil, fmt.Errorf("config: encode extra scalars: %w", err)
-		}
-	}
-	out.Write(mainBytes)
-	if len(tables) > 0 {
-		if out.Len() > 0 && out.Bytes()[out.Len()-1] != '\n' {
-			out.WriteByte('\n')
-		}
-		out.WriteByte('\n')
-		if err := toml.NewEncoder(&out).Encode(tables); err != nil {
-			return nil, fmt.Errorf("config: encode extra tables: %w", err)
-		}
-	}
-	return out.Bytes(), nil
-}
-
-func isTOMLTableValue(v any) bool {
-	switch x := v.(type) {
-	case map[string]any:
-		return true
-	case []map[string]any:
-		return true
-	case []any:
-		for _, elem := range x {
-			if isTOMLTableValue(elem) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // MaskSecrets returns a shallow copy of options with writeOnly keys masked as "***".
 func MaskSecrets(opts map[string]any, writeOnlyFields []string) map[string]any {
 	if len(opts) == 0 {
@@ -381,6 +315,12 @@ func (s *FileStore) Load() (Config, error) {
 // Save validates cfg, acquires an inter-process lock, verifies expectedRevision matches
 // current on-disk revision (when >= 0), increments Revision, and atomically writes config.toml with mode 0600.
 func (s *FileStore) Save(cfg Config, expectedRevision int64) (Config, error) {
+	return s.SaveWith(cfg, expectedRevision, nil)
+}
+
+// SaveWith performs the same locked, revision-checked atomic save as Save, using encode (when
+// non-nil) to serialize cfg alongside any host-owned typed struct wrapper decoded from curRaw.
+func (s *FileStore) SaveWith(cfg Config, expectedRevision int64, encode func(cfg Config, curRaw []byte) ([]byte, error)) (Config, error) {
 	cfg, err := Migrate(cfg)
 	if err != nil {
 		return Config{}, err
@@ -413,7 +353,12 @@ func (s *FileStore) Save(cfg Config, expectedRevision int64) (Config, error) {
 	}
 	cfg.Revision = cur.Revision + 1
 
-	data, err := encodeTOMLPreservingExtras(cfg, curRaw)
+	var data []byte
+	if encode != nil {
+		data, err = encode(cfg, curRaw)
+	} else {
+		data, err = EncodeTOML(cfg)
+	}
 	if err != nil {
 		return Config{}, err
 	}
@@ -452,8 +397,7 @@ func (s *FileStore) Save(cfg Config, expectedRevision int64) (Config, error) {
 	return cfg, nil
 }
 
-// renameAtomic replaces dst with src, retrying transient sharing/access errors on Windows
-// (e.g. when FileConfigSource.Watch concurrently reads config.toml).
+// renameAtomic replaces dst with src, retrying transient sharing/access errors on Windows.
 func renameAtomic(src, dst string) error {
 	err := os.Rename(src, dst)
 	if err == nil || runtime.GOOS != "windows" {

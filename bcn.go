@@ -48,7 +48,7 @@ func WithLogger(logger *slog.Logger) Option {
 	}
 }
 
-// WithConfigSource sets the ConfigSource providing and watching Node business configuration.
+// WithConfigSource sets the ConfigSource loading and optionally persisting Node business configuration.
 func WithConfigSource(src ConfigSource) Option {
 	return func(o *nodeOptions) error {
 		o.configSource = src
@@ -242,7 +242,7 @@ func (n *Node) stopOrchestrator(ctx context.Context) error {
 	return n.orch.Stop(ctx)
 }
 
-// Start starts IPC, config watching, schedulers, reconciles initial agents and bridges,
+// Start starts IPC, schedulers, reconciles initial agents and bridges,
 // and recovers unread messages.
 func (n *Node) Start(ctx context.Context) error {
 	if n == nil || n.orch == nil {

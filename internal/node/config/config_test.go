@@ -3,13 +3,10 @@ package config_test
 import (
 	"errors"
 	"fmt"
-	"os"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 
-	"github.com/BurntSushi/toml"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/config"
 )
 
@@ -119,66 +116,5 @@ func TestFileStoreConcurrentSaveSerializesRevisionCheck(t *testing.T) {
 	}
 	if finalCfg.Revision != 2 {
 		t.Fatalf("expected final revision 2, got %d", finalCfg.Revision)
-	}
-}
-
-func TestFileStoreSavePreservesExtraHostSections(t *testing.T) {
-	store := config.NewFileStore(t.TempDir())
-	seed := `version = 1
-revision = 1
-log_level = "debug"
-
-[logging]
-dir = "/var/log/bcn"
-level = "debug"
-format = "text"
-retention_days = 14
-`
-	if err := os.WriteFile(store.Path, []byte(seed), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	cfg, err := store.Load()
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	cfg.Agents = []config.AgentConfig{{
-		ID:        config.NewAgentID(),
-		Name:      "KeepLog",
-		Mode:      config.ModeSession,
-		Sandbox:   config.SandboxWorkspaceWrite,
-		Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "mock-ch"}},
-		Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "mock-h"}},
-	}}
-	saved, err := store.Save(cfg, 1)
-	if err != nil {
-		t.Fatalf("Save: %v", err)
-	}
-	if saved.Revision != 2 {
-		t.Fatalf("expected revision 2, got %d", saved.Revision)
-	}
-
-	raw, err := os.ReadFile(store.Path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var doc struct {
-		config.Config
-		LogLevel string `toml:"log_level"`
-		Logging  struct {
-			Dir           string `toml:"dir"`
-			Level         string `toml:"level"`
-			Format        string `toml:"format"`
-			RetentionDays int    `toml:"retention_days"`
-		} `toml:"logging"`
-	}
-	if _, err := toml.Decode(string(raw), &doc); err != nil {
-		t.Fatalf("re-decode saved config.toml: %v\n%s", err, string(raw))
-	}
-	if doc.LogLevel != "debug" || doc.Logging.Dir != "/var/log/bcn" || doc.Logging.Format != "text" || doc.Logging.RetentionDays != 14 {
-		t.Fatalf("extra host sections were lost on Save: %+v\nraw:\n%s", doc, string(raw))
-	}
-	if len(doc.Agents) != 1 || doc.Agents[0].Name != "KeepLog" || !strings.Contains(string(raw), "KeepLog") {
-		t.Fatalf("saved agent missing: %+v", doc.Agents)
 	}
 }

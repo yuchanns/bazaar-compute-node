@@ -72,7 +72,7 @@ func newRunCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {
 			node, err := bcn.New(
 				bcn.WithHomeDir(home),
 				bcn.WithLogger(nodeLogger),
-				bcn.WithConfigSource(bcn.NewFileConfigSource(cfgPath)),
+				bcn.WithConfigSource(newCLIConfigSource(cfgPath)),
 				bcn.WithDBSource(db),
 				bcn.WithPluginSource(diskPlugins),
 			)

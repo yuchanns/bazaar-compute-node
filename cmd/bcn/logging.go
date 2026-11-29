@@ -138,7 +138,7 @@ func expandHomeDir(p string) string {
 	return p
 }
 
-// loadCLILoggingConfig reads optional [logging] (and legacy top-level log_level) from config.toml,
+// loadCLILoggingConfig reads optional [logging] from config.toml via cliConfigDoc,
 // falling back to zero-config local defaults under <home>/logs.
 func loadCLILoggingConfig(homeDir, configPath string) (LoggingConfig, error) {
 	def := defaultLoggingConfig(homeDir)
@@ -150,24 +150,19 @@ func loadCLILoggingConfig(homeDir, configPath string) (LoggingConfig, error) {
 	if err != nil {
 		return LoggingConfig{}, fmt.Errorf("logging: read %s: %w", p, err)
 	}
-	var doc struct {
-		LogLevel string        `toml:"log_level"`
-		Logging  LoggingConfig `toml:"logging"`
-	}
-	doc.Logging = def
-	doc.Logging.Level = ""
+	var doc cliConfigDoc
 	md, err := toml.Decode(string(raw), &doc)
 	if err != nil {
 		return LoggingConfig{}, fmt.Errorf("logging: decode %s: %w", p, err)
 	}
-	cfg := doc.Logging
-	switch {
-	case strings.TrimSpace(cfg.Level) != "":
-		cfg.Level = strings.ToLower(strings.TrimSpace(cfg.Level))
-	case strings.TrimSpace(doc.LogLevel) != "":
-		cfg.Level = strings.ToLower(strings.TrimSpace(doc.LogLevel))
-	default:
+	cfg := def
+	if doc.Logging != nil {
+		cfg = *doc.Logging
+	}
+	if strings.TrimSpace(cfg.Level) == "" {
 		cfg.Level = def.Level
+	} else {
+		cfg.Level = strings.ToLower(strings.TrimSpace(cfg.Level))
 	}
 	if _, err := parseLogLevel(cfg.Level); err != nil {
 		return LoggingConfig{}, fmt.Errorf("logging: %w", err)

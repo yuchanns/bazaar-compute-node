@@ -76,10 +76,9 @@ func NewAgentID() string {
 	return config.NewAgentID()
 }
 
-// ConfigSource loads, watches, and optionally persists Node business configuration.
+// ConfigSource loads and optionally persists Node business configuration.
 type ConfigSource interface {
 	Load(ctx context.Context) (Config, error)
-	Watch(ctx context.Context, onChange func(Config)) error
 	Save(ctx context.Context, cfg Config, expectedRevision int64) (Config, error)
 	Close() error
 }
@@ -91,7 +90,7 @@ func StaticConfigSource(cfg Config) ConfigSource {
 }
 
 // NewFileConfigSource returns a ConfigSource backed by a local TOML file (such as ~/.bcn/config.toml)
-// with automatic live-reload polling and revision-checked atomic writes.
+// with revision-checked atomic writes.
 func NewFileConfigSource(path string) ConfigSource {
 	return &fileConfigSource{
 		inner: &config.FileConfigSource{
@@ -110,14 +109,6 @@ func (f *fileConfigSource) Load(ctx context.Context) (Config, error) {
 		return Config{}, err
 	}
 	return fromInternalConfig(cfg), nil
-}
-
-func (f *fileConfigSource) Watch(ctx context.Context, onChange func(Config)) error {
-	return f.inner.Watch(ctx, func(cfg config.Config) {
-		if onChange != nil {
-			onChange(fromInternalConfig(cfg))
-		}
-	})
 }
 
 func (f *fileConfigSource) Save(ctx context.Context, cfg Config, expectedRevision int64) (Config, error) {
@@ -143,8 +134,6 @@ func (s *staticConfigSource) Load(context.Context) (Config, error) {
 	return s.cfg, nil
 }
 
-func (*staticConfigSource) Watch(context.Context, func(Config)) error { return nil }
-
 func (*staticConfigSource) Save(context.Context, Config, int64) (Config, error) {
 	return Config{}, errors.New("bcn: static config source is read-only")
 }
@@ -165,14 +154,6 @@ func (a *configSourceAdapter) Load(ctx context.Context) (config.Config, error) {
 		return config.Config{}, err
 	}
 	return toInternalConfig(cfg), nil
-}
-
-func (a *configSourceAdapter) Watch(ctx context.Context, onChange func(config.Config)) error {
-	return a.src.Watch(ctx, func(cfg Config) {
-		if onChange != nil {
-			onChange(toInternalConfig(cfg))
-		}
-	})
 }
 
 func (a *configSourceAdapter) Save(ctx context.Context, cfg config.Config, expectedRevision int64) (config.Config, error) {

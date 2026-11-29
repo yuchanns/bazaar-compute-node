@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	bcn "github.com/yuchanns/bazaar-compute-node"
 )
 
 func readRotatedLogContent(t *testing.T, dir, prefix string) ([]string, string) {
@@ -273,5 +275,85 @@ retention_days = 14
 		if _, err := loadCLILoggingConfig(home, ""); err == nil {
 			t.Fatalf("expected invalid logging config %q to fail", bad)
 		}
+	}
+}
+
+func TestCLIConfigSourcePreservesLoggingSectionOnSave(t *testing.T) {
+	home := t.TempDir()
+	cfgPath := filepath.Join(home, "config.toml")
+	seed := `version = 1
+revision = 1
+
+[logging]
+dir = "var/logs"
+level = "debug"
+format = "text"
+max_size = "10MB"
+retention_days = 14
+`
+	if err := os.WriteFile(cfgPath, []byte(seed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	src := newCLIConfigSource(cfgPath)
+	cfg, err := src.Load(t.Context())
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	cfg.Agents = []bcn.AgentConfig{{
+		ID:        bcn.NewAgentID(),
+		Name:      "KeepLogging",
+		Mode:      bcn.ModeSession,
+		Sandbox:   bcn.SandboxWorkspaceWrite,
+		Channels:  []bcn.PluginConfig{{ID: "ch-1", PluginID: "mock-ch"}},
+		Harnesses: []bcn.PluginConfig{{ID: "h-1", PluginID: "mock-h"}},
+	}}
+	saved, err := src.Save(t.Context(), cfg, 1)
+	if err != nil {
+		t.Fatalf("Save add agent: %v", err)
+	}
+	if saved.Revision != 2 {
+		t.Fatalf("expected revision 2, got %d", saved.Revision)
+	}
+
+	// [logging] must survive Save intact via cliConfigDoc composition.
+	logCfg, err := loadCLILoggingConfig(home, "")
+	if err != nil {
+		t.Fatalf("loadCLILoggingConfig after add: %v", err)
+	}
+	if logCfg.Dir != filepath.Join(home, "var", "logs") || logCfg.Level != "debug" || logCfg.Format != "text" || logCfg.MaxSize != "10MB" || logCfg.RetentionDays != 14 {
+		t.Fatalf("logging section lost or altered on Save: %+v", logCfg)
+	}
+
+	// Clearing all agents must remove [[agents]] while still preserving [logging].
+	saved.Agents = nil
+	saved2, err := src.Save(t.Context(), saved, 2)
+	if err != nil {
+		t.Fatalf("Save clear agents: %v", err)
+	}
+	if saved2.Revision != 3 || len(saved2.Agents) != 0 {
+		t.Fatalf("expected revision 3 with 0 agents, got %+v", saved2)
+	}
+	reloaded, err := src.Load(t.Context())
+	if err != nil || len(reloaded.Agents) != 0 {
+		t.Fatalf("expected 0 agents on reload, got %+v err=%v", reloaded.Agents, err)
+	}
+	logCfg2, err := loadCLILoggingConfig(home, "")
+	if err != nil || logCfg2.Level != "debug" || logCfg2.RetentionDays != 14 {
+		t.Fatalf("logging section lost after clearing agents: %+v err=%v", logCfg2, err)
+	}
+
+	// When config.toml has no [logging], Save must NOT synthesize an empty [logging] table.
+	plainPath := filepath.Join(t.TempDir(), "config.toml")
+	plainSrc := newCLIConfigSource(plainPath)
+	if _, err := plainSrc.Save(t.Context(), bcn.DefaultConfig(), 0); err != nil {
+		t.Fatalf("Save plain config: %v", err)
+	}
+	plainRaw, err := os.ReadFile(plainPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(plainRaw), "[logging]") {
+		t.Fatalf("unexpected [logging] synthesized in plain config:\n%s", string(plainRaw))
 	}
 }

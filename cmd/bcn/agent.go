@@ -86,7 +86,7 @@ func saveConfiguredConfig(ctx context.Context, home, configPath string, cfg conf
 			return resp.Config, nil
 		}
 	}
-	saved, err := (&config.FileStore{Path: resolveConfigPath(home, configPath)}).Save(cfg, expectedRevision)
+	saved, err := (&config.FileStore{Path: resolveConfigPath(home, configPath)}).SaveWith(cfg, expectedRevision, encodeCLIConfigDoc)
 	if err != nil {
 		return config.Config{}, err
 	}
