@@ -278,3 +278,42 @@ func TestServiceSuperviseSubcommandRemoved(t *testing.T) {
 		t.Fatal("expected `service supervise` lookup not to resolve a supervise subcommand")
 	}
 }
+
+func TestApplyRuntimeEnvFileOverridesInheritedAndProtectsBCNHome(t *testing.T) {
+	t.Setenv("BCN_HOME", "/original/home")
+	t.Setenv("BCN_BINARY_PATH", "/original/bin/bcn")
+	t.Setenv("BCN_TEST_INHERITED_PATH", "/usr/bin")
+	t.Setenv("BCN_TEST_EXPORTED", "")
+
+	envPath := filepath.Join(t.TempDir(), "runtime.env")
+	body := strings.Join([]string{
+		`BCN_TEST_INHERITED_PATH=/opt/agent/bin:/usr/bin`,
+		`export BCN_TEST_EXPORTED="from-export"`,
+		`BCN_HOME=/hijacked/home`,
+		`BCN_BINARY_PATH=/hijacked/bin/bcn`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(envPath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := applyRuntimeEnvFile(envPath); err != nil {
+		t.Fatalf("applyRuntimeEnvFile failed: %v", err)
+	}
+	if got := os.Getenv("BCN_TEST_INHERITED_PATH"); got != "/opt/agent/bin:/usr/bin" {
+		t.Fatalf("expected runtime env file to override inherited var, got %q", got)
+	}
+	if got := os.Getenv("BCN_TEST_EXPORTED"); got != "from-export" {
+		t.Fatalf("expected exported var loaded, got %q", got)
+	}
+	if got := os.Getenv("BCN_HOME"); got != "/original/home" {
+		t.Fatalf("BCN_HOME must not be overridden, got %q", got)
+	}
+	if got := os.Getenv("BCN_BINARY_PATH"); got != "/original/bin/bcn" {
+		t.Fatalf("BCN_BINARY_PATH must not be overridden, got %q", got)
+	}
+
+	// Missing env file is a clean no-op.
+	if err := applyRuntimeEnvFile(filepath.Join(t.TempDir(), "missing.env")); err != nil {
+		t.Fatalf("expected missing env file to be ignored, got %v", err)
+	}
+}
