@@ -375,6 +375,7 @@ return M
 	if err := node.Start(ctx); err != nil {
 		t.Fatalf("node.Start (multi-tenant ErrRouteRequired at boot): %v", err)
 	}
+	t.Cleanup(func() { _ = node.Close() })
 
 	// Emit inbound messages for TWO distinct tenants sharing the SAME conversationKey!
 	for _, tc := range []struct {
@@ -448,25 +449,28 @@ return M
 	}
 
 	// Verify strict physical database isolation between tenant alpha and tenant beta.
+	// Wait for the outbound message row because app.bus.deliver runs concurrently inside
+	// M.send's task.parallel before M.send returns and conversation.Store persists the row.
 	assertBodies := func(tenant string, wantSub, forbidSub string) {
 		t.Helper()
-		rows, err := dbSrc.dbs[tenant].SQL.QueryContext(ctx, `SELECT body FROM messages`)
-		if err != nil {
-			t.Fatalf("query %s messages: %v", tenant, err)
-		}
-		defer rows.Close()
-		var bodies []string
-		for rows.Next() {
-			var b string
-			if err := rows.Scan(&b); err != nil {
-				t.Fatal(err)
+		var joined string
+		waitUntil(t, 5*time.Second, fmt.Sprintf("tenant %s db body %q", tenant, wantSub), func() bool {
+			rows, err := dbSrc.dbs[tenant].SQL.QueryContext(ctx, `SELECT body FROM messages`)
+			if err != nil {
+				return false
 			}
-			bodies = append(bodies, b)
-		}
-		joined := strings.Join(bodies, "\n")
-		if !strings.Contains(joined, wantSub) {
-			t.Fatalf("tenant %s db missing expected body %q (got: %q)", tenant, wantSub, joined)
-		}
+			defer rows.Close()
+			var bodies []string
+			for rows.Next() {
+				var b string
+				if err := rows.Scan(&b); err != nil {
+					return false
+				}
+				bodies = append(bodies, b)
+			}
+			joined = strings.Join(bodies, "\n")
+			return strings.Contains(joined, wantSub)
+		})
 		if strings.Contains(joined, forbidSub) {
 			t.Fatalf("CROSS-TENANT DATA LEAK in %s db: found %q in %q", tenant, forbidSub, joined)
 		}
@@ -490,12 +494,13 @@ return M
 		"beta":  "echo:hello beta tenant",
 	} {
 		var kvVal string
-		if err := dbSrc.dbs[tenant].SQL.QueryRowContext(ctx, `SELECT v FROM plugin_kv WHERE k = 'last_sent'`).Scan(&kvVal); err != nil {
-			t.Fatalf("query tenant %s plugin_kv: %v", tenant, err)
-		}
-		if kvVal != wantBody {
-			t.Fatalf("tenant %s plugin_kv last_sent = %q, want %q", tenant, kvVal, wantBody)
-		}
+		waitUntil(t, 5*time.Second, fmt.Sprintf("tenant %s plugin_kv last_sent", tenant), func() bool {
+			return dbSrc.dbs[tenant].SQL.QueryRowContext(ctx, `SELECT v FROM plugin_kv WHERE k = 'last_sent'`).Scan(&kvVal) == nil && kvVal == wantBody
+		})
+		var docBody string
+		waitUntil(t, 5*time.Second, fmt.Sprintf("tenant %s plugin_docs sent_log", tenant), func() bool {
+			return dbSrc.dbs[tenant].SQL.QueryRowContext(ctx, `SELECT body FROM plugin_docs WHERE collection = 'sent_log' AND doc_id = 'latest'`).Scan(&docBody) == nil && strings.Contains(docBody, wantBody)
+		})
 		var typingVal string
 		if err := dbSrc.dbs[tenant].SQL.QueryRowContext(ctx, `SELECT v FROM plugin_kv WHERE k = 'last_typing'`).Scan(&typingVal); err != nil {
 			t.Fatalf("query tenant %s plugin_kv last_typing: %v", tenant, err)
@@ -531,12 +536,9 @@ return M
 		t.Fatalf("unexpected error feedback record: %+v", errRec)
 	}
 	var errKV string
-	if err := dbSrc.dbs["alpha"].SQL.QueryRowContext(ctx, `SELECT v FROM plugin_kv WHERE k = 'last_sent'`).Scan(&errKV); err != nil {
-		t.Fatalf("query alpha plugin_kv after error feedback: %v", err)
-	}
-	if !strings.Contains(errKV, "simulated harness error") {
-		t.Fatalf("expected alpha plugin_kv last_sent to record error feedback via routed ctx, got %q", errKV)
-	}
+	waitUntil(t, 5*time.Second, "alpha plugin_kv last_sent error feedback", func() bool {
+		return dbSrc.dbs["alpha"].SQL.QueryRowContext(ctx, `SELECT v FROM plugin_kv WHERE k = 'last_sent'`).Scan(&errKV) == nil && strings.Contains(errKV, "simulated harness error")
+	})
 
 	// Node.Stop must close active harness sessions with their tenant RouteMeta intact before DBs close.
 	if err := node.Stop(ctx); err != nil {
