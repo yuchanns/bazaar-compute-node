@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -995,6 +996,20 @@ func (o *Orchestrator) startHarnessPlugin(ctx context.Context, ar *agentRuntime,
 	}
 	if loaded == nil || loaded.Archive == nil {
 		return nil, fmt.Errorf("plugin %q returned empty archive", cfg.PluginID)
+	}
+	if o.bccShimDir != "" {
+		overrides := make(map[string]string, len(loaded.ExecOverrides)+1)
+		maps.Copy(overrides, loaded.ExecOverrides)
+		if strings.TrimSpace(overrides["bcc"]) == "" {
+			bccBin := "bcc"
+			if runtime.GOOS == "windows" {
+				bccBin = "bcc.cmd"
+			}
+			overrides["bcc"] = filepath.Join(o.bccShimDir, bccBin)
+		}
+		cloned := *loaded
+		cloned.ExecOverrides = overrides
+		loaded = &cloned
 	}
 	instID := fmt.Sprintf("agent-%s-harness-%s", ar.id, cfg.ID)
 	colStore := o.buildCollectionStoreFromArchive(loaded.Archive)
