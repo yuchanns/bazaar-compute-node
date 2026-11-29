@@ -46,6 +46,41 @@ func (o *Orchestrator) registerBCCHTTP() {
 			return
 		}
 
+		if rawAgentID := strings.TrimSpace(r.Header.Get("X-BCN-Agent-ID-B64")); rawAgentID != "" {
+			dec, err := base64.StdEncoding.DecodeString(rawAgentID)
+			if err != nil {
+				w.Header().Set("X-BCN-Exit-Code", "2")
+				w.Header().Set("X-BCN-Stream", "stderr")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, "Error: invalid X-BCN-Agent-ID-B64 header\nCode: INVALID_REQUEST\n")
+				return
+			}
+			if string(dec) != claims.AgentID {
+				w.Header().Set("X-BCN-Exit-Code", "1")
+				w.Header().Set("X-BCN-Stream", "stderr")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, "Error: agent binding is invalid\nCode: AGENT_BINDING_MISMATCH\n")
+				return
+			}
+		}
+		if rawAgentMode := strings.TrimSpace(r.Header.Get("X-BCN-Agent-Mode-B64")); rawAgentMode != "" {
+			dec, err := base64.StdEncoding.DecodeString(rawAgentMode)
+			if err != nil {
+				w.Header().Set("X-BCN-Exit-Code", "2")
+				w.Header().Set("X-BCN-Stream", "stderr")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, "Error: invalid X-BCN-Agent-Mode-B64 header\nCode: INVALID_REQUEST\n")
+				return
+			}
+			if string(dec) != claims.Mode {
+				w.Header().Set("X-BCN-Exit-Code", "1")
+				w.Header().Set("X-BCN-Stream", "stderr")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, "Error: agent mode binding is invalid\nCode: AGENT_BINDING_MISMATCH\n")
+				return
+			}
+		}
+
 		var workDir string
 		if rawCWD := strings.TrimSpace(r.Header.Get("X-BCN-CWD-B64")); rawCWD != "" {
 			dec, err := base64.StdEncoding.DecodeString(rawCWD)
@@ -133,9 +168,7 @@ func decodeBCCTokenHeader(h http.Header) (string, error) {
 	return strings.TrimSpace(h.Get("X-BCN-Token")), nil
 }
 
-const unixBCCShimScript = `#!/bin/sh
-set -eu
-if [ -z "${BCN_IPC_ENDPOINT:-}" ]; then
+const unixBCCShimBody = `if [ -z "${BCN_IPC_ENDPOINT:-}" ]; then
   printf 'Error: BCN_IPC_ENDPOINT is not set\nCode: IPC_NOT_CONFIGURED\n' >&2
   exit 1
 fi
@@ -158,6 +191,8 @@ b64() {
 
 printf 'header = "Expect:"\n' >"$cfg_file"
 printf 'header = "X-BCN-Token-B64: %s"\n' "$(b64 "$BCN_SESSION_TOKEN")" >>"$cfg_file"
+printf 'header = "X-BCN-Agent-ID-B64: %s"\n' "$(b64 "$BCN_AGENT_ID")" >>"$cfg_file"
+printf 'header = "X-BCN-Agent-Mode-B64: %s"\n' "$(b64 "$BCN_AGENT_MODE")" >>"$cfg_file"
 printf 'header = "X-BCN-CWD-B64: %s"\n' "$(b64 "$PWD")" >>"$cfg_file"
 
 want_stdin=0
@@ -211,9 +246,11 @@ fi
 exit "$exit_code"
 `
 
-const windowsBCCCmdScript = "@echo off\r\npowershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%~dp0bcc.ps1\" %*\r\nexit /b %ERRORLEVEL%\r\n"
+const windowsBCCCmdScript = "@echo off\r\nchcp 65001 >NUL 2>NUL\r\npowershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%~dp0bcc.ps1\" %*\r\nexit /b %ERRORLEVEL%\r\n"
 
-const windowsBCCPowerShellScript = `$ErrorActionPreference = 'Stop'
+const windowsBCCPowerShellBody = `$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = $utf8NoBom
+$OutputEncoding = $utf8NoBom
 if ([string]::IsNullOrWhiteSpace($env:BCN_IPC_ENDPOINT)) {
     [Console]::Error.WriteLine("Error: BCN_IPC_ENDPOINT is not set` + "`n" + `Code: IPC_NOT_CONFIGURED")
     exit 1
@@ -237,6 +274,8 @@ $client.Timeout = [System.Threading.Timeout]::InfiniteTimeSpan
 try {
     $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Post, $uri)
     $req.Headers.TryAddWithoutValidation("X-BCN-Token-B64", [Convert]::ToBase64String($utf8.GetBytes($env:BCN_SESSION_TOKEN))) | Out-Null
+    $req.Headers.TryAddWithoutValidation("X-BCN-Agent-ID-B64", [Convert]::ToBase64String($utf8.GetBytes($env:BCN_AGENT_ID))) | Out-Null
+    $req.Headers.TryAddWithoutValidation("X-BCN-Agent-Mode-B64", [Convert]::ToBase64String($utf8.GetBytes($env:BCN_AGENT_MODE))) | Out-Null
     $req.Headers.TryAddWithoutValidation("X-BCN-CWD-B64", [Convert]::ToBase64String($utf8.GetBytes((Get-Location).Path))) | Out-Null
 
     $wantStdin = ($args.Count -ge 2 -and $args[0] -eq "message" -and $args[1] -eq "send")
@@ -294,24 +333,77 @@ try {
 }
 `
 
-// ensureBCCShim writes a self-contained script launcher into <home>/runtime/bin/ that speaks
-// directly to the node's local IPC socket over HTTP without coupling to any external bcn binary.
-func (o *Orchestrator) ensureBCCShim() (string, error) {
-	binDir := filepath.Join(o.opts.HomeDir, "runtime", "bin")
+func shQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func psQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+// installAgentBCCWrapper installs a per-agent, workspace-owned bcc launcher at
+// <workspace>/.bcn/bin/bcc (or bcc.cmd + bcc.ps1 on Windows) bound to agentID and mode,
+// matching 0.3 contrib/agent/src/bazaar_contrib_agent/wrapper.py.
+func installAgentBCCWrapper(agentID, mode, workspaceDir string) (string, error) {
+	binDir := filepath.Join(workspaceDir, ".bcn", "bin")
 	if err := os.MkdirAll(binDir, 0o700); err != nil {
 		return "", err
 	}
-	if runtime.GOOS == "windows" {
-		if err := os.WriteFile(filepath.Join(binDir, "bcc.ps1"), []byte(windowsBCCPowerShellScript), 0o700); err != nil {
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(binDir, 0o700); err != nil {
 			return "", err
 		}
-		if err := os.WriteFile(filepath.Join(binDir, "bcc.cmd"), []byte(windowsBCCCmdScript), 0o700); err != nil {
-			return "", err
-		}
-		return binDir, nil
 	}
-	if err := os.WriteFile(filepath.Join(binDir, "bcc"), []byte(unixBCCShimScript), 0o700); err != nil {
+
+	if runtime.GOOS == "windows" {
+		cmdPath := filepath.Join(binDir, "bcc.cmd")
+		ps1Path := filepath.Join(binDir, "bcc.ps1")
+		removeAgentBCCWrapper(cmdPath)
+		ps1Script := fmt.Sprintf(
+			"$ErrorActionPreference = 'Stop'\r\n$env:BCN_AGENT_ID = %s\r\n$env:BCN_AGENT_MODE = %s\r\n%s",
+			psQuote(agentID),
+			psQuote(mode),
+			windowsBCCPowerShellBody,
+		)
+		if err := os.WriteFile(ps1Path, []byte(ps1Script), 0o700); err != nil {
+			removeAgentBCCWrapper(cmdPath)
+			return "", err
+		}
+		if err := os.WriteFile(cmdPath, []byte(windowsBCCCmdScript), 0o700); err != nil {
+			removeAgentBCCWrapper(cmdPath)
+			return "", err
+		}
+		return cmdPath, nil
+	}
+
+	cmdPath := filepath.Join(binDir, "bcc")
+	removeAgentBCCWrapper(cmdPath)
+	unixScript := fmt.Sprintf(
+		"#!/bin/sh\nset -eu\nexport BCN_AGENT_ID=%s\nexport BCN_AGENT_MODE=%s\n%s",
+		shQuote(agentID),
+		shQuote(mode),
+		unixBCCShimBody,
+	)
+	if err := os.WriteFile(cmdPath, []byte(unixScript), 0o700); err != nil {
+		removeAgentBCCWrapper(cmdPath)
 		return "", err
 	}
-	return binDir, nil
+	if err := os.Chmod(cmdPath, 0o700); err != nil {
+		removeAgentBCCWrapper(cmdPath)
+		return "", err
+	}
+	return cmdPath, nil
+}
+
+// removeAgentBCCWrapper removes an agent's workspace-owned bcc launcher (and companion bcc.ps1
+// on Windows), matching 0.3 wrapper.remove.
+func removeAgentBCCWrapper(command string) {
+	cmdPath := strings.TrimSpace(command)
+	if cmdPath == "" {
+		return
+	}
+	_ = os.Remove(cmdPath)
+	if strings.HasSuffix(strings.ToLower(cmdPath), ".cmd") {
+		_ = os.Remove(strings.TrimSuffix(cmdPath, filepath.Ext(cmdPath)) + ".ps1")
+	}
 }

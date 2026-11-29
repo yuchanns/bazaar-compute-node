@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math/big"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -468,11 +469,12 @@ func (ar *agentRuntime) openHarnessSession(
 			})
 
 			pathEnv := os.Getenv("PATH")
-			if ar.orch.bccShimDir != "" {
+			if ar.bccCommand != "" {
+				binDir := filepath.Dir(ar.bccCommand)
 				if pathEnv != "" {
-					pathEnv = ar.orch.bccShimDir + string(os.PathListSeparator) + pathEnv
+					pathEnv = binDir + string(os.PathListSeparator) + pathEnv
 				} else {
-					pathEnv = ar.orch.bccShimDir
+					pathEnv = binDir
 				}
 			}
 

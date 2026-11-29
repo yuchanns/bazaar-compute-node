@@ -244,12 +244,6 @@ func (o *Orchestrator) Start(ctx context.Context) error {
 		return fmt.Errorf("orchestrator: start timerwheel: %w", err)
 	}
 
-	shimDir, err := o.ensureBCCShim()
-	if err != nil {
-		return fmt.Errorf("orchestrator: prepare bcc shim: %w", err)
-	}
-	o.bccShimDir = shimDir
-
 	runCtx, cancel := context.WithCancel(ctx)
 	o.mu.Lock()
 	o.ctx = runCtx
@@ -541,11 +535,21 @@ func (o *Orchestrator) startAgentRuntime(ctx context.Context, ac config.AgentCon
 	if err := os.MkdirAll(wsDir, 0o700); err != nil {
 		return nil, err
 	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(wsDir, 0o700); err != nil {
+			return nil, err
+		}
+	}
+	bccCommand, err := installAgentBCCWrapper(ac.ID, ac.Mode, wsDir)
+	if err != nil {
+		return nil, fmt.Errorf("install agent bcc wrapper: %w", err)
+	}
 	arCtx, cancel := context.WithCancel(ctx)
 	ar := &agentRuntime{
 		orch:            o,
 		id:              ac.ID,
 		workspaceDir:    wsDir,
+		bccCommand:      bccCommand,
 		startedAtMs:     o.now().UnixMilli(),
 		ctx:             arCtx,
 		cancel:          cancel,
@@ -952,6 +956,7 @@ func (o *Orchestrator) stopAgentRuntime(ctx context.Context, ar *agentRuntime) {
 			_ = hs.adapter.Stop()
 		}
 	}
+	removeAgentBCCWrapper(ar.bccCommand)
 }
 
 func (o *Orchestrator) pluginLogSink(entry host.LogEntry) {
@@ -997,15 +1002,11 @@ func (o *Orchestrator) startHarnessPlugin(ctx context.Context, ar *agentRuntime,
 	if loaded == nil || loaded.Archive == nil {
 		return nil, fmt.Errorf("plugin %q returned empty archive", cfg.PluginID)
 	}
-	if o.bccShimDir != "" {
+	if ar.bccCommand != "" {
 		overrides := make(map[string]string, len(loaded.ExecOverrides)+1)
 		maps.Copy(overrides, loaded.ExecOverrides)
 		if strings.TrimSpace(overrides["bcc"]) == "" {
-			bccBin := "bcc"
-			if runtime.GOOS == "windows" {
-				bccBin = "bcc.cmd"
-			}
-			overrides["bcc"] = filepath.Join(o.bccShimDir, bccBin)
+			overrides["bcc"] = ar.bccCommand
 		}
 		cloned := *loaded
 		cloned.ExecOverrides = overrides

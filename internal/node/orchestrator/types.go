@@ -84,7 +84,6 @@ type Orchestrator struct {
 	quotaWatcher  *QuotaWatcher
 	attStore      *host.DiskAttachmentStore
 	kvStore       *storage.PluginKVStore
-	bccShimDir    string
 
 	mu          sync.RWMutex
 	cfg         config.Config
@@ -196,6 +195,7 @@ type agentRuntime struct {
 	orch         *Orchestrator
 	id           string
 	workspaceDir string
+	bccCommand   string
 	startedAtMs  int64
 
 	ctx    context.Context

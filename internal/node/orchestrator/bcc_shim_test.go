@@ -33,7 +33,9 @@ func TestBCCShimSubprocessE2E(t *testing.T) {
 	)
 	turnStarted := make(chan struct{}, 1)
 	releaseTurn := make(chan struct{})
-	defer close(releaseTurn)
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseTurn) }) }
+	defer release()
 
 	harnSrv.nextAction = func(turn map[string]any) map[string]any {
 		rawEnv, _ := turn["env"].(map[string]any)
@@ -141,12 +143,19 @@ func TestBCCShimSubprocessE2E(t *testing.T) {
 		wsDir = filepath.Join(homeDir, "workspaces", "ag-shim")
 	}
 
-	shimBin := filepath.Join(homeDir, "runtime", "bin", "bcc")
+	shimDir := filepath.Join(wsDir, ".bcn", "bin")
+	shimBin := filepath.Join(shimDir, "bcc")
 	if runtime.GOOS == "windows" {
-		shimBin = filepath.Join(homeDir, "runtime", "bin", "bcc.cmd")
+		shimBin = filepath.Join(shimDir, "bcc.cmd")
 	}
 	if _, err := os.Stat(shimBin); err != nil {
-		t.Fatalf("generated bcc shim missing at %s: %v", shimBin, err)
+		t.Fatalf("generated per-agent bcc wrapper missing at %s: %v", shimBin, err)
+	}
+	if _, err := os.Stat(filepath.Join(homeDir, "runtime", "bin")); !os.IsNotExist(err) {
+		t.Fatalf("shared runtime/bin directory should not be created, stat err=%v", err)
+	}
+	if !strings.HasPrefix(env["PATH"], shimDir) {
+		t.Fatalf("expected session PATH to start with %q, got %q", shimDir, env["PATH"])
 	}
 
 	runBCC := func(workDir string, overrideEnv map[string]string, stdin string, args ...string) (int, string, string) {
@@ -258,5 +267,38 @@ func TestBCCShimSubprocessE2E(t *testing.T) {
 	resp.Body.Close()
 	if resp.Header.Get("X-BCN-Exit-Code") != "0" || strings.TrimSpace(string(body)) != "This node is running bazaar-compute 0.4.0." {
 		t.Fatalf("comma-folded X-BCN-Arg-B64 failed: status=%d exit=%q body=%q", resp.StatusCode, resp.Header.Get("X-BCN-Exit-Code"), string(body))
+	}
+
+	// 7. Mismatched X-BCN-Agent-ID-B64 must be rejected with AGENT_BINDING_MISMATCH.
+	mismatchReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, targetURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mismatchReq.Header.Set("X-BCN-Token-B64", base64.StdEncoding.EncodeToString([]byte(env["BCN_SESSION_TOKEN"])))
+	mismatchReq.Header.Set("X-BCN-Agent-ID-B64", base64.StdEncoding.EncodeToString([]byte("other-agent")))
+	mismatchReq.Header.Set("X-BCN-Arg-B64", folded)
+	mismatchResp, err := httpClient.Do(mismatchReq)
+	if err != nil {
+		t.Fatalf("mismatch POST /bcc: %v", err)
+	}
+	mismatchBody, _ := io.ReadAll(mismatchResp.Body)
+	mismatchResp.Body.Close()
+	if mismatchResp.StatusCode != http.StatusForbidden || !strings.Contains(string(mismatchBody), "AGENT_BINDING_MISMATCH") {
+		t.Fatalf("expected 403 AGENT_BINDING_MISMATCH, got status=%d body=%q", mismatchResp.StatusCode, string(mismatchBody))
+	}
+
+	// 8. Stopping the agent removes its workspace-owned bcc wrapper (0.3 wrapper.remove parity).
+	release()
+	if err := orch.Stop(t.Context()); err != nil {
+		t.Fatalf("orch.Stop: %v", err)
+	}
+	if _, err := os.Stat(shimBin); !os.IsNotExist(err) {
+		t.Fatalf("expected bcc wrapper %s to be removed on agent stop, stat err=%v", shimBin, err)
+	}
+	if runtime.GOOS == "windows" {
+		ps1Path := filepath.Join(shimDir, "bcc.ps1")
+		if _, err := os.Stat(ps1Path); !os.IsNotExist(err) {
+			t.Fatalf("expected Windows companion %s to be removed on agent stop, stat err=%v", ps1Path, err)
+		}
 	}
 }
