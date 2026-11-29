@@ -12,10 +12,10 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/service"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/ipc"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/orchestrator"
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
-	"github.com/yuchanns/bazaar-compute-node/internal/service"
 )
 
 type nodeInfoResp struct {
@@ -170,13 +170,19 @@ func newServiceCommandsWithBackend(
 			if err != nil {
 				return err
 			}
+			logMaxBytes, err := logCfg.maxSizeBytes()
+			if err != nil {
+				return err
+			}
 			svcCfgPath, err := ops.install(service.Spec{
-				BinaryPath: exe,
-				HomeDir:    home,
-				LogDir:     logCfg.Dir,
-				EnvFile:    envFile,
-				Config:     cfgFile,
-				Force:      installForce,
+				BinaryPath:       exe,
+				HomeDir:          home,
+				LogDir:           logCfg.Dir,
+				LogMaxBytes:      logMaxBytes,
+				LogRetentionDays: logCfg.RetentionDays,
+				EnvFile:          envFile,
+				Config:           cfgFile,
+				Force:            installForce,
 			})
 			if err != nil {
 				return err

@@ -6,11 +6,8 @@ After=network-online.target
 [Service]
 Type=simple
 WorkingDirectory={{.HomeDirRaw}}
-{{- if .EnvFileRaw}}
-EnvironmentFile=-{{.EnvFileRaw}}
-{{- end}}
 Environment={{.HomeEnv}}
-ExecStart={{.BinaryPath}} run --home {{.HomeDir}}{{if .Config}} --config {{.Config}}{{end}}
+ExecStart={{.BinaryPath}} run --home {{.HomeDir}}{{if .EnvFile}} --env-file {{.EnvFile}}{{end}}{{if .Config}} --config {{.Config}}{{end}}
 Restart=always
 RestartSec=5
 KillSignal=SIGTERM

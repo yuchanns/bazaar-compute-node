@@ -13,8 +13,8 @@ import (
 	"github.com/spf13/cobra"
 
 	bcn "github.com/yuchanns/bazaar-compute-node"
+	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/service"
 	cmdsqlite "github.com/yuchanns/bazaar-compute-node/cmd/internal/sqlite"
-	"github.com/yuchanns/bazaar-compute-node/internal/service"
 )
 
 func newRunCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {

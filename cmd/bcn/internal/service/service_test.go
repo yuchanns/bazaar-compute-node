@@ -15,7 +15,7 @@ import (
 	"testing"
 	"unicode/utf16"
 
-	"github.com/yuchanns/bazaar-compute-node/internal/service"
+	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/service"
 )
 
 func decodeUTF16LE(t *testing.T, raw []byte) string {
@@ -53,23 +53,26 @@ func assertValidXML(t *testing.T, doc string) {
 
 func TestServiceTemplatesAndEnvFile(t *testing.T) {
 	spec := service.Spec{
-		BinaryPath: "/usr/local/bin/bcn",
-		HomeDir:    "/home/alice/.bcn",
-		LogDir:     "/home/alice/.bcn/logs",
-		EnvFile:    "/home/alice/.config/bcn/runtime.env",
-		Config:     "/home/alice/.bcn/config.04.toml",
+		BinaryPath:       "/usr/local/bin/bcn",
+		HomeDir:          "/home/alice/.bcn",
+		LogDir:           "/home/alice/.bcn/logs",
+		LogMaxBytes:      10 * 1024 * 1024,
+		LogRetentionDays: 14,
+		EnvFile:          "/home/alice/.config/bcn/runtime.env",
+		Config:           "/home/alice/.bcn/config.04.toml",
 	}
 
-	// 1. macOS launchd wrapper + plist (0.3 parity: no `supervise` subcommand).
+	// 1. macOS launchd wrapper + plist (0.3 parity: LF line endings, no `supervise` subcommand).
 	wrapper, err := service.RenderLaunchdWrapper()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(wrapper, "#!/bin/sh\n") ||
+	if strings.Contains(wrapper, "\r") ||
+		!strings.HasPrefix(wrapper, "#!/bin/sh\n") ||
 		!strings.Contains(wrapper, `exec "$executable" run --home "$directory" "$@"`) ||
 		strings.Contains(wrapper, "supervise") ||
 		!service.IsManagedContent([]byte(wrapper)) {
-		t.Fatalf("unexpected launchd wrapper:\n%s", wrapper)
+		t.Fatalf("unexpected launchd wrapper:\n%q", wrapper)
 	}
 
 	wrapperPath := service.LaunchdWrapperPath("/Users/alice")
@@ -104,7 +107,7 @@ func TestServiceTemplatesAndEnvFile(t *testing.T) {
 		t.Fatalf("ParseRegisteredHomeDir(darwin) = %q, want %q", got, spec.HomeDir)
 	}
 
-	// 2. Linux systemd --user unit (direct `bcn run`, unquoted EnvironmentFile=-, no `supervise`).
+	// 2. Linux systemd --user unit (direct `bcn run` with `--env-file` so `export FOO="bar"` remains supported, no `supervise`).
 	unit, err := service.RenderSystemdUnit(spec)
 	if err != nil {
 		t.Fatal(err)
@@ -112,9 +115,8 @@ func TestServiceTemplatesAndEnvFile(t *testing.T) {
 	for _, want := range []string{
 		"Description=Bazaar Compute Node",
 		"WorkingDirectory=/home/alice/.bcn",
-		"EnvironmentFile=-/home/alice/.config/bcn/runtime.env",
 		`Environment="BCN_HOME=/home/alice/.bcn"`,
-		`ExecStart="/usr/local/bin/bcn" run --home "/home/alice/.bcn" --config "/home/alice/.bcn/config.04.toml"`,
+		`ExecStart="/usr/local/bin/bcn" run --home "/home/alice/.bcn" --env-file "/home/alice/.config/bcn/runtime.env" --config "/home/alice/.bcn/config.04.toml"`,
 		"Restart=always",
 		"RestartSec=5",
 		"KillSignal=SIGTERM",
@@ -126,7 +128,7 @@ func TestServiceTemplatesAndEnvFile(t *testing.T) {
 			t.Fatalf("expected %q in systemd unit:\n%s", want, unit)
 		}
 	}
-	if strings.Contains(unit, "supervise") || !service.IsManagedContent([]byte(unit)) {
+	if strings.Contains(unit, "supervise") || strings.Contains(unit, "EnvironmentFile=") || !service.IsManagedContent([]byte(unit)) {
 		t.Fatalf("unexpected systemd unit:\n%s", unit)
 	}
 	if got := service.ParseRegisteredHomeDir("linux", unit); got != spec.HomeDir {
@@ -149,11 +151,13 @@ func TestServiceTemplatesAndEnvFile(t *testing.T) {
 
 	// 3. Windows Task Scheduler trio: PowerShell wrapper (UTF-8 BOM) + VBS launcher (UTF-16 LE BOM) + XML task (UTF-16 LE BOM).
 	winSpec := service.Spec{
-		BinaryPath: `C:\Users\O'Neil & 有马加奈\bin\bcn.exe`,
-		HomeDir:    `C:\Users\O'Neil & 有马加奈\.bcn`,
-		LogDir:     `C:\Users\O'Neil & 有马加奈\.bcn\logs`,
-		EnvFile:    `C:\Users\O'Neil & 有马加奈\.config\bcn\runtime.ps1`,
-		Config:     `C:\Users\O'Neil & 有马加奈\configs\my config.toml`,
+		BinaryPath:       `C:\Users\O'Neil & 有马加奈\bin\bcn.exe`,
+		HomeDir:          `C:\Users\O'Neil & 有马加奈\.bcn`,
+		LogDir:           `C:\Users\O'Neil & 有马加奈\.bcn\logs`,
+		LogMaxBytes:      10 * 1024 * 1024,
+		LogRetentionDays: 14,
+		EnvFile:          `C:\Users\O'Neil & 有马加奈\.config\bcn\runtime.ps1`,
+		Config:           `C:\Users\O'Neil & 有马加奈\configs\my config.toml`,
 	}
 	ps1Bytes, err := service.RenderWindowsWrapper(winSpec)
 	if err != nil {
@@ -169,9 +173,13 @@ func TestServiceTemplatesAndEnvFile(t *testing.T) {
 		`$homeDir = 'C:\Users\O''Neil & 有马加奈\.bcn'`,
 		`$arguments = 'run --home "C:\Users\O''Neil & 有马加奈\.bcn" --config "C:\Users\O''Neil & 有马加奈\configs\my config.toml"'`,
 		`$logPath = 'C:\Users\O''Neil & 有马加奈\.bcn\logs\service.log'`,
+		`$logMaxBytes = [int64]10485760`,
+		`$logRetentionDays = [int]14`,
 		"public static class BcnNoWindowProcess",
+		"RotatingLogWriter",
 		"bcn.running.exe",
 		"$env:BCN_BINARY_PATH = $executable",
+		"Reset-BcnEnvironment $baseEnv",
 		"Import-BcnEnvironment $environmentScript",
 	} {
 		if !strings.Contains(ps1, want) {
@@ -336,17 +344,20 @@ func TestLaunchdWrapperExecutesBinaryAndProtectsHomeAndExecutable(t *testing.T) 
 	}
 }
 
-func TestWindowsWrapperPowerShellSyntax(t *testing.T) {
+func TestWindowsWrapperPowerShellSyntaxRotationAndEnvReset(t *testing.T) {
 	if runtime.GOOS != "windows" {
-		t.Skip("Windows PowerShell AST validation runs on Windows")
+		t.Skip("Windows PowerShell validation runs on Windows")
 	}
 	dir := t.TempDir()
+	logDir := filepath.Join(dir, "O'Neil Home", ".bcn", "logs")
 	spec := service.Spec{
-		BinaryPath: filepath.Join(dir, "bcn.exe"),
-		HomeDir:    filepath.Join(dir, "O'Neil Home", ".bcn"),
-		LogDir:     filepath.Join(dir, "O'Neil Home", ".bcn", "logs"),
-		EnvFile:    filepath.Join(dir, "runtime.ps1"),
-		Config:     filepath.Join(dir, "my config.toml"),
+		BinaryPath:       filepath.Join(dir, "bcn.exe"),
+		HomeDir:          filepath.Join(dir, "O'Neil Home", ".bcn"),
+		LogDir:           logDir,
+		LogMaxBytes:      64,
+		LogRetentionDays: 3,
+		EnvFile:          filepath.Join(dir, "runtime.ps1"),
+		Config:           filepath.Join(dir, "my config.toml"),
 	}
 	ps1Bytes, err := service.RenderWindowsWrapper(spec)
 	if err != nil {
@@ -357,7 +368,7 @@ func TestWindowsWrapperPowerShellSyntax(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Validate PowerShell AST parses with zero syntax errors.
+	// 1. Validate PowerShell AST parses with zero syntax errors.
 	esc := strings.ReplaceAll(ps1Path, "'", "''")
 	parseScript := `$ErrorActionPreference = 'Stop'
 $tokens = $null
@@ -373,25 +384,75 @@ if ($errors.Count -gt 0) {
 		t.Fatalf("PowerShell AST parse failed: %v\n%s", err, string(out))
 	}
 
-	// Validate the embedded C# BcnNoWindowProcess compiles cleanly via Add-Type on Windows PowerShell.
-	ps1Text := string(ps1Bytes[3:])
+	// 2. Compile embedded C# BcnNoWindowProcess via Add-Type and verify bounded rotation + retention pruning + env reset.
+	ps1Text := strings.ReplaceAll(string(ps1Bytes[3:]), "\r\n", "\n")
 	_, afterStart, ok1 := strings.Cut(ps1Text, "Add-Type -TypeDefinition @'\n")
 	csCode, _, ok2 := strings.Cut(afterStart, "\n'@")
 	if !ok1 || !ok2 {
 		t.Fatal("failed to locate embedded C# Add-Type block in rendered windows.ps1")
 	}
-	csPath := filepath.Join(dir, "bcn_no_window.cs")
-	if err := os.WriteFile(csPath, []byte(csCode), 0o600); err != nil {
+	beforeLoop, _, ok3 := strings.Cut(ps1Text, "\nwhile ($true) {")
+	if !ok3 {
+		t.Fatal("failed to locate while ($true) loop in rendered windows.ps1")
+	}
+	preludePath := filepath.Join(dir, "prelude.ps1")
+	if err := os.WriteFile(preludePath, append([]byte{0xEF, 0xBB, 0xBF}, []byte(beforeLoop)...), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	compileScript := `$ErrorActionPreference = 'Stop'
-$src = Get-Content -LiteralPath '` + strings.ReplaceAll(csPath, "'", "''") + `' -Raw
-Add-Type -TypeDefinition $src
+
+	if err := os.MkdirAll(logDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	expiredArchive := filepath.Join(logDir, "service.2020-01-01T00-00-00.0000000.log")
+	keepFile := filepath.Join(logDir, "keep.txt")
+	if err := os.WriteFile(expiredArchive, []byte("expired\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keepFile, []byte("keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	verifyScript := `$ErrorActionPreference = 'Stop'
+$expiredPath = '` + strings.ReplaceAll(expiredArchive, "'", "''") + `'
+(Get-Item -LiteralPath $expiredPath).LastWriteTime = (Get-Date).AddDays(-10)
+
+. '` + strings.ReplaceAll(preludePath, "'", "''") + `'
 if (-not ('BcnNoWindowProcess' -as [type])) { throw 'BcnNoWindowProcess type not loaded' }
+
+# Exercise bounded rotation + retention pruning.
+[BcnNoWindowProcess]::AppendMessage($logPath, 64, 3, ("a" * 50) + "` + "`n" + `")
+[BcnNoWindowProcess]::AppendMessage($logPath, 64, 3, ("b" * 50) + "` + "`n" + `")
+[BcnNoWindowProcess]::AppendMessage($logPath, 64, 3, ("c" * 50) + "` + "`n" + `")
+
+if (Test-Path -LiteralPath $expiredPath) { throw 'expired archive was not pruned' }
+if (-not (Test-Path -LiteralPath '` + strings.ReplaceAll(keepFile, "'", "''") + `')) { throw 'companion file was pruned' }
+$archives = @(Get-ChildItem -LiteralPath $logDir -Filter 'service.*.log')
+if ($archives.Count -lt 2) { throw ("expected at least 2 rotated archives, got " + $archives.Count) }
+
+# Exercise Reset-BcnEnvironment + Import-BcnEnvironment across two simulated restarts.
+$envFile = '` + strings.ReplaceAll(spec.EnvFile, "'", "''") + `'
+Set-Content -LiteralPath $envFile -Encoding utf8 -Value @'
+$env:BCN_TEST_EXT = "$env:BCN_TEST_EXT;extra"
+$env:BCN_TEST_TEMP = 'first-run'
+'@
+$env:BCN_TEST_EXT = 'base'
+$baseEnv['BCN_TEST_EXT'] = 'base'
+Reset-BcnEnvironment $baseEnv
+Import-BcnEnvironment $envFile
+if ($env:BCN_TEST_EXT -ne 'base;extra') { throw ("run1 BCN_TEST_EXT=" + $env:BCN_TEST_EXT) }
+if ($env:BCN_TEST_TEMP -ne 'first-run') { throw ("run1 BCN_TEST_TEMP=" + $env:BCN_TEST_TEMP) }
+
+# Second simulated restart removes BCN_TEST_TEMP and must not duplicate ';extra'.
+Set-Content -LiteralPath $envFile -Encoding utf8 -Value '$env:BCN_TEST_EXT = "$env:BCN_TEST_EXT;extra"'
+Reset-BcnEnvironment $baseEnv
+Import-BcnEnvironment $envFile
+if ($env:BCN_TEST_EXT -ne 'base;extra') { throw ("run2 duplicated suffix BCN_TEST_EXT=" + $env:BCN_TEST_EXT) }
+if ($null -ne $env:BCN_TEST_TEMP) { throw ("run2 leaked stale BCN_TEST_TEMP=" + $env:BCN_TEST_TEMP) }
 `
-	out, err = exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", compileScript).CombinedOutput()
+	_ = csCode
+	out, err = exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", verifyScript).CombinedOutput()
 	if err != nil {
-		t.Fatalf("C# Add-Type compilation failed: %v\n%s", err, string(out))
+		t.Fatalf("Windows wrapper behavior verification failed: %v\n%s", err, string(out))
 	}
 }
 

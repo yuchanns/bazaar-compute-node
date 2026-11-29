@@ -39,6 +39,9 @@ const (
 	windowsStopAttempts = 100
 	windowsStopInterval = 50 * time.Millisecond
 	windowsStopTimeout  = 10 * time.Second
+
+	defaultWindowsLogMaxBytes      int64 = 20 * 1024 * 1024 // 20 MiB
+	defaultWindowsLogRetentionDays       = 7
 )
 
 var (
@@ -52,12 +55,14 @@ var ErrNotInstalled = errors.New("system service is not installed; run `bcn serv
 
 // Spec holds platform-independent parameters for rendering and managing a user-level bcn service.
 type Spec struct {
-	BinaryPath string
-	HomeDir    string
-	LogDir     string
-	EnvFile    string
-	Config     string
-	Force      bool
+	BinaryPath       string
+	HomeDir          string
+	LogDir           string
+	LogMaxBytes      int64
+	LogRetentionDays int
+	EnvFile          string
+	Config           string
+	Force            bool
 }
 
 // Status reports service registration, enablement, active running state, and registered home directory.
@@ -171,11 +176,11 @@ func RenderSystemdUnit(spec Spec) (string, error) {
 		"HomeDir":       systemdQuote(spec.HomeDir, true),
 		"HomeDirRaw":    systemdQuote(spec.HomeDir, false),
 		"HomeEnv":       systemdQuote("BCN_HOME="+spec.HomeDir, true),
-		"EnvFileRaw":    "",
+		"EnvFile":       "",
 		"Config":        "",
 	}
 	if spec.EnvFile != "" {
-		data["EnvFileRaw"] = systemdQuote(spec.EnvFile, false)
+		data["EnvFile"] = systemdQuote(spec.EnvFile, true)
 	}
 	if spec.Config != "" {
 		data["Config"] = systemdQuote(spec.Config, true)
@@ -196,18 +201,28 @@ func RenderWindowsWrapper(spec Spec) ([]byte, error) {
 	if strings.TrimSpace(logDir) == "" {
 		logDir = joinWindowsPath(spec.HomeDir, "logs")
 	}
+	logMaxBytes := spec.LogMaxBytes
+	if logMaxBytes <= 0 {
+		logMaxBytes = defaultWindowsLogMaxBytes
+	}
+	logRetentionDays := spec.LogRetentionDays
+	if logRetentionDays <= 0 {
+		logRetentionDays = defaultWindowsLogRetentionDays
+	}
 	args := []string{"run", "--home", spec.HomeDir}
 	if strings.TrimSpace(spec.Config) != "" {
 		args = append(args, "--config", spec.Config)
 	}
 	logPath := joinWindowsPath(logDir, "service.log")
 	data := map[string]string{
-		"ManagedMarker": ManagedMarker,
-		"BinaryPathPS":  psLiteral(spec.BinaryPath),
-		"HomeDirPS":     psLiteral(spec.HomeDir),
-		"ArgumentsPS":   psLiteral(windowsCmdLine(args)),
-		"EnvFilePS":     psLiteral(spec.EnvFile),
-		"LogPathPS":     psLiteral(logPath),
+		"ManagedMarker":      ManagedMarker,
+		"BinaryPathPS":       psLiteral(spec.BinaryPath),
+		"HomeDirPS":          psLiteral(spec.HomeDir),
+		"ArgumentsPS":        psLiteral(windowsCmdLine(args)),
+		"EnvFilePS":          psLiteral(spec.EnvFile),
+		"LogPathPS":          psLiteral(logPath),
+		"LogMaxBytesPS":      strconv.FormatInt(logMaxBytes, 10),
+		"LogRetentionDaysPS": strconv.Itoa(logRetentionDays),
 	}
 	rendered, err := executeServiceTemplate("windows.ps1.tmpl", data)
 	if err != nil {
@@ -410,7 +425,7 @@ func executeServiceTemplate(name string, data any) (string, error) {
 	if err := serviceTemplates.ExecuteTemplate(&buf, name, data); err != nil {
 		return "", fmt.Errorf("service: render %s: %w", name, err)
 	}
-	return buf.String(), nil
+	return strings.ReplaceAll(buf.String(), "\r\n", "\n"), nil
 }
 
 // ParseEnvFile parses Unix KEY=VALUE files or PowerShell .ps1 $env: assignment files
@@ -1005,59 +1020,91 @@ func resolveWindowsServiceHomeDir(userHome string, info windowsTaskInfo) string 
 	return filepath.Join(userHome, ".bcn")
 }
 
-func managedWindowsMatchPaths(homeDir string, info windowsTaskInfo) []string {
-	_, ps1Path, vbsPath := WindowsServicePaths(homeDir)
-	seen := make(map[string]struct{}, 5)
-	var out []string
-	add := func(p string) {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			return
-		}
-		key := strings.ToLower(p)
-		if _, ok := seen[key]; ok {
-			return
-		}
-		seen[key] = struct{}{}
-		out = append(out, p)
-	}
-	add(ps1Path)
-	add(vbsPath)
-	add(legacyWindowsScriptPath(homeDir))
-	add(filepath.Join(homeDir, "runtime", "bcn.running.exe"))
-	if legacyPath := ExtractLegacyWindowsScriptPath(info.Arguments); legacyPath != "" {
-		add(legacyPath)
-	}
-	return out
+type windowsProcessTargets struct {
+	RunningExe string
+	VBSScripts []string
+	PS1Scripts []string
 }
 
-func managedWindowsProcessIDs(matchPaths []string) ([]int, error) {
-	if len(matchPaths) == 0 {
-		return nil, nil
+func managedWindowsTargets(homeDir string, info windowsTaskInfo) windowsProcessTargets {
+	_, ps1Path, vbsPath := WindowsServicePaths(homeDir)
+	dedup := func(items ...string) []string {
+		seen := make(map[string]struct{}, len(items))
+		var out []string
+		for _, p := range items {
+			p = strings.TrimSpace(p)
+			if p == "" {
+				continue
+			}
+			key := strings.ToLower(p)
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, p)
+		}
+		return out
 	}
-	var targetExprs []string
-	for _, p := range matchPaths {
-		targetExprs = append(targetExprs, fmt.Sprintf("[IO.Path]::GetFullPath(%s).ToLowerInvariant()", psLiteral(p)))
+	return windowsProcessTargets{
+		RunningExe: filepath.Join(homeDir, "runtime", "bcn.running.exe"),
+		VBSScripts: dedup(vbsPath),
+		PS1Scripts: dedup(ps1Path, legacyWindowsScriptPath(homeDir), ExtractLegacyWindowsScriptPath(info.Arguments)),
 	}
-	script := fmt.Sprintf(`$ErrorActionPreference = 'Stop'
+}
+
+func buildManagedWindowsProcessQueryScript(targets windowsProcessTargets) string {
+	formatArray := func(items []string) string {
+		if len(items) == 0 {
+			return "@()"
+		}
+		exprs := make([]string, len(items))
+		for i, p := range items {
+			exprs[i] = fmt.Sprintf("[IO.Path]::GetFullPath(%s).ToLowerInvariant()", psLiteral(p))
+		}
+		return "@(\n    " + strings.Join(exprs, ",\n    ") + "\n)"
+	}
+	runningExpr := "''"
+	if strings.TrimSpace(targets.RunningExe) != "" {
+		runningExpr = fmt.Sprintf("[IO.Path]::GetFullPath(%s).ToLowerInvariant()", psLiteral(targets.RunningExe))
+	}
+	return fmt.Sprintf(`$ErrorActionPreference = 'Stop'
 $queryProcessId = $PID
-$targets = @(
-    %s
-)
+$runningTarget = %s
+$vbsTargets = %s
+$ps1Targets = %s
 Get-CimInstance -ClassName Win32_Process |
     Where-Object {
         if ($_.ProcessId -eq $queryProcessId) { return $false }
-        $cmd = if ($_.CommandLine) { $_.CommandLine.ToLowerInvariant() } else { '' }
+        $name = if ($_.Name) { $_.Name.ToLowerInvariant() } else { '' }
         $exe = if ($_.ExecutablePath) { $_.ExecutablePath.ToLowerInvariant() } else { '' }
-        foreach ($t in $targets) {
-            if (($cmd -and $cmd.Contains($t)) -or ($exe -and $exe -eq $t)) {
-                return $true
+        $cmd = if ($_.CommandLine) { $_.CommandLine.ToLowerInvariant() } else { '' }
+        if ($runningTarget -and $exe -eq $runningTarget) {
+            return $true
+        }
+        if (($name -eq 'wscript.exe' -or $name -eq 'cscript.exe') -and $cmd) {
+            foreach ($t in $vbsTargets) {
+                if ($cmd.Contains($t)) { return $true }
+            }
+        }
+        if (($name -eq 'powershell.exe' -or $name -eq 'pwsh.exe') -and $cmd) {
+            $m = [regex]::Match($cmd, '(?:^|\s)(?:-f|-file)\s+(?:"([^"]+)"|(\S+))')
+            if ($m.Success) {
+                $scriptArg = if ($m.Groups[1].Success) { $m.Groups[1].Value } else { $m.Groups[2].Value }
+                try { $scriptFull = [IO.Path]::GetFullPath($scriptArg).ToLowerInvariant() } catch { $scriptFull = $scriptArg }
+                if ($ps1Targets -contains $scriptFull) { return $true }
             }
         }
         return $false
     } |
     ForEach-Object { $_.ProcessId }
-`, strings.Join(targetExprs, ",\n    "))
+`, runningExpr, formatArray(targets.VBSScripts), formatArray(targets.PS1Scripts))
+}
+
+func managedWindowsProcessIDs(targets windowsProcessTargets) ([]int, error) {
+	if targets.RunningExe == "" && len(targets.VBSScripts) == 0 && len(targets.PS1Scripts) == 0 {
+		return nil, nil
+	}
+	script := buildManagedWindowsProcessQueryScript(targets)
 	out, err := runPowerShell(script)
 	if err != nil {
 		return nil, err
@@ -1092,9 +1139,9 @@ func stopWindowsService(userHome string) error {
 
 func stopWindowsServiceWithInfo(userHome string, info windowsTaskInfo) error {
 	homeDir := resolveWindowsServiceHomeDir(userHome, info)
-	matchPaths := managedWindowsMatchPaths(homeDir, info)
+	targets := managedWindowsTargets(homeDir, info)
 
-	initialPIDs, err := managedWindowsProcessIDs(matchPaths)
+	initialPIDs, err := managedWindowsProcessIDs(targets)
 	if err != nil {
 		return err
 	}
@@ -1107,7 +1154,7 @@ func stopWindowsServiceWithInfo(userHome string, info windowsTaskInfo) error {
 	var lastDetail string
 
 	for attempt := 0; attempt < windowsStopAttempts; attempt++ {
-		pids, pidErr := managedWindowsProcessIDs(matchPaths)
+		pids, pidErr := managedWindowsProcessIDs(targets)
 		if pidErr != nil {
 			return pidErr
 		}

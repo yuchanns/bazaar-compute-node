@@ -13,9 +13,9 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/service"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/orchestrator"
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
-	"github.com/yuchanns/bazaar-compute-node/internal/service"
 )
 
 func execServiceTestCmd(t *testing.T, home string, isTTY bool, backend serviceBackend, args ...string) (string, string, error) {
@@ -240,7 +240,8 @@ func TestDeprecatedTopLevelServiceShortcuts(t *testing.T) {
 func TestServiceInstallUsesConfigLogDir(t *testing.T) {
 	home := t.TempDir()
 	customDir := filepath.Join(t.TempDir(), "custom-bcn-logs")
-	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte("version = 1\n[logging]\ndir = "+`"`+filepath.ToSlash(customDir)+`"`+"\n"), 0o600); err != nil {
+	cfgBody := "version = 1\n[logging]\ndir = " + `"` + filepath.ToSlash(customDir) + `"` + "\nmax_size = \"10MiB\"\nretention_days = 14\n"
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(cfgBody), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	var captured service.Spec
@@ -256,6 +257,9 @@ func TestServiceInstallUsesConfigLogDir(t *testing.T) {
 	}
 	if filepath.Clean(captured.LogDir) != filepath.Clean(customDir) {
 		t.Fatalf("expected service.Spec.LogDir=%q, got %q", customDir, captured.LogDir)
+	}
+	if captured.LogMaxBytes != 10*1024*1024 || captured.LogRetentionDays != 14 {
+		t.Fatalf("expected LogMaxBytes=10MiB LogRetentionDays=14, got %d / %d", captured.LogMaxBytes, captured.LogRetentionDays)
 	}
 	if !strings.Contains(out, filepath.Clean(customDir)) {
 		t.Fatalf("expected custom log dir in install summary:\n%s", out)
