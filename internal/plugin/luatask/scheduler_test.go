@@ -628,6 +628,430 @@ func TestSchedulerCanceledChannelWaitersDoNotLoseOrInjectMessages(t *testing.T) 
 	}
 }
 
+func TestDispatchWithContextPreservesValuesAndLoopCancel(t *testing.T) {
+	type ctxKey struct{}
+	l := newTestLoop(t, Options{})
+	t.Cleanup(l.Terminate)
+	if err := l.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	var gotSyncVal string
+	var gotAsyncVal string
+	asyncStarted := make(chan struct{})
+	asyncCtxDone := make(chan error, 1)
+
+	setupDone := make(chan error, 1)
+	ok := l.RunOnLoop(func(s *moelua.State) {
+		tbl, err := s.TryNewTable(0, 2)
+		if err != nil {
+			setupDone <- err
+			return
+		}
+		fn, err := s.TryNewFunc1("ctxtest.syncVal", func(cs *moelua.State, _ []moelua.Value) (moelua.Value, error) {
+			v, _ := l.CurrentCallContext().Value(ctxKey{}).(string)
+			gotSyncVal = v
+			return cs.TryString(v)
+		})
+		if err != nil {
+			setupDone <- err
+			return
+		}
+		if err := tbl.SetString("syncVal", fn); err != nil {
+			setupDone <- err
+			return
+		}
+		if err := l.SetSimpleAsyncMethod(tbl, "blockAsync", "ctxtest.blockAsync", func(_ *moelua.State, _ []moelua.Value) (int64, error) {
+			cctx := l.CurrentCallContext()
+			gotAsyncVal, _ = cctx.Value(ctxKey{}).(string)
+			opID, resolve := l.NewAsyncOp()
+			go func() {
+				close(asyncStarted)
+				<-cctx.Done()
+				asyncCtxDone <- cctx.Err()
+				ResolveErr(resolve, cctx.Err())
+			}()
+			return opID, nil
+		}); err != nil {
+			setupDone <- err
+			return
+		}
+		s.SetGlobal("ctxtest", tbl.Value())
+		setupDone <- nil
+	})
+	if !ok {
+		t.Fatal("loop closed")
+	}
+	if err := <-setupDone; err != nil {
+		t.Fatalf("setup ctxtest: %v", err)
+	}
+
+	reqCtx := context.WithValue(t.Context(), ctxKey{}, "tenant-alpha")
+	doneCh := make(chan any, 1)
+	errCh := make(chan error, 1)
+	l.RunOnLoop(func(s *moelua.State) {
+		chunk, err := moelua.Compile("=ctx_sync", "return ctxtest.syncVal()")
+		if err != nil {
+			errCh <- err
+			return
+		}
+		fn, err := s.Load(chunk)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		if err := l.DispatchWithContext(reqCtx, fn, nil, func(v any, err error) {
+			if err != nil {
+				errCh <- err
+				return
+			}
+			doneCh <- v
+		}); err != nil {
+			errCh <- err
+		}
+	})
+	select {
+	case err := <-errCh:
+		t.Fatalf("syncVal failed: %v", err)
+	case v := <-doneCh:
+		if v != "tenant-alpha" || gotSyncVal != "tenant-alpha" {
+			t.Fatalf("expected tenant-alpha preserved in CurrentCallContext, got v=%#v sync=%q", v, gotSyncVal)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for syncVal")
+	}
+
+	// Verify async op receives request context value AND cancels when the loop shuts down.
+	l.RunOnLoop(func(s *moelua.State) {
+		chunk, err := moelua.Compile("=ctx_async", "return ctxtest.blockAsync()")
+		if err != nil {
+			return
+		}
+		fn, err := s.Load(chunk)
+		if err != nil {
+			return
+		}
+		_ = l.DispatchWithContext(reqCtx, fn, nil, nil)
+	})
+	select {
+	case <-asyncStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for async op to start")
+	}
+	if gotAsyncVal != "tenant-alpha" {
+		t.Fatalf("expected tenant-alpha in async CurrentCallContext, got %q", gotAsyncVal)
+	}
+	l.Terminate()
+	select {
+	case err := <-asyncCtxDone:
+		if err == nil {
+			t.Fatal("expected async callCtx to cancel on loop shutdown")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for async callCtx cancellation on loop shutdown")
+	}
+}
+
+func TestDispatchWithContextPropagatesToParallelAndForkedTasks(t *testing.T) {
+	type ctxKey struct{}
+	l := newTestLoop(t, Options{})
+	t.Cleanup(l.Terminate)
+	if err := l.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	bgDoneCh := make(chan string, 1)
+	bgStartedCh := make(chan struct{})
+	bgReleaseCh := make(chan struct{})
+	cancelChildStarted := make(chan struct{})
+	cancelChildDone := make(chan error, 1)
+
+	setupDone := make(chan error, 1)
+	if !l.RunOnLoop(func(s *moelua.State) {
+		tbl, err := s.TryNewTable(0, 4)
+		if err != nil {
+			setupDone <- err
+			return
+		}
+		syncFn, err := s.TryNewFunc1("ctxpar.syncVal", func(cs *moelua.State, _ []moelua.Value) (moelua.Value, error) {
+			v, _ := l.CurrentCallContext().Value(ctxKey{}).(string)
+			return cs.TryString(v)
+		})
+		if err != nil {
+			setupDone <- err
+			return
+		}
+		if err := tbl.SetString("syncVal", syncFn); err != nil {
+			setupDone <- err
+			return
+		}
+		if err := l.SetSimpleAsyncMethod(tbl, "asyncVal", "ctxpar.asyncVal", func(cs *moelua.State, args []moelua.Value) (int64, error) {
+			label, _ := ArgString(cs, args, 0)
+			cctx := l.CurrentCallContext()
+			tenant, _ := cctx.Value(ctxKey{}).(string)
+			opID, resolve := l.NewAsyncOp()
+			go func() {
+				time.Sleep(15 * time.Millisecond)
+				if err := cctx.Err(); err != nil {
+					ResolveErr(resolve, err)
+					return
+				}
+				ResolveValue(resolve, func(st *moelua.State) (moelua.Value, error) {
+					return st.TryString(tenant + ":" + label)
+				})
+			}()
+			return opID, nil
+		}); err != nil {
+			setupDone <- err
+			return
+		}
+		if err := l.SetSimpleAsyncMethod(tbl, "awaitReleaseAndRead", "ctxpar.awaitReleaseAndRead", func(_ *moelua.State, _ []moelua.Value) (int64, error) {
+			cctx := l.CurrentCallContext()
+			tenant, _ := cctx.Value(ctxKey{}).(string)
+			opID, resolve := l.NewAsyncOp()
+			go func() {
+				close(bgStartedCh)
+				select {
+				case <-cctx.Done():
+					ResolveErr(resolve, cctx.Err())
+				case <-bgReleaseCh:
+					if err := cctx.Err(); err != nil {
+						ResolveErr(resolve, err)
+						return
+					}
+					ResolveValue(resolve, func(st *moelua.State) (moelua.Value, error) {
+						return st.TryString(tenant)
+					})
+				}
+			}()
+			return opID, nil
+		}); err != nil {
+			setupDone <- err
+			return
+		}
+		reportBgFn, err := s.TryNewFunc1("ctxpar.reportBg", func(cs *moelua.State, args []moelua.Value) (moelua.Value, error) {
+			inFlightTenant, _ := ArgString(cs, args, 0)
+			cctx := l.CurrentCallContext()
+			afterTenant, _ := cctx.Value(ctxKey{}).(string)
+			if err := cctx.Err(); err != nil {
+				bgDoneCh <- "ERR:" + err.Error()
+			} else {
+				bgDoneCh <- inFlightTenant + "|" + afterTenant
+			}
+			return moelua.Nil(), nil
+		})
+		if err != nil {
+			setupDone <- err
+			return
+		}
+		if err := tbl.SetString("reportBg", reportBgFn); err != nil {
+			setupDone <- err
+			return
+		}
+		if err := l.SetSimpleAsyncMethod(tbl, "blockUntilCanceled", "ctxpar.blockUntilCanceled", func(_ *moelua.State, _ []moelua.Value) (int64, error) {
+			cctx := l.CurrentCallContext()
+			opID, resolve := l.NewAsyncOp()
+			go func() {
+				close(cancelChildStarted)
+				<-cctx.Done()
+				cancelChildDone <- cctx.Err()
+				ResolveErr(resolve, cctx.Err())
+			}()
+			return opID, nil
+		}); err != nil {
+			setupDone <- err
+			return
+		}
+		s.SetGlobal("ctxpar", tbl.Value())
+		setupDone <- nil
+	}) {
+		t.Fatal("loop closed")
+	}
+	if err := <-setupDone; err != nil {
+		t.Fatalf("setup ctxpar: %v", err)
+	}
+
+	dispatch := func(ctx context.Context, code string) (any, error) {
+		type res struct {
+			v   any
+			err error
+		}
+		ch := make(chan res, 1)
+		if !l.RunOnLoop(func(s *moelua.State) {
+			chunk, err := moelua.Compile("=ctxpar", code)
+			if err != nil {
+				ch <- res{err: err}
+				return
+			}
+			fn, err := s.Load(chunk)
+			if err != nil {
+				ch <- res{err: err}
+				return
+			}
+			if err := l.DispatchWithContext(ctx, fn, nil, func(v any, err error) {
+				ch <- res{v: v, err: err}
+			}); err != nil {
+				ch <- res{err: err}
+			}
+		}) {
+			t.Fatal("loop closed")
+		}
+		select {
+		case r := <-ch:
+			return r.v, r.err
+		case <-time.After(3 * time.Second):
+			t.Fatal("dispatch timed out")
+			return nil, nil
+		}
+	}
+
+	// 1. task.parallel + nested task.fork inherit parent request context across yields.
+	alphaCtx := context.WithValue(t.Context(), ctxKey{}, "tenant-alpha")
+	got, err := dispatch(alphaCtx, `
+		local task = require("bazaar.task")
+		local out = {}
+		local jobs = {
+			{ function()
+				local first = ctxpar.asyncVal("j1")
+				local afterYield = ctxpar.syncVal()
+				return first .. "|" .. afterYield
+			end },
+			{ function()
+				local tok = {}
+				task.fork(function()
+					local nested = ctxpar.asyncVal("nested")
+					task.wakeup(tok, nested)
+				end)
+				return task.wait(tok)
+			end },
+		}
+		for _, resp in task.parallel(jobs) do
+			if resp.error then resp:rethrow() end
+			out[#out + 1] = resp[1]
+		end
+		table.sort(out)
+		return out
+	`)
+	if err != nil {
+		t.Fatalf("parallel dispatch failed: %v", err)
+	}
+	slice, ok := got.([]any)
+	if !ok || len(slice) != 2 || slice[0] != "tenant-alpha:j1|tenant-alpha" || slice[1] != "tenant-alpha:nested" {
+		t.Fatalf("expected parallel/nested child tasks to inherit tenant-alpha, got %#v", got)
+	}
+
+	// 2. Pooled coroutine reuse after routed parallel/fork work must NOT leak stale context.
+	unrouted, err := dispatch(t.Context(), `
+		local task = require("bazaar.task")
+		local out = {}
+		for _, resp in task.parallel({
+			{ function() return ctxpar.syncVal() end },
+			{ function() return ctxpar.asyncVal("u") end },
+		}) do
+			if resp.error then resp:rethrow() end
+			out[#out + 1] = resp[1]
+		end
+		table.sort(out)
+		return out
+	`)
+	if err != nil {
+		t.Fatalf("unrouted parallel dispatch failed: %v", err)
+	}
+	unroutedSlice, ok := unrouted.([]any)
+	if !ok || len(unroutedSlice) != 2 || unroutedSlice[0] != "" || unroutedSlice[1] != ":u" {
+		t.Fatalf("expected pooled coroutines to drop prior tenant context, got %#v", unrouted)
+	}
+
+	// 3. Fire-and-forget task.fork whose context-aware async op ALREADY STARTED before
+	// the parent yields back and completes normally must NOT have its in-flight context
+	// canceled when the parent returns or the caller cancels reqCtx.
+	bgParentCtx, bgParentCancel := context.WithCancel(context.WithValue(t.Context(), ctxKey{}, "tenant-bg"))
+	bgAck, err := dispatch(bgParentCtx, `
+		local task = require("bazaar.task")
+		task.fork(function()
+			local ok, res = pcall(ctxpar.awaitReleaseAndRead)
+			if not ok then
+				ctxpar.reportBg("INFLIGHT_ERR:" .. tostring(res))
+				return
+			end
+			ctxpar.reportBg(res)
+		end)
+		-- Yield so the child coroutine starts awaitReleaseAndRead() BEFORE parent returns.
+		task.yield()
+		return "accepted"
+	`)
+	if err != nil || bgAck != "accepted" {
+		t.Fatalf("bg fork parent failed: val=%#v err=%v", bgAck, err)
+	}
+	select {
+	case <-bgStartedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for forked child async op to start")
+	}
+	bgParentCancel()
+	close(bgReleaseCh)
+	select {
+	case gotBg := <-bgDoneCh:
+		if gotBg != "tenant-bg|tenant-bg" {
+			t.Fatalf("expected already-in-flight forked op to survive parent completion & preserve tenant-bg, got %q", gotBg)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for outliving forked task")
+	}
+
+	// 4. Parent cancellation propagates to in-flight task.parallel children.
+	cancelCtx, cancelFn := context.WithCancel(context.WithValue(t.Context(), ctxKey{}, "tenant-cancel"))
+	parentErrCh := make(chan error, 1)
+	go func() {
+		_, callErr := dispatch(cancelCtx, `
+			local task = require("bazaar.task")
+			for _, resp in task.parallel({
+				{ function() return ctxpar.blockUntilCanceled() end },
+			}) do
+				if resp.error then resp:rethrow() end
+			end
+		`)
+		parentErrCh <- callErr
+	}()
+	select {
+	case <-cancelChildStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for parallel child to start")
+	}
+	cancelFn()
+	select {
+	case childErr := <-cancelChildDone:
+		if !errors.Is(childErr, context.Canceled) {
+			t.Fatalf("expected parallel child context.Canceled, got %v", childErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for parallel child cancellation")
+	}
+	select {
+	case pErr := <-parentErrCh:
+		if pErr == nil {
+			t.Fatal("expected canceled parent dispatch to return error")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for canceled parent return")
+	}
+
+	// Verify zero leaked entries in l.callCtxs once all children finish.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		remainingCh := make(chan int, 1)
+		l.RunOnLoop(func(_ *moelua.State) {
+			remainingCh <- len(l.callCtxs)
+		})
+		if rem := <-remainingCh; rem == 0 {
+			break
+		} else if time.Now().After(deadline) {
+			t.Fatalf("expected l.callCtxs to drain to 0 after all tasks complete, got %d", rem)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 type testActorSvc struct {
 	stateOpts    []moelua.Option
 	opts         Options

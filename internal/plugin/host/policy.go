@@ -12,11 +12,44 @@ import (
 	"time"
 )
 
-// Policy encodes the approved runtime permission boundaries for a single plugin instance.
+// AccessAction identifies the category of plugin action evaluated by an AccessChecker.
+type AccessAction string
+
+const (
+	AccessStartup     AccessAction = "startup"
+	AccessModule      AccessAction = "module"
+	AccessNetworkHost AccessAction = "network"
+	AccessPrivateIP   AccessAction = "private_ip"
+	AccessExec        AccessAction = "exec"
+	AccessFSRead      AccessAction = "fs_read"
+	AccessHostAPI     AccessAction = "host_api"
+	AccessEnv         AccessAction = "env"
+)
+
+// AccessRequest describes one plugin startup, module import, or runtime resource access.
+type AccessRequest struct {
+	PluginID   string
+	PluginKind string
+	InstanceID string
+	Action     AccessAction
+	Target     string
+	Host       string
+	Workspace  string
+}
+
+// AccessChecker decides whether a plugin action is permitted.
+// Returning nil allows the action; returning a non-nil error rejects it.
+type AccessChecker func(req AccessRequest) error
+
+// AllowAllAccessChecker is the default AccessChecker permitting all plugin actions.
+func AllowAllAccessChecker(AccessRequest) error { return nil }
+
+// Policy encodes the runtime permission boundaries and optional AccessChecker for one plugin instance.
 type Policy struct {
 	PluginID         string
 	InstanceID       string
 	Kind             string
+	Checker          AccessChecker
 	AllowedHosts     []string
 	PrivateHosts     []string
 	AllowWebhook     bool
@@ -115,10 +148,15 @@ func (m *HostMatcher) MatchIP(ip netip.Addr) bool {
 
 // NetworkGuard enforces host allowlists and SSRF private/loopback/metadata IP blocking.
 type NetworkGuard struct {
-	allowed *HostMatcher
-	private *HostMatcher
-	enabled bool
-	dialer  *net.Dialer
+	pluginID     string
+	pluginKind   string
+	instanceID   string
+	workspaceDir string
+	checker      AccessChecker
+	allowed      *HostMatcher
+	private      *HostMatcher
+	enabled      bool
+	dialer       *net.Dialer
 
 	tr atomic.Pointer[http.Transport]
 }
@@ -126,9 +164,14 @@ type NetworkGuard struct {
 // NewNetworkGuard builds a NetworkGuard from Policy.
 func NewNetworkGuard(p Policy) *NetworkGuard {
 	return &NetworkGuard{
-		allowed: NewHostMatcher(p.AllowedHosts),
-		private: NewHostMatcher(p.PrivateHosts),
-		enabled: len(p.AllowedHosts) > 0,
+		pluginID:     p.PluginID,
+		pluginKind:   p.Kind,
+		instanceID:   p.InstanceID,
+		workspaceDir: p.WorkspaceDir,
+		checker:      p.Checker,
+		allowed:      NewHostMatcher(p.AllowedHosts),
+		private:      NewHostMatcher(p.PrivateHosts),
+		enabled:      p.Checker != nil || len(p.AllowedHosts) > 0,
 		dialer: &net.Dialer{
 			Timeout:   15 * time.Second,
 			KeepAlive: 30 * time.Second,
@@ -141,12 +184,22 @@ func (g *NetworkGuard) Enabled() bool {
 	return g != nil && g.enabled
 }
 
-// CheckHost verifies hostname against the approved host allowlist.
+// CheckHost verifies hostname against the configured AccessChecker or host allowlist.
 func (g *NetworkGuard) CheckHost(hostname string) error {
 	if !g.Enabled() {
 		return errors.New("host: network access is not permitted")
 	}
 	h := strings.ToLower(stripHostPort(hostname))
+	if g.checker != nil {
+		return g.checker(AccessRequest{
+			PluginID:   g.pluginID,
+			PluginKind: g.pluginKind,
+			InstanceID: g.instanceID,
+			Action:     AccessNetworkHost,
+			Target:     h,
+			Workspace:  g.workspaceDir,
+		})
+	}
 	if !g.allowed.MatchHost(h) {
 		return fmt.Errorf("host: network access to %q is not allowed", h)
 	}
@@ -224,6 +277,17 @@ func (g *NetworkGuard) checkResolvedIP(hostname string, ip netip.Addr) error {
 	ip = ip.Unmap()
 	if !isRestrictedIP(ip) {
 		return nil
+	}
+	if g.checker != nil {
+		return g.checker(AccessRequest{
+			PluginID:   g.pluginID,
+			PluginKind: g.pluginKind,
+			InstanceID: g.instanceID,
+			Action:     AccessPrivateIP,
+			Target:     ip.String(),
+			Host:       hostname,
+			Workspace:  g.workspaceDir,
+		})
 	}
 	if g.private != nil && (g.private.MatchHost(hostname) || g.private.MatchIP(ip)) {
 		return nil

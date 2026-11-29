@@ -1,4 +1,4 @@
-package storage
+package storage_test
 
 import (
 	"context"
@@ -7,17 +7,25 @@ import (
 	"testing"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin/host"
+	"github.com/yuchanns/bazaar-compute-node/internal/sqlitetest"
+	"github.com/yuchanns/bazaar-compute-node/internal/storage"
 )
+
+func openInternalTestSQLite(t *testing.T) *storage.DB {
+	t.Helper()
+	db, err := sqlitetest.Open(context.Background(), ":memory:")
+	if err != nil {
+		t.Fatalf("sqlitetest.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
 
 func TestPluginCollectionStoreReclaimsDocLocks(t *testing.T) {
 	ctx := context.Background()
-	db, err := Open(ctx, Target{Driver: DialectSQLite, DSN: ":memory:"})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	defer db.Close()
+	db := openInternalTestSQLite(t)
 
-	cols := NewPluginCollectionStore(db, map[string]map[string]string{
+	cols := storage.NewPluginCollectionStore(db, map[string]map[string]string{
 		"items": {"tag": "string"},
 	})
 
@@ -40,23 +48,19 @@ func TestPluginCollectionStoreReclaimsDocLocks(t *testing.T) {
 	}
 	wg.Wait()
 
-	if got := cols.activeDocLockCount(); got != 0 {
+	if got := cols.ActiveDocLockCount(); got != 0 {
 		t.Fatalf("expected all doc locks to be reclaimed after operations finish, got %d retained", got)
 	}
 }
 
 func TestPluginCollectionStorePreservesInt64Precision(t *testing.T) {
 	ctx := context.Background()
-	db, err := Open(ctx, Target{Driver: DialectSQLite, DSN: ":memory:"})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	defer db.Close()
+	db := openInternalTestSQLite(t)
 
 	const wantA int64 = 9007199254740993 // 2^53 + 1 (cannot be represented exactly in float64)
 	const wantB int64 = 9007199254740995 // 2^53 + 3
 
-	cols := NewPluginCollectionStore(db, map[string]map[string]string{
+	cols := storage.NewPluginCollectionStore(db, map[string]map[string]string{
 		"records": {"group": "string"},
 	})
 	if err := cols.Put(ctx, "p1", "i1", "records", "d1", map[string]any{
@@ -101,17 +105,13 @@ func TestPluginCollectionStorePreservesInt64Precision(t *testing.T) {
 
 func TestPluginCollectionStoreExactNumericIndexEqualityAndOrder(t *testing.T) {
 	ctx := context.Background()
-	db, err := Open(ctx, Target{Driver: DialectSQLite, DSN: ":memory:"})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	defer db.Close()
+	db := openInternalTestSQLite(t)
 
 	const (
 		nA int64 = 9007199254740992 // 2^53 (exact in float64)
 		nB int64 = 9007199254740993 // 2^53 + 1 (rounds to 2^53 in float64)
 	)
-	cols := NewPluginCollectionStore(db, map[string]map[string]string{
+	cols := storage.NewPluginCollectionStore(db, map[string]map[string]string{
 		"nums": {"n": "number"},
 	})
 	if err := cols.Put(ctx, "p1", "i1", "nums", "d1", map[string]any{"id": "d1", "n": nA}); err != nil {

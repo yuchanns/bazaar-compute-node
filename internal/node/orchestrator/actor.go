@@ -20,6 +20,7 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/node/harness"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/ipc"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/templates"
+	"github.com/yuchanns/bazaar-compute-node/internal/storage"
 )
 
 func (o *Orchestrator) now() time.Time {
@@ -124,12 +125,18 @@ func (ar *agentRuntime) selectHarnessSlot(boundSlot *harnessSlot, exclude map[*h
 	return best
 }
 
-func (ar *agentRuntime) actorKeyForConversation(convID string) (actorID, scopeID string) {
+func (ar *agentRuntime) actorKeyForConversation(convID, routeKey string) (actorID, scopeID string) {
 	ar.mu.Lock()
 	mode := ar.cfg.Mode
 	ar.mu.Unlock()
 	if mode == config.ModeDangerousIndividual {
+		if routeKey != "" {
+			return ar.id + "@" + routeKey, ""
+		}
 		return ar.id, ""
+	}
+	if routeKey != "" {
+		return convID + "@" + routeKey, convID
 	}
 	return convID, convID
 }
@@ -141,6 +148,9 @@ func (ar *agentRuntime) wakeMessage(ctx context.Context, conv conversation.Conve
 	if ar.selectHarnessSlot(nil, nil) == nil {
 		return false
 	}
+
+	routeMeta := storage.RouteMetaFromContext(ctx)
+	routeKey := storage.RouteKeyFromMeta(routeMeta)
 
 	anchor := msg
 	if ar.orch.remStore != nil {
@@ -176,7 +186,7 @@ func (ar *agentRuntime) wakeMessage(ctx context.Context, conv conversation.Conve
 	}
 	ar.mu.Unlock()
 
-	actorID, scopeID := ar.actorKeyForConversation(conv.ID)
+	actorID, scopeID := ar.actorKeyForConversation(conv.ID, routeKey)
 	return ar.orch.wakeActor(ar.ctx, ar.id, actorID, scopeID, wakeupItem{
 		conversation: conv,
 		message:      msg,
@@ -184,22 +194,9 @@ func (ar *agentRuntime) wakeMessage(ctx context.Context, conv conversation.Conve
 		channelID:    channelID,
 		channelSlot:  chSlot,
 		wakeID:       wakeID,
+		routeMeta:    routeMeta,
+		routeKey:     routeKey,
 	})
-}
-
-func (ar *agentRuntime) nextUpgradeNotice(prevAnnounced string) (available, installed, nextAnnounced string) {
-	orch := ar.orch
-	if orch.versionWatcher == nil {
-		return "", "", prevAnnounced
-	}
-	avail := strings.TrimSpace(orch.versionWatcher.AvailableVersion())
-	if avail == "" {
-		return "", "", ""
-	}
-	if prevAnnounced == avail {
-		return "", "", prevAnnounced
-	}
-	return avail, orch.hostVersion(), avail
 }
 
 func (ar *agentRuntime) buildInboxNoticeMessages(ctx context.Context, msgs []conversation.Message) []templates.InboxNoticeMessage {
@@ -234,28 +231,26 @@ func (ar *agentRuntime) buildInboxNoticeMessages(ctx context.Context, msgs []con
 	return out
 }
 
-func (ar *agentRuntime) buildTurnNotice(ctx context.Context, scopeID, prevUpgrade string) (string, []conversation.Message, string, error) {
+func (ar *agentRuntime) buildTurnNotice(ctx context.Context, scopeID string, prevNotices map[string]string) (string, []conversation.Message, map[string]string, error) {
 	summary, err := ar.orch.convStore.UnreadSummary(ctx, ar.id, scopeID, 100)
 	if err != nil {
-		return "", nil, prevUpgrade, err
+		return "", nil, prevNotices, err
 	}
 	if summary == nil || len(summary.Messages) == 0 {
-		return "", nil, prevUpgrade, nil
+		return "", nil, prevNotices, nil
 	}
 	items := ar.buildInboxNoticeMessages(ctx, summary.Messages)
-	avail, installed, nextUpgrade := ar.nextUpgradeNotice(prevUpgrade)
+	pending, nextNotices := ar.orch.pendingNotices(prevNotices)
 	text, err := templates.RenderInboxNotice(templates.InboxNoticeInput{
 		Messages:                items,
 		TotalUnreadCount:        summary.Total,
 		ClosingBracketOnOwnLine: true,
-		Distribution:            "bazaar-compute",
-		UpgradeVersion:          avail,
-		InstalledVersion:        installed,
+		Notices:                 pending,
 	})
 	if err != nil {
-		return "", nil, nextUpgrade, err
+		return "", nil, prevNotices, err
 	}
-	return text, summary.Messages, nextUpgrade, nil
+	return text, summary.Messages, nextNotices, nil
 }
 
 func (ar *agentRuntime) collectReadyAttachments(unreadMsgs []conversation.Message) ([]string, []harness.TurnAttachment) {
@@ -295,11 +290,11 @@ func (ar *agentRuntime) steerActiveHarnessTurn(
 	sessionID, turnID string,
 	items []wakeupItem,
 	itemIDs []uint64,
-	prevUpgrade string,
-) (accepted bool, freshIDs []uint64, nextUpgrade string) {
-	nextUpgrade = prevUpgrade
+	prevNotices map[string]string,
+) (accepted bool, freshIDs []uint64, nextNotices map[string]string) {
+	nextNotices = prevNotices
 	if slot == nil || slot.adapter == nil {
-		return false, nil, nextUpgrade
+		return false, nil, nextNotices
 	}
 
 	fresh := make([]wakeupItem, 0, len(items))
@@ -314,7 +309,7 @@ func (ar *agentRuntime) steerActiveHarnessTurn(
 		}
 	}
 	if len(fresh) == 0 {
-		return true, nil, nextUpgrade
+		return true, nil, nextNotices
 	}
 
 	summary, _ := ar.orch.convStore.UnreadSummary(ctx, ar.id, scopeID, 0)
@@ -326,18 +321,15 @@ func (ar *agentRuntime) steerActiveHarnessTurn(
 	for i, it := range fresh {
 		msgs[i] = it.message
 	}
-	avail, installed, nextUp := ar.nextUpgradeNotice(prevUpgrade)
-	nextUpgrade = nextUp
+	pending, candidateNext := ar.orch.pendingNotices(prevNotices)
 	text, err := templates.RenderInboxNotice(templates.InboxNoticeInput{
 		Messages:                ar.buildInboxNoticeMessages(ctx, msgs),
 		TotalUnreadCount:        total,
 		ClosingBracketOnOwnLine: false,
-		Distribution:            "bazaar-compute",
-		UpgradeVersion:          avail,
-		InstalledVersion:        installed,
+		Notices:                 pending,
 	})
 	if err != nil {
-		return false, freshIDs, nextUpgrade
+		return false, freshIDs, nextNotices
 	}
 
 	steerCtx, cancel := context.WithTimeout(ctx, defaultOpenSessionTimeout)
@@ -346,7 +338,10 @@ func (ar *agentRuntime) steerActiveHarnessTurn(
 	if steerErr != nil {
 		ok = false
 	}
-	return ok, freshIDs, nextUpgrade
+	if ok {
+		nextNotices = candidateNext
+	}
+	return ok, freshIDs, nextNotices
 }
 
 func providerThreadSettingKey(actorID, harnessID string) string {
@@ -435,6 +430,7 @@ func (ar *agentRuntime) openHarnessSession(
 			ConversationID: scopeID,
 			WorkspaceDir:   workspaceDir,
 			Mode:           agentCfg.Mode,
+			RouteMeta:      storage.RouteMetaFromContext(ctx),
 		})
 
 		pathEnv := os.Getenv("PATH")
@@ -488,7 +484,7 @@ func (ar *agentRuntime) openHarnessSession(
 			if provThread != "" {
 				ar.saveProviderThreadID(ctx, actorID, slot.cfg.ID, provThread)
 			}
-			_, _ = ar.orch.events.Publish(context.Background(), "harness.session.started", ar.id, actorID, slot.cfg.PluginID, map[string]any{
+			_, _ = ar.orch.events.Publish(ctx, "harness.session.started", ar.id, actorID, slot.cfg.PluginID, map[string]any{
 				"sessionId":        finalSID,
 				"harnessId":        slot.cfg.ID,
 				"providerThreadId": provThread,
@@ -531,12 +527,13 @@ func (ar *agentRuntime) openHarnessSession(
 }
 
 func (ar *agentRuntime) hasRuntimeAttempt(ctx context.Context, turnID string) (bool, error) {
-	db, err := ar.orch.dbSrc.DB(ctx)
+	dbCtx := storage.WithDBScope(ctx, storage.DBScopeConversation)
+	db, err := ar.orch.dbSrc.DB(dbCtx)
 	if err != nil {
 		return false, err
 	}
 	var one int
-	err = db.QueryRowContext(ctx, `SELECT 1 FROM runtime_attempts WHERE turn_id = ? LIMIT 1`, turnID).Scan(&one)
+	err = db.QueryRowContext(dbCtx, `SELECT 1 FROM runtime_attempts WHERE turn_id = ? LIMIT 1`, turnID).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -547,11 +544,12 @@ func (ar *agentRuntime) hasRuntimeAttempt(ctx context.Context, turnID string) (b
 }
 
 func (ar *agentRuntime) recordRuntimeAttempt(ctx context.Context, turnID, sessionID, clientMsgID string) error {
-	db, err := ar.orch.dbSrc.DB(ctx)
+	dbCtx := storage.WithDBScope(ctx, storage.DBScopeConversation)
+	db, err := ar.orch.dbSrc.DB(dbCtx)
 	if err != nil {
 		return err
 	}
-	_, err = db.ExecContext(ctx,
+	_, err = db.ExecContext(dbCtx,
 		`INSERT INTO runtime_attempts (turn_id, agent_id, session_id, client_message_id, started_at)
 		 VALUES (?, ?, ?, ?, ?)`,
 		turnID, ar.id, sessionID, clientMsgID, ar.orch.now().UnixMilli(),
@@ -562,19 +560,20 @@ func (ar *agentRuntime) recordRuntimeAttempt(ctx context.Context, turnID, sessio
 func (ar *agentRuntime) handleHarnessEvent(actorID string, actorHandle uint32, slot *harnessSlot, ev harness.Event) {
 	orch := ar.orch
 	orch.activity.ObserveEvent(ar.id, "harness."+ev.Type)
+	evCtx := orch.kernel.actorCtx(context.Background(), ar.id, actorID)
 
 	switch ev.Type {
 	case "session_started":
 		pt := ev.ResolvedProviderThreadID()
 		if pt != "" {
-			ar.saveProviderThreadID(context.Background(), actorID, slot.cfg.ID, pt)
+			ar.saveProviderThreadID(evCtx, actorID, slot.cfg.ID, pt)
 			orch.sendActorHarnessEvent(actorHandle, map[string]any{
 				"type":             "session_started",
 				"sessionId":        ev.SessionID,
 				"providerThreadId": pt,
 			})
 		}
-		_, _ = orch.events.Publish(context.Background(), "harness.session_started", ar.id, actorID, slot.cfg.PluginID, map[string]any{
+		_, _ = orch.events.Publish(evCtx, "harness.session_started", ar.id, actorID, slot.cfg.PluginID, map[string]any{
 			"sessionId":        ev.SessionID,
 			"providerThreadId": pt,
 			"model":            ev.Model,
@@ -582,7 +581,7 @@ func (ar *agentRuntime) handleHarnessEvent(actorID string, actorHandle uint32, s
 
 	case "usage_updated":
 		orch.activity.ObserveUsage(ar.id, ev.SessionID, ev.Usage)
-		_, _ = orch.events.Publish(context.Background(), "harness.usage_updated", ar.id, actorID, slot.cfg.PluginID, map[string]any{
+		_, _ = orch.events.Publish(evCtx, "harness.usage_updated", ar.id, actorID, slot.cfg.PluginID, map[string]any{
 			"sessionId": ev.SessionID,
 			"turnId":    ev.TurnID,
 			"usage":     ev.Usage,
@@ -595,7 +594,7 @@ func (ar *agentRuntime) handleHarnessEvent(actorID string, actorHandle uint32, s
 		// keeps provider_thread_id so the next turn reopens and resumes cleanly.
 		preserveThread := ev.PreserveProviderThread()
 		orch.notifySessionExpired(ar.id, slot.gen, ev.SessionID, preserveThread)
-		_, _ = orch.events.Publish(context.Background(), "harness.session_expired", ar.id, actorID, slot.cfg.PluginID, map[string]any{
+		_, _ = orch.events.Publish(evCtx, "harness.session_expired", ar.id, actorID, slot.cfg.PluginID, map[string]any{
 			"sessionId":      ev.SessionID,
 			"harnessId":      slot.cfg.ID,
 			"preserveThread": preserveThread,
@@ -607,7 +606,7 @@ func (ar *agentRuntime) handleHarnessEvent(actorID string, actorHandle uint32, s
 			"sessionId": ev.SessionID,
 			"turnId":    ev.TurnID,
 		})
-		_, _ = orch.events.Publish(context.Background(), "harness.turn_started", ar.id, actorID, slot.cfg.PluginID, map[string]any{
+		_, _ = orch.events.Publish(evCtx, "harness.turn_started", ar.id, actorID, slot.cfg.PluginID, map[string]any{
 			"sessionId": ev.SessionID,
 			"turnId":    ev.TurnID,
 		})
@@ -627,7 +626,7 @@ func (ar *agentRuntime) handleHarnessEvent(actorID string, actorHandle uint32, s
 			"failureReason": ev.FailureReason,
 			"reconcile":     ev.Reconcile,
 		})
-		_, _ = orch.events.Publish(context.Background(), "harness."+ev.Type, ar.id, actorID, slot.cfg.PluginID, map[string]any{
+		_, _ = orch.events.Publish(evCtx, "harness."+ev.Type, ar.id, actorID, slot.cfg.PluginID, map[string]any{
 			"sessionId":     ev.SessionID,
 			"turnId":        ev.TurnID,
 			"error":         ev.Error,
@@ -635,7 +634,7 @@ func (ar *agentRuntime) handleHarnessEvent(actorID string, actorHandle uint32, s
 		})
 
 	default:
-		_, _ = orch.events.Publish(context.Background(), "harness."+ev.Type, ar.id, actorID, slot.cfg.PluginID, map[string]any{
+		_, _ = orch.events.Publish(evCtx, "harness."+ev.Type, ar.id, actorID, slot.cfg.PluginID, map[string]any{
 			"sessionId":  ev.SessionID,
 			"turnId":     ev.TurnID,
 			"model":      ev.Model,
@@ -669,11 +668,12 @@ func matchesTurnAttempt(ta *turnAttempt, ev harness.Event) bool {
 //   - 600s default timeout via shared TimerWheel.
 func (ar *agentRuntime) handleApprovalRequest(actorID string, slot *harnessSlot, ta *turnAttempt, ev harness.Event) {
 	orch := ar.orch
+	evCtx := orch.kernel.actorCtx(context.Background(), ar.id, actorID)
 	respond := func(decision, reason string) {
-		rctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		rctx, cancel := context.WithTimeout(evCtx, 15*time.Second)
 		_ = slot.adapter.RespondApproval(rctx, ev.SessionID, ev.RequestID, decision)
 		cancel()
-		_, _ = orch.events.Publish(context.Background(), "approval.decided", ar.id, actorID, slot.cfg.PluginID, map[string]any{
+		_, _ = orch.events.Publish(evCtx, "approval.decided", ar.id, actorID, slot.cfg.PluginID, map[string]any{
 			"requestId": ev.RequestID,
 			"sessionId": ev.SessionID,
 			"turnId":    ev.TurnID,
@@ -682,7 +682,7 @@ func (ar *agentRuntime) handleApprovalRequest(actorID string, slot *harnessSlot,
 		})
 	}
 
-	_, _ = orch.events.Publish(context.Background(), "approval.requested", ar.id, actorID, slot.cfg.PluginID, map[string]any{
+	_, _ = orch.events.Publish(evCtx, "approval.requested", ar.id, actorID, slot.cfg.PluginID, map[string]any{
 		"requestId":     ev.RequestID,
 		"sessionId":     ev.SessionID,
 		"turnId":        ev.TurnID,
@@ -790,7 +790,8 @@ func (ar *agentRuntime) handleApprovalRequest(actorID string, slot *harnessSlot,
 	}
 
 	timeout := orch.approvalTimeout()
-	if err := chAdapter.PromptInteraction(ta.ctx, channel.InteractionPrompt{
+	promptCtx := storage.WithRouteMeta(ta.ctx, primary.routeMeta)
+	if err := chAdapter.PromptInteraction(promptCtx, channel.InteractionPrompt{
 		PromptID:       promptID,
 		Target:         primary.conversation.DeliveryTarget(),
 		ReplyToID:      primary.anchor.ProviderMsgID,
@@ -799,9 +800,10 @@ func (ar *agentRuntime) handleApprovalRequest(actorID string, slot *harnessSlot,
 		Body:           body,
 		Actions:        actions,
 		TimeoutMs:      timeout.Milliseconds(),
+		Meta:           storage.RouteMetaToAnyMap(primary.routeMeta),
 	}); err != nil {
 		if ta.ctx.Err() != nil {
-			cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			cctx, cancel := context.WithTimeout(storage.WithRouteMeta(context.Background(), primary.routeMeta), 5*time.Second)
 			_ = chAdapter.CancelInteraction(cctx, promptID, "turn_ended")
 			cancel()
 		}
@@ -829,13 +831,13 @@ func (ar *agentRuntime) handleApprovalRequest(actorID string, slot *harnessSlot,
 		}
 	case <-tmDone:
 		cleanupApproval()
-		cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cctx, cancel := context.WithTimeout(storage.WithRouteMeta(context.Background(), primary.routeMeta), 5*time.Second)
 		_ = chAdapter.CancelInteraction(cctx, promptID, "timeout")
 		cancel()
 		respond("deny", "Approval request timed out.")
 	case <-ta.ctx.Done():
 		cleanupApproval()
-		cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cctx, cancel := context.WithTimeout(storage.WithRouteMeta(context.Background(), primary.routeMeta), 5*time.Second)
 		_ = chAdapter.CancelInteraction(cctx, promptID, "turn_ended")
 		cancel()
 		respond("deny", "Turn ended before approval was decided.")
@@ -870,13 +872,16 @@ func (ar *agentRuntime) setTypingBestEffort(item wakeupItem, active bool) {
 	if ad == nil || !ad.HasCapability("typing") {
 		return
 	}
-	tctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	tctx, cancel := context.WithTimeout(storage.WithRouteMeta(context.Background(), item.routeMeta), 5*time.Second)
 	defer cancel()
-	var meta map[string]any
+	meta := storage.RouteMetaToAnyMap(item.routeMeta)
 	if item.anchor.ProviderMsgID != "" {
-		meta = map[string]any{"messageId": item.anchor.ProviderMsgID}
+		if meta == nil {
+			meta = map[string]any{}
+		}
+		meta["messageId"] = item.anchor.ProviderMsgID
 	}
-	if meta != nil {
+	if len(meta) > 0 {
 		_ = ad.SetTyping(tctx, item.conversation.DeliveryTarget(), active, meta)
 	} else {
 		_ = ad.SetTyping(tctx, item.conversation.DeliveryTarget(), active)
@@ -896,11 +901,13 @@ func (ar *agentRuntime) reportTurnError(actorID string, participants []wakeupIte
 		if ad == nil {
 			continue
 		}
-		sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		evCtx := storage.WithRouteMeta(context.Background(), it.routeMeta)
+		sctx, cancel := context.WithTimeout(evCtx, 30*time.Second)
 		_, err := ad.Send(sctx, channel.SendRequest{
 			Target:    it.conversation.DeliveryTarget(),
 			Body:      body,
 			ReplyToID: it.anchor.ProviderMsgID,
+			Meta:      storage.RouteMetaToAnyMap(it.routeMeta),
 		})
 		cancel()
 		evName := "harness.error_feedback.sent"
@@ -909,7 +916,7 @@ func (ar *agentRuntime) reportTurnError(actorID string, participants []wakeupIte
 			evName = "harness.error_feedback.failed"
 			payload["error"] = err.Error()
 		}
-		_, _ = ar.orch.events.Publish(context.Background(), evName, ar.id, actorID, "", payload)
+		_, _ = ar.orch.events.Publish(evCtx, evName, ar.id, actorID, "", payload)
 	}
 }
 

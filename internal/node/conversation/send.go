@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -195,7 +194,7 @@ func revalidateDraftAttachments(workspaceDir string, saved []AttachmentSpec) ([]
 }
 
 // SendMessage delivers a message through transport with full 0.3 semantics:
-//   - Two-phase per-conversation locked freshness guard + persistent drafts (`--send-draft`).
+//   - Two-phase per-conversation locked freshness guard + in-memory drafts (`--send-draft`).
 //   - On-demand `dm:@handle` opening towards known human/agent senders, persisting the new
 //     approved DM conversation ONLY if outbound delivery actually reached the peer.
 //   - Multi-chunk provider ID storage (`provider_msg_ids_json`) and non-retryable `partial`/`unknown` errors.
@@ -285,22 +284,20 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 	var prepared []preparedSend
 	var hold *FreshnessHold
 
-	// Hold all target conversation locks continuously across draft persistence, freshness verification,
+	// Hold all target conversation locks continuously across draft staging, freshness verification,
 	// outbound transmission, and outbound persistence so concurrent RecordInbound/CheckMessages/
 	// SetReviewStatus calls cannot interleave with delivery.
 	unlock := s.lockKeys(convKeys)
 	defer unlock()
 
-	// Key drafts by the complete resolved target set (0.3 service.py:1072-1093) so a broadcast
-	// draft for a multi-bot handle is isolated from any individual conversation's draft slot.
+	// Key in-memory drafts by route + agent + complete resolved target set (0.3 service.py:296)
+	// so a broadcast draft for a multi-bot handle is isolated from any individual conversation's draft slot.
 	draftKey := draftScopeKey(targets)
+	routeKey := storage.RouteKeyFromMeta(storage.RouteMetaFromContext(ctx))
 	var sharedDraft Draft
 	draftReplaced := false
 	if in.SendDraft {
-		existing, gerr := s.getDraftQ(ctx, db, db.SQL, in.AgentID, draftKey)
-		if gerr != nil {
-			return nil, gerr
-		}
+		existing := s.getDraft(routeKey, in.AgentID, draftKey)
 		if existing == nil {
 			return nil, &CommandError{
 				Code:    "NO_DRAFT",
@@ -316,10 +313,7 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 		}
 		sharedDraft = *existing
 	} else {
-		existing, gerr := s.getDraftQ(ctx, db, db.SQL, in.AgentID, draftKey)
-		if gerr != nil {
-			return nil, gerr
-		}
+		existing := s.getDraft(routeKey, in.AgentID, draftKey)
 		draftReplaced = existing != nil
 		var snap int64
 		if len(targets) == 1 {
@@ -335,9 +329,7 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 			SnapshotSeq:    snap,
 			UpdatedAt:      s.nowMs(),
 		}
-		if serr := s.saveDraftQ(ctx, db, db.SQL, sharedDraft); serr != nil {
-			return nil, serr
-		}
+		s.saveDraft(routeKey, sharedDraft)
 	}
 
 	for _, c := range targets {
@@ -457,9 +449,7 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 		}
 	}
 	if allConfirmed && firstFailure == nil {
-		commitCtx, cancelCommit := deliveryCommitContext(ctx)
-		_ = s.deleteDraftQ(commitCtx, db, db.SQL, in.AgentID, draftKey)
-		cancelCommit()
+		s.deleteDraft(routeKey, in.AgentID, draftKey)
 	}
 
 	if firstFailure != nil {
@@ -510,8 +500,8 @@ func (s *Store) tryOpenDM(ctx context.Context, in SendInput, attSpecs []Attachme
 		return nil, nil
 	}
 
-	// Serialize concurrent first-time DM opens for the same (agent, channel, conversation_key).
-	unlockOpen := s.lockKey("inbound:" + in.AgentID + ":" + known.ChannelID + ":" + convKey)
+	// Serialize concurrent first-time DM opens for the same (route, agent, channel, conversation_key).
+	unlockOpen := s.lockKey(inboundLockKey(ctx, in.AgentID, known.ChannelID, convKey))
 	unlocked := false
 	releaseOpen := func() {
 		if !unlocked {
@@ -850,62 +840,28 @@ func (s *Store) resolveOutboundReplyQ(ctx context.Context, db *storage.DB, q que
 	return id, provID, nil
 }
 
-func (s *Store) getDraftQ(ctx context.Context, db *storage.DB, q queryRunner, agentID, convID string) (*Draft, error) {
-	row := queryRowSQL(ctx, db, q,
-		`SELECT agent_id, conversation_id, target, body, reply_to_id, attachments_json, snapshot_seq, updated_at
-		 FROM drafts WHERE agent_id = ? AND conversation_id = ?`,
-		agentID, convID,
-	)
-	var d Draft
-	var attJSON string
-	err := row.Scan(&d.AgentID, &d.ConversationID, &d.Target, &d.Body, &d.ReplyToID, &attJSON, &d.SnapshotSeq, &d.UpdatedAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
+func (s *Store) getDraft(routeKey, agentID, scopeKey string) *Draft {
+	s.draftsMu.Lock()
+	d, ok := s.drafts[draftMapKey{routeKey: routeKey, agentID: agentID, scopeKey: scopeKey}]
+	s.draftsMu.Unlock()
+	if !ok {
+		return nil
 	}
-	if err != nil {
-		return nil, err
-	}
-	if attJSON != "" && attJSON != "[]" {
-		_ = json.Unmarshal([]byte(attJSON), &d.Attachments)
-	}
-	return &d, nil
+	d.Attachments = slices.Clone(d.Attachments)
+	return &d
 }
 
-func (s *Store) saveDraftQ(ctx context.Context, db *storage.DB, q queryRunner, d Draft) error {
-	attJSON := "[]"
-	if len(d.Attachments) > 0 {
-		if raw, err := json.Marshal(d.Attachments); err == nil {
-			attJSON = string(raw)
-		}
-	}
-	if db.Dialect == storage.DialectMySQL {
-		_, err := execSQL(ctx, db, q,
-			`INSERT INTO drafts (agent_id, conversation_id, target, body, reply_to_id, attachments_json, snapshot_seq, updated_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-			 ON DUPLICATE KEY UPDATE
-			   target = VALUES(target), body = VALUES(body), reply_to_id = VALUES(reply_to_id),
-			   attachments_json = VALUES(attachments_json), snapshot_seq = VALUES(snapshot_seq), updated_at = VALUES(updated_at)`,
-			d.AgentID, d.ConversationID, d.Target, d.Body, d.ReplyToID, attJSON, d.SnapshotSeq, d.UpdatedAt,
-		)
-		return err
-	}
-	_, err := execSQL(ctx, db, q,
-		`INSERT INTO drafts (agent_id, conversation_id, target, body, reply_to_id, attachments_json, snapshot_seq, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(agent_id, conversation_id) DO UPDATE SET
-		   target = excluded.target, body = excluded.body, reply_to_id = excluded.reply_to_id,
-		   attachments_json = excluded.attachments_json, snapshot_seq = excluded.snapshot_seq, updated_at = excluded.updated_at`,
-		d.AgentID, d.ConversationID, d.Target, d.Body, d.ReplyToID, attJSON, d.SnapshotSeq, d.UpdatedAt,
-	)
-	return err
+func (s *Store) saveDraft(routeKey string, d Draft) {
+	d.Attachments = slices.Clone(d.Attachments)
+	s.draftsMu.Lock()
+	s.drafts[draftMapKey{routeKey: routeKey, agentID: d.AgentID, scopeKey: d.ConversationID}] = d
+	s.draftsMu.Unlock()
 }
 
-func (s *Store) deleteDraftQ(ctx context.Context, db *storage.DB, q queryRunner, agentID, convID string) error {
-	_, err := execSQL(ctx, db, q,
-		`DELETE FROM drafts WHERE agent_id = ? AND conversation_id = ?`,
-		agentID, convID,
-	)
-	return err
+func (s *Store) deleteDraft(routeKey, agentID, scopeKey string) {
+	s.draftsMu.Lock()
+	delete(s.drafts, draftMapKey{routeKey: routeKey, agentID: agentID, scopeKey: scopeKey})
+	s.draftsMu.Unlock()
 }
 
 // draftScopeKey builds a deterministic storage key for the complete resolved target set,

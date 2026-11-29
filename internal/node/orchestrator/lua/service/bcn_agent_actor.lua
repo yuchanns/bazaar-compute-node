@@ -25,7 +25,7 @@ local active = nil          -- { turnId, sessionId, sessionToken, slotId, slotGe
 local working_since_ms = 0
 local working_on = ""
 local idle_remaining_ms = nil
-local upgrade_announced = ""
+local announced_notices = {}
 
 local loop_wait_co = nil
 local idle_timer_id = nil
@@ -107,7 +107,7 @@ local function has_background_job()
 	if not b then
 		return false
 	end
-	local has = host_call("has_background_job", agent_id, b.slotGen, b.sessionId)
+	local has = host_call("has_background_job", agent_id, b.slotGen, b.sessionId, actor_id)
 	return has == true
 end
 
@@ -141,7 +141,7 @@ local function steer_active_turn_once()
 		batch_id_set[it.itemId] = true
 	end
 
-	local accepted, fresh_count, fresh_ids, new_upgrade = host_call(
+	local accepted, fresh_count, fresh_ids, next_notices = host_call(
 		"steer_turn",
 		agent_id,
 		actor_id,
@@ -150,14 +150,15 @@ local function steer_active_turn_once()
 		cur.sessionId,
 		cur.turnId,
 		item_ids,
-		upgrade_announced
+		announced_notices
 	)
-	if new_upgrade ~= nil then
-		upgrade_announced = new_upgrade
-	end
 
 	local still_same = (active == cur) and cur.running and (not cur.finished)
 	local final_accepted = (accepted == true) and still_same
+
+	if final_accepted and next_notices ~= nil then
+		announced_notices = next_notices
+	end
 
 	-- Commit accepted participant and mid_pending mutations synchronously BEFORE
 	-- any yielding host call, filtering strictly by the exact itemIds owned by
@@ -302,13 +303,13 @@ end
 
 local function execute_turn(batch)
 	local batch_ids = collect_item_ids(batch)
-	local prep, new_upgrade = host_call("prepare_turn", agent_id, actor_id, scope_id, batch_ids, upgrade_announced)
-	if new_upgrade ~= nil then
-		upgrade_announced = new_upgrade
-	end
+	local prep, next_notices = host_call("prepare_turn", agent_id, actor_id, scope_id, batch_ids, announced_notices)
 	if stopped or not prep or prep.skip then
 		release_item_list(batch)
 		return
+	end
+	if next_notices ~= nil then
+		announced_notices = next_notices
 	end
 
 	local primary = batch[1]
@@ -380,7 +381,7 @@ local function execute_turn(batch)
 		end
 
 		if not recorded then
-			host_call("record_runtime_attempt", agent_id, turn_id, session_id, client_msg_id)
+			host_call("record_runtime_attempt", agent_id, turn_id, session_id, client_msg_id, actor_id)
 			recorded = true
 		end
 

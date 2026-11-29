@@ -8,11 +8,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/yuchanns/bazaar-compute-node/internal/storage"
 )
 
 // Request is a single line-delimited JSON-RPC request over local IPC.
@@ -47,6 +53,7 @@ type SessionClaims struct {
 	WorkspaceDir   string
 	Mode           string
 	IsAdmin        bool
+	RouteMeta      map[string]string
 }
 
 // Handler executes an authenticated IPC method.
@@ -55,8 +62,6 @@ type Handler func(ctx context.Context, claims SessionClaims, params json.RawMess
 const (
 	// DefaultCallTimeout bounds standard local IPC requests.
 	DefaultCallTimeout = 30 * time.Second
-	// UpgradeCallTimeout bounds long-running release download and binary swap operations (`bcc upgrade`).
-	UpgradeCallTimeout = 5 * time.Minute
 )
 
 // Server serves local JSON-RPC over a Unix domain socket (Unix) or loopback endpoint (Windows).
@@ -68,6 +73,7 @@ type Server struct {
 	handlers       map[string]Handler
 	methodTimeouts map[string]time.Duration
 	tokens         map[string]SessionClaims
+	httpHandler    http.Handler
 
 	wg     sync.WaitGroup
 	cancel context.CancelFunc
@@ -112,6 +118,7 @@ func (s *Server) IssueToken(claims SessionClaims) string {
 	var b [24]byte
 	_, _ = rand.Read(b[:])
 	tok := hex.EncodeToString(b[:])
+	claims.RouteMeta = storage.CloneMeta(claims.RouteMeta)
 	s.mu.Lock()
 	s.tokens[tok] = claims
 	s.mu.Unlock()
@@ -123,6 +130,80 @@ func (s *Server) RevokeToken(tok string) {
 	s.mu.Lock()
 	delete(s.tokens, tok)
 	s.mu.Unlock()
+}
+
+// ValidateToken resolves tok into its bound SessionClaims if valid.
+func (s *Server) ValidateToken(tok string) (SessionClaims, bool) {
+	s.mu.RLock()
+	claims, ok := s.tokens[tok]
+	s.mu.RUnlock()
+	return claims, ok
+}
+
+// SetHTTPHandler registers an optional HTTP/1.1 handler served on the same local IPC listener
+// whenever an incoming connection starts with an HTTP request line instead of JSON-RPC '{'.
+func (s *Server) SetHTTPHandler(h http.Handler) {
+	s.mu.Lock()
+	s.httpHandler = h
+	s.mu.Unlock()
+}
+
+// CallInProcess invokes a registered IPC method directly inside the server process using
+// the exact same token validation, RouteMeta propagation, and per-method timeout as socket RPC.
+func (s *Server) CallInProcess(ctx context.Context, token, method string, params any, resultOut any) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var rawParams json.RawMessage
+	if params != nil {
+		b, err := json.Marshal(params)
+		if err != nil {
+			return fmt.Errorf("ipc: marshal params: %w", err)
+		}
+		rawParams = b
+	}
+
+	s.mu.RLock()
+	claims, tokOK := s.tokens[token]
+	handler, methodOK := s.handlers[method]
+	timeout := s.methodTimeouts[method]
+	s.mu.RUnlock()
+
+	if !tokOK {
+		return &RPCError{Code: "UNAUTHORIZED", Message: "invalid or expired session token"}
+	}
+	if !methodOK {
+		return &RPCError{Code: "METHOD_NOT_FOUND", Message: fmt.Sprintf("unknown IPC method %q", method)}
+	}
+	if timeout <= 0 {
+		timeout = DefaultCallTimeout
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if len(claims.RouteMeta) > 0 {
+		reqCtx = storage.WithRouteMeta(reqCtx, claims.RouteMeta)
+	}
+
+	res, err := handler(reqCtx, claims, rawParams)
+	if err != nil {
+		if rpcErr, ok := errors.AsType[*RPCError](err); ok {
+			return rpcErr
+		}
+		return &RPCError{Code: "INTERNAL_ERROR", Message: err.Error()}
+	}
+	if resultOut != nil && res != nil {
+		raw, err := json.Marshal(res)
+		if err != nil {
+			return &RPCError{Code: "ENCODE_ERROR", Message: err.Error()}
+		}
+		if err := json.Unmarshal(raw, resultOut); err != nil {
+			return fmt.Errorf("ipc: decode result: %w", err)
+		}
+	}
+	return nil
 }
 
 // Start begins accepting local IPC connections in the background.
@@ -170,14 +251,28 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		return
 	}
 
-	scanner := bufio.NewScanner(conn)
-	scanner.Buffer(make([]byte, 64<<10), 8<<20)
-	if !scanner.Scan() {
+	br := bufio.NewReaderSize(conn, 64<<10)
+	first, err := br.Peek(1)
+	if err != nil {
+		return
+	}
+	if first[0] != '{' {
+		s.mu.RLock()
+		h := s.httpHandler
+		s.mu.RUnlock()
+		if h != nil {
+			s.handleHTTPConn(ctx, conn, br, h)
+		}
+		return
+	}
+
+	line, err := readLineMax(br, 8<<20)
+	if err != nil {
 		return
 	}
 
 	var req Request
-	if err := json.Unmarshal(scanner.Bytes(), &req); err != nil {
+	if err := json.Unmarshal(line, &req); err != nil {
 		writeResp(conn, Response{Error: &RPCError{Code: "INVALID_REQUEST", Message: err.Error()}})
 		return
 	}
@@ -203,6 +298,9 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	if len(claims.RouteMeta) > 0 {
+		reqCtx = storage.WithRouteMeta(reqCtx, claims.RouteMeta)
+	}
 
 	res, err := handler(reqCtx, claims, req.Params)
 	if err != nil {
@@ -226,6 +324,98 @@ func writeResp(conn net.Conn, resp Response) {
 	b, _ := json.Marshal(resp)
 	b = append(b, '\n')
 	_, _ = conn.Write(b)
+}
+
+func readLineMax(br *bufio.Reader, maxBytes int) ([]byte, error) {
+	var out []byte
+	for {
+		frag, err := br.ReadSlice('\n')
+		out = append(out, frag...)
+		if len(out) > maxBytes {
+			return nil, errors.New("ipc: request exceeds max size")
+		}
+		if err == nil {
+			return out, nil
+		}
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			if errors.Is(err, io.EOF) && len(out) > 0 {
+				return out, nil
+			}
+			return nil, err
+		}
+	}
+}
+
+type bufferedResponseWriter struct {
+	header http.Header
+	status int
+	body   []byte
+}
+
+func (w *bufferedResponseWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+func (w *bufferedResponseWriter) WriteHeader(code int) {
+	if w.status == 0 {
+		w.status = code
+	}
+}
+
+func (w *bufferedResponseWriter) Write(p []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	w.body = append(w.body, p...)
+	return len(p), nil
+}
+
+func (s *Server) handleHTTPConn(ctx context.Context, conn net.Conn, br *bufio.Reader, h http.Handler) {
+	_ = conn.SetReadDeadline(time.Now().Add(DefaultCallTimeout))
+	req, err := http.ReadRequest(br)
+	if err != nil {
+		return
+	}
+	defer req.Body.Close()
+
+	// Bound HTTP connection lifetime slightly beyond DefaultCallTimeout so in-process IPC methods
+	// can finish and flush their response cleanly.
+	_ = conn.SetDeadline(time.Now().Add(DefaultCallTimeout + 10*time.Second))
+
+	rw := &bufferedResponseWriter{}
+	h.ServeHTTP(rw, req.WithContext(ctx))
+
+	status := rw.status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	statusText := http.StatusText(status)
+	if statusText == "" {
+		statusText = "OK"
+	}
+
+	var buf strings.Builder
+	buf.WriteString("HTTP/1.1 ")
+	buf.WriteString(strconv.Itoa(status))
+	buf.WriteByte(' ')
+	buf.WriteString(statusText)
+	buf.WriteString("\r\n")
+	hdr := rw.Header()
+	hdr.Set("Content-Length", strconv.Itoa(len(rw.body)))
+	hdr.Set("Connection", "close")
+	if hdr.Get("Content-Type") == "" {
+		hdr.Set("Content-Type", "text/plain; charset=utf-8")
+	}
+	_ = hdr.Write(&buf)
+	buf.WriteString("\r\n")
+
+	_, _ = io.WriteString(conn, buf.String())
+	if len(rw.body) > 0 {
+		_, _ = conn.Write(rw.body)
+	}
 }
 
 // DialError indicates that the local IPC socket or loopback endpoint could not be reached

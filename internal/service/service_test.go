@@ -19,14 +19,14 @@ func TestServiceTemplatesAndEnvFile(t *testing.T) {
 		HomeDir:    "/home/alice/.bcn",
 		LogDir:     "/home/alice/.bcn/logs",
 		EnvFile:    "/home/alice/.config/bcn/runtime.env",
-		Bootstrap:  "/home/alice/.bcn/bootstrap.toml",
+		Config:     "/home/alice/.bcn/config.04.toml",
 	}
 
 	plist, err := service.RenderLaunchdPlist(spec)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(plist, "<string>supervise</string>") || !strings.Contains(plist, "runtime.env") || !strings.Contains(plist, "bootstrap.toml") || !service.IsManagedContent([]byte(plist)) {
+	if !strings.Contains(plist, "<string>supervise</string>") || !strings.Contains(plist, "runtime.env") || !strings.Contains(plist, "config.04.toml") || !service.IsManagedContent([]byte(plist)) {
 		t.Fatalf("unexpected launchd plist:\n%s", plist)
 	}
 	if got := service.ParseRegisteredHomeDir("darwin", plist); got != spec.HomeDir {
@@ -37,7 +37,7 @@ func TestServiceTemplatesAndEnvFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(unit, "service supervise --home") || !strings.Contains(unit, "runtime.env") || !strings.Contains(unit, "bootstrap.toml") || !service.IsManagedContent([]byte(unit)) {
+	if !strings.Contains(unit, "service supervise --home") || !strings.Contains(unit, "runtime.env") || !strings.Contains(unit, "config.04.toml") || !service.IsManagedContent([]byte(unit)) {
 		t.Fatalf("unexpected systemd unit:\n%s", unit)
 	}
 	if got := service.ParseRegisteredHomeDir("linux", unit); got != spec.HomeDir {
@@ -48,7 +48,7 @@ func TestServiceTemplatesAndEnvFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(ps1, "service supervise --home") || !strings.Contains(ps1, "bootstrap.toml") || !service.IsManagedContent([]byte(ps1)) {
+	if !strings.Contains(ps1, "service supervise --home") || !strings.Contains(ps1, "config.04.toml") || !service.IsManagedContent([]byte(ps1)) {
 		t.Fatalf("unexpected windows script:\n%s", ps1)
 	}
 	if got := service.ParseRegisteredHomeDir("windows", ps1); got != spec.HomeDir {

@@ -5,26 +5,21 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
 
-	"github.com/yuchanns/bazaar-compute-node/internal/node/bootstrap"
-	"github.com/yuchanns/bazaar-compute-node/internal/node/config"
-	"github.com/yuchanns/bazaar-compute-node/internal/node/orchestrator"
-	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
+	bcn "github.com/yuchanns/bazaar-compute-node"
+	cmdsqlite "github.com/yuchanns/bazaar-compute-node/cmd/internal/sqlite"
 	"github.com/yuchanns/bazaar-compute-node/internal/service"
-	"github.com/yuchanns/bazaar-compute-node/internal/storage"
-	"github.com/yuchanns/bazaar-compute-node/internal/timerwheel"
-	"github.com/yuchanns/bazaar-compute-node/internal/upgrade"
 )
 
 func newRunCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {
-	var bootstrapPath string
+	var configPath string
 	var envFilePath string
-	var webhookAddr string
 
 	cmd := &cobra.Command{
 		Use:   "run",
@@ -52,156 +47,72 @@ func newRunCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {
 					}
 				}
 			}
-			boot, err := bootstrap.Load(home, bootstrapPath)
+
+			cfgPath := resolveConfigPath(home, configPath)
+			logCfg, err := loadCLILoggingConfig(home, cfgPath)
 			if err != nil {
 				return err
 			}
-			nodeLogger, logCloser, err := openNodeLogger(boot.Logging)
+			nodeLogger, logCloser, err := openNodeLogger(logCfg)
 			if err != nil {
 				return fmt.Errorf("open node log: %w", err)
 			}
 			defer func() { _ = logCloser.Close() }()
 
-			store := plugin.NewPackageStore(home, plugin.HostNode, HostVersion)
-			cache, err := bootstrap.NewEncryptedCache(home)
-			if err != nil {
-				return err
-			}
-
-			sigCtx, stopSig := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+			ctx, stopSig := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stopSig()
-			ctx, cancelRun := context.WithCancel(sigCtx)
-			defer cancelRun()
 
-			wheel := timerwheel.StartNew()
-			defer wheel.Close()
-
-			// 1. Assemble ConfigSource (built-in file or config-source plugin).
-			var cfgSrc bootstrap.ConfigSource
-			if boot.ConfigSource.Type == "plugin" && boot.ConfigSource.Plugin != "" {
-				cfgSrc, err = bootstrap.NewPluginConfigSourceWithWheel(ctx, store, boot.ConfigSource.Plugin, boot.ConfigSource.Options, cache, wheel)
-				if err != nil {
-					return err
-				}
-			} else {
-				cfgSrc = &bootstrap.FileConfigSource{Store: &config.FileStore{Path: boot.ConfigSource.Path}, Wheel: wheel}
-			}
-
-			// 2. Assemble DBResolver + PoolManager (built-in sqlite/pg/mysql or db-resolver plugin).
-			var pm *storage.PoolManager
-			var pluginResolver *bootstrap.PluginDBResolver
-			if boot.DBResolver.Type == "plugin" && boot.DBResolver.Plugin != "" {
-				pluginResolver, err = bootstrap.NewPluginDBResolverWithWheel(ctx, store, boot.DBResolver.Plugin, boot.DBResolver.Options, wheel, func(keys []string) {
-					if pm != nil {
-						pm.Invalidate(keys...)
-					}
-				})
-				if err != nil {
-					_ = cfgSrc.Close()
-					return err
-				}
-				pm = storage.NewPoolManager(pluginResolver, 16)
-			} else {
-				staticRes, err := bootstrap.BuildStaticResolver(boot.DBResolver)
-				if err != nil {
-					_ = cfgSrc.Close()
-					return err
-				}
-				pm = storage.NewPoolManager(staticRes, 8)
-			}
-			pm.SetTimerWheel(wheel)
-
-			realBinPath := strings.TrimSpace(os.Getenv("BCN_BINARY_PATH"))
-			if realBinPath == "" {
-				if exe, exeErr := os.Executable(); exeErr == nil {
-					realBinPath = exe
-				}
-			}
-
-			// Only trigger exit-based restart when running under `bcn service supervise` so a foreground
-			// `bcn run` process is never shut down without a supervisor to relaunch the upgraded binary.
-			var upgradeRestartFn func(context.Context, string) error
-			if strings.TrimSpace(os.Getenv("BCN_SUPERVISED")) == "1" {
-				upgradeRestartFn = func(uctx context.Context, targetVersion string) error {
-					res, err := upgrade.Apply(uctx, upgrade.Options{
-						CurrentVersion: HostVersion,
-						TargetTag:      targetVersion,
-						TargetPath:     realBinPath,
-					})
-					if err != nil {
-						return err
-					}
-					if res.Applied {
-						time.AfterFunc(250*time.Millisecond, cancelRun)
-					}
-					return nil
-				}
-			}
-
-			dbSrc := pm.Bind(storage.ResolveRequest{Scope: "node", Role: "primary"})
-			orch, err := orchestrator.New(orchestrator.Options{
-				HomeDir:              home,
-				HostVersion:          HostVersion,
-				BCCBinaryPath:        realBinPath,
-				Store:                store,
-				PoolManager:          pm,
-				DBSource:             dbSrc,
-				ConfigSource:         cfgSrc,
-				Wheel:                wheel,
-				WebhookAddr:          strings.TrimSpace(webhookAddr),
-				Logger:               nodeLogger,
-				VersionCheckInterval: time.Hour,
-				QuotaPollInterval:    15 * time.Minute,
-				UpgradeRestartFn:     upgradeRestartFn,
-			})
+			db, err := cmdsqlite.OpenBCN(ctx, filepath.Join(home, "node.sqlite3"))
 			if err != nil {
-				if pluginResolver != nil {
-					_ = pluginResolver.Close()
-				}
-				_ = pm.Close()
-				_ = cfgSrc.Close()
 				return err
 			}
 
-			if err := orch.Start(ctx); err != nil {
-				if pluginResolver != nil {
-					_ = pluginResolver.Close()
-				}
-				_ = pm.Close()
-				_ = cfgSrc.Close()
+			diskPlugins := newDiskPluginSource(home, HostVersion)
+
+			node, err := bcn.New(
+				bcn.WithHomeDir(home),
+				bcn.WithLogger(nodeLogger),
+				bcn.WithConfigSource(newCLIConfigSource(cfgPath)),
+				bcn.WithDBSource(db),
+				bcn.WithPluginSource(diskPlugins),
+			)
+			if err != nil {
+				_ = db.Close()
 				return err
 			}
+			defer func() { _ = node.Close() }()
+
+			if err := node.Start(ctx); err != nil {
+				return err
+			}
+
+			stopVersionWatcher := startUpgradeNoticeWatcher(ctx, node, HostVersion, time.Hour)
+			defer stopVersionWatcher()
 
 			ui := newCLIUI(env, cmd.OutOrStdout())
-			printRunSummary(ui, home, boot.Logging.Dir, orch)
+			printRunSummary(ui, home, logCfg.Dir, node)
 			<-ctx.Done()
 
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			orch.Stop(shutdownCtx)
-			if pluginResolver != nil {
-				_ = pluginResolver.Close()
-			}
-			_ = pm.Close()
-			_ = cfgSrc.Close()
+			_ = node.Stop(shutdownCtx)
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&bootstrapPath, "bootstrap", "", "Path to optional bootstrap.toml")
+	cmd.Flags().StringVar(&configPath, "config", "", "Path to optional config.toml (default $BCN_CONFIG or <home>/config.toml)")
 	cmd.Flags().StringVar(&envFilePath, "env-file", "", "Optional .env / runtime.env file to load before starting (defaults to $BCN_ENV_FILE)")
-	cmd.Flags().StringVar(&webhookAddr, "webhook-addr", "", "Optional HTTP listen address for channel webhooks (e.g. 127.0.0.1:8787)")
 	return cmd
 }
 
-func printRunSummary(ui *cliUI, home, logDir string, orch *orchestrator.Orchestrator) {
-	acts := orch.SnapshotActivity(context.Background(), false)
-	bridges := orch.SnapshotBridges()
+func printRunSummary(ui *cliUI, home, logDir string, node *bcn.Node) {
+	acts := node.Agents(context.Background())
+	bridges := node.Bridges()
 
 	kv := []kvRow{
 		{Key: "Version", Value: "bcn " + HostVersion, Tone: toneBrand},
 		{Key: "Home", Value: home},
 		{Key: "Logs", Value: logDir, Tone: toneMuted},
-		{Key: "IPC", Value: orch.IPCEndpoint(), Tone: toneMuted},
+		{Key: "IPC", Value: node.IPCEndpoint(), Tone: toneMuted},
 		{Key: "Agents", Value: fmt.Sprintf("%d", len(acts))},
 		{Key: "Bridges", Value: fmt.Sprintf("%d", len(bridges))},
 	}
@@ -210,18 +121,10 @@ func printRunSummary(ui *cliUI, home, logDir string, orch *orchestrator.Orchestr
 	if len(acts) > 0 {
 		rows := make([][]string, 0, len(acts))
 		for _, a := range acts {
-			chNames := make([]string, 0, len(a.Channels))
-			for _, c := range a.Channels {
-				chNames = append(chNames, c.PluginID)
-			}
-			hNames := make([]string, 0, len(a.Runtimes))
-			for _, r := range a.Runtimes {
-				hNames = append(hNames, r.PluginID)
-			}
 			rows = append(rows, []string{
 				a.Name,
-				strings.Join(chNames, ", "),
-				strings.Join(hNames, ", "),
+				strings.Join(a.Channels, ", "),
+				strings.Join(a.Harnesses, ", "),
 				a.State,
 			})
 		}

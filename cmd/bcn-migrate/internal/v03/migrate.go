@@ -1,7 +1,6 @@
 package v03
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -42,10 +41,7 @@ type Options struct {
 	ToDir            string
 	SourceDBPath     string            // optional explicit source sqlite3 path (defaults to sqlite.name from config.toml or <FromDir>/bcn.sqlite3)
 	EnvFile          string            // optional 0.3 .env / runtime.env file; when non-empty, expands *_env credentials into 0.4 config.toml (otherwise *_env options are preserved)
-	TargetDB         *storage.Target   // optional explicit 0.4 DB target (defaults to sqlite <ToDir>/node.sqlite3)
-	TargetConfigPath string            // optional explicit destination config.toml path (e.g. from bootstrap.toml)
-	BootstrapPath    string            // optional explicit destination bootstrap.toml path (defaults to <ToDir>/bootstrap.toml)
-	TargetConfig     *config.Config    // optional pre-loaded destination config (e.g. from a plugin config-source during --db-only)
+	TargetConfigPath string            // optional explicit destination config.toml path
 	AgentID          string            // optional owning agent ID for v0.2 databases when multiple agents are configured
 	DryRun           bool              // inspect source and report counts without writing destination
 	DBOnly           bool              // migrate database only; do not write config.toml
@@ -61,7 +57,6 @@ type Report struct {
 	SourceSchema          string   `json:"sourceSchema"`
 	SourceDBPath          string   `json:"sourceDBPath,omitempty"`
 	ConfigPath            string   `json:"configPath,omitempty"`
-	BootstrapCreated      string   `json:"bootstrapCreated,omitempty"`
 	DryRun                bool     `json:"dryRun"`
 	ConversationsCreated  int      `json:"conversationsCreated"`
 	ConversationsUpdated  int      `json:"conversationsUpdated"`
@@ -226,17 +221,10 @@ func migrateDatabase(
 	report *Report,
 	reviewReplies map[string]string,
 ) error {
-	target := storage.Target{
-		Driver:   storage.DialectSQLite,
-		DSN:      filepath.Join(toDir, "node.sqlite3"),
-		CacheKey: "migrate-dst",
-	}
-	if opts.TargetDB != nil {
-		target = *opts.TargetDB
-	}
+	dstDSN := filepath.Join(toDir, "node.sqlite3")
 	// Refuse any SQLite destination that aliases the migration source (including symlink aliases)
 	// BEFORE opening read-write or running migrations, preserving guaranteed 0.3 rollback safety.
-	if err := ensureDistinctSQLiteTarget(srcDBPath, target); err != nil {
+	if err := ensureDistinctSQLiteTarget(srcDBPath, dstDSN); err != nil {
 		return err
 	}
 
@@ -328,7 +316,7 @@ func migrateDatabase(
 		return nil
 	}
 
-	dst, err := storage.Open(ctx, target)
+	dst, err := OpenSQLite(ctx, dstDSN)
 	if err != nil {
 		return fmt.Errorf("migrate-v03: open destination db: %w", err)
 	}
@@ -675,12 +663,8 @@ func safePathSegment(s string) string {
 	return out
 }
 
-func ensureDistinctSQLiteTarget(srcDBPath string, target storage.Target) error {
-	driver := strings.ToLower(strings.TrimSpace(string(target.Driver)))
-	if driver != "" && driver != string(storage.DialectSQLite) && driver != "sqlite3" {
-		return nil
-	}
-	dsn := strings.TrimSpace(target.DSN)
+func ensureDistinctSQLiteTarget(srcDBPath, dsn string) error {
+	dsn = strings.TrimSpace(dsn)
 	if dsn == "" || dsn == ":memory:" || strings.HasPrefix(dsn, "file::memory:") {
 		return nil
 	}
@@ -2134,67 +2118,13 @@ func resolveDestConfigPath(toDir, srcCfgPath, targetConfigPath string) (string, 
 		dstPath = filepath.Join(toDir, "config.toml")
 	}
 	if abs, err := filepath.Abs(dstPath); err == nil {
-		// Match `bcn run` / `FileStore` startup semantics: relative paths in bootstrap.toml
-		// resolve against the current working directory rather than being rebased beneath toDir.
 		dstPath = abs
 	}
 	if srcCfgPath != "" && sameFilePath(srcCfgPath, dstPath) {
-		// Never overwrite the original 0.3 config.toml in place; write config.04.toml alongside it so rollback is safe!
+		// Never overwrite the original 0.3 config.toml in place; write config.04.toml alongside it so rollback is safe.
 		return filepath.Join(filepath.Dir(dstPath), "config.04.toml"), true
 	}
 	return dstPath, false
-}
-
-func resolveDestBootstrapPath(toDir, overridePath string) string {
-	p := strings.TrimSpace(overridePath)
-	if p == "" {
-		p = filepath.Join(toDir, "bootstrap.toml")
-	}
-	if abs, err := filepath.Abs(p); err == nil {
-		return abs
-	}
-	return p
-}
-
-// writeBootstrapForConfig creates a minimal bootstrap.toml pointing 0.4 at the
-// sidecar config path without clobbering any pre-existing bootstrap.toml.
-// Returns (true, nil) when created, (false, nil) when a bootstrap file already exists.
-func writeBootstrapForConfig(bootPath, configPath string) (bool, error) {
-	if err := os.MkdirAll(filepath.Dir(bootPath), 0o700); err != nil {
-		return false, fmt.Errorf("create bootstrap dir %s: %w", filepath.Dir(bootPath), err)
-	}
-	var doc struct {
-		ConfigSource struct {
-			Type string `toml:"type"`
-			Path string `toml:"path"`
-		} `toml:"config_source"`
-	}
-	doc.ConfigSource.Type = "file"
-	doc.ConfigSource.Path = configPath
-
-	var buf bytes.Buffer
-	buf.WriteString("# Auto-generated by bcn-migrate so Bazaar Compute 0.4 loads the migrated config without modifying 0.3 config.toml.\n")
-	if err := toml.NewEncoder(&buf).Encode(doc); err != nil {
-		return false, fmt.Errorf("encode bootstrap %s: %w", bootPath, err)
-	}
-
-	f, err := os.OpenFile(bootPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		if errors.Is(err, os.ErrExist) {
-			return false, nil
-		}
-		return false, fmt.Errorf("create bootstrap %s: %w", bootPath, err)
-	}
-	if _, err := f.Write(buf.Bytes()); err != nil {
-		_ = f.Close()
-		_ = os.Remove(bootPath)
-		return false, fmt.Errorf("write bootstrap %s: %w", bootPath, err)
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(bootPath)
-		return false, fmt.Errorf("close bootstrap %s: %w", bootPath, err)
-	}
-	return true, nil
 }
 
 func writeMigratedConfig(srcPath, toDir string, parsedEntries []legacyAgentEntry, parsedBridges []config.PluginConfig, opts Options, reviewReplies map[string]string, report *Report) error {
@@ -2210,12 +2140,7 @@ func writeMigratedConfig(srcPath, toDir string, parsedEntries []legacyAgentEntry
 		report.AgentsMigrated = len(parsedEntries)
 		report.BridgesMigrated = len(parsedBridges)
 		if redirected {
-			bootPath := resolveDestBootstrapPath(toDir, opts.BootstrapPath)
-			if _, statErr := os.Stat(bootPath); errors.Is(statErr, os.ErrNotExist) {
-				report.Warnings = append(report.Warnings, fmt.Sprintf("destination config aliases source; will write migrated 0.4 config to %s and create %s so original 0.3 config.toml remains untouched", dstPath, bootPath))
-			} else {
-				report.Warnings = append(report.Warnings, fmt.Sprintf("destination config aliases source; will write migrated 0.4 config to %s so original 0.3 config.toml remains untouched (existing %s will be left unchanged)", dstPath, bootPath))
-			}
+			report.Warnings = append(report.Warnings, fmt.Sprintf("destination config aliases source; will write migrated 0.4 config to %s so original 0.3 config.toml remains untouched (run with --config %q or replace config.toml once verified)", dstPath, dstPath))
 		}
 		return nil
 	}
@@ -2293,21 +2218,7 @@ func writeMigratedConfig(srcPath, toDir string, parsedEntries []legacyAgentEntry
 
 	if redirected {
 		if _, statErr := os.Stat(dstPath); statErr == nil {
-			bootPath := resolveDestBootstrapPath(toDir, opts.BootstrapPath)
-			created, err := writeBootstrapForConfig(bootPath, dstPath)
-			if err != nil {
-				return fmt.Errorf("migrate-v03: %w", err)
-			}
-			if created {
-				report.BootstrapCreated = bootPath
-				if wroteConfig {
-					report.Warnings = append(report.Warnings, fmt.Sprintf("destination config aliases source; wrote migrated 0.4 config to %s and created %s so original 0.3 config.toml remains untouched", dstPath, bootPath))
-				} else {
-					report.Warnings = append(report.Warnings, fmt.Sprintf("destination config aliases source; created %s pointing to existing migrated 0.4 config %s so original 0.3 config.toml remains untouched", bootPath, dstPath))
-				}
-			} else {
-				report.Warnings = append(report.Warnings, fmt.Sprintf("destination config aliases source; using migrated 0.4 config at %s so original 0.3 config.toml remains untouched (existing %s was left unchanged — set [config_source] path = %q to load it)", dstPath, bootPath, dstPath))
-			}
+			report.Warnings = append(report.Warnings, fmt.Sprintf("destination config aliases source; wrote migrated 0.4 config to %s so original 0.3 config.toml remains untouched (run with --config %q or replace config.toml once verified)", dstPath, dstPath))
 		}
 	}
 	return nil
@@ -2405,14 +2316,10 @@ func buildMigrationMeta(toDir, srcCfgPath string, opts Options, resolver *plugin
 			})
 		}
 	}
-	if opts.TargetConfig != nil {
-		appendDestConfig(*opts.TargetConfig)
-	} else {
-		dstPath, _ := resolveDestConfigPath(toDir, srcCfgPath, opts.TargetConfigPath)
-		if _, statErr := os.Stat(dstPath); statErr == nil {
-			if dstCfg, err := (&config.FileStore{Path: dstPath}).Load(); err == nil {
-				appendDestConfig(dstCfg)
-			}
+	dstPath, _ := resolveDestConfigPath(toDir, srcCfgPath, opts.TargetConfigPath)
+	if _, statErr := os.Stat(dstPath); statErr == nil {
+		if dstCfg, err := (&config.FileStore{Path: dstPath}).Load(); err == nil {
+			appendDestConfig(dstCfg)
 		}
 	}
 

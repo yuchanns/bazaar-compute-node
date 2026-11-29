@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net/http"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -19,7 +19,6 @@ import (
 	"github.com/yuchanns/spacenet"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/node/bcc"
-	"github.com/yuchanns/bazaar-compute-node/internal/node/bootstrap"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/bridge"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/channel"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/config"
@@ -31,7 +30,6 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin/host"
 	"github.com/yuchanns/bazaar-compute-node/internal/storage"
 	"github.com/yuchanns/bazaar-compute-node/internal/timerwheel"
-	"github.com/yuchanns/bazaar-compute-node/internal/upgrade"
 )
 
 // New constructs a Node Orchestrator with all core stores, watchers, IPC server, and dispatchers.
@@ -43,13 +41,12 @@ func New(opts Options) (*Orchestrator, error) {
 		return nil, errors.New("orchestrator: DBSource is required")
 	}
 	if opts.ConfigSource == nil {
-		opts.ConfigSource = &bootstrap.FileConfigSource{
+		opts.ConfigSource = &config.FileConfigSource{
 			Store: config.NewFileStore(opts.HomeDir),
-			Wheel: opts.Wheel,
 		}
 	}
-	if opts.Store == nil {
-		opts.Store = plugin.NewPackageStore(opts.HomeDir, plugin.HostNode, opts.HostVersion)
+	if opts.PluginSource == nil {
+		opts.PluginSource, _ = plugin.NewMemorySource()
 	}
 	if err := os.MkdirAll(opts.HomeDir, 0o700); err != nil {
 		return nil, fmt.Errorf("orchestrator: mkdir home: %w", err)
@@ -67,7 +64,7 @@ func New(opts Options) (*Orchestrator, error) {
 		logger = slog.New(slog.DiscardHandler)
 	}
 
-	events := bridge.NewEventBus(opts.DBSource)
+	events := bridge.NewEventBus()
 	events.SetLogger(logger)
 
 	o := &Orchestrator{
@@ -79,10 +76,10 @@ func New(opts Options) (*Orchestrator, error) {
 		convStore:     conversation.NewStore(opts.DBSource),
 		events:        events,
 		activity:      NewActivityTracker(),
-		webhookDisp:   host.NewWebhookDispatcher(),
 		kvStore:       storage.NewPluginKVStore(opts.DBSource),
 		agents:        make(map[string]*agentRuntime),
 		bridges:       make(map[string]*bridgeSlot),
+		notices:       make(map[string]string),
 		sendAccepting: true,
 		approvals:     make(map[string]*pendingApproval),
 	}
@@ -153,18 +150,11 @@ func New(opts Options) (*Orchestrator, error) {
 		o.remStore.SetClock(func() int64 { return opts.NowFunc().UnixMilli() })
 	}
 	o.remScheduler = reminder.NewScheduler(o.remStore, o.wheel, o.handleReminderWake)
-
-	quotaInterval := opts.QuotaPollInterval
-	if quotaInterval == 0 {
-		quotaInterval = defaultQuotaPollInterval
+	if opts.RouteEnumerator != nil {
+		o.remScheduler.SetRouteEnumerator(opts.RouteEnumerator)
 	}
-	o.quotaWatcher = NewQuotaWatcher(o, o.wheel, quotaInterval)
 
-	verInterval := opts.VersionCheckInterval
-	if verInterval == 0 {
-		verInterval = defaultVersionCheckInterval
-	}
-	o.versionWatcher = NewVersionWatcher(o.wheel, o.hostVersion(), verInterval, opts.VersionCheckFn)
+	o.quotaWatcher = NewQuotaWatcher(o)
 
 	o.bccDispatcher = bcc.NewDispatcher(o.convStore, &orchestratorTransport{orch: o}, bcc.DispatcherOptions{
 		AgentName: o.agentName,
@@ -185,6 +175,7 @@ func New(opts Options) (*Orchestrator, error) {
 	o.ipcServer.Register(bcc.MethodMessageSend, o.handleIPCMessageSend)
 	reminder.RegisterIPC(o.ipcServer, o.remStore)
 	o.registerNodeIPC()
+	o.registerBCCHTTP()
 
 	o.adminToken = o.ipcServer.IssueToken(ipc.SessionClaims{IsAdmin: true})
 	return o, nil
@@ -213,11 +204,6 @@ func (o *Orchestrator) AdminToken() string {
 	return o.adminToken
 }
 
-// WebhookHandler returns the HTTP handler for /webhooks/<routeKey>.
-func (o *Orchestrator) WebhookHandler() http.Handler {
-	return o.webhookDisp
-}
-
 // ConversationStore exposes the orchestrator's conversation.Store.
 func (o *Orchestrator) ConversationStore() *conversation.Store { return o.convStore }
 
@@ -230,18 +216,11 @@ func (o *Orchestrator) EventBus() *bridge.EventBus { return o.events }
 // SpaceNet exposes the orchestrator's shared SpaceNet actor runtime.
 func (o *Orchestrator) SpaceNet() *spacenet.Node { return o.spaceNet }
 
-// Start runs schema migration, starts IPC/webhooks/config watcher/schedulers,
-// reconciles initial agents & bridges, and recovers unread messages.
+// Start starts IPC and schedulers, reconciles initial agents & bridges,
+// and recovers unread messages.
 func (o *Orchestrator) Start(ctx context.Context) error {
 	if err := o.wheel.Start(); err != nil {
 		return fmt.Errorf("orchestrator: start timerwheel: %w", err)
-	}
-	db, err := o.dbSrc.DB(ctx)
-	if err != nil {
-		return fmt.Errorf("orchestrator: open db: %w", err)
-	}
-	if err := db.Migrate(ctx); err != nil {
-		return fmt.Errorf("orchestrator: migrate db: %w", err)
 	}
 
 	shimDir, err := o.ensureBCCShim()
@@ -263,24 +242,6 @@ func (o *Orchestrator) Start(ctx context.Context) error {
 		return fmt.Errorf("orchestrator: write admin ipc endpoint: %w", err)
 	}
 
-	if addr := strings.TrimSpace(o.opts.WebhookAddr); addr != "" {
-		srv := &http.Server{
-			Addr:              addr,
-			Handler:           o.webhookDisp,
-			ReadHeaderTimeout: 10 * time.Second,
-		}
-		o.webhookSrv = srv
-		go func() {
-			if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				o.logger.Error("webhook server exited with error",
-					slog.String("source", "orchestrator"),
-					slog.String("addr", addr),
-					slog.String("error", err.Error()),
-				)
-			}
-		}()
-	}
-
 	initialCfg, err := o.opts.ConfigSource.Load(runCtx)
 	if err != nil {
 		o.Stop(context.Background())
@@ -291,21 +252,10 @@ func (o *Orchestrator) Start(ctx context.Context) error {
 		return fmt.Errorf("orchestrator: apply initial config: %w", err)
 	}
 
-	_ = o.opts.ConfigSource.Watch(runCtx, func(updated config.Config) {
-		if err := o.ApplyConfig(runCtx, updated); err != nil {
-			o.logger.Error("live config reload failed",
-				slog.String("source", "orchestrator"),
-				slog.String("error", err.Error()),
-			)
-		}
-	})
-
 	if err := o.remScheduler.Start(runCtx); err != nil {
 		o.Stop(context.Background())
 		return fmt.Errorf("orchestrator: start reminder scheduler: %w", err)
 	}
-	o.quotaWatcher.Start(runCtx)
-	o.versionWatcher.Start(runCtx)
 
 	o.mu.Lock()
 	o.ready = true
@@ -337,12 +287,6 @@ func (o *Orchestrator) Stop(ctx context.Context) error {
 		o.bccDispatcher.StopAccepting()
 	}
 
-	if o.versionWatcher != nil {
-		o.versionWatcher.Stop()
-	}
-	if o.quotaWatcher != nil {
-		o.quotaWatcher.Stop()
-	}
 	if o.remScheduler != nil {
 		o.remScheduler.Stop()
 	}
@@ -380,11 +324,6 @@ func (o *Orchestrator) Stop(ctx context.Context) error {
 	}
 	for _, ar := range agents {
 		o.stopAgentRuntime(stopCtx, ar)
-	}
-
-	if o.webhookSrv != nil {
-		_ = o.webhookSrv.Shutdown(stopCtx)
-		o.webhookSrv = nil
 	}
 
 	ipc.RemoveAdminEndpoint(o.opts.HomeDir)
@@ -669,10 +608,6 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 	ar.cfg = ac
 	ar.mu.Unlock()
 
-	for _, cs := range stagedChannels {
-		o.syncChannelWebhook(ar, cs)
-	}
-
 	// Drain active turns referencing retiring channels before tearing down outbound routing and disconnecting them.
 	for _, old := range retiringChannels {
 		o.drainChannelSlot(ctx, ar, old)
@@ -682,12 +617,6 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 			delete(ar.channels, old.cfg.ID)
 		}
 		ar.mu.Unlock()
-		// Only unregister the webhook route when the channel was removed/disabled;
-		// reconfigured same-ID channels already registered/updated their replacement route.
-		if !keptChannels[old.cfg.ID] {
-			routeKey := ar.id + "-" + old.cfg.ID
-			o.webhookDisp.Unregister(routeKey)
-		}
 		if old.adapter != nil {
 			dctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			_ = old.adapter.Disconnect(dctx)
@@ -763,7 +692,6 @@ func (o *Orchestrator) stopAgentRuntime(ctx context.Context, ar *agentRuntime) {
 	ar.mu.Unlock()
 
 	for _, cs := range chans {
-		o.webhookDisp.Unregister(ar.id + "-" + cs.cfg.ID)
 		if cs != nil && cs.adapter != nil {
 			dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			_ = cs.adapter.Disconnect(dctx)
@@ -812,17 +740,34 @@ func parseSlogLevel(raw string) slog.Level {
 }
 
 func (o *Orchestrator) startHarnessPlugin(ctx context.Context, ar *agentRuntime, cfg config.PluginConfig) (*harness.Adapter, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	loaded, err := o.opts.PluginSource.LoadPlugin(ctx, cfg.PluginID)
+	if err != nil {
+		return nil, err
+	}
+	if loaded == nil || loaded.Archive == nil {
+		return nil, fmt.Errorf("plugin %q returned empty archive", cfg.PluginID)
+	}
 	instID := fmt.Sprintf("agent-%s-harness-%s", ar.id, cfg.ID)
-	colStore := o.buildCollectionStore(cfg.PluginID)
-	inst, err := plugin.StartInstance(ctx, o.opts.Store, cfg.PluginID, plugin.InstanceConfig{
-		InstanceID:      instID,
-		WorkspaceDir:    ar.workspaceDir,
-		Secrets:         plugin.ExtractWriteOnlySecrets(o.opts.Store, cfg.PluginID, cfg.Options),
-		KVStore:         o.kvStore,
-		CollectionStore: colStore,
-		LogSink:         o.pluginLogSink,
-		TimerWheel:      o.wheel,
-		SpaceNet:        o.spaceNet,
+	colStore := o.buildCollectionStoreFromArchive(loaded.Archive)
+	// Preserve startup cancellation for loading/compilation, while decoupling post-startup
+	// VM lifetime from ar.ctx so graceful teardown calls (closeSession) can complete before
+	// stopAgentRuntime explicitly terminates the instance via adapter.Stop().
+	inst, err := plugin.StartLoaded(ctx, loaded, plugin.InstanceConfig{
+		InstanceID:       instID,
+		HostVersion:      o.hostVersion(),
+		LifecycleContext: context.WithoutCancel(ctx),
+		WorkspaceDir:     ar.workspaceDir,
+		Secrets:          plugin.ExtractWriteOnlySecretsFromArchive(loaded.Archive, o.opts.AccessChecker, cfg.PluginID, instID, cfg.Options),
+		KVStore:          o.kvStore,
+		CollectionStore:  colStore,
+		HostModules:      o.opts.HostModules,
+		AccessChecker:    o.opts.AccessChecker,
+		LogSink:          o.pluginLogSink,
+		TimerWheel:       o.wheel,
+		SpaceNet:         o.spaceNet,
 	})
 	if err != nil {
 		return nil, err
@@ -836,17 +781,33 @@ func (o *Orchestrator) startHarnessPlugin(ctx context.Context, ar *agentRuntime,
 }
 
 func (o *Orchestrator) startChannelPlugin(ctx context.Context, ar *agentRuntime, cfg config.PluginConfig) (*channelSlot, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	loaded, err := o.opts.PluginSource.LoadPlugin(ctx, cfg.PluginID)
+	if err != nil {
+		return nil, err
+	}
+	if loaded == nil || loaded.Archive == nil {
+		return nil, fmt.Errorf("plugin %q returned empty archive", cfg.PluginID)
+	}
 	instID := fmt.Sprintf("agent-%s-channel-%s", ar.id, cfg.ID)
-	colStore := o.buildCollectionStore(cfg.PluginID)
-	inst, err := plugin.StartInstance(ctx, o.opts.Store, cfg.PluginID, plugin.InstanceConfig{
-		InstanceID:      instID,
-		Secrets:         plugin.ExtractWriteOnlySecrets(o.opts.Store, cfg.PluginID, cfg.Options),
-		AttachmentStore: o.attStore,
-		KVStore:         o.kvStore,
-		CollectionStore: colStore,
-		LogSink:         o.pluginLogSink,
-		TimerWheel:      o.wheel,
-		SpaceNet:        o.spaceNet,
+	colStore := o.buildCollectionStoreFromArchive(loaded.Archive)
+	// Preserve startup cancellation for loading/compilation, while decoupling post-startup
+	// VM lifetime from ar.ctx so Disconnect() can invoke Lua disconnect() before teardown.
+	inst, err := plugin.StartLoaded(ctx, loaded, plugin.InstanceConfig{
+		InstanceID:       instID,
+		HostVersion:      o.hostVersion(),
+		LifecycleContext: context.WithoutCancel(ctx),
+		Secrets:          plugin.ExtractWriteOnlySecretsFromArchive(loaded.Archive, o.opts.AccessChecker, cfg.PluginID, instID, cfg.Options),
+		AttachmentStore:  o.attStore,
+		KVStore:          o.kvStore,
+		CollectionStore:  colStore,
+		HostModules:      o.opts.HostModules,
+		AccessChecker:    o.opts.AccessChecker,
+		LogSink:          o.pluginLogSink,
+		TimerWheel:       o.wheel,
+		SpaceNet:         o.spaceNet,
 	})
 	if err != nil {
 		return nil, err
@@ -868,21 +829,6 @@ func (o *Orchestrator) startChannelPlugin(ctx context.Context, ar *agentRuntime,
 		return nil, err
 	}
 	return slot, nil
-}
-
-func (o *Orchestrator) syncChannelWebhook(ar *agentRuntime, slot *channelSlot) {
-	if slot == nil || slot.adapter == nil {
-		return
-	}
-	routeKey := ar.id + "-" + slot.cfg.ID
-	if slot.adapter.HasCapability("webhook") {
-		ad := slot.adapter
-		o.webhookDisp.Register(routeKey, func(wctx context.Context, req host.WebhookRequest) (host.WebhookResponse, error) {
-			return ad.HandleWebhook(wctx, req)
-		})
-	} else {
-		o.webhookDisp.Unregister(routeKey)
-	}
 }
 
 func (o *Orchestrator) reconcileBridges(ctx context.Context, desired []config.PluginConfig) error {
@@ -941,17 +887,33 @@ func (o *Orchestrator) reconcileBridges(ctx context.Context, desired []config.Pl
 }
 
 func (o *Orchestrator) startBridgePlugin(ctx context.Context, cfg config.PluginConfig) (*bridgeSlot, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	loaded, err := o.opts.PluginSource.LoadPlugin(ctx, cfg.PluginID)
+	if err != nil {
+		return nil, err
+	}
+	if loaded == nil || loaded.Archive == nil {
+		return nil, fmt.Errorf("plugin %q returned empty archive", cfg.PluginID)
+	}
 	instID := "bridge-" + cfg.ID
-	colStore := o.buildCollectionStore(cfg.PluginID)
-	inst, err := plugin.StartInstance(ctx, o.opts.Store, cfg.PluginID, plugin.InstanceConfig{
-		InstanceID:      instID,
-		Secrets:         plugin.ExtractWriteOnlySecrets(o.opts.Store, cfg.PluginID, cfg.Options),
-		KVStore:         o.kvStore,
-		CollectionStore: colStore,
-		HostAPIHandler:  o.HandleControl,
-		LogSink:         o.pluginLogSink,
-		TimerWheel:      o.wheel,
-		SpaceNet:        o.spaceNet,
+	colStore := o.buildCollectionStoreFromArchive(loaded.Archive)
+	// Preserve startup cancellation for loading/compilation, while decoupling post-startup
+	// VM lifetime from o.ctx so bridge.Adapter.Stop() can invoke Lua stop() before teardown.
+	inst, err := plugin.StartLoaded(ctx, loaded, plugin.InstanceConfig{
+		InstanceID:       instID,
+		HostVersion:      o.hostVersion(),
+		LifecycleContext: context.WithoutCancel(ctx),
+		Secrets:          plugin.ExtractWriteOnlySecretsFromArchive(loaded.Archive, o.opts.AccessChecker, cfg.PluginID, instID, cfg.Options),
+		KVStore:          o.kvStore,
+		CollectionStore:  colStore,
+		HostAPIHandler:   o.HandleControl,
+		HostModules:      o.opts.HostModules,
+		AccessChecker:    o.opts.AccessChecker,
+		LogSink:          o.pluginLogSink,
+		TimerWheel:       o.wheel,
+		SpaceNet:         o.spaceNet,
 	})
 	if err != nil {
 		return nil, err
@@ -968,20 +930,12 @@ func (o *Orchestrator) startBridgePlugin(ctx context.Context, cfg config.PluginC
 	return &bridgeSlot{cfg: cfg, adapter: ad}, nil
 }
 
-func (o *Orchestrator) buildCollectionStore(pluginID string) host.CollectionStore {
-	if o.opts.Store == nil {
+func (o *Orchestrator) buildCollectionStoreFromArchive(arc *plugin.Archive) host.CollectionStore {
+	if arc == nil || arc.Manifest == nil || len(arc.Manifest.Collections) == 0 {
 		return nil
 	}
-	rec, ok, err := o.opts.Store.Get(pluginID)
-	if err != nil || !ok {
-		return nil
-	}
-	insp, err := o.opts.Store.InspectArchive(context.Background(), o.opts.Store.PackagePath(pluginID), rec.SHA256)
-	if err != nil || insp == nil || insp.Archive == nil || insp.Archive.Manifest == nil || len(insp.Archive.Manifest.Collections) == 0 {
-		return nil
-	}
-	schemas := make(map[string]map[string]string, len(insp.Archive.Manifest.Collections))
-	for name, spec := range insp.Archive.Manifest.Collections {
+	schemas := make(map[string]map[string]string, len(arc.Manifest.Collections))
+	for name, spec := range arc.Manifest.Collections {
 		schemas[name] = spec.Indexes
 	}
 	return storage.NewPluginCollectionStore(o.dbSrc, schemas)
@@ -996,7 +950,8 @@ func (o *Orchestrator) handleChannelEvent(ar *agentRuntime, slot *channelSlot, e
 	if slot.draining.Load() && ev.Type != "interaction_response" {
 		return
 	}
-	ctx := ar.ctx
+	routeMeta := storage.RouteMetaFromAnyMap(ev.Meta)
+	ctx := storage.WithRouteMeta(ar.ctx, routeMeta)
 	switch ev.Type {
 	case "connected":
 		ar.mu.Lock()
@@ -1006,7 +961,7 @@ func (o *Orchestrator) handleChannelEvent(ar *agentRuntime, slot *channelSlot, e
 		}
 		ar.mu.Unlock()
 		o.activity.ObserveChannelConnected(ar.id, slot.cfg.ID, ev.Identity)
-		_, _ = o.events.Publish(context.Background(), "channel.connected", ar.id, "", slot.cfg.PluginID, map[string]any{
+		_, _ = o.events.Publish(ctx, "channel.connected", ar.id, "", slot.cfg.PluginID, map[string]any{
 			"channelId": slot.cfg.ID,
 			"identity":  ev.Identity,
 		})
@@ -1019,7 +974,7 @@ func (o *Orchestrator) handleChannelEvent(ar *agentRuntime, slot *channelSlot, e
 
 	case "disconnected", "error":
 		o.activity.ObserveChannelFailed(ar.id, slot.cfg.ID, "channel."+ev.Type, ev.Error)
-		_, _ = o.events.Publish(context.Background(), "channel."+ev.Type, ar.id, "", slot.cfg.PluginID, map[string]any{
+		_, _ = o.events.Publish(ctx, "channel."+ev.Type, ar.id, "", slot.cfg.PluginID, map[string]any{
 			"channelId": slot.cfg.ID,
 			"error":     ev.Error,
 		})
@@ -1029,7 +984,7 @@ func (o *Orchestrator) handleChannelEvent(ar *agentRuntime, slot *channelSlot, e
 
 	case "message":
 		o.activity.ObserveChannelMessage(ar.id, slot.cfg.ID)
-		_, _ = o.events.Publish(context.Background(), "channel.received", ar.id, "", slot.cfg.PluginID, map[string]any{
+		_, _ = o.events.Publish(ctx, "channel.received", ar.id, "", slot.cfg.PluginID, map[string]any{
 			"channelId":     slot.cfg.ID,
 			"target":        ev.Target,
 			"senderId":      ev.SenderID,
@@ -1193,6 +1148,7 @@ func (o *Orchestrator) sendReviewReplyWithRetry(ctx context.Context, ar *agentRu
 			Target:    target,
 			Body:      body,
 			ReplyToID: replyToID,
+			Meta:      storage.RouteMetaToAnyMap(storage.RouteMetaFromContext(ctx)),
 		})
 		cancel()
 		if err == nil {
@@ -1295,6 +1251,20 @@ func (o *Orchestrator) recoverUnreadForAgent(ctx context.Context, ar *agentRunti
 	if ar == nil {
 		return
 	}
+	if o.opts.RouteEnumerator != nil && len(storage.RouteMetaFromContext(ctx)) == 0 {
+		routes, err := o.opts.RouteEnumerator(ctx)
+		if err != nil {
+			return
+		}
+		for _, meta := range routes {
+			o.recoverUnreadForAgentRoute(storage.WithRouteMeta(ctx, meta), ar)
+		}
+		return
+	}
+	o.recoverUnreadForAgentRoute(ctx, ar)
+}
+
+func (o *Orchestrator) recoverUnreadForAgentRoute(ctx context.Context, ar *agentRuntime) {
 	owners, err := o.convStore.ListUnreadOwners(ctx, ar.id)
 	if err != nil {
 		return
@@ -1471,7 +1441,7 @@ func (o *Orchestrator) handleIPCMessageSend(ctx context.Context, claims ipc.Sess
 		return nil, &ipc.RPCError{Code: "COMMAND_FAILED", Message: err.Error()}
 	}
 	if outcome != nil && outcome.Status != "freshness_hold" {
-		_, _ = o.events.Publish(context.Background(), "message.sent", claims.AgentID, claims.ActorID, "", map[string]any{
+		_, _ = o.events.Publish(ctx, "message.sent", claims.AgentID, claims.ActorID, "", map[string]any{
 			"target":    outcome.Target,
 			"status":    outcome.Status,
 			"messageId": outcome.MessageID,
@@ -1488,6 +1458,11 @@ func (t *orchestratorTransport) Send(ctx context.Context, channelID string, req 
 	if ad == nil {
 		return channel.SendResult{Status: "failed", Error: fmt.Sprintf("channel %q is not connected", channelID)},
 			fmt.Errorf("channel %q is not connected", channelID)
+	}
+	if len(req.Meta) == 0 {
+		if meta := storage.RouteMetaFromContext(ctx); len(meta) > 0 {
+			req.Meta = storage.RouteMetaToAnyMap(meta)
+		}
 	}
 	// Stream any workspace attachments through DiskAttachmentStore so Lua channel plugins upload via opaque attachmentIds!
 	if len(req.AttachmentPaths) > 0 && t.orch.attStore != nil {
@@ -1526,18 +1501,6 @@ func (o *Orchestrator) registerNodeIPC() {
 	o.ipcServer.Register("node.version", func(_ context.Context, _ ipc.SessionClaims, _ json.RawMessage) (any, error) {
 		return map[string]any{"version": o.hostVersion()}, nil
 	})
-	o.ipcServer.Register("node.available", func(_ context.Context, _ ipc.SessionClaims, _ json.RawMessage) (any, error) {
-		return map[string]any{"available": o.versionWatcher.AvailableVersion()}, nil
-	})
-	o.ipcServer.RegisterWithTimeout("node.upgrade", ipc.UpgradeCallTimeout, func(ctx context.Context, _ ipc.SessionClaims, raw json.RawMessage) (any, error) {
-		var p struct {
-			Version string `json:"version"`
-		}
-		if len(raw) > 0 {
-			_ = json.Unmarshal(raw, &p)
-		}
-		return o.performNodeUpgrade(ctx, p.Version)
-	})
 	o.ipcServer.Register("control.call", func(ctx context.Context, claims ipc.SessionClaims, raw json.RawMessage) (any, error) {
 		if !claims.IsAdmin {
 			return nil, &ipc.RPCError{Code: "FORBIDDEN", Message: "admin token is required for control.call"}
@@ -1560,79 +1523,52 @@ func (o *Orchestrator) registerNodeIPC() {
 	})
 }
 
-func (o *Orchestrator) performNodeUpgrade(ctx context.Context, targetVersion string) (map[string]any, error) {
-	if !o.upgrading.CompareAndSwap(false, true) {
-		return nil, &ipc.RPCError{Code: "UPGRADE_IN_PROGRESS", Message: "a host upgrade is already in progress"}
+// SetNotice sets or updates an in-memory host notice piggybacked onto the next inbox notice
+// delivered to each agent session. Each distinct non-empty text for key is shown at most once
+// per session; setting an empty text clears any active notice for key.
+func (o *Orchestrator) SetNotice(key, text string) {
+	k := strings.TrimSpace(key)
+	if k == "" {
+		return
 	}
-	defer o.upgrading.Store(false)
-
-	target := strings.TrimSpace(targetVersion)
-	if target == "" {
-		target = o.versionWatcher.AvailableVersion()
-	}
-	if target == "" {
-		avail, err := o.versionWatcher.CheckNow(ctx)
-		if err != nil {
-			return nil, err
+	t := strings.TrimSpace(text)
+	o.noticeMu.Lock()
+	if t == "" {
+		delete(o.notices, k)
+	} else {
+		if o.notices == nil {
+			o.notices = make(map[string]string)
 		}
-		target = avail
+		o.notices[k] = t
 	}
-	if target == "" {
-		return map[string]any{
-			"currentVersion": o.hostVersion(),
-			"upToDate":       true,
-			"applied":        false,
-		}, nil
+	o.noticeMu.Unlock()
+}
+
+// pendingNotices returns newly active host notice texts not yet seen in prev,
+// along with the updated announced-notice map matching currently active keys.
+func (o *Orchestrator) pendingNotices(prev map[string]string) ([]string, map[string]string) {
+	o.noticeMu.RLock()
+	if len(o.notices) == 0 {
+		o.noticeMu.RUnlock()
+		return nil, map[string]string{}
 	}
+	keys := make([]string, 0, len(o.notices))
+	for k := range o.notices {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
 
-	_, _ = o.events.Publish(ctx, "node.upgrade", "", "", "", map[string]any{
-		"phase":   "started",
-		"version": target,
-	})
-
-	if o.opts.UpgradeRestartFn != nil {
-		if err := o.opts.UpgradeRestartFn(ctx, target); err != nil {
-			_, _ = o.events.Publish(ctx, "node.upgrade", "", "", "", map[string]any{
-				"phase":   "failed",
-				"version": target,
-				"error":   err.Error(),
-			})
-			return nil, err
+	var pending []string
+	next := make(map[string]string, len(keys))
+	for _, k := range keys {
+		text := o.notices[k]
+		next[k] = text
+		if prev[k] != text {
+			pending = append(pending, text)
 		}
-		_, _ = o.events.Publish(ctx, "node.upgrade", "", "", "", map[string]any{
-			"phase":   "installed",
-			"version": target,
-		})
-		return map[string]any{
-			"currentVersion": o.hostVersion(),
-			"targetVersion":  target,
-			"applied":        true,
-		}, nil
 	}
-
-	res, err := upgrade.Apply(ctx, upgrade.Options{
-		CurrentVersion: o.hostVersion(),
-		TargetTag:      target,
-		TargetPath:     o.opts.BCCBinaryPath,
-	})
-	if err != nil {
-		_, _ = o.events.Publish(ctx, "node.upgrade", "", "", "", map[string]any{
-			"phase":   "failed",
-			"version": target,
-			"error":   err.Error(),
-		})
-		return nil, err
-	}
-	_, _ = o.events.Publish(ctx, "node.upgrade", "", "", "", map[string]any{
-		"phase":   "installed",
-		"version": res.LatestVersion,
-	})
-	return map[string]any{
-		"currentVersion": res.CurrentVersion,
-		"latestVersion":  res.LatestVersion,
-		"applied":        res.Applied,
-		"upToDate":       res.UpToDate,
-	}, nil
+	o.noticeMu.RUnlock()
+	return pending, next
 }
 
 // SnapshotBridges returns a deterministic status snapshot of all configured bridges.
@@ -1675,52 +1611,38 @@ func (o *Orchestrator) HandleControl(ctx context.Context, method string, params 
 		o.mu.RUnlock()
 		bridges := o.SnapshotBridges()
 		return map[string]any{
-			"version":          o.hostVersion(),
-			"availableVersion": o.versionWatcher.AvailableVersion(),
-			"runId":            o.events.RunID(),
-			"homeDir":          o.opts.HomeDir,
-			"endpoint":         o.IPCEndpoint(),
-			"ready":            ready,
-			"startedAtMs":      startedAt,
-			"goos":             runtime.GOOS,
-			"goarch":           runtime.GOARCH,
-			"hostname":         hostname,
-			"cpuCount":         runtime.NumCPU(),
-			"agents":           agentCount,
-			"agentCount":       agentCount,
-			"bridgeCount":      len(bridges),
-			"bridges":          bridges,
+			"version":     o.hostVersion(),
+			"runId":       o.events.RunID(),
+			"homeDir":     o.opts.HomeDir,
+			"endpoint":    o.IPCEndpoint(),
+			"ready":       ready,
+			"startedAtMs": startedAt,
+			"goos":        runtime.GOOS,
+			"goarch":      runtime.GOARCH,
+			"hostname":    hostname,
+			"cpuCount":    runtime.NumCPU(),
+			"agents":      agentCount,
+			"agentCount":  agentCount,
+			"bridgeCount": len(bridges),
+			"bridges":     bridges,
 		}, nil
-
-	case "node.check_updates":
-		avail, err := o.versionWatcher.CheckNow(ctx)
-		if err != nil {
-			return nil, err
-		}
-		return map[string]any{
-			"currentVersion":   o.hostVersion(),
-			"availableVersion": avail,
-			"upToDate":         avail == "",
-		}, nil
-
-	case "node.upgrade":
-		target, _ := params["version"].(string)
-		return o.performNodeUpgrade(ctx, target)
 
 	case "plugins.list":
-		receipts, err := o.opts.Store.List()
+		receipts, err := o.opts.PluginSource.ListPlugins(ctx)
 		if err != nil {
 			return nil, err
 		}
 		return map[string]any{"plugins": receipts}, nil
 
 	case "plugins.check_updates":
-		client := plugin.NewCatalogClient(o.opts.Store.StagingDir())
-		updates, err := client.CheckUpdates(ctx, o.opts.Store)
-		if err != nil {
-			return nil, err
+		if uc, ok := o.opts.PluginSource.(plugin.UpdateChecker); ok {
+			updates, err := uc.CheckPluginUpdates(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"updates": updates}, nil
 		}
-		return map[string]any{"updates": updates}, nil
+		return map[string]any{"updates": []any{}}, nil
 
 	case "agents.list":
 		return map[string]any{"agents": o.SnapshotActivity(ctx, false)}, nil
@@ -1769,6 +1691,9 @@ func (o *Orchestrator) HandleControl(ctx context.Context, method string, params 
 			if runCtx == nil {
 				runCtx = context.Background()
 			}
+			if meta := storage.RouteMetaFromContext(ctx); len(meta) > 0 {
+				runCtx = storage.WithRouteMeta(runCtx, meta)
+			}
 			go o.recoverUnreadForConversation(runCtx, conv.AgentID, conv.ID)
 		}
 		return map[string]any{
@@ -1781,8 +1706,12 @@ func (o *Orchestrator) HandleControl(ctx context.Context, method string, params 
 		o.mu.RLock()
 		cfg := o.cfg
 		o.mu.RUnlock()
+		masked, err := o.maskConfigSecrets(ctx, cfg)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{
-			"config":   o.maskConfigSecrets(cfg),
+			"config":   masked,
 			"revision": cfg.Revision,
 		}, nil
 
@@ -1801,16 +1730,11 @@ func (o *Orchestrator) HandleControl(ctx context.Context, method string, params 
 
 	case "events.since":
 		var afterSeq int64
-		switch v := params["afterSeq"].(type) {
-		case float64:
-			afterSeq = int64(v)
-		case int64:
+		if v, ok := asInt64Param(params["afterSeq"]); ok {
 			afterSeq = v
-		case int:
-			afterSeq = int64(v)
 		}
 		limit := 200
-		if v, ok := params["limit"].(float64); ok && int(v) > 0 {
+		if v, ok := asInt64Param(params["limit"]); ok && v > 0 {
 			limit = int(v)
 		}
 		evs, err := o.events.Since(ctx, afterSeq, limit)
@@ -1866,15 +1790,22 @@ func (o *Orchestrator) handleConfigSave(ctx context.Context, params map[string]a
 		return nil, err
 	}
 	expectedRev := int64(-1)
-	if v, ok := params["expectedRevision"].(float64); ok {
-		expectedRev = int64(v)
+	if rawRev, hasRev := params["expectedRevision"]; hasRev && rawRev != nil {
+		v, ok := asInt64Param(rawRev)
+		if !ok {
+			return nil, errors.New("config.save: expectedRevision must be an integer")
+		}
+		expectedRev = v
 	}
 
 	o.mu.RLock()
 	cur := o.cfg
 	o.mu.RUnlock()
 
-	merged := o.mergeConfigSecrets(cur, incoming)
+	merged, err := o.mergeConfigSecrets(ctx, cur, incoming)
+	if err != nil {
+		return nil, err
+	}
 	saved, err := o.opts.ConfigSource.Save(ctx, merged, expectedRev)
 	if err != nil {
 		return nil, err
@@ -1882,47 +1813,159 @@ func (o *Orchestrator) handleConfigSave(ctx context.Context, params map[string]a
 	if err := o.ApplyConfig(ctx, saved); err != nil {
 		return nil, err
 	}
+	masked, err := o.maskConfigSecrets(ctx, saved)
+	if err != nil {
+		return nil, err
+	}
 	return map[string]any{
-		"config":   o.maskConfigSecrets(saved),
+		"config":   masked,
 		"revision": saved.Revision,
 	}, nil
 }
 
-func (o *Orchestrator) writeOnlyFields(pluginID string) []string {
-	if o.opts.Store == nil {
-		return nil
+func asInt64Param(v any) (int64, bool) {
+	switch n := v.(type) {
+	case int:
+		return int64(n), true
+	case int64:
+		return n, true
+	case int32:
+		return int64(n), true
+	case int16:
+		return int64(n), true
+	case int8:
+		return int64(n), true
+	case uint:
+		if uint64(n) > math.MaxInt64 {
+			return 0, false
+		}
+		return int64(n), true
+	case uint64:
+		if n > math.MaxInt64 {
+			return 0, false
+		}
+		return int64(n), true
+	case uint32:
+		return int64(n), true
+	case uint16:
+		return int64(n), true
+	case uint8:
+		return int64(n), true
+	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) || math.Trunc(n) != n || n < math.MinInt64 || n >= math.MaxInt64 {
+			return 0, false
+		}
+		return int64(n), true
+	case float32:
+		f := float64(n)
+		if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f || f < math.MinInt64 || f >= math.MaxInt64 {
+			return 0, false
+		}
+		return int64(f), true
+	case json.Number:
+		parsed, err := n.Int64()
+		return parsed, err == nil
+	default:
+		return 0, false
 	}
-	rec, ok, err := o.opts.Store.Get(pluginID)
-	if err != nil || !ok {
-		return nil
-	}
-	return rec.WriteOnlyFields
 }
 
-func (o *Orchestrator) maskConfigSecrets(cfg config.Config) config.Config {
+type writeOnlyFieldCache struct {
+	src     plugin.Source
+	listed  bool
+	summary map[string][]string
+	loaded  map[string][]string
+}
+
+func (c *writeOnlyFieldCache) fieldsFor(ctx context.Context, pluginID string) ([]string, error) {
+	if fields, ok := c.loaded[pluginID]; ok {
+		return fields, nil
+	}
+	if c.src == nil {
+		return nil, errors.New("orchestrator: nil plugin source")
+	}
+	if !c.listed {
+		recs, err := c.src.ListPlugins(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("resolve plugin secret metadata: %w", err)
+		}
+		c.summary = make(map[string][]string, len(recs))
+		for _, r := range recs {
+			if len(r.WriteOnlyFields) > 0 {
+				c.summary[r.ID] = slices.Clone(r.WriteOnlyFields)
+			}
+		}
+		c.listed = true
+	}
+	if fields, ok := c.summary[pluginID]; ok {
+		if c.loaded == nil {
+			c.loaded = make(map[string][]string)
+		}
+		c.loaded[pluginID] = fields
+		return fields, nil
+	}
+	lp, err := c.src.LoadPlugin(ctx, pluginID)
+	if err != nil {
+		return nil, fmt.Errorf("resolve secret metadata for plugin %q: %w", pluginID, err)
+	}
+	if lp == nil || lp.Archive == nil || lp.Archive.Manifest == nil {
+		return nil, fmt.Errorf("resolve secret metadata for plugin %q: empty manifest", pluginID)
+	}
+	fields := lp.Archive.Manifest.WriteOnlyFields()
+	if c.loaded == nil {
+		c.loaded = make(map[string][]string)
+	}
+	c.loaded[pluginID] = fields
+	return fields, nil
+}
+
+func (o *Orchestrator) maskConfigSecrets(ctx context.Context, cfg config.Config) (config.Config, error) {
+	cache := &writeOnlyFieldCache{src: o.opts.PluginSource}
 	out := cfg
 	out.Agents = slices.Clone(cfg.Agents)
 	for i := range out.Agents {
 		out.Agents[i].Channels = slices.Clone(out.Agents[i].Channels)
 		for j := range out.Agents[i].Channels {
 			p := &out.Agents[i].Channels[j]
-			p.Options = config.MaskSecrets(p.Options, o.writeOnlyFields(p.PluginID))
+			if len(p.Options) == 0 {
+				continue
+			}
+			fields, err := cache.fieldsFor(ctx, p.PluginID)
+			if err != nil {
+				return config.Config{}, err
+			}
+			p.Options = config.MaskSecrets(p.Options, fields)
 		}
 		out.Agents[i].Harnesses = slices.Clone(out.Agents[i].Harnesses)
 		for j := range out.Agents[i].Harnesses {
 			p := &out.Agents[i].Harnesses[j]
-			p.Options = config.MaskSecrets(p.Options, o.writeOnlyFields(p.PluginID))
+			if len(p.Options) == 0 {
+				continue
+			}
+			fields, err := cache.fieldsFor(ctx, p.PluginID)
+			if err != nil {
+				return config.Config{}, err
+			}
+			p.Options = config.MaskSecrets(p.Options, fields)
 		}
 	}
 	out.Bridges = slices.Clone(cfg.Bridges)
 	for i := range out.Bridges {
 		p := &out.Bridges[i]
-		p.Options = config.MaskSecrets(p.Options, o.writeOnlyFields(p.PluginID))
+		if len(p.Options) == 0 {
+			continue
+		}
+		fields, err := cache.fieldsFor(ctx, p.PluginID)
+		if err != nil {
+			return config.Config{}, err
+		}
+		p.Options = config.MaskSecrets(p.Options, fields)
 	}
-	return out
+	return out, nil
 }
 
-func (o *Orchestrator) mergeConfigSecrets(cur, incoming config.Config) config.Config {
+func (o *Orchestrator) mergeConfigSecrets(ctx context.Context, cur, incoming config.Config) (config.Config, error) {
+	cache := &writeOnlyFieldCache{src: o.opts.PluginSource}
 	curAgents := make(map[string]config.AgentConfig, len(cur.Agents))
 	for _, a := range cur.Agents {
 		curAgents[a.ID] = a
@@ -1949,57 +1992,38 @@ func (o *Orchestrator) mergeConfigSecrets(cur, incoming config.Config) config.Co
 		out.Agents[i].Channels = slices.Clone(out.Agents[i].Channels)
 		for j := range out.Agents[i].Channels {
 			p := &out.Agents[i].Channels[j]
-			if prev, ok := oldChans[p.ID]; ok && prev.PluginID == p.PluginID {
-				p.Options = config.MergePreservingSecrets(prev.Options, p.Options, o.writeOnlyFields(p.PluginID))
+			if prev, ok := oldChans[p.ID]; ok && prev.PluginID == p.PluginID && len(prev.Options) > 0 {
+				fields, err := cache.fieldsFor(ctx, p.PluginID)
+				if err != nil {
+					return config.Config{}, err
+				}
+				p.Options = config.MergePreservingSecrets(prev.Options, p.Options, fields)
 			}
 		}
 		out.Agents[i].Harnesses = slices.Clone(out.Agents[i].Harnesses)
 		for j := range out.Agents[i].Harnesses {
 			p := &out.Agents[i].Harnesses[j]
-			if prev, ok := oldHarns[p.ID]; ok && prev.PluginID == p.PluginID {
-				p.Options = config.MergePreservingSecrets(prev.Options, p.Options, o.writeOnlyFields(p.PluginID))
+			if prev, ok := oldHarns[p.ID]; ok && prev.PluginID == p.PluginID && len(prev.Options) > 0 {
+				fields, err := cache.fieldsFor(ctx, p.PluginID)
+				if err != nil {
+					return config.Config{}, err
+				}
+				p.Options = config.MergePreservingSecrets(prev.Options, p.Options, fields)
 			}
 		}
 	}
 	out.Bridges = slices.Clone(incoming.Bridges)
 	for i := range out.Bridges {
 		p := &out.Bridges[i]
-		if prev, ok := curBridges[p.ID]; ok && prev.PluginID == p.PluginID {
-			p.Options = config.MergePreservingSecrets(prev.Options, p.Options, o.writeOnlyFields(p.PluginID))
+		if prev, ok := curBridges[p.ID]; ok && prev.PluginID == p.PluginID && len(prev.Options) > 0 {
+			fields, err := cache.fieldsFor(ctx, p.PluginID)
+			if err != nil {
+				return config.Config{}, err
+			}
+			p.Options = config.MergePreservingSecrets(prev.Options, p.Options, fields)
 		}
 	}
-	return out
-}
-
-func (o *Orchestrator) ensureBCCShim() (string, error) {
-	binDir := filepath.Join(o.opts.HomeDir, "runtime", "bin")
-	if err := os.MkdirAll(binDir, 0o700); err != nil {
-		return "", err
-	}
-	bcnBin := strings.TrimSpace(o.opts.BCCBinaryPath)
-	if bcnBin == "" {
-		if exe, err := os.Executable(); err == nil {
-			bcnBin = exe
-		}
-	}
-	if bcnBin == "" {
-		return binDir, nil
-	}
-	if runtime.GOOS == "windows" {
-		shimPath := filepath.Join(binDir, "bcc.cmd")
-		content := fmt.Sprintf("@echo off\r\n\"%s\" bcc %%*\r\n", bcnBin)
-		if err := os.WriteFile(shimPath, []byte(content), 0o700); err != nil {
-			return "", err
-		}
-		return binDir, nil
-	}
-	shimPath := filepath.Join(binDir, "bcc")
-	escaped := strings.ReplaceAll(bcnBin, "'", `'\''`)
-	content := fmt.Sprintf("#!/bin/sh\nexec '%s' bcc \"$@\"\n", escaped)
-	if err := os.WriteFile(shimPath, []byte(content), 0o700); err != nil {
-		return "", err
-	}
-	return binDir, nil
+	return out, nil
 }
 
 func pluginConfigsEqual(a, b config.PluginConfig) bool {

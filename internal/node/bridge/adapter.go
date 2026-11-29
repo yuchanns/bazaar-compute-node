@@ -2,7 +2,6 @@ package bridge
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -13,10 +12,11 @@ import (
 	"uuid"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
-	"github.com/yuchanns/bazaar-compute-node/internal/storage"
 )
 
-// AuditEvent is a persisted, monotonically sequenced node event (run_id + seq).
+const defaultEventHistoryCap = 2048
+
+// AuditEvent is an in-memory, monotonically sequenced node event (run_id + seq).
 type AuditEvent struct {
 	Seq       int64          `json:"seq"`
 	RunID     string         `json:"runId"`
@@ -28,22 +28,36 @@ type AuditEvent struct {
 	CreatedAt int64          `json:"createdAt"`
 }
 
-// EventBus persists structured events into audit_events and fans them out to bridge subscribers.
+// EventBus records recent structured events in a bounded in-memory ring buffer and fans
+// them out to live subscribers without persisting an unbounded audit table to the database.
 type EventBus struct {
-	dbSrc  storage.DBSource
 	runID  string
+	cap    int
 	logger atomic.Pointer[slog.Logger]
 
-	mu   sync.RWMutex
-	subs map[uint64]chan AuditEvent
-	next uint64
+	mu       sync.RWMutex
+	seq      int64
+	ring     []AuditEvent
+	ringHead int
+	ringLen  int
+	subs     map[uint64]chan AuditEvent
+	next     uint64
 }
 
-// NewEventBus creates a new EventBus with a unique run_id for this node lifecycle.
-func NewEventBus(dbSrc storage.DBSource) *EventBus {
+// NewEventBus creates an in-memory EventBus with a unique run_id for this node lifecycle.
+func NewEventBus() *EventBus {
+	return NewEventBusWithCapacity(defaultEventHistoryCap)
+}
+
+// NewEventBusWithCapacity creates an in-memory EventBus retaining at most capacity recent events.
+func NewEventBusWithCapacity(capacity int) *EventBus {
+	if capacity <= 0 {
+		capacity = defaultEventHistoryCap
+	}
 	return &EventBus{
-		dbSrc: dbSrc,
 		runID: uuid.NewV7().String(),
+		cap:   capacity,
+		ring:  make([]AuditEvent, capacity),
 		subs:  make(map[uint64]chan AuditEvent),
 	}
 }
@@ -107,104 +121,100 @@ func (b *EventBus) logEvent(ctx context.Context, ev AuditEvent) {
 // RunID returns the current node process run identifier.
 func (b *EventBus) RunID() string { return b.runID }
 
-// Publish persists ev and fans it out without blocking on slow consumers.
+func clonePayloadMap(in map[string]any) map[string]any {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		out[k] = clonePayloadValue(v)
+	}
+	return out
+}
+
+func clonePayloadValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		return clonePayloadMap(x)
+	case []any:
+		if x == nil {
+			return []any(nil)
+		}
+		cp := make([]any, len(x))
+		for i, item := range x {
+			cp[i] = clonePayloadValue(item)
+		}
+		return cp
+	default:
+		return v
+	}
+}
+
+// Publish records ev in the in-memory ring buffer, logs it, and fans it out without blocking on slow consumers.
 func (b *EventBus) Publish(ctx context.Context, eventType, agentID, actorID, pluginID string, payload map[string]any) (AuditEvent, error) {
 	nowMs := time.Now().UTC().UnixMilli()
-	payloadJSON := "{}"
-	if len(payload) > 0 {
-		if raw, err := json.Marshal(payload); err == nil {
-			payloadJSON = string(raw)
-		}
-	}
+	clonedPayload := clonePayloadMap(payload)
 
-	var seq int64
-	if b.dbSrc != nil {
-		db, err := b.dbSrc.DB(ctx)
-		if err != nil {
-			return AuditEvent{}, err
-		}
-		if db.Dialect == storage.DialectPostgres {
-			if err := db.QueryRowContext(ctx,
-				`INSERT INTO audit_events (run_id, event_type, agent_id, actor_id, plugin_id, payload_json, created_at)
-				 VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING seq`,
-				b.runID, eventType, agentID, actorID, pluginID, payloadJSON, nowMs,
-			).Scan(&seq); err != nil {
-				return AuditEvent{}, fmt.Errorf("bridge: insert audit event returning seq: %w", err)
-			}
-		} else {
-			res, err := db.ExecContext(ctx,
-				`INSERT INTO audit_events (run_id, event_type, agent_id, actor_id, plugin_id, payload_json, created_at)
-				 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-				b.runID, eventType, agentID, actorID, pluginID, payloadJSON, nowMs,
-			)
-			if err != nil {
-				return AuditEvent{}, err
-			}
-			id, err := res.LastInsertId()
-			if err != nil {
-				return AuditEvent{}, fmt.Errorf("bridge: retrieve audit event seq: %w", err)
-			}
-			seq = id
-		}
-	}
-
+	b.mu.Lock()
+	b.seq++
 	ev := AuditEvent{
-		Seq:       seq,
+		Seq:       b.seq,
 		RunID:     b.runID,
 		Type:      eventType,
 		AgentID:   agentID,
 		ActorID:   actorID,
 		PluginID:  pluginID,
-		Payload:   payload,
+		Payload:   clonedPayload,
 		CreatedAt: nowMs,
 	}
-
-	b.logEvent(ctx, ev)
-
-	b.mu.RLock()
+	if b.cap > 0 {
+		if b.ringLen < b.cap {
+			b.ring[(b.ringHead+b.ringLen)%b.cap] = ev
+			b.ringLen++
+		} else {
+			b.ring[b.ringHead] = ev
+			b.ringHead = (b.ringHead + 1) % b.cap
+		}
+	}
 	for _, ch := range b.subs {
 		select {
 		case ch <- ev:
 		default:
 		}
 	}
-	b.mu.RUnlock()
+	b.mu.Unlock()
+
+	b.logEvent(ctx, ev)
 	return ev, nil
 }
 
-// Since queries persisted audit events with seq > afterSeq.
-func (b *EventBus) Since(ctx context.Context, afterSeq int64, limit int) ([]AuditEvent, error) {
-	if b.dbSrc == nil {
+// Since returns buffered in-memory audit events with seq > afterSeq in ascending order.
+func (b *EventBus) Since(_ context.Context, afterSeq int64, limit int) ([]AuditEvent, error) {
+	if b == nil {
 		return nil, nil
-	}
-	db, err := b.dbSrc.DB(ctx)
-	if err != nil {
-		return nil, err
 	}
 	if limit <= 0 {
 		limit = 200
 	}
-	rows, err := db.QueryContext(ctx,
-		`SELECT seq, run_id, event_type, agent_id, actor_id, plugin_id, payload_json, created_at
-		 FROM audit_events WHERE seq > ? ORDER BY seq ASC LIMIT ?`,
-		afterSeq, limit,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
+	b.mu.RLock()
+	defer b.mu.RUnlock()
 
-	var out []AuditEvent
-	for rows.Next() {
-		var ev AuditEvent
-		var rawPayload string
-		if err := rows.Scan(&ev.Seq, &ev.RunID, &ev.Type, &ev.AgentID, &ev.ActorID, &ev.PluginID, &rawPayload, &ev.CreatedAt); err != nil {
-			return nil, err
-		}
-		_ = json.Unmarshal([]byte(rawPayload), &ev.Payload)
-		out = append(out, ev)
+	if b.ringLen == 0 {
+		return nil, nil
 	}
-	return out, rows.Err()
+	out := make([]AuditEvent, 0, min(b.ringLen, limit))
+	for i := range b.ringLen {
+		ev := b.ring[(b.ringHead+i)%b.cap]
+		if ev.Seq <= afterSeq {
+			continue
+		}
+		ev.Payload = clonePayloadMap(ev.Payload)
+		out = append(out, ev)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
 }
 
 // Subscribe returns a live channel of future AuditEvents and an unsubscribe function.

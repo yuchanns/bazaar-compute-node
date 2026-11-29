@@ -14,13 +14,17 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/node/ipc"
 )
 
-// Client invokes bcc methods over the node's local IPC endpoint.
+// Client invokes bcc methods over the node's local IPC endpoint (or directly in-process via Invoker).
 type Client struct {
 	Endpoint string
 	Token    string
+	Invoker  func(ctx context.Context, method string, params any, out any) error
 }
 
 func (c *Client) Call(ctx context.Context, method string, params any, out any) error {
+	if c.Invoker != nil {
+		return c.Invoker(ctx, method, params, out)
+	}
 	if strings.TrimSpace(c.Endpoint) == "" {
 		return &ipc.RPCError{Code: "IPC_NOT_CONFIGURED", Message: "BCN_IPC_ENDPOINT is not set"}
 	}
@@ -32,7 +36,8 @@ type SubcommandHandler func(ctx context.Context, client *Client, args []string, 
 
 // CLIOptions configures RunCLI.
 type CLIOptions struct {
-	Extra map[string]SubcommandHandler
+	WorkDir string
+	Extra   map[string]SubcommandHandler
 }
 
 // RunCLI executes the embedded `bcc` CLI command family and returns a process exit code.
@@ -48,7 +53,7 @@ func RunCLI(ctx context.Context, client *Client, args []string, stdin io.Reader,
 	case "inbox":
 		return runInbox(ctx, client, rest, stdout, stderr)
 	case "message":
-		return runMessage(ctx, client, rest, stdin, stdout, stderr)
+		return runMessage(ctx, client, rest, stdin, stdout, stderr, opts.WorkDir)
 	case "thread":
 		return runThread(ctx, client, rest, stdout, stderr)
 	default:
@@ -126,7 +131,7 @@ func runThread(ctx context.Context, client *Client, args []string, stdout, stder
 	return 0
 }
 
-func runMessage(ctx context.Context, client *Client, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+func runMessage(ctx context.Context, client *Client, args []string, stdin io.Reader, stdout, stderr io.Writer, workDir string) int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
 		fmt.Fprintln(stdout, "Usage: bcc message <check|read|send|search> [options]")
 		return 0
@@ -209,7 +214,15 @@ func runMessage(ctx context.Context, client *Client, args []string, stdin io.Rea
 		}
 		absAtts := make([]string, 0, len(attachments))
 		for _, p := range attachments {
-			abs, err := filepath.Abs(p)
+			var abs string
+			var err error
+			if filepath.IsAbs(p) {
+				abs = filepath.Clean(p)
+			} else if strings.TrimSpace(workDir) != "" {
+				abs = filepath.Clean(filepath.Join(workDir, p))
+			} else {
+				abs, err = filepath.Abs(p)
+			}
 			if err != nil {
 				fmt.Fprintln(stderr, FormatError(&ipc.RPCError{Code: "INVALID_ATTACHMENTS", Message: err.Error()}))
 				return 1

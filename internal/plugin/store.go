@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -131,7 +132,8 @@ type ReconcileIssue struct {
 	Reason   string
 }
 
-// PackageStore manages ~/.bcn/plugins/ receipts, staging, atomic package replacement, and rollbacks.
+// PackageStore manages on-disk ~/.bcn/plugins/ receipts, staging, atomic package replacement,
+// and rollbacks for the standalone bcn CLI.
 type PackageStore struct {
 	Root        string
 	HostKind    HostKind
@@ -139,7 +141,7 @@ type PackageStore struct {
 	Limits      ArchiveLimits
 }
 
-// NewPackageStore creates a store rooted at <home>/plugins.
+// NewPackageStore creates a disk-backed package store rooted at <home>/plugins.
 func NewPackageStore(homeDir string, hostKind HostKind, hostVersion string) *PackageStore {
 	return &PackageStore{
 		Root:        filepath.Join(homeDir, "plugins"),
@@ -147,6 +149,46 @@ func NewPackageStore(homeDir string, hostKind HostKind, hostVersion string) *Pac
 		HostVersion: hostVersion,
 		Limits:      DefaultArchiveLimits(),
 	}
+}
+
+// LoadPlugin implements Source by loading the installed zip package and any local exec overrides.
+func (s *PackageStore) LoadPlugin(_ context.Context, id string) (*LoadedPlugin, error) {
+	if s == nil {
+		return nil, errors.New("plugin: nil PackageStore")
+	}
+	rec, ok, err := s.Get(id)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", ErrNotInstalled, id)
+	}
+	pkgPath := s.PackagePath(id)
+	if _, statErr := os.Stat(pkgPath); errors.Is(statErr, os.ErrNotExist) {
+		if pendingPath := s.PendingPackagePath(id); pendingPath != "" {
+			if _, pErr := os.Stat(pendingPath); pErr == nil {
+				pkgPath = pendingPath
+			}
+		}
+	}
+	arc, err := InspectArchiveFile(pkgPath, s.HostKind, s.HostVersion, s.Limits)
+	if err != nil {
+		return nil, fmt.Errorf("plugin: load installed archive %q: %w", id, err)
+	}
+	var execOverrides map[string]string
+	if len(rec.Overrides.ExecOverrides) > 0 {
+		execOverrides = make(map[string]string, len(rec.Overrides.ExecOverrides))
+		maps.Copy(execOverrides, rec.Overrides.ExecOverrides)
+	}
+	return &LoadedPlugin{
+		Archive:       arc,
+		ExecOverrides: execOverrides,
+	}, nil
+}
+
+// ListPlugins implements Source by returning all installed disk plugin receipts.
+func (s *PackageStore) ListPlugins(_ context.Context) ([]Receipt, error) {
+	return s.List()
 }
 
 func (s *PackageStore) ReceiptsPath() string { return filepath.Join(s.Root, "receipts.json") }
@@ -186,7 +228,7 @@ func (s *PackageStore) InspectArchive(ctx context.Context, archivePath, expected
 	}, nil
 }
 
-// List returns all installed plugin receipts sorted by ID.
+// List returns all installed disk plugin receipts sorted by ID.
 func (s *PackageStore) List() ([]Receipt, error) {
 	rf, err := s.loadReceipts()
 	if err != nil {
@@ -202,7 +244,7 @@ func (s *PackageStore) List() ([]Receipt, error) {
 	return out, nil
 }
 
-// Get returns the receipt for id, if present.
+// Get returns the installed disk receipt for id.
 func (s *PackageStore) Get(id string) (Receipt, bool, error) {
 	rf, err := s.loadReceipts()
 	if err != nil {

@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/node/conversation"
-	"github.com/yuchanns/bazaar-compute-node/internal/storage"
+	"github.com/yuchanns/bazaar-compute-node/internal/sqlitetest"
 )
 
 func TestStoreReclaimsConvLocks(t *testing.T) {
@@ -52,10 +52,7 @@ func TestClampWaitDelayDoesNotOverflowFarFuture(t *testing.T) {
 
 func TestSchedulerConcurrentStartStopSafe(t *testing.T) {
 	ctx := context.Background()
-	db, err := storage.Open(ctx, storage.Target{
-		Driver: storage.DialectSQLite,
-		DSN:    filepath.Join(t.TempDir(), "startstop.sqlite3"),
-	})
+	db, err := sqlitetest.Open(ctx, filepath.Join(t.TempDir(), "startstop.sqlite3"))
 	if err != nil {
 		t.Fatal(err)
 	}

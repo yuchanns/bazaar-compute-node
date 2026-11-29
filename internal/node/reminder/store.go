@@ -171,7 +171,9 @@ func (s *Store) db(ctx context.Context) (*storage.DB, error) {
 	if s == nil || s.dbSrc == nil {
 		return nil, errors.New("reminder: nil DBSource")
 	}
-	return s.dbSrc.DB(ctx)
+	// Reminders share SQL joins and transactions with conversations/messages (e.g. List and
+	// Scheduler.materializeOne via RecordSystemMessageWithTx), so both resolve via DBScopeConversation.
+	return s.dbSrc.DB(storage.WithDBScope(ctx, storage.DBScopeConversation))
 }
 
 const reminderSelectCols = `id, agent_id, conversation_id, target, anchor_message_id, anchor_sender_id,

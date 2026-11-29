@@ -34,13 +34,14 @@ func NewPluginKVStore(dbSrc DBSource) *PluginKVStore {
 var _ host.KVStore = (*PluginKVStore)(nil)
 
 func (s *PluginKVStore) Get(ctx context.Context, pluginID, instanceID, key string) (string, bool, error) {
-	db, err := s.dbSrc.DB(ctx)
+	dbCtx := WithDBScope(ctx, DBScopePlugin)
+	db, err := s.dbSrc.DB(dbCtx)
 	if err != nil {
 		return "", false, err
 	}
 	var val string
 	var expiresAt int64
-	err = db.QueryRowContext(ctx,
+	err = db.QueryRowContext(dbCtx,
 		`SELECT v, expires_at FROM plugin_kv WHERE plugin_id = ? AND instance_id = ? AND k = ?`,
 		pluginID, instanceID, key,
 	).Scan(&val, &expiresAt)
@@ -52,7 +53,7 @@ func (s *PluginKVStore) Get(ctx context.Context, pluginID, instanceID, key strin
 	}
 	if expiresAt > 0 && time.Now().UnixMilli() > expiresAt {
 		// Guard cleanup against concurrent Set() refreshes by matching the exact observed expired timestamp.
-		_, _ = db.ExecContext(ctx,
+		_, _ = db.ExecContext(dbCtx,
 			`DELETE FROM plugin_kv WHERE plugin_id = ? AND instance_id = ? AND k = ? AND expires_at = ?`,
 			pluginID, instanceID, key, expiresAt,
 		)
@@ -62,7 +63,8 @@ func (s *PluginKVStore) Get(ctx context.Context, pluginID, instanceID, key strin
 }
 
 func (s *PluginKVStore) Set(ctx context.Context, pluginID, instanceID, key, value string, ttl time.Duration) error {
-	db, err := s.dbSrc.DB(ctx)
+	dbCtx := WithDBScope(ctx, DBScopePlugin)
+	db, err := s.dbSrc.DB(dbCtx)
 	if err != nil {
 		return err
 	}
@@ -70,28 +72,23 @@ func (s *PluginKVStore) Set(ctx context.Context, pluginID, instanceID, key, valu
 	if ttl > 0 {
 		expiresAt = time.Now().Add(ttl).UnixMilli()
 	}
-	if db.Dialect == DialectMySQL {
-		_, err = db.ExecContext(ctx,
-			`INSERT INTO plugin_kv (plugin_id, instance_id, k, v, expires_at) VALUES (?, ?, ?, ?, ?)
-			 ON DUPLICATE KEY UPDATE v = VALUES(v), expires_at = VALUES(expires_at)`,
-			pluginID, instanceID, key, value, expiresAt,
-		)
-		return err
-	}
-	_, err = db.ExecContext(ctx,
-		`INSERT INTO plugin_kv (plugin_id, instance_id, k, v, expires_at) VALUES (?, ?, ?, ?, ?)
-		 ON CONFLICT(plugin_id, instance_id, k) DO UPDATE SET v = excluded.v, expires_at = excluded.expires_at`,
-		pluginID, instanceID, key, value, expiresAt,
+	query := db.UpsertSQL(
+		"plugin_kv",
+		[]string{"plugin_id", "instance_id", "k", "v", "expires_at"},
+		[]string{"plugin_id", "instance_id", "k"},
+		[]string{"v", "expires_at"},
 	)
+	_, err = db.ExecContext(dbCtx, query, pluginID, instanceID, key, value, expiresAt)
 	return err
 }
 
 func (s *PluginKVStore) Delete(ctx context.Context, pluginID, instanceID, key string) error {
-	db, err := s.dbSrc.DB(ctx)
+	dbCtx := WithDBScope(ctx, DBScopePlugin)
+	db, err := s.dbSrc.DB(dbCtx)
 	if err != nil {
 		return err
 	}
-	_, err = db.ExecContext(ctx,
+	_, err = db.ExecContext(dbCtx,
 		`DELETE FROM plugin_kv WHERE plugin_id = ? AND instance_id = ? AND k = ?`,
 		pluginID, instanceID, key,
 	)
@@ -99,13 +96,14 @@ func (s *PluginKVStore) Delete(ctx context.Context, pluginID, instanceID, key st
 }
 
 func (s *PluginKVStore) List(ctx context.Context, pluginID, instanceID, prefix string, limit int) ([]host.KVEntry, error) {
-	db, err := s.dbSrc.DB(ctx)
+	dbCtx := WithDBScope(ctx, DBScopePlugin)
+	db, err := s.dbSrc.DB(dbCtx)
 	if err != nil {
 		return nil, err
 	}
 	now := time.Now().UnixMilli()
 	query := `SELECT k, v, expires_at FROM plugin_kv WHERE plugin_id = ? AND instance_id = ? ORDER BY k ASC`
-	rows, err := db.QueryContext(ctx, query, pluginID, instanceID)
+	rows, err := db.QueryContext(dbCtx, query, pluginID, instanceID)
 	if err != nil {
 		return nil, err
 	}
@@ -155,8 +153,8 @@ func NewPluginCollectionStore(dbSrc DBSource, schemas map[string]map[string]stri
 	}
 }
 
-func (s *PluginCollectionStore) lockDoc(pluginID, instanceID, collection, docID string) func() {
-	key := pluginID + "\x00" + instanceID + "\x00" + collection + "\x00" + docID
+func (s *PluginCollectionStore) lockDoc(ctx context.Context, pluginID, instanceID, collection, docID string) func() {
+	key := RouteKeyFromMeta(RouteMetaFromContext(ctx)) + "\x00" + pluginID + "\x00" + instanceID + "\x00" + collection + "\x00" + docID
 	s.docLocksMu.Lock()
 	entry, ok := s.docLocks[key]
 	if !ok {
@@ -188,10 +186,11 @@ func (s *PluginCollectionStore) activeDocLockCount() int {
 var _ host.CollectionStore = (*PluginCollectionStore)(nil)
 
 func (s *PluginCollectionStore) Put(ctx context.Context, pluginID, instanceID, collection, docID string, doc map[string]any) error {
-	unlock := s.lockDoc(pluginID, instanceID, collection, docID)
+	unlock := s.lockDoc(ctx, pluginID, instanceID, collection, docID)
 	defer unlock()
 
-	db, err := s.dbSrc.DB(ctx)
+	dbCtx := WithDBScope(ctx, DBScopePlugin)
+	db, err := s.dbSrc.DB(dbCtx)
 	if err != nil {
 		return err
 	}
@@ -201,36 +200,34 @@ func (s *PluginCollectionStore) Put(ctx context.Context, pluginID, instanceID, c
 	}
 	now := time.Now().UnixMilli()
 
-	tx, err := db.SQL.BeginTx(ctx, nil)
+	tx, err := db.SQL.BeginTx(dbCtx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 
-	if db.Dialect == DialectMySQL {
-		if _, err := tx.ExecContext(ctx,
-			db.Rebind(`INSERT INTO plugin_docs (plugin_id, instance_id, collection, doc_id, body, updated_at) VALUES (?, ?, ?, ?, ?, ?)
-			           ON DUPLICATE KEY UPDATE body = VALUES(body), updated_at = VALUES(updated_at)`),
-			pluginID, instanceID, collection, docID, string(raw), now,
-		); err != nil {
-			return err
-		}
-	} else {
-		if _, err := tx.ExecContext(ctx,
-			db.Rebind(`INSERT INTO plugin_docs (plugin_id, instance_id, collection, doc_id, body, updated_at) VALUES (?, ?, ?, ?, ?, ?)
-			           ON CONFLICT(plugin_id, instance_id, collection, doc_id) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at`),
-			pluginID, instanceID, collection, docID, string(raw), now,
-		); err != nil {
-			return err
-		}
+	docUpsert := db.UpsertSQL(
+		"plugin_docs",
+		[]string{"plugin_id", "instance_id", "collection", "doc_id", "body", "updated_at"},
+		[]string{"plugin_id", "instance_id", "collection", "doc_id"},
+		[]string{"body", "updated_at"},
+	)
+	if _, err := tx.ExecContext(dbCtx, db.Rebind(docUpsert), pluginID, instanceID, collection, docID, string(raw), now); err != nil {
+		return err
 	}
-	if _, err := tx.ExecContext(ctx,
+	if _, err := tx.ExecContext(dbCtx,
 		db.Rebind(`DELETE FROM plugin_doc_indexes WHERE plugin_id = ? AND instance_id = ? AND collection = ? AND doc_id = ?`),
 		pluginID, instanceID, collection, docID,
 	); err != nil {
 		return err
 	}
 
+	idxUpsert := db.UpsertSQL(
+		"plugin_doc_indexes",
+		[]string{"plugin_id", "instance_id", "collection", "field", "val_hash", "val_text", "val_num", "doc_id"},
+		[]string{"plugin_id", "instance_id", "collection", "field", "doc_id"},
+		[]string{"val_hash", "val_text", "val_num"},
+	)
 	indexes := s.schemas[collection]
 	for field, typ := range indexes {
 		val, ok := doc[field]
@@ -242,22 +239,8 @@ func (s *PluginCollectionStore) Put(ctx context.Context, pluginID, instanceID, c
 			return fmt.Errorf("storage: collection %q index field %q: %w", collection, field, err)
 		}
 		valHash := hashIndexText(valText)
-		if db.Dialect == DialectMySQL {
-			if _, err := tx.ExecContext(ctx,
-				db.Rebind(`INSERT INTO plugin_doc_indexes (plugin_id, instance_id, collection, field, val_hash, val_text, val_num, doc_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-				           ON DUPLICATE KEY UPDATE val_hash = VALUES(val_hash), val_text = VALUES(val_text), val_num = VALUES(val_num)`),
-				pluginID, instanceID, collection, field, valHash, valText, valNum, docID,
-			); err != nil {
-				return err
-			}
-		} else {
-			if _, err := tx.ExecContext(ctx,
-				db.Rebind(`INSERT INTO plugin_doc_indexes (plugin_id, instance_id, collection, field, val_hash, val_text, val_num, doc_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-				           ON CONFLICT(plugin_id, instance_id, collection, field, doc_id) DO UPDATE SET val_hash = excluded.val_hash, val_text = excluded.val_text, val_num = excluded.val_num`),
-				pluginID, instanceID, collection, field, valHash, valText, valNum, docID,
-			); err != nil {
-				return err
-			}
+		if _, err := tx.ExecContext(dbCtx, db.Rebind(idxUpsert), pluginID, instanceID, collection, field, valHash, valText, valNum, docID); err != nil {
+			return err
 		}
 	}
 
@@ -265,12 +248,13 @@ func (s *PluginCollectionStore) Put(ctx context.Context, pluginID, instanceID, c
 }
 
 func (s *PluginCollectionStore) Get(ctx context.Context, pluginID, instanceID, collection, docID string) (map[string]any, bool, error) {
-	db, err := s.dbSrc.DB(ctx)
+	dbCtx := WithDBScope(ctx, DBScopePlugin)
+	db, err := s.dbSrc.DB(dbCtx)
 	if err != nil {
 		return nil, false, err
 	}
 	var body string
-	err = db.QueryRowContext(ctx,
+	err = db.QueryRowContext(dbCtx,
 		`SELECT body FROM plugin_docs WHERE plugin_id = ? AND instance_id = ? AND collection = ? AND doc_id = ?`,
 		pluginID, instanceID, collection, docID,
 	).Scan(&body)
@@ -288,14 +272,15 @@ func (s *PluginCollectionStore) Get(ctx context.Context, pluginID, instanceID, c
 }
 
 func (s *PluginCollectionStore) Delete(ctx context.Context, pluginID, instanceID, collection, docID string) error {
-	unlock := s.lockDoc(pluginID, instanceID, collection, docID)
+	unlock := s.lockDoc(ctx, pluginID, instanceID, collection, docID)
 	defer unlock()
 
-	db, err := s.dbSrc.DB(ctx)
+	dbCtx := WithDBScope(ctx, DBScopePlugin)
+	db, err := s.dbSrc.DB(dbCtx)
 	if err != nil {
 		return err
 	}
-	tx, err := db.SQL.BeginTx(ctx, nil)
+	tx, err := db.SQL.BeginTx(dbCtx, nil)
 	if err != nil {
 		return err
 	}
@@ -304,7 +289,7 @@ func (s *PluginCollectionStore) Delete(ctx context.Context, pluginID, instanceID
 	// Delete the document row FIRST to match Put's row-lock order on plugin_docs across
 	// concurrent PostgreSQL/MySQL transactions, then remove indexes only when a row was deleted
 	// (preventing concurrent Put+Delete interleavings from leaving orphaned or missing indexes).
-	res, err := tx.ExecContext(ctx,
+	res, err := tx.ExecContext(dbCtx,
 		db.Rebind(`DELETE FROM plugin_docs WHERE plugin_id = ? AND instance_id = ? AND collection = ? AND doc_id = ?`),
 		pluginID, instanceID, collection, docID,
 	)
@@ -313,7 +298,7 @@ func (s *PluginCollectionStore) Delete(ctx context.Context, pluginID, instanceID
 	}
 	deletedRows, raErr := res.RowsAffected()
 	if raErr != nil || deletedRows > 0 {
-		if _, err := tx.ExecContext(ctx,
+		if _, err := tx.ExecContext(dbCtx,
 			db.Rebind(`DELETE FROM plugin_doc_indexes WHERE plugin_id = ? AND instance_id = ? AND collection = ? AND doc_id = ?`),
 			pluginID, instanceID, collection, docID,
 		); err != nil {
@@ -324,12 +309,13 @@ func (s *PluginCollectionStore) Delete(ctx context.Context, pluginID, instanceID
 }
 
 func (s *PluginCollectionStore) Query(ctx context.Context, pluginID, instanceID, collection string, q host.CollectionQuery) ([]map[string]any, error) {
-	db, err := s.dbSrc.DB(ctx)
+	dbCtx := WithDBScope(ctx, DBScopePlugin)
+	db, err := s.dbSrc.DB(dbCtx)
 	if err != nil {
 		return nil, err
 	}
 	indexes := s.schemas[collection]
-	matchedIDs, filtered, err := s.filterDocIDs(ctx, db, pluginID, instanceID, collection, indexes, q.Where)
+	matchedIDs, filtered, err := s.filterDocIDs(dbCtx, db, pluginID, instanceID, collection, indexes, q.Where)
 	if err != nil {
 		return nil, err
 	}
@@ -435,19 +421,20 @@ func (s *PluginCollectionStore) Query(ctx context.Context, pluginID, instanceID,
 }
 
 func (s *PluginCollectionStore) Count(ctx context.Context, pluginID, instanceID, collection string, where map[string]any) (int64, error) {
-	db, err := s.dbSrc.DB(ctx)
+	dbCtx := WithDBScope(ctx, DBScopePlugin)
+	db, err := s.dbSrc.DB(dbCtx)
 	if err != nil {
 		return 0, err
 	}
 	if len(where) == 0 {
 		var n int64
-		err := db.QueryRowContext(ctx,
+		err := db.QueryRowContext(dbCtx,
 			`SELECT COUNT(*) FROM plugin_docs WHERE plugin_id = ? AND instance_id = ? AND collection = ?`,
 			pluginID, instanceID, collection,
 		).Scan(&n)
 		return n, err
 	}
-	ids, _, err := s.filterDocIDs(ctx, db, pluginID, instanceID, collection, s.schemas[collection], where)
+	ids, _, err := s.filterDocIDs(dbCtx, db, pluginID, instanceID, collection, s.schemas[collection], where)
 	if err != nil {
 		return 0, err
 	}

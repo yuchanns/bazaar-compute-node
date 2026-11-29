@@ -77,16 +77,6 @@ func RequiredExports(m *Manifest) []string {
 		}
 	case KindBridge:
 		req = append(req, "start", "stop")
-	case KindConfigSource:
-		req = append(req, "load", "watch")
-		if slices.Contains(m.Capabilities, "save") {
-			req = append(req, "save")
-		}
-	case KindDBResolver:
-		req = append(req, "init", "resolve")
-		if slices.Contains(m.Capabilities, "on_config_change") {
-			req = append(req, "onConfigChange")
-		}
 	case KindAuth:
 		if slices.Contains(m.Capabilities, "custom") {
 			req = append(req, "authenticate")
@@ -105,6 +95,13 @@ func RequiredExports(m *Manifest) []string {
 // require() specifiers, and verifies all required exports are referenced by the module bundle.
 // For non-code kinds (e.g. theme), it returns (nil, nil).
 func CompileAndVerifyArchive(ctx context.Context, arc *Archive) (*CompiledModule, error) {
+	return CompileAndVerifyArchiveWithModules(ctx, arc, nil)
+}
+
+// CompileAndVerifyArchiveWithModules performs the same static compilation and export verification
+// as CompileAndVerifyArchive while also allowing require() calls targeting authorized custom
+// host modules listed in allowedHostModules.
+func CompileAndVerifyArchiveWithModules(ctx context.Context, arc *Archive, allowedHostModules map[string]struct{}) (*CompiledModule, error) {
 	if arc == nil || arc.Manifest == nil {
 		return nil, errors.New("plugin: nil archive or manifest")
 	}
@@ -146,7 +143,7 @@ func CompileAndVerifyArchive(ctx context.Context, arc *Archive) (*CompiledModule
 		}
 		chunks[archivePath] = ch
 		collectProtoStrings(ch.Proto(), constStrings)
-		if err := verifyStaticRequires(arc.Files, archivePath, src); err != nil {
+		if err := verifyStaticRequires(arc.Files, archivePath, src, allowedHostModules); err != nil {
 			return nil, err
 		}
 	}
@@ -210,12 +207,15 @@ func IsBuiltinHostModule(specifier string) bool {
 	return ok
 }
 
-func verifyStaticRequires(files map[string][]byte, archivePath string, src []byte) error {
+func verifyStaticRequires(files map[string][]byte, archivePath string, src []byte, allowedHostModules map[string]struct{}) error {
 	for _, spec := range extractStaticRequireSpecifiers(string(src)) {
 		if strings.HasPrefix(spec, "bazaar.") {
 			if !IsBuiltinHostModule(spec) {
 				return fmt.Errorf("plugin: %q: unknown host module %q", archivePath, spec)
 			}
+			continue
+		}
+		if _, ok := allowedHostModules[spec]; ok {
 			continue
 		}
 		if _, err := ResolveArchiveLuaModule(files, spec); err != nil {

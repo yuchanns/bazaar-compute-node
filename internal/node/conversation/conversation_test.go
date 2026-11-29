@@ -14,14 +14,12 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/node/channel"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/conversation"
 	"github.com/yuchanns/bazaar-compute-node/internal/storage"
+	"github.com/yuchanns/bazaar-compute-node/internal/sqlitetest"
 )
 
 func newTestStore(t *testing.T) (*conversation.Store, *atomic.Int64) {
 	t.Helper()
-	db, err := storage.Open(context.Background(), storage.Target{
-		Driver: storage.DialectSQLite,
-		DSN:    filepath.Join(t.TempDir(), "test.sqlite3"),
-	})
+	db, err := sqlitetest.Open(context.Background(), filepath.Join(t.TempDir(), "test.sqlite3"))
 	if err != nil {
 		t.Fatalf("open test sqlite: %v", err)
 	}
@@ -1614,10 +1612,7 @@ func TestSearchUnicodeCaseInsensitiveOnSQLite(t *testing.T) {
 
 func TestCheckMessagesRollsBackAtomicallyOnMidLoopError(t *testing.T) {
 	ctx := context.Background()
-	db, err := storage.Open(ctx, storage.Target{
-		Driver: storage.DialectSQLite,
-		DSN:    filepath.Join(t.TempDir(), "atomic-check.sqlite3"),
-	})
+	db, err := sqlitetest.Open(ctx, filepath.Join(t.TempDir(), "atomic-check.sqlite3"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1837,5 +1832,63 @@ func TestSendMessagePersistsDeliveredMessageAfterContextCanceled(t *testing.T) {
 	conv2, err := st.GetConversationByKey(ctx, "ag-1", "tg-1", "dm-key:9971")
 	if err != nil || conv2 == nil {
 		t.Fatalf("expected newly opened DM conversation to be committed, got %+v err=%v", conv2, err)
+	}
+}
+
+func TestSearchMessagesFTS5PreservesUnicodeLoweringSemantics(t *testing.T) {
+	ctx := t.Context()
+	db, err := sqlitetest.Open(ctx, filepath.Join(t.TempDir(), "fts.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	st := conversation.NewStore(db)
+
+	// Confirm FTS5 prefilter is active on this SQLiteDialect.
+	if _, _, ok := db.Dialect.(storage.TextSearchDialect).TextSearchPredicate("m", "body", []string{"istanbul"}); !ok {
+		t.Fatal("expected SQLiteDialect FTS5 TextSearchPredicate to be active")
+	}
+
+	bodies := []string{
+		"Greeting from İSTANBUL terminal",
+		"Meeting in ÜBER alles room",
+		"Привет мир из Москвы",
+		"東京タワーで待ち合わせ",
+	}
+	for i, body := range bodies {
+		if _, err := st.RecordInbound(ctx, "ag-1", "tg-1", "bot1", channel.InboundEvent{
+			ConversationKey: "telegram:1:uni-fts",
+			Kind:            conversation.KindDM,
+			ProviderMsgID:   "uni-fts-" + string(rune('a'+i)),
+			SenderID:        "u-uni",
+			SenderHandle:    "uni",
+			Body:            body,
+		}, conversation.ReviewApproved); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cases := []struct {
+		query string
+		want  string
+	}{
+		{"istanbul", "İSTANBUL"},
+		{"İSTANBUL", "İSTANBUL"},
+		{"über", "ÜBER"},
+		{"ПРИВЕТ", "Привет"},
+		{"東京タワー", "東京タワー"},
+	}
+	for _, tc := range cases {
+		res, err := st.SearchMessages(ctx, conversation.SearchRequest{
+			AgentID: "ag-1",
+			Query:   tc.query,
+			Limit:   10,
+		})
+		if err != nil {
+			t.Fatalf("SearchMessages(%q): %v", tc.query, err)
+		}
+		if len(res.Hits) != 1 || !strings.Contains(res.Hits[0].Body, tc.want) {
+			t.Fatalf("SearchMessages(%q) with FTS5 = %+v, want 1 hit containing %q", tc.query, res.Hits, tc.want)
+		}
 	}
 }

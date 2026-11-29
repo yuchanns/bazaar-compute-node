@@ -52,7 +52,7 @@ write_only = true
 
 字段约束说明：
 - `id`：匹配 `^[a-z0-9][a-z0-9-]{1,62}$`（2–63 位小写字母、数字或连字符）。
-- `kind`：Node（`bcn`）支持 `"channel"`、`"harness"`、`"bridge"`、`"config-source"`、`"db-resolver"`。
+- `kind`：Node（`bcn`）支持 `"channel"`、`"harness"`、`"bridge"`。
 - `version` / `min_host_version`：严格 SemVer（`MAJOR.MINOR.PATCH[-prerelease][+build]`）。
 - `api_version`：当前为 `1`。
 - `main`：所有 Lua 插件必填，为 `plugin.zip` 内的相对 `.lua` 路径（通常为 `"index.lua"`）。
@@ -102,13 +102,11 @@ write_only = true
 
 清单校验器会拒绝超出插件领域边界的权限声明：
 
-| 插件类型 | `network` / `private_hosts` | `attachments` | `webhook` | `exec` | `fs_read` | `host_api` | `cache` |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `channel` | 允许 | 允许 | 允许 | 禁止 | 禁止 | 禁止 | 禁止 |
-| `harness` | 允许 | 禁止 | 禁止 | 允许 | 允许 | 禁止 | 禁止 |
-| `bridge` | 允许 | 禁止 | 禁止 | 禁止 | 禁止 | 允许 | 禁止 |
-| `config-source` | 允许 | 禁止 | 禁止 | 禁止 | 禁止 | 禁止 | 允许 |
-| `db-resolver` | 允许 | 禁止 | 禁止 | 禁止 | 禁止 | 禁止 | 允许 |
+| 插件类型 | `network` / `private_hosts` | `attachments` | `webhook` | `exec` | `fs_read` | `host_api` |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `channel` | 允许 | 允许 | 允许 | 禁止 | 禁止 | 禁止 |
+| `harness` | 允许 | 禁止 | 禁止 | 允许 | 允许 | 禁止 |
+| `bridge` | 允许 | 禁止 | 禁止 | 禁止 | 禁止 | 允许 |
 
 > **网络白名单规则（`permissions.network`）**：支持精确域名（如 `api.telegram.org`）或单级泛域名（如 `*.feishu.cn`）。默认拦截回环、内网与链路本地地址以防范 DNS 重绑定与 SSRF，除非通过 `permissions.private_hosts` 或本地 `receipts.json` 覆盖显式放行。
 
@@ -276,15 +274,14 @@ return {
 
 ---
 
-## 6. 基础设施插件（`config-source` 与 `db-resolver`）
+## 6. 作为 Go SDK 嵌入宿主服务（`package bcn`）
 
-高级部署可通过 `~/.bcn/bootstrap.toml` 替换默认的本地 `config.toml` 与 SQLite，无需修改 `bcn` 主程序：
+需要自定义配置中心、外部/多租户数据库、编译期嵌入插件或自定义 Go 宿主模块的服务，可直接引入根模块 `github.com/yuchanns/bazaar-compute-node`：
 
-- **`kind = "config-source"`**：
-  - 导出：`load(ctx, config)` → `{ document = "<toml>", revision = N }`、`watch(ctx, config, emit)`（配置变更时调用 `emit({ document, revision })`），声明 `"save"` 能力时提供 `save(ctx, config, req)`。
-  - 在 `[permissions]` 下声明 `cache = true` 时，宿主自动启用 `~/.bcn/cache/` 的 AES-256-GCM 加密回退缓存。
-- **`kind = "db-resolver"`**：
-  - 导出：`init(ctx, config, emit)`（凭据或拓扑轮转时调用 `emit({ invalidate = { "cacheKey" } })`）、`resolve(ctx, req)` → `{ driver = "sqlite" | "postgres" | "mysql", dsn = "...", cacheKey = "...", pool = { maxOpenConns, maxIdleConns, connMaxLifetimeSec } }`，声明 `"on_config_change"` 能力时提供 `onConfigChange`。
+- **核心零 SQL 驱动、零内嵌方言与零建表迁移**：通过 `bcn.WithDBSource` 注入任意 `*sql.DB` 连接池及调用方实现的 `bcn.Dialect`（仅 4 个纯语法方法 + 可选 `bcn.TextSearchDialect`），表结构迁移完全由宿主自行管理。
+- **多租户路由透传**：渠道插件可在 `emit({ type = "message", ..., meta = { tenant = "acme" } })` 中附带路由元数据，BCN 会沿会话存储、SpaceNet Actor、`bcc` IPC 会话到出站 `send(req)`（`req.meta`）全链路透传；`DBSource.DB(ctx)` 可通过 `bcn.RouteMetaFromContext(ctx)` 与 `bcn.DBScopeFromContext(ctx)` 按租户动态选库（无路由时返回 `bcn.ErrRouteRequired`）。
+- **可插拔插件源与可选权限策略（`bcn.WithPluginSource`）**：传入任意 `PluginSource` 实现按插件 ID 提供 Lua 代码与元数据——开箱提供 `bcn.MemoryPluginSource(specs...)`（纯内存零 `plugin.toml`/零磁盘）与 `bcn.FSPluginSource(embedFS)`（支持 `//go:embed`、`os.DirFS` 等任意 `io/fs.FS`），也可自定义加载器；省略时默认空内存源，绝不隐式读取 `~/.bcn/plugins/`。如需精细权限校验，在 `PluginSource` 上一并实现可选接口 `bcn.PluginAccessChecker` 即可统一管控启动、模块导入、网络域名、私网 IP、子进程、文件读取、HostAPI 与环境变量（未实现时默认放行；独立 `bcn` CLI 由其本地插件源实现严格的 `receipts.json` + 清单校验）。
+- **自定义 Go 宿主 Lua 模块（`bcn.WithHostModule`）**：向 Lua 插件通过 `require("<module>")` 暴露 Go 函数（禁止占用保留命名空间 `bazaar.*`），支持同步（`Sync`）与协程挂起异步（`Async`）绑定；访问控制统一通过 `PluginAccessChecker`（`AccessModule`）或在回调内根据 `PluginInfo` 判断。
 
 ---
 

@@ -19,10 +19,33 @@ const (
 )
 
 // PathGuard enforces read-only containment inside WorkspaceDir and approved FSRead roots
-// after symlink resolution (filepath.EvalSymlinks).
+// (or via an injected AccessChecker) after symlink resolution (filepath.EvalSymlinks).
 type PathGuard struct {
 	workspaceReal string
 	allowedRoots  []string
+	pluginID      string
+	pluginKind    string
+	instanceID    string
+	checker       AccessChecker
+}
+
+// NewPathGuardWithChecker resolves WorkspaceDir (if set) and delegates read path checks to checker.
+func NewPathGuardWithChecker(workspaceDir, pluginID, pluginKind, instanceID string, checker AccessChecker) (*PathGuard, error) {
+	var wsReal string
+	if strings.TrimSpace(workspaceDir) != "" {
+		r, err := resolveExistingOrParent(workspaceDir)
+		if err != nil {
+			return nil, fmt.Errorf("host.fs: resolve workspace %q: %w", workspaceDir, err)
+		}
+		wsReal = r
+	}
+	return &PathGuard{
+		workspaceReal: wsReal,
+		pluginID:      pluginID,
+		pluginKind:    pluginKind,
+		instanceID:    instanceID,
+		checker:       checker,
+	}, nil
 }
 
 // NewPathGuard resolves and validates allowed root directories.
@@ -66,9 +89,9 @@ func NewPathGuard(workspaceDir string, allowedFSRead []string) (*PathGuard, erro
 // WorkspaceReal returns the symlink-resolved workspace path.
 func (g *PathGuard) WorkspaceReal() string { return g.workspaceReal }
 
-// Resolve resolves targetPath and verifies it stays within the approved roots after symlink resolution.
+// Resolve resolves targetPath and verifies it stays within approved roots or passes AccessChecker after symlink resolution.
 func (g *PathGuard) Resolve(targetPath string) (string, error) {
-	if g == nil || len(g.allowedRoots) == 0 {
+	if g == nil || (g.checker == nil && len(g.allowedRoots) == 0) {
 		return "", errors.New("host.fs: filesystem access is not permitted")
 	}
 	raw := strings.TrimSpace(targetPath)
@@ -93,6 +116,20 @@ func (g *PathGuard) Resolve(targetPath string) (string, error) {
 		return "", err
 	}
 
+	if g.checker != nil {
+		if err := g.checker(AccessRequest{
+			PluginID:   g.pluginID,
+			PluginKind: g.pluginKind,
+			InstanceID: g.instanceID,
+			Action:     AccessFSRead,
+			Target:     resolved,
+			Workspace:  g.workspaceReal,
+		}); err != nil {
+			return "", err
+		}
+		return resolved, nil
+	}
+
 	for _, root := range g.allowedRoots {
 		if isWithinRoot(resolved, root) {
 			return resolved, nil
@@ -102,9 +139,9 @@ func (g *PathGuard) Resolve(targetPath string) (string, error) {
 }
 
 // ResolveNoFollow validates the parent directory via symlink resolution and verifies the final
-// path entry stays within approved roots without dereferencing a final symlink component.
+// path entry stays within approved roots or passes AccessChecker without dereferencing a final symlink component.
 func (g *PathGuard) ResolveNoFollow(targetPath string) (string, error) {
-	if g == nil || len(g.allowedRoots) == 0 {
+	if g == nil || (g.checker == nil && len(g.allowedRoots) == 0) {
 		return "", errors.New("host.fs: filesystem access is not permitted")
 	}
 	raw := strings.TrimSpace(targetPath)
@@ -129,12 +166,38 @@ func (g *PathGuard) ResolveNoFollow(targetPath string) (string, error) {
 		return "", err
 	}
 	joined := filepath.Clean(filepath.Join(parentReal, filepath.Base(candidate)))
+	if g.checker != nil {
+		if err := g.checker(AccessRequest{
+			PluginID:   g.pluginID,
+			PluginKind: g.pluginKind,
+			InstanceID: g.instanceID,
+			Action:     AccessFSRead,
+			Target:     joined,
+			Workspace:  g.workspaceReal,
+		}); err != nil {
+			return "", err
+		}
+		return joined, nil
+	}
 	for _, root := range g.allowedRoots {
 		if isWithinRoot(joined, root) {
 			return joined, nil
 		}
 	}
 	return "", fmt.Errorf("host.fs: path %q escapes approved read-only roots", targetPath)
+}
+
+// CheckAllowedRoot checks whether already-resolved targetPath lies within any configured root of g.
+func (g *PathGuard) CheckAllowedRoot(resolvedPath string) error {
+	if g == nil || len(g.allowedRoots) == 0 {
+		return errors.New("host.fs: filesystem access is not permitted")
+	}
+	for _, root := range g.allowedRoots {
+		if isWithinRoot(resolvedPath, root) {
+			return nil
+		}
+	}
+	return fmt.Errorf("host.fs: path %q escapes approved read-only roots", resolvedPath)
 }
 
 func expandHome(p, homeDir string) string {

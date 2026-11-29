@@ -161,29 +161,25 @@ func TestPluginOutdatedCLI(t *testing.T) {
 		t.Fatalf("expected distinct up-to-date and unknown counts, got:\n%s", outMix.String())
 	}
 
-	homeBoot := t.TempDir()
+	homeCfg := t.TempDir()
 	customCfgPath := filepath.Join(t.TempDir(), "custom-config.toml")
 	if err := os.WriteFile(customCfgPath, []byte("version = 1\ndiscovery_topic = \"custom-org-plugin\"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	bootContent := "[config_source]\ntype = \"file\"\npath = " + strconvQuote(customCfgPath) + "\n"
-	if err := os.WriteFile(filepath.Join(homeBoot, "bootstrap.toml"), []byte(bootContent), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	var outBoot, errBoot bytes.Buffer
-	cmdBoot := NewRootCmd(CLIEnv{
+	var outCfg, errCfg bytes.Buffer
+	cmdCfg := NewRootCmd(CLIEnv{
 		In:            strings.NewReader(""),
-		Out:           &outBoot,
-		ErrOut:        &errBoot,
+		Out:           &outCfg,
+		ErrOut:        &errCfg,
 		IsTTY:         func() bool { return false },
 		GitHubAPIBase: srv.URL,
 	})
-	cmdBoot.SetArgs([]string{"--home", homeBoot, "plugin", "search"})
-	if err := cmdBoot.Execute(); err != nil {
-		t.Fatalf("plugin search (bootstrap discovery_topic) failed: %v (stderr=%s)", err, errBoot.String())
+	cmdCfg.SetArgs([]string{"--home", homeCfg, "plugin", "--config", customCfgPath, "search"})
+	if err := cmdCfg.Execute(); err != nil {
+		t.Fatalf("plugin search (--config discovery_topic) failed: %v (stderr=%s)", err, errCfg.String())
 	}
-	if !strings.Contains(outBoot.String(), "br-demo") || !strings.Contains(outBoot.String(), "0.4.3") {
-		t.Fatalf("expected custom discovery_topic search to find br-demo@0.4.3, got:\n%s", outBoot.String())
+	if !strings.Contains(outCfg.String(), "br-demo") || !strings.Contains(outCfg.String(), "0.4.3") {
+		t.Fatalf("expected custom discovery_topic search to find br-demo@0.4.3, got:\n%s", outCfg.String())
 	}
 
 	homePre := t.TempDir()

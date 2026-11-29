@@ -3,7 +3,6 @@ package orchestrator
 import (
 	"context"
 	"log/slog"
-	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -11,7 +10,6 @@ import (
 	"github.com/yuchanns/spacenet"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/node/bcc"
-	"github.com/yuchanns/bazaar-compute-node/internal/node/bootstrap"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/bridge"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/channel"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/config"
@@ -23,15 +21,12 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin/host"
 	"github.com/yuchanns/bazaar-compute-node/internal/storage"
 	"github.com/yuchanns/bazaar-compute-node/internal/timerwheel"
-	"github.com/yuchanns/bazaar-compute-node/internal/upgrade"
 )
 
 const (
 	defaultHarnessBanDuration     = time.Hour
 	defaultSteerDebounce          = 3 * time.Second
 	defaultApprovalTimeout        = 600 * time.Second // 0.3 parity (10 minutes)
-	defaultQuotaPollInterval      = 15 * time.Minute
-	defaultVersionCheckInterval   = 6 * time.Hour
 	defaultOpenSessionRetries     = 3
 	defaultOpenSessionTimeout     = 600 * time.Second
 	defaultBackgroundCheckTimeout = 30 * time.Second
@@ -41,31 +36,27 @@ const (
 
 // Options configures a Node Orchestrator instance.
 type Options struct {
-	HomeDir       string
-	HostVersion   string
-	BCCBinaryPath string
-	Store         *plugin.PackageStore
-	PoolManager   *storage.PoolManager
-	DBSource      storage.DBSource
-	ConfigSource  bootstrap.ConfigSource
+	HomeDir         string
+	HostVersion     string
+	PluginSource    plugin.Source
+	AccessChecker   host.AccessChecker
+	DBSource        storage.DBSource
+	RouteEnumerator func(ctx context.Context) ([]map[string]string, error)
+	ConfigSource    config.ConfigSource
+	HostModules     map[string]plugin.HostModule
 	Wheel           *timerwheel.Wheel
 	SpaceNet        *spacenet.Node
 	SpaceNetOptions []spacenet.Option
-	WebhookAddr     string
 	Logger          *slog.Logger
 
 	// Optional overrides for deterministic tests & tuning.
-	HarnessBanDuration   time.Duration
-	SteerDebounce        time.Duration
-	ApprovalTimeout      time.Duration
-	TurnTimeout          time.Duration
-	QuotaPollInterval    time.Duration
-	VersionCheckInterval time.Duration
-	OpenSessionRetries   *int
-	OpenRetryBaseDelay   time.Duration
-	VersionCheckFn       func(ctx context.Context) (*upgrade.Result, error)
-	NowFunc              func() time.Time
-	UpgradeRestartFn     func(ctx context.Context, targetVersion string) error
+	HarnessBanDuration time.Duration
+	SteerDebounce      time.Duration
+	ApprovalTimeout    time.Duration
+	TurnTimeout        time.Duration
+	OpenSessionRetries *int
+	OpenRetryBaseDelay time.Duration
+	NowFunc            func() time.Time
 }
 
 // Orchestrator coordinates all configured agents, channels, harnesses, reminders,
@@ -74,27 +65,24 @@ type Orchestrator struct {
 	opts   Options
 	logger *slog.Logger
 
-	wheel          *timerwheel.Wheel
-	ownWheel       bool
-	spaceNet       *spacenet.Node
-	ownSpaceNet    bool
-	kernel         *kernelState
-	dbSrc          storage.DBSource
-	convStore      *conversation.Store
-	remStore       *reminder.Store
-	remScheduler   *reminder.Scheduler
-	bccDispatcher  *bcc.Dispatcher
-	events         *bridge.EventBus
-	ipcServer      *ipc.Server
-	adminToken     string
-	activity       *ActivityTracker
-	quotaWatcher   *QuotaWatcher
-	versionWatcher *VersionWatcher
-	webhookDisp    *host.WebhookDispatcher
-	webhookSrv     *http.Server
-	attStore       *host.DiskAttachmentStore
-	kvStore        *storage.PluginKVStore
-	bccShimDir     string
+	wheel         *timerwheel.Wheel
+	ownWheel      bool
+	spaceNet      *spacenet.Node
+	ownSpaceNet   bool
+	kernel        *kernelState
+	dbSrc         storage.DBSource
+	convStore     *conversation.Store
+	remStore      *reminder.Store
+	remScheduler  *reminder.Scheduler
+	bccDispatcher *bcc.Dispatcher
+	events        *bridge.EventBus
+	ipcServer     *ipc.Server
+	adminToken    string
+	activity      *ActivityTracker
+	quotaWatcher  *QuotaWatcher
+	attStore      *host.DiskAttachmentStore
+	kvStore       *storage.PluginKVStore
+	bccShimDir    string
 
 	mu          sync.RWMutex
 	cfg         config.Config
@@ -105,10 +93,12 @@ type Orchestrator struct {
 	ctx         context.Context
 	cancel      context.CancelFunc
 
-	saveMu    sync.Mutex
-	upgrading atomic.Bool
-	reloadMu  sync.Mutex
-	attMatMu  sync.Mutex
+	noticeMu sync.RWMutex
+	notices  map[string]string
+
+	saveMu   sync.Mutex
+	reloadMu sync.Mutex
+	attMatMu sync.Mutex
 
 	sendMu        sync.Mutex
 	sendAccepting bool
@@ -158,6 +148,8 @@ type wakeupItem struct {
 	channelID    string
 	channelSlot  *channelSlot
 	wakeID       string
+	routeMeta    map[string]string
+	routeKey     string
 }
 
 type pendingApproval struct {

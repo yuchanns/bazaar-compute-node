@@ -15,7 +15,7 @@ import (
 	"github.com/BurntSushi/toml"
 	"github.com/spf13/cobra"
 
-	"github.com/yuchanns/bazaar-compute-node/internal/node/bootstrap"
+	cmdsqlite "github.com/yuchanns/bazaar-compute-node/cmd/internal/sqlite"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/config"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/conversation"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/harness"
@@ -26,44 +26,28 @@ import (
 )
 
 func newAgentCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {
-	var bootstrapPath string
+	var configPath string
 
 	agentCmd := &cobra.Command{
 		Use:   "agent",
 		Short: "Configure agents, inspect runtimes/quotas, and review incoming conversations",
 	}
-	agentCmd.PersistentFlags().StringVar(&bootstrapPath, "bootstrap", "", "Path to optional bootstrap.toml")
+	agentCmd.PersistentFlags().StringVar(&configPath, "config", "", "Path to optional config.toml")
 
 	agentCmd.AddCommand(
-		newAgentListCmd(env, resolveHome, &bootstrapPath),
-		newAgentQuotaCmd(env, resolveHome, &bootstrapPath),
-		newAgentInspectCmd(env, resolveHome, &bootstrapPath),
-		newAgentAddCmd(env, resolveHome, &bootstrapPath),
-		newAgentEditCmd(env, resolveHome, &bootstrapPath),
-		newAgentRemoveCmd(env, resolveHome, &bootstrapPath),
-		newAgentReviewCmd(env, resolveHome, &bootstrapPath),
+		newAgentListCmd(env, resolveHome, &configPath),
+		newAgentQuotaCmd(env, resolveHome, &configPath),
+		newAgentInspectCmd(env, resolveHome, &configPath),
+		newAgentAddCmd(env, resolveHome, &configPath),
+		newAgentEditCmd(env, resolveHome, &configPath),
+		newAgentRemoveCmd(env, resolveHome, &configPath),
+		newAgentReviewCmd(env, resolveHome, &configPath),
 	)
 	return agentCmd
 }
 
-func openOfflineConfigSource(ctx context.Context, home, bootstrapPath string) (bootstrap.ConfigSource, error) {
-	boot, err := bootstrap.Load(home, bootstrapPath)
-	if err != nil {
-		return nil, err
-	}
-	if boot.ConfigSource.Type == "plugin" && boot.ConfigSource.Plugin != "" {
-		store := plugin.NewPackageStore(home, plugin.HostNode, HostVersion)
-		cache, err := bootstrap.NewEncryptedCache(home)
-		if err != nil {
-			return nil, err
-		}
-		return bootstrap.NewPluginConfigSource(ctx, store, boot.ConfigSource.Plugin, boot.ConfigSource.Options, cache)
-	}
-	return &bootstrap.FileConfigSource{Store: &config.FileStore{Path: boot.ConfigSource.Path}}, nil
-}
-
-func loadConfiguredConfig(ctx context.Context, home, bootstrapPath string) (config.Config, error) {
-	if strings.TrimSpace(bootstrapPath) == "" {
+func loadConfiguredConfig(ctx context.Context, home, configPath string) (config.Config, error) {
+	if strings.TrimSpace(configPath) == "" {
 		var resp struct {
 			Config   config.Config `json:"config"`
 			Revision int64         `json:"revision"`
@@ -79,16 +63,11 @@ func loadConfiguredConfig(ctx context.Context, home, bootstrapPath string) (conf
 			return resp.Config, nil
 		}
 	}
-	src, err := openOfflineConfigSource(ctx, home, bootstrapPath)
-	if err != nil {
-		return config.Config{}, err
-	}
-	defer src.Close()
-	return src.Load(ctx)
+	return (&config.FileStore{Path: resolveConfigPath(home, configPath)}).Load()
 }
 
-func saveConfiguredConfig(ctx context.Context, home, bootstrapPath string, cfg config.Config, expectedRevision int64) (config.Config, error) {
-	if strings.TrimSpace(bootstrapPath) == "" {
+func saveConfiguredConfig(ctx context.Context, home, configPath string, cfg config.Config, expectedRevision int64) (config.Config, error) {
+	if strings.TrimSpace(configPath) == "" {
 		var resp struct {
 			Config   config.Config `json:"config"`
 			Revision int64         `json:"revision"`
@@ -107,22 +86,17 @@ func saveConfiguredConfig(ctx context.Context, home, bootstrapPath string, cfg c
 			return resp.Config, nil
 		}
 	}
-	src, err := openOfflineConfigSource(ctx, home, bootstrapPath)
+	saved, err := (&config.FileStore{Path: resolveConfigPath(home, configPath)}).SaveWith(cfg, expectedRevision, encodeCLIConfigDoc)
 	if err != nil {
 		return config.Config{}, err
 	}
-	defer src.Close()
-	saved, err := src.Save(ctx, cfg, expectedRevision)
-	if err != nil {
-		return config.Config{}, err
-	}
-	if strings.TrimSpace(bootstrapPath) == "" {
+	if strings.TrimSpace(configPath) == "" {
 		_, _ = ipc.CallAdmin(ctx, home, "config.reload", nil, nil)
 	}
 	return saved, nil
 }
 
-func newAgentListCmd(env CLIEnv, resolveHome func() (string, error), bootstrapPath *string) *cobra.Command {
+func newAgentListCmd(env CLIEnv, resolveHome func() (string, error), configPath *string) *cobra.Command {
 	var showQuota bool
 	cmd := &cobra.Command{
 		Use:   "list",
@@ -132,7 +106,7 @@ func newAgentListCmd(env CLIEnv, resolveHome func() (string, error), bootstrapPa
 			if err != nil {
 				return err
 			}
-			cfg, err := loadConfiguredConfig(cmd.Context(), home, *bootstrapPath)
+			cfg, err := loadConfiguredConfig(cmd.Context(), home, *configPath)
 			if err != nil {
 				return err
 			}
@@ -143,7 +117,7 @@ func newAgentListCmd(env CLIEnv, resolveHome func() (string, error), bootstrapPa
 			}
 			actByID := make(map[string]orchestrator.AgentActivity)
 			online := false
-			if strings.TrimSpace(*bootstrapPath) == "" {
+			if strings.TrimSpace(*configPath) == "" {
 				var resp struct {
 					Agents []orchestrator.AgentActivity `json:"agents"`
 				}
@@ -254,7 +228,7 @@ func summarizeAgentIssues(act orchestrator.AgentActivity) string {
 	return strings.Join(parts, "; ")
 }
 
-func newAgentQuotaCmd(env CLIEnv, resolveHome func() (string, error), bootstrapPath *string) *cobra.Command {
+func newAgentQuotaCmd(env CLIEnv, resolveHome func() (string, error), configPath *string) *cobra.Command {
 	var refresh bool
 	cmd := &cobra.Command{
 		Use:   "quota [agent]",
@@ -271,7 +245,7 @@ func newAgentQuotaCmd(env CLIEnv, resolveHome func() (string, error), bootstrapP
 			}
 			var reports []orchestrator.AgentQuotaReport
 			usedOnline := false
-			if strings.TrimSpace(*bootstrapPath) == "" {
+			if strings.TrimSpace(*configPath) == "" {
 				var resp struct {
 					Quotas []orchestrator.AgentQuotaReport `json:"quotas"`
 				}
@@ -288,7 +262,7 @@ func newAgentQuotaCmd(env CLIEnv, resolveHome func() (string, error), bootstrapP
 				}
 			}
 			if !usedOnline {
-				cfg, err := loadConfiguredConfig(cmd.Context(), home, *bootstrapPath)
+				cfg, err := loadConfiguredConfig(cmd.Context(), home, *configPath)
 				if err != nil {
 					return err
 				}
@@ -421,7 +395,7 @@ func renderQuotaReportsUI(ui *cliUI, reports []orchestrator.AgentQuotaReport) er
 	return nil
 }
 
-func newAgentInspectCmd(env CLIEnv, resolveHome func() (string, error), bootstrapPath *string) *cobra.Command {
+func newAgentInspectCmd(env CLIEnv, resolveHome func() (string, error), configPath *string) *cobra.Command {
 	var refresh bool
 	cmd := &cobra.Command{
 		Use:   "inspect [agent]",
@@ -438,7 +412,7 @@ func newAgentInspectCmd(env CLIEnv, resolveHome func() (string, error), bootstra
 			}
 			var reports []orchestrator.HarnessInspectReport
 			usedOnline := false
-			if strings.TrimSpace(*bootstrapPath) == "" {
+			if strings.TrimSpace(*configPath) == "" {
 				var resp struct {
 					Inspections []orchestrator.HarnessInspectReport `json:"inspections"`
 				}
@@ -455,7 +429,7 @@ func newAgentInspectCmd(env CLIEnv, resolveHome func() (string, error), bootstra
 				}
 			}
 			if !usedOnline {
-				cfg, err := loadConfiguredConfig(cmd.Context(), home, *bootstrapPath)
+				cfg, err := loadConfiguredConfig(cmd.Context(), home, *configPath)
 				if err != nil {
 					return err
 				}
@@ -720,7 +694,7 @@ func replaceProviderList(existing []config.PluginConfig, selected []string) []co
 	return out
 }
 
-func newAgentAddCmd(env CLIEnv, resolveHome func() (string, error), bootstrapPath *string) *cobra.Command {
+func newAgentAddCmd(env CLIEnv, resolveHome func() (string, error), configPath *string) *cobra.Command {
 	var name, mode, sandbox, reviewReply string
 	var idleTimeout int
 	var channels, harnesses, sets []string
@@ -733,7 +707,7 @@ func newAgentAddCmd(env CLIEnv, resolveHome func() (string, error), bootstrapPat
 			if err != nil {
 				return err
 			}
-			cfg, err := loadConfiguredConfig(cmd.Context(), home, *bootstrapPath)
+			cfg, err := loadConfiguredConfig(cmd.Context(), home, *configPath)
 			if err != nil {
 				return err
 			}
@@ -767,7 +741,7 @@ func newAgentAddCmd(env CLIEnv, resolveHome func() (string, error), bootstrapPat
 			}
 
 			cfg.Agents = append(cfg.Agents, agent)
-			saved, err := saveConfiguredConfig(cmd.Context(), home, *bootstrapPath, cfg, cfg.Revision)
+			saved, err := saveConfiguredConfig(cmd.Context(), home, *configPath, cfg, cfg.Revision)
 			if err != nil {
 				return err
 			}
@@ -788,7 +762,7 @@ func newAgentAddCmd(env CLIEnv, resolveHome func() (string, error), bootstrapPat
 	return cmd
 }
 
-func newAgentEditCmd(env CLIEnv, resolveHome func() (string, error), bootstrapPath *string) *cobra.Command {
+func newAgentEditCmd(env CLIEnv, resolveHome func() (string, error), configPath *string) *cobra.Command {
 	var newName, mode, sandbox, reviewReply string
 	var idleTimeout int
 	var channels, harnesses, sets, unsets []string
@@ -802,7 +776,7 @@ func newAgentEditCmd(env CLIEnv, resolveHome func() (string, error), bootstrapPa
 			if err != nil {
 				return err
 			}
-			cfg, err := loadConfiguredConfig(cmd.Context(), home, *bootstrapPath)
+			cfg, err := loadConfiguredConfig(cmd.Context(), home, *configPath)
 			if err != nil {
 				return err
 			}
@@ -851,7 +825,7 @@ func newAgentEditCmd(env CLIEnv, resolveHome func() (string, error), bootstrapPa
 			if agent.Mode == config.ModeDangerousIndividual && !sandboxExplicit {
 				agent.Sandbox = config.SandboxDangerFullAccess
 			}
-			saved, err := saveConfiguredConfig(cmd.Context(), home, *bootstrapPath, cfg, cfg.Revision)
+			saved, err := saveConfiguredConfig(cmd.Context(), home, *configPath, cfg, cfg.Revision)
 			if err != nil {
 				return err
 			}
@@ -872,7 +846,7 @@ func newAgentEditCmd(env CLIEnv, resolveHome func() (string, error), bootstrapPa
 	return cmd
 }
 
-func newAgentRemoveCmd(env CLIEnv, resolveHome func() (string, error), bootstrapPath *string) *cobra.Command {
+func newAgentRemoveCmd(env CLIEnv, resolveHome func() (string, error), configPath *string) *cobra.Command {
 	return &cobra.Command{
 		Use:   "remove <name-or-id>",
 		Short: "Remove an agent from configuration (workspace files are preserved)",
@@ -882,7 +856,7 @@ func newAgentRemoveCmd(env CLIEnv, resolveHome func() (string, error), bootstrap
 			if err != nil {
 				return err
 			}
-			cfg, err := loadConfiguredConfig(cmd.Context(), home, *bootstrapPath)
+			cfg, err := loadConfiguredConfig(cmd.Context(), home, *configPath)
 			if err != nil {
 				return err
 			}
@@ -892,7 +866,7 @@ func newAgentRemoveCmd(env CLIEnv, resolveHome func() (string, error), bootstrap
 			}
 			removedName, removedID := agent.Name, agent.ID
 			cfg.Agents = append(cfg.Agents[:idx], cfg.Agents[idx+1:]...)
-			if _, err := saveConfiguredConfig(cmd.Context(), home, *bootstrapPath, cfg, cfg.Revision); err != nil {
+			if _, err := saveConfiguredConfig(cmd.Context(), home, *configPath, cfg, cfg.Revision); err != nil {
 				return err
 			}
 			ui := newCLIUI(env, cmd.OutOrStdout())
@@ -903,7 +877,7 @@ func newAgentRemoveCmd(env CLIEnv, resolveHome func() (string, error), bootstrap
 	}
 }
 
-func newAgentReviewCmd(env CLIEnv, resolveHome func() (string, error), bootstrapPath *string) *cobra.Command {
+func newAgentReviewCmd(env CLIEnv, resolveHome func() (string, error), configPath *string) *cobra.Command {
 	reviewCmd := &cobra.Command{
 		Use:   "review",
 		Short: "List, approve, or deny pending conversations for an agent",
@@ -914,32 +888,7 @@ func newAgentReviewCmd(env CLIEnv, resolveHome func() (string, error), bootstrap
 		if err != nil {
 			return nil, err
 		}
-		boot, err := bootstrap.Load(home, *bootstrapPath)
-		if err != nil {
-			return nil, err
-		}
-		if boot.DBResolver.Type == "plugin" && boot.DBResolver.Plugin != "" {
-			store := plugin.NewPackageStore(home, plugin.HostNode, HostVersion)
-			pr, err := bootstrap.NewPluginDBResolver(ctx, store, boot.DBResolver.Plugin, boot.DBResolver.Options, nil)
-			if err != nil {
-				return nil, err
-			}
-			defer pr.Close()
-			target, err := pr.Resolve(ctx, storage.ResolveRequest{Scope: "node", Role: "primary"})
-			if err != nil {
-				return nil, err
-			}
-			return storage.Open(ctx, target)
-		}
-		res, err := bootstrap.BuildStaticResolver(boot.DBResolver)
-		if err != nil {
-			return nil, err
-		}
-		target, err := res.Resolve(ctx, storage.ResolveRequest{Scope: "node", Role: "primary"})
-		if err != nil {
-			return nil, err
-		}
-		return storage.Open(ctx, target)
+		return cmdsqlite.OpenStorage(ctx, filepath.Join(home, "node.sqlite3"), "")
 	}
 
 	resolveAgentID := func(ctx context.Context, selector string) (string, error) {
@@ -947,7 +896,7 @@ func newAgentReviewCmd(env CLIEnv, resolveHome func() (string, error), bootstrap
 		if err != nil {
 			return "", err
 		}
-		cfg, err := loadConfiguredConfig(ctx, home, *bootstrapPath)
+		cfg, err := loadConfiguredConfig(ctx, home, *configPath)
 		if err != nil {
 			return "", err
 		}
@@ -978,7 +927,7 @@ func newAgentReviewCmd(env CLIEnv, resolveHome func() (string, error), bootstrap
 				}
 				var online bool
 				var rpcErr error
-				if strings.TrimSpace(*bootstrapPath) == "" {
+				if strings.TrimSpace(*configPath) == "" {
 					online, rpcErr = ipc.CallAdmin(cmd.Context(), home, "reviews.list", map[string]any{
 						"agent":  agentID,
 						"status": conversation.ReviewPending,
@@ -1017,8 +966,8 @@ func newAgentReviewCmd(env CLIEnv, resolveHome func() (string, error), bootstrap
 				return nil
 			},
 		},
-		newReviewDecisionCmd(env, "approve", conversation.ReviewApproved, resolveHome, bootstrapPath, resolveAgentID, openDB),
-		newReviewDecisionCmd(env, "deny", conversation.ReviewDenied, resolveHome, bootstrapPath, resolveAgentID, openDB),
+		newReviewDecisionCmd(env, "approve", conversation.ReviewApproved, resolveHome, configPath, resolveAgentID, openDB),
+		newReviewDecisionCmd(env, "deny", conversation.ReviewDenied, resolveHome, configPath, resolveAgentID, openDB),
 	)
 	return reviewCmd
 }
@@ -1027,7 +976,7 @@ func newReviewDecisionCmd(
 	env CLIEnv,
 	use, decision string,
 	resolveHome func() (string, error),
-	bootstrapPath *string,
+	configPath *string,
 	resolveAgentID func(context.Context, string) (string, error),
 	openDB func(context.Context) (*storage.DB, error),
 ) *cobra.Command {
@@ -1057,7 +1006,7 @@ func newReviewDecisionCmd(
 			}
 			var online bool
 			var rpcErr error
-			if bootstrapPath == nil || strings.TrimSpace(*bootstrapPath) == "" {
+			if configPath == nil || strings.TrimSpace(*configPath) == "" {
 				online, rpcErr = ipc.CallAdmin(cmd.Context(), home, "reviews.decide", map[string]any{
 					"agentId":        agentID,
 					"conversationId": convID,

@@ -1,0 +1,262 @@
+package orchestrator_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/yuchanns/bazaar-compute-node/internal/node/config"
+	"github.com/yuchanns/bazaar-compute-node/internal/node/conversation"
+	"github.com/yuchanns/bazaar-compute-node/internal/node/orchestrator"
+)
+
+func TestBCCShimSubprocessE2E(t *testing.T) {
+	chSrv := newFakeChannelServer(t)
+	harnSrv := newFakeHarnessServer(t)
+
+	var (
+		mu          sync.Mutex
+		capturedEnv map[string]string
+		capturedWS  string
+	)
+	turnStarted := make(chan struct{}, 1)
+	releaseTurn := make(chan struct{})
+	defer close(releaseTurn)
+
+	harnSrv.nextAction = func(turn map[string]any) map[string]any {
+		rawEnv, _ := turn["env"].(map[string]any)
+		env := make(map[string]string, len(rawEnv))
+		for k, v := range rawEnv {
+			if s, ok := v.(string); ok {
+				env[k] = s
+			}
+		}
+		mu.Lock()
+		capturedEnv = env
+		capturedWS, _ = turn["workspace"].(string)
+		mu.Unlock()
+		select {
+		case turnStarted <- struct{}{}:
+		default:
+		}
+		<-releaseTurn
+		return map[string]any{"events": []map[string]any{{"type": "turn_completed"}}}
+	}
+
+	var homeDir string
+	cfg := config.Config{
+		Version: config.CurrentVersion,
+		Agents: []config.AgentConfig{{
+			ID:      "ag-shim",
+			Name:    "ShimBot",
+			Mode:    config.ModeSession,
+			Sandbox: config.SandboxWorkspaceWrite,
+			Channels: []config.PluginConfig{{
+				ID:       "ch-1",
+				PluginID: "chan-fake",
+				Options:  map[string]any{"baseUrl": chSrv.srv.URL},
+			}},
+			Harnesses: []config.PluginConfig{{
+				ID:       "h-1",
+				PluginID: "harn-fake",
+				Options:  map[string]any{"baseUrl": harnSrv.srv.URL},
+			}},
+		}},
+	}
+	orch, _ := newTestOrchestrator(t, cfg, func(opts *orchestrator.Options) {
+		homeDir = opts.HomeDir
+	})
+
+	chSrv.push(map[string]any{
+		"type":            "message",
+		"target":          "dm:shim-user",
+		"conversationKey": "fake:dm:shim-user",
+		"kind":            "dm",
+		"providerMsgId":   "pm-shim-1",
+		"senderId":        "u-shim",
+		"senderHandle":    "shim_user",
+		"senderName":      "Shim User",
+		"senderType":      "human",
+		"body":            "你好 bcc 垫片!",
+	})
+
+	var convID string
+	waitUntil(t, 4*time.Second, func() bool {
+		convs, err := orch.ConversationStore().ListConversations(t.Context(), "ag-shim", conversation.ReviewPending)
+		if err != nil || len(convs) != 1 {
+			return false
+		}
+		convID = convs[0].ID
+		return true
+	}, "pending shim conversation")
+
+	if _, _, _, err := orch.ConversationStore().SetReviewStatus(t.Context(), "ag-shim", convID, conversation.ReviewApproved); err != nil {
+		t.Fatalf("approve conversation: %v", err)
+	}
+	if _, err := orch.HandleControl(t.Context(), "reviews.decide", map[string]any{
+		"agentId":        "ag-shim",
+		"conversationId": convID,
+		"decision":       "approved",
+	}); err != nil {
+		t.Fatalf("reviews.decide: %v", err)
+	}
+
+	// Push a second message so the already-approved conversation wakes a turn immediately.
+	chSrv.push(map[string]any{
+		"type":            "message",
+		"target":          "dm:shim-user",
+		"conversationKey": "fake:dm:shim-user",
+		"kind":            "dm",
+		"providerMsgId":   "pm-shim-2",
+		"senderId":        "u-shim",
+		"senderHandle":    "shim_user",
+		"senderName":      "Shim User",
+		"senderType":      "human",
+		"body":            "请通过纯脚本 bcc 回复",
+	})
+
+	select {
+	case <-turnStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for turn with bcc env")
+	}
+
+	mu.Lock()
+	env := capturedEnv
+	wsDir := capturedWS
+	mu.Unlock()
+	if wsDir == "" {
+		wsDir = filepath.Join(homeDir, "workspaces", "ag-shim")
+	}
+
+	shimBin := filepath.Join(homeDir, "runtime", "bin", "bcc")
+	if runtime.GOOS == "windows" {
+		shimBin = filepath.Join(homeDir, "runtime", "bin", "bcc.cmd")
+	}
+	if _, err := os.Stat(shimBin); err != nil {
+		t.Fatalf("generated bcc shim missing at %s: %v", shimBin, err)
+	}
+
+	runBCC := func(workDir string, overrideEnv map[string]string, stdin string, args ...string) (int, string, string) {
+		t.Helper()
+		var cmd *exec.Cmd
+		if runtime.GOOS == "windows" {
+			cmdArgs := append([]string{"/c", shimBin}, args...)
+			cmd = exec.CommandContext(t.Context(), "cmd.exe", cmdArgs...)
+		} else {
+			cmd = exec.CommandContext(t.Context(), shimBin, args...)
+		}
+		cmd.Dir = workDir
+		merged := append([]string(nil), os.Environ()...)
+		for k, v := range env {
+			merged = append(merged, k+"="+v)
+		}
+		for k, v := range overrideEnv {
+			merged = append(merged, k+"="+v)
+		}
+		cmd.Env = merged
+		if stdin != "" {
+			cmd.Stdin = strings.NewReader(stdin)
+		}
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		code := 0
+		if err != nil {
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) {
+				code = exitErr.ExitCode()
+			} else {
+				t.Fatalf("exec bcc %v: %v (stderr=%q)", args, err, stderr.String())
+			}
+		}
+		return code, stdout.String(), stderr.String()
+	}
+
+	// 1. `bcc message check` returns unread messages over Unix socket / loopback HTTP without bcn binary.
+	code, out, errOut := runBCC(wsDir, nil, "", "message", "check")
+	if code != 0 || !strings.Contains(out, "你好 bcc 垫片!") {
+		t.Fatalf("bcc message check failed: code=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+
+	// 2. `bcc message send` preserves multiline UTF-8, quotes, backticks, $vars, and resolves relative --attachment via CWD.
+	if err := os.WriteFile(filepath.Join(wsDir, "note.txt"), []byte("attachment payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wantBody := "回复成功：\n\"双引号\" '单引号' `反引号` $HOME"
+	code, out, errOut = runBCC(wsDir, nil, wantBody, "message", "send", "--target", "dm:@shim_user", "--attachment", "./note.txt")
+	if code != 0 || !strings.Contains(out, "Message sent to dm:@shim_user") {
+		t.Fatalf("bcc message send failed: code=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+	sent := chSrv.sentList()
+	if len(sent) == 0 || sent[len(sent)-1]["body"] != wantBody {
+		t.Fatalf("expected outbound body %q, got sent=%#v", wantBody, sent)
+	}
+
+	// 3. `bcc reminder list` works via in-process extra subcommands.
+	code, out, errOut = runBCC(wsDir, nil, "", "reminder", "list")
+	if code != 0 || strings.TrimSpace(out) == "" {
+		t.Fatalf("bcc reminder list failed: code=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+
+	// 4. Missing required flag exits with code 2 and structured stderr error.
+	code, _, errOut = runBCC(wsDir, nil, "", "message", "send")
+	if code != 2 || !strings.Contains(errOut, "Code: TARGET_REQUIRED") {
+		t.Fatalf("expected exit 2 + TARGET_REQUIRED on stderr, got code=%d stderr=%q", code, errOut)
+	}
+
+	// 5. Invalid session token is rejected with UNAUTHORIZED.
+	code, _, errOut = runBCC(wsDir, map[string]string{"BCN_SESSION_TOKEN": "bad-token"}, "", "message", "check")
+	if code == 0 || !strings.Contains(errOut, "Code: UNAUTHORIZED") {
+		t.Fatalf("expected non-zero + UNAUTHORIZED for bad token, got code=%d stderr=%q", code, errOut)
+	}
+
+	// 6. Comma-folded X-BCN-Arg-B64 header (RFC 9110 §5.3, produced by .NET HttpClient on Windows)
+	// must decode cleanly into separate argv elements.
+	endpoint := env["BCN_IPC_ENDPOINT"]
+	var httpClient *http.Client
+	targetURL := "http://" + strings.TrimPrefix(endpoint, "tcp://") + "/bcc"
+	if runtime.GOOS != "windows" {
+		sockPath := strings.TrimPrefix(endpoint, "unix://")
+		httpClient = &http.Client{
+			Transport: &http.Transport{
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, "unix", sockPath)
+				},
+			},
+		}
+		targetURL = "http://localhost/bcc"
+	} else {
+		httpClient = &http.Client{}
+	}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, targetURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-BCN-Token-B64", base64.StdEncoding.EncodeToString([]byte(env["BCN_SESSION_TOKEN"])))
+	req.Header.Set("X-BCN-CWD-B64", base64.StdEncoding.EncodeToString([]byte(wsDir)))
+	folded := base64.StdEncoding.EncodeToString([]byte("node")) + ", " + base64.StdEncoding.EncodeToString([]byte("version"))
+	req.Header.Set("X-BCN-Arg-B64", folded)
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		t.Fatalf("folded POST /bcc: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.Header.Get("X-BCN-Exit-Code") != "0" || strings.TrimSpace(string(body)) != "0.4.0" {
+		t.Fatalf("comma-folded X-BCN-Arg-B64 failed: status=%d exit=%q body=%q", resp.StatusCode, resp.Header.Get("X-BCN-Exit-Code"), string(body))
+	}
+}

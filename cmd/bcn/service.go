@@ -15,7 +15,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/yuchanns/bazaar-compute-node/internal/node/bootstrap"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/ipc"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/orchestrator"
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
@@ -23,15 +22,14 @@ import (
 )
 
 type nodeInfoResp struct {
-	Version          string                      `json:"version"`
-	RunID            string                      `json:"runId"`
-	Ready            bool                        `json:"ready"`
-	StartedAtMs      int64                       `json:"startedAtMs"`
-	HomeDir          string                      `json:"homeDir"`
-	Endpoint         string                      `json:"endpoint"`
-	Agents           int                         `json:"agents"`
-	AvailableVersion string                      `json:"availableVersion"`
-	Bridges          []orchestrator.BridgeStatus `json:"bridges"`
+	Version     string                      `json:"version"`
+	RunID       string                      `json:"runId"`
+	Ready       bool                        `json:"ready"`
+	StartedAtMs int64                       `json:"startedAtMs"`
+	HomeDir     string                      `json:"homeDir"`
+	Endpoint    string                      `json:"endpoint"`
+	Agents      int                         `json:"agents"`
+	Bridges     []orchestrator.BridgeStatus `json:"bridges"`
 }
 
 type daemonProbe struct {
@@ -138,7 +136,7 @@ func newServiceCommandsWithBackend(
 		Short:   "Install and control the native cross-platform bcn supervisor service",
 	}
 
-	var installEnvFile, installBootstrap string
+	var installEnvFile, installConfig string
 	var installForce bool
 	installCmd := &cobra.Command{
 		Use:   "install",
@@ -160,22 +158,22 @@ func newServiceCommandsWithBackend(
 			} else if absEnv, err := filepath.Abs(envFile); err == nil {
 				envFile = absEnv
 			}
-			bootFile := strings.TrimSpace(installBootstrap)
-			if bootFile != "" {
-				if absBoot, err := filepath.Abs(bootFile); err == nil {
-					bootFile = absBoot
+			cfgFile := strings.TrimSpace(installConfig)
+			if cfgFile != "" {
+				if absCfg, err := filepath.Abs(cfgFile); err == nil {
+					cfgFile = absCfg
 				}
 			}
-			boot, err := bootstrap.Load(home, bootFile)
+			logCfg, err := loadCLILoggingConfig(home, cfgFile)
 			if err != nil {
 				return err
 			}
-			cfgPath, err := ops.install(service.Spec{
+			svcCfgPath, err := ops.install(service.Spec{
 				BinaryPath: exe,
 				HomeDir:    home,
-				LogDir:     boot.Logging.Dir,
+				LogDir:     logCfg.Dir,
 				EnvFile:    envFile,
-				Bootstrap:  bootFile,
+				Config:     cfgFile,
 				Force:      installForce,
 			})
 			if err != nil {
@@ -184,9 +182,9 @@ func newServiceCommandsWithBackend(
 			ui := newCLIUI(env, cmd.OutOrStdout())
 			kv := []kvRow{
 				{Key: "Platform", Value: runtime.GOOS},
-				{Key: "Config", Value: cfgPath},
+				{Key: "Config", Value: svcCfgPath},
 				{Key: "Home", Value: home},
-				{Key: "Logs", Value: boot.Logging.Dir, Tone: toneMuted},
+				{Key: "Logs", Value: logCfg.Dir, Tone: toneMuted},
 				{Key: "Env File", Value: envFile, Tone: toneMuted},
 				{Key: "Next", Value: "bcn service start", Tone: toneBrand},
 			}
@@ -195,10 +193,10 @@ func newServiceCommandsWithBackend(
 		},
 	}
 	installCmd.Flags().StringVar(&installEnvFile, "env-file", "", "Optional runtime environment file loaded by supervisor")
-	installCmd.Flags().StringVar(&installBootstrap, "bootstrap", "", "Optional bootstrap.toml path passed to bcn run")
+	installCmd.Flags().StringVar(&installConfig, "config", "", "Optional config.toml path passed to bcn run")
 	installCmd.Flags().BoolVar(&installForce, "force", false, "Overwrite existing unmanaged service files")
 
-	var supEnvFile, supBootstrap string
+	var supEnvFile, supConfig string
 	superviseCmd := &cobra.Command{
 		Use:    "supervise",
 		Short:  "Run resident copy-and-respawn supervisor loop",
@@ -208,14 +206,14 @@ func newServiceCommandsWithBackend(
 			if err != nil {
 				return err
 			}
-			boot, err := bootstrap.Load(home, supBootstrap)
+			logCfg, err := loadCLILoggingConfig(home, supConfig)
 			if err != nil {
-				fmt.Fprintf(cmd.ErrOrStderr(), "warning: failed to load bootstrap config for supervisor logging, using defaults: %v\n", err)
-				boot = bootstrap.Default(home)
+				fmt.Fprintf(cmd.ErrOrStderr(), "warning: failed to load logging config for supervisor, using defaults: %v\n", err)
+				logCfg = defaultLoggingConfig(home)
 			}
 			var supOut io.Writer = cmd.OutOrStdout()
 			var supErr io.Writer = cmd.ErrOrStderr()
-			if rotLog, rotErr := openServiceLogWriter(boot.Logging); rotErr == nil {
+			if rotLog, rotErr := openServiceLogWriter(logCfg); rotErr == nil {
 				defer func() { _ = rotLog.Close() }()
 				supOut = rotLog
 				supErr = rotLog
@@ -225,16 +223,16 @@ func newServiceCommandsWithBackend(
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 			return service.RunSupervisor(ctx, service.SupervisorOptions{
-				HomeDir:   home,
-				EnvFile:   supEnvFile,
-				Bootstrap: supBootstrap,
-				Stdout:    supOut,
-				Stderr:    supErr,
+				HomeDir: home,
+				EnvFile: supEnvFile,
+				Config:  supConfig,
+				Stdout:  supOut,
+				Stderr:  supErr,
 			})
 		},
 	}
 	superviseCmd.Flags().StringVar(&supEnvFile, "env-file", "", "Optional environment file")
-	superviseCmd.Flags().StringVar(&supBootstrap, "bootstrap", "", "Optional bootstrap.toml path")
+	superviseCmd.Flags().StringVar(&supConfig, "config", "", "Optional config.toml path")
 
 	runStartOrRestart := func(cmd *cobra.Command, action string, waitTimeout time.Duration) error {
 		st, err := ops.requireInstalled()
@@ -464,13 +462,6 @@ func renderServiceStatus(ui *cliUI, st service.Status, home string, probe daemon
 			verTone = toneWarn
 		}
 		kv = append(kv, kvRow{Key: "Version", Value: verText, Tone: verTone})
-		if probe.Info.AvailableVersion != "" {
-			kv = append(kv, kvRow{
-				Key:   "Upgrade",
-				Value: fmt.Sprintf("%s -> %s available (run `bcn upgrade`)", probe.Info.Version, probe.Info.AvailableVersion),
-				Tone:  toneActive,
-			})
-		}
 		if probe.Info.StartedAtMs > 0 {
 			uptime := time.Since(time.UnixMilli(probe.Info.StartedAtMs))
 			kv = append(kv, kvRow{Key: "Uptime", Value: formatDurationHuman(uptime)})

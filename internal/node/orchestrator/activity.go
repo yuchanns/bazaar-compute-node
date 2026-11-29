@@ -12,7 +12,6 @@ import (
 
 	"github.com/yuchanns/bazaar-compute-node/internal/node/channel"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/harness"
-	"github.com/yuchanns/bazaar-compute-node/internal/timerwheel"
 )
 
 // UsageSummary aggregates today's token and cost usage for an agent.
@@ -450,95 +449,24 @@ func slotCallTimeout(ctx context.Context, base time.Duration) time.Duration {
 	return base
 }
 
-// QuotaWatcher periodically refreshes account quota snapshots for all quota-capable
-// harness runtimes on the shared TimerWheel and supports bounded concurrent on-demand refreshes.
+// QuotaWatcher caches on-demand account quota snapshots for quota-capable harness runtimes
+// and supports bounded concurrent refreshes when requested by the caller.
 type QuotaWatcher struct {
-	orch     *Orchestrator
-	wheel    *timerwheel.Wheel
-	interval time.Duration
-	timeout  time.Duration
+	orch    *Orchestrator
+	timeout time.Duration
 
 	mu      sync.Mutex
 	nextGen uint64
 	cache   map[quotaCacheKey]quotaCacheEntry
-	timer   *timerwheel.Timer
-	stopped bool
-	ctx     context.Context
-	cancel  context.CancelFunc
-	wg      sync.WaitGroup
 }
 
-// NewQuotaWatcher creates a QuotaWatcher bound to orch and the shared TimerWheel.
-func NewQuotaWatcher(orch *Orchestrator, wheel *timerwheel.Wheel, interval time.Duration) *QuotaWatcher {
+// NewQuotaWatcher creates an on-demand QuotaWatcher bound to orch.
+func NewQuotaWatcher(orch *Orchestrator) *QuotaWatcher {
 	return &QuotaWatcher{
-		orch:     orch,
-		wheel:    wheel,
-		interval: interval,
-		timeout:  defaultSlotCallTimeout,
-		cache:    make(map[quotaCacheKey]quotaCacheEntry),
+		orch:    orch,
+		timeout: defaultSlotCallTimeout,
+		cache:   make(map[quotaCacheKey]quotaCacheEntry),
 	}
-}
-
-// Start begins periodic background quota polling when interval > 0.
-func (q *QuotaWatcher) Start(ctx context.Context) {
-	if q == nil || q.interval <= 0 || q.wheel == nil {
-		return
-	}
-	q.mu.Lock()
-	if q.stopped {
-		q.mu.Unlock()
-		return
-	}
-	q.ctx, q.cancel = context.WithCancel(ctx)
-	q.mu.Unlock()
-
-	q.wg.Go(func() {
-		q.RefreshAll(q.ctx, "")
-		q.scheduleNext()
-	})
-}
-
-func (q *QuotaWatcher) scheduleNext() {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if q.stopped || q.ctx == nil || q.ctx.Err() != nil || q.wheel == nil {
-		return
-	}
-	if q.timer != nil {
-		q.timer.Cancel()
-		q.timer = nil
-	}
-	tm, err := q.wheel.AfterFunc(q.interval, func() {
-		q.wg.Go(func() {
-			if q.ctx.Err() != nil {
-				return
-			}
-			q.RefreshAll(q.ctx, "")
-			q.scheduleNext()
-		})
-	})
-	if err == nil {
-		q.timer = tm
-	}
-}
-
-// Stop halts scheduled quota refreshes and waits for any in-flight reads to finish.
-func (q *QuotaWatcher) Stop() {
-	if q == nil {
-		return
-	}
-	q.mu.Lock()
-	q.stopped = true
-	if q.timer != nil {
-		q.timer.Cancel()
-		q.timer = nil
-	}
-	cancel := q.cancel
-	q.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	q.wg.Wait()
 }
 
 // Cached returns the last observed quota snapshot and error for (agentID, harnessID)
@@ -653,6 +581,15 @@ func (q *QuotaWatcher) commitResult(agentID, harnessID string, adapter *harness.
 
 // RefreshAll concurrently queries ReadQuota across all running quota-capable harness slots.
 func (q *QuotaWatcher) RefreshAll(ctx context.Context, filterAgentID string) {
+	q.refresh(ctx, filterAgentID, false)
+}
+
+// RefreshMissing concurrently queries ReadQuota only for quota-capable slots with no cached entry yet.
+func (q *QuotaWatcher) RefreshMissing(ctx context.Context, filterAgentID string) {
+	q.refresh(ctx, filterAgentID, true)
+}
+
+func (q *QuotaWatcher) refresh(ctx context.Context, filterAgentID string, onlyMissing bool) {
 	if q == nil || q.orch == nil {
 		return
 	}
@@ -670,6 +607,14 @@ func (q *QuotaWatcher) RefreshAll(ctx context.Context, filterAgentID string) {
 		if match {
 			for _, slot := range ar.harnesses {
 				if slot.adapter != nil && slot.adapter.HasCapability("quota") {
+					if onlyMissing {
+						q.mu.Lock()
+						entry, ok := q.cache[quotaCacheKey{agentID: ar.id, harnessID: slot.cfg.ID}]
+						q.mu.Unlock()
+						if ok && entry.adapter == slot.adapter {
+							continue
+						}
+					}
 					targets = append(targets, target{
 						agentID:   ar.id,
 						harnessID: slot.cfg.ID,
@@ -895,9 +840,13 @@ func (o *Orchestrator) SnapshotActivity(ctx context.Context, refreshQuota bool) 
 }
 
 // SnapshotQuotas returns quota reports for all agents (or a single agent matched by ID or name).
+// When refresh is true all matching slots are queried live; otherwise cached entries are reused
+// and only uncached slots are queried on demand.
 func (o *Orchestrator) SnapshotQuotas(ctx context.Context, agentFilter string, refresh bool) []AgentQuotaReport {
 	if refresh {
 		o.quotaWatcher.RefreshAll(ctx, agentFilter)
+	} else {
+		o.quotaWatcher.RefreshMissing(ctx, agentFilter)
 	}
 	activities := o.SnapshotActivity(ctx, false)
 	out := make([]AgentQuotaReport, 0, len(activities))

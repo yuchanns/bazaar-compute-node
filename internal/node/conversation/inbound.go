@@ -70,11 +70,11 @@ func (s *Store) RecordInbound(
 	}
 
 	// Lock hierarchy:
-	//   Level 1: inbound:<agent>:<channel>:<key> (serializes conversation creation & key lookup)
+	//   Level 1: inbound:<route>:<agent>:<channel>:<key> (serializes conversation creation & key lookup)
 	//   Level 2: conv:<id> (shared with SendMessage, CheckMessages, RecordSystemMessage, SetReviewStatus, UnfollowThread)
-	lockTargets := []string{"inbound:" + agentID + ":" + channelID + ":" + convKey}
+	lockTargets := []string{inboundLockKey(ctx, agentID, channelID, convKey)}
 	if parentKey != "" {
-		lockTargets = append(lockTargets, "inbound:"+agentID+":"+channelID+":"+parentKey)
+		lockTargets = append(lockTargets, inboundLockKey(ctx, agentID, channelID, parentKey))
 	}
 	unlock := s.lockKeys(lockTargets)
 	defer unlock()

@@ -128,9 +128,7 @@ type InboxNoticeInput struct {
 	Messages                []InboxNoticeMessage
 	TotalUnreadCount        int
 	ClosingBracketOnOwnLine bool
-	Distribution            string
-	UpgradeVersion          string
-	InstalledVersion        string
+	Notices                 []string
 }
 
 type inboxNoticeRow struct {
@@ -144,11 +142,9 @@ type inboxNoticeRow struct {
 }
 
 type inboxNoticeData struct {
-	Distribution            string
 	TotalUnreadCount        int
 	Rows                    []inboxNoticeRow
-	UpgradeVersion          string
-	InstalledVersion        string
+	Notices                 []string
 	ClosingBracketOnOwnLine bool
 }
 
@@ -160,10 +156,6 @@ func RenderInboxNotice(in InboxNoticeInput) (string, error) {
 	total := in.TotalUnreadCount
 	if total < len(in.Messages) {
 		total = len(in.Messages)
-	}
-	dist := strings.TrimSpace(in.Distribution)
-	if dist == "" {
-		dist = "bazaar-compute"
 	}
 
 	buckets := make(map[string][]InboxNoticeMessage)
@@ -218,13 +210,18 @@ func RenderInboxNotice(in InboxNoticeInput) (string, error) {
 		return strings.Compare(a.Target, b.Target)
 	})
 
+	var notices []string
+	for _, n := range in.Notices {
+		if s := strings.TrimSpace(n); s != "" {
+			notices = append(notices, s)
+		}
+	}
+
 	var buf bytes.Buffer
 	if err := inboxNoticeTmpl.Execute(&buf, inboxNoticeData{
-		Distribution:            dist,
 		TotalUnreadCount:        total,
 		Rows:                    rows,
-		UpgradeVersion:          strings.TrimSpace(in.UpgradeVersion),
-		InstalledVersion:        strings.TrimSpace(in.InstalledVersion),
+		Notices:                 notices,
 		ClosingBracketOnOwnLine: in.ClosingBracketOnOwnLine,
 	}); err != nil {
 		return "", fmt.Errorf("templates: render inbox notice: %w", err)

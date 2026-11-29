@@ -11,6 +11,7 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
+	bcn "github.com/yuchanns/bazaar-compute-node"
 	"github.com/yuchanns/bazaar-compute-node/internal/upgrade"
 )
 
@@ -23,15 +24,28 @@ var HostVersion = defaultHostVersion
 func init() {
 	// Support `go install github.com/yuchanns/bazaar-compute-node/cmd/bcn@v0.4.x` where ldflags are not set,
 	// while ignoring pseudo-versions (e.g. @main) and dirty builds.
-	if HostVersion != defaultHostVersion {
-		return
-	}
-	if info, ok := debug.ReadBuildInfo(); ok {
-		v := strings.TrimSpace(info.Main.Version)
-		if strings.HasPrefix(v, "v") && !strings.Contains(v, "+dirty") && upgrade.IsReleaseTag(v) {
-			HostVersion = strings.TrimPrefix(v, "v")
+	if HostVersion == defaultHostVersion {
+		if info, ok := debug.ReadBuildInfo(); ok {
+			v := strings.TrimSpace(info.Main.Version)
+			if strings.HasPrefix(v, "v") && !strings.Contains(v, "+dirty") && upgrade.IsReleaseTag(v) {
+				HostVersion = strings.TrimPrefix(v, "v")
+			}
+		}
+		if HostVersion == defaultHostVersion && strings.TrimSpace(bcn.Version) != "" {
+			HostVersion = bcn.Version
 		}
 	}
+	bcn.Version = HostVersion
+}
+
+func resolveConfigPath(homeDir, overridePath string) string {
+	if p := strings.TrimSpace(overridePath); p != "" {
+		return p
+	}
+	if envPath := strings.TrimSpace(os.Getenv("BCN_CONFIG")); envPath != "" {
+		return envPath
+	}
+	return filepath.Join(homeDir, "config.toml")
 }
 
 // CLIEnv injects IO streams and terminal detection for clean CLI unit testing.

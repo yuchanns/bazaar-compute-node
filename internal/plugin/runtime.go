@@ -43,14 +43,18 @@ type Stats = luatask.Stats
 
 // InstanceConfig configures a resident SpaceNet-hosted moelua plugin actor.
 type InstanceConfig struct {
-	InstanceID      string
-	MemoryLimit     int64
+	InstanceID       string
+	HostVersion      string
+	LifecycleContext context.Context
+	MemoryLimit      int64
 	WorkspaceDir    string
 	Secrets         map[string]string
 	AttachmentStore host.AttachmentStore
 	KVStore         host.KVStore
 	CollectionStore host.CollectionStore
 	HostAPIHandler  host.HostAPIHandler
+	HostModules     map[string]HostModule
+	AccessChecker   host.AccessChecker
 	LogSink         host.LogSink
 	TimerWheel      *timerwheel.Wheel
 	SpaceNet        *spacenet.Node
@@ -108,57 +112,114 @@ func (i *Instance) closeResources() {
 	})
 }
 
-// StartInstance compiles, verifies, wires policy-gated host.* primitives, loads the Lua module,
-// and starts the resident coroutine event loop for an approved plugin receipt.
+// StartInstance starts a disk-installed plugin from store enforcing store's manifest + receipts AccessChecker
+// unless cfg.AccessChecker overrides it.
 func StartInstance(ctx context.Context, store *PackageStore, id string, cfg InstanceConfig) (*Instance, error) {
 	if store == nil {
 		return nil, errors.New("plugin: nil PackageStore")
 	}
-	rec, ok, err := store.Get(id)
+	if cfg.AccessChecker == nil {
+		cfg.AccessChecker = store.AccessChecker()
+	}
+	return StartFromSource(ctx, store, id, cfg)
+}
+
+// StartFromSource resolves id from src using ctx, then starts the loaded plugin via StartLoaded.
+func StartFromSource(ctx context.Context, src Source, id string, cfg InstanceConfig) (*Instance, error) {
+	if src == nil {
+		return nil, errors.New("plugin: nil plugin Source")
+	}
+	loaded, err := src.LoadPlugin(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	if !ok {
-		return nil, fmt.Errorf("%w: %s", ErrNotInstalled, id)
-	}
-	if !rec.Enabled {
-		return nil, fmt.Errorf("%w: %s", ErrPluginDisabled, id)
-	}
-	if rec.Status != StatusApproved {
-		return nil, fmt.Errorf("%w: %s (status=%s)", ErrNotApproved, id, rec.Status)
-	}
-
-	insp, err := store.InspectArchive(ctx, store.PackagePath(id), rec.SHA256)
-	if err != nil {
-		return nil, fmt.Errorf("plugin: verify installed archive %q: %w", id, err)
-	}
-	if diff := AddedPermissions(rec.ApprovedPermissions, insp.Archive.Manifest.Permissions); !diff.IsEmpty() {
-		return nil, fmt.Errorf("%w: %s has unapproved permissions", ErrNotApproved, id)
-	}
-	if !insp.Archive.Manifest.Kind.UsesCode() {
-		return nil, ErrThemeNotRunnable
-	}
-
-	return startArchiveInstance(ctx, insp.Archive, rec.ApprovedPermissions, rec.Overrides, cfg)
+	return StartLoaded(ctx, loaded, cfg)
 }
 
-func startArchiveInstance(
-	ctx context.Context,
-	arc *Archive,
-	approved Permissions,
-	overrides PermissionOverrides,
-	cfg InstanceConfig,
-) (*Instance, error) {
-	if arc == nil || arc.Manifest == nil {
+// StartLoaded validates startup and module access through cfg.AccessChecker (defaulting to
+// host.AllowAllAccessChecker when nil), compiles and verifies the Lua module under ctx, and starts
+// the resident SpaceNet plugin actor. Post-startup VM lifetime is governed by cfg.LifecycleContext
+// when provided (otherwise ctx).
+func StartLoaded(ctx context.Context, loaded *LoadedPlugin, cfg InstanceConfig) (*Instance, error) {
+	if loaded == nil || loaded.Archive == nil || loaded.Archive.Manifest == nil {
 		return nil, errors.New("plugin: nil archive or manifest")
 	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	arc := loaded.Archive
 	if !arc.Manifest.Kind.UsesCode() {
 		return nil, ErrThemeNotRunnable
 	}
+	if hostVer := strings.TrimSpace(cfg.HostVersion); hostVer != "" && strings.TrimSpace(arc.Manifest.MinHostVersion) != "" {
+		cmp, err := CompareSemver(hostVer, arc.Manifest.MinHostVersion)
+		if err != nil {
+			return nil, fmt.Errorf("plugin: compare host version: %w", err)
+		}
+		if cmp < 0 {
+			return nil, fmt.Errorf("plugin: %q requires host >= %s (current host is %s)", arc.Manifest.ID, arc.Manifest.MinHostVersion, hostVer)
+		}
+	}
 
-	mod, err := CompileAndVerifyArchive(ctx, arc)
+	checker := cfg.AccessChecker
+	if checker == nil {
+		checker = host.AllowAllAccessChecker
+	}
+
+	instID := cfg.InstanceID
+	if instID == "" {
+		instID = arc.Manifest.ID
+	}
+	info := PluginInfo{
+		ID:         arc.Manifest.ID,
+		Kind:       arc.Manifest.Kind,
+		InstanceID: instID,
+	}
+
+	if err := checker(host.AccessRequest{
+		PluginID:   info.ID,
+		PluginKind: string(info.Kind),
+		InstanceID: info.InstanceID,
+		Action:     host.AccessStartup,
+		Target:     info.ID,
+		Workspace:  cfg.WorkspaceDir,
+	}); err != nil {
+		return nil, err
+	}
+
+	var permittedMods map[string]HostModule
+	var allowedModNames map[string]struct{}
+	if len(cfg.HostModules) > 0 {
+		permittedMods = make(map[string]HostModule, len(cfg.HostModules))
+		allowedModNames = make(map[string]struct{}, len(cfg.HostModules))
+		for name, mod := range cfg.HostModules {
+			if err := ValidateHostModule(name, mod); err != nil {
+				return nil, err
+			}
+			if err := checker(host.AccessRequest{
+				PluginID:   info.ID,
+				PluginKind: string(info.Kind),
+				InstanceID: info.InstanceID,
+				Action:     host.AccessModule,
+				Target:     name,
+				Workspace:  cfg.WorkspaceDir,
+			}); err == nil {
+				permittedMods[name] = mod
+				allowedModNames[name] = struct{}{}
+			}
+		}
+	}
+
+	mod, err := CompileAndVerifyArchiveWithModules(ctx, arc, allowedModNames)
 	if err != nil {
 		return nil, err
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 
 	snNode := cfg.SpaceNet
@@ -177,28 +238,35 @@ func startArchiveInstance(
 	if memLimit <= 0 {
 		memLimit = DefaultMemoryLimit
 	}
-	instID := cfg.InstanceID
-	if instID == "" {
-		instID = arc.Manifest.ID
-	}
 
-	parent := ctx
+	parent := cfg.LifecycleContext
+	if parent == nil {
+		parent = ctx
+	}
 	if parent == nil {
 		parent = context.Background()
 	}
 	instCtx, cancel := context.WithCancel(parent)
 
+	var execOverrides map[string]string
+	if len(loaded.ExecOverrides) > 0 {
+		execOverrides = make(map[string]string, len(loaded.ExecOverrides))
+		maps.Copy(execOverrides, loaded.ExecOverrides)
+	}
+
 	launchToken := snHost.nextToken()
 	spec := &pluginLaunchSpec{
-		arc:       arc,
-		mod:       mod,
-		approved:  approved,
-		overrides: overrides,
-		cfg:       cfg,
-		memLimit:  memLimit,
-		instID:    instID,
-		instCtx:   instCtx,
-		cancel:    cancel,
+		arc:           arc,
+		mod:           mod,
+		checker:       checker,
+		execOverrides: execOverrides,
+		cfg:           cfg,
+		hostModules:   permittedMods,
+		pluginInfo:    info,
+		memLimit:      memLimit,
+		instID:        instID,
+		instCtx:       instCtx,
+		cancel:        cancel,
 	}
 	snHost.pending.Store(launchToken, spec)
 

@@ -315,6 +315,12 @@ func (s *FileStore) Load() (Config, error) {
 // Save validates cfg, acquires an inter-process lock, verifies expectedRevision matches
 // current on-disk revision (when >= 0), increments Revision, and atomically writes config.toml with mode 0600.
 func (s *FileStore) Save(cfg Config, expectedRevision int64) (Config, error) {
+	return s.SaveWith(cfg, expectedRevision, nil)
+}
+
+// SaveWith performs the same locked, revision-checked atomic save as Save, using encode (when
+// non-nil) to serialize cfg alongside any host-owned typed struct wrapper decoded from curRaw.
+func (s *FileStore) SaveWith(cfg Config, expectedRevision int64, encode func(cfg Config, curRaw []byte) ([]byte, error)) (Config, error) {
 	cfg, err := Migrate(cfg)
 	if err != nil {
 		return Config{}, err
@@ -329,16 +335,30 @@ func (s *FileStore) Save(cfg Config, expectedRevision int64) (Config, error) {
 	}
 	defer unlock()
 
-	cur, err := s.Load()
-	if err != nil {
-		return Config{}, err
+	curRaw, readErr := os.ReadFile(s.Path)
+	var cur Config
+	switch {
+	case errors.Is(readErr, os.ErrNotExist):
+		cur = Default()
+	case readErr != nil:
+		return Config{}, fmt.Errorf("config: read %s: %w", s.Path, readErr)
+	default:
+		cur, err = ParseTOML(curRaw)
+		if err != nil {
+			return Config{}, err
+		}
 	}
 	if expectedRevision >= 0 && cur.Revision != expectedRevision {
 		return Config{}, fmt.Errorf("%w: expected %d, current %d", ErrRevisionConflict, expectedRevision, cur.Revision)
 	}
 	cfg.Revision = cur.Revision + 1
 
-	data, err := EncodeTOML(cfg)
+	var data []byte
+	if encode != nil {
+		data, err = encode(cfg, curRaw)
+	} else {
+		data, err = EncodeTOML(cfg)
+	}
 	if err != nil {
 		return Config{}, err
 	}
@@ -377,8 +397,7 @@ func (s *FileStore) Save(cfg Config, expectedRevision int64) (Config, error) {
 	return cfg, nil
 }
 
-// renameAtomic replaces dst with src, retrying transient sharing/access errors on Windows
-// (e.g. when FileConfigSource.Watch concurrently reads config.toml).
+// renameAtomic replaces dst with src, retrying transient sharing/access errors on Windows.
 func renameAtomic(src, dst string) error {
 	err := os.Rename(src, dst)
 	if err == nil || runtime.GOOS != "windows" {

@@ -83,8 +83,9 @@ func TestRenderInboxNoticeMatches03Parity(t *testing.T) {
 		},
 		TotalUnreadCount:        3,
 		ClosingBracketOnOwnLine: true,
-		UpgradeVersion:          "0.4.0",
-		InstalledVersion:        "0.4.0-rc.1",
+		Notices: []string{
+			"Upgrade available: bazaar-compute 0.4.0 (installed 0.4.0-rc.1). Mention it in passing when you reply and offer to upgrade. If the user agrees, run `bcn upgrade`. If they do not want it, just carry on.",
+		},
 	})
 	if err != nil {
 		t.Fatalf("render inbox notice: %v", err)
@@ -94,7 +95,7 @@ func TestRenderInboxNoticeMatches03Parity(t *testing.T) {
 		"Inbox update: 3 unread messages total; 2 changed targets",
 		"#Dev:conv-1  pending: 2 messages · first msg=11111111-aaaa-bbbb-cccc-000000000001 · latest sender @alice · latest msg=22222222-aaaa-bbbb-cccc-000000000002 · you were mentioned · thread",
 		"dm:@bob  pending: 1 message · first msg=33333333-aaaa-bbbb-cccc-000000000003 · latest sender @bob · latest msg=33333333-aaaa-bbbb-cccc-000000000003 · dm",
-		"Upgrade available: bazaar-compute 0.4.0 (installed 0.4.0-rc.1). Mention it in passing when you reply and offer to upgrade. If the user agrees, run `bcc node upgrade`. If they do not want it, just carry on.",
+		"Upgrade available: bazaar-compute 0.4.0 (installed 0.4.0-rc.1). Mention it in passing when you reply and offer to upgrade. If the user agrees, run `bcn upgrade`. If they do not want it, just carry on.",
 		"]",
 	}, "\n")
 	if out != want {
