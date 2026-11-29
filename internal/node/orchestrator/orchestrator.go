@@ -822,21 +822,30 @@ func (o *Orchestrator) startHarnessPlugin(ctx context.Context, ar *agentRuntime,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	loaded, err := o.opts.PluginSource.LoadPlugin(ctx, cfg.PluginID)
+	if err != nil {
+		return nil, err
+	}
+	if loaded == nil || loaded.Archive == nil {
+		return nil, fmt.Errorf("plugin %q returned empty archive", cfg.PluginID)
+	}
 	instID := fmt.Sprintf("agent-%s-harness-%s", ar.id, cfg.ID)
-	colStore := o.buildCollectionStore(cfg.PluginID)
-	// Decouple the plugin VM lifetime from ar.ctx so graceful teardown calls (closeSession)
-	// can complete before stopAgentRuntime explicitly terminates the instance via adapter.Stop().
-	inst, err := plugin.StartFromSource(context.WithoutCancel(ctx), o.opts.PluginSource, cfg.PluginID, plugin.InstanceConfig{
-		InstanceID:      instID,
-		WorkspaceDir:    ar.workspaceDir,
-		Secrets:         plugin.ExtractWriteOnlySecretsFromSource(ctx, o.opts.PluginSource, o.opts.AccessChecker, cfg.PluginID, instID, cfg.Options),
-		KVStore:         o.kvStore,
-		CollectionStore: colStore,
-		HostModules:     o.opts.HostModules,
-		AccessChecker:   o.opts.AccessChecker,
-		LogSink:         o.pluginLogSink,
-		TimerWheel:      o.wheel,
-		SpaceNet:        o.spaceNet,
+	colStore := o.buildCollectionStoreFromArchive(loaded.Archive)
+	// Preserve startup cancellation for loading/compilation, while decoupling post-startup
+	// VM lifetime from ar.ctx so graceful teardown calls (closeSession) can complete before
+	// stopAgentRuntime explicitly terminates the instance via adapter.Stop().
+	inst, err := plugin.StartLoaded(ctx, loaded, plugin.InstanceConfig{
+		InstanceID:       instID,
+		LifecycleContext: context.WithoutCancel(ctx),
+		WorkspaceDir:     ar.workspaceDir,
+		Secrets:          plugin.ExtractWriteOnlySecretsFromArchive(loaded.Archive, o.opts.AccessChecker, cfg.PluginID, instID, cfg.Options),
+		KVStore:          o.kvStore,
+		CollectionStore:  colStore,
+		HostModules:      o.opts.HostModules,
+		AccessChecker:    o.opts.AccessChecker,
+		LogSink:          o.pluginLogSink,
+		TimerWheel:       o.wheel,
+		SpaceNet:         o.spaceNet,
 	})
 	if err != nil {
 		return nil, err
@@ -853,21 +862,29 @@ func (o *Orchestrator) startChannelPlugin(ctx context.Context, ar *agentRuntime,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	loaded, err := o.opts.PluginSource.LoadPlugin(ctx, cfg.PluginID)
+	if err != nil {
+		return nil, err
+	}
+	if loaded == nil || loaded.Archive == nil {
+		return nil, fmt.Errorf("plugin %q returned empty archive", cfg.PluginID)
+	}
 	instID := fmt.Sprintf("agent-%s-channel-%s", ar.id, cfg.ID)
-	colStore := o.buildCollectionStore(cfg.PluginID)
-	// Decouple the plugin VM lifetime from ar.ctx so Disconnect() can invoke Lua disconnect()
-	// before terminating the instance cleanly.
-	inst, err := plugin.StartFromSource(context.WithoutCancel(ctx), o.opts.PluginSource, cfg.PluginID, plugin.InstanceConfig{
-		InstanceID:      instID,
-		Secrets:         plugin.ExtractWriteOnlySecretsFromSource(ctx, o.opts.PluginSource, o.opts.AccessChecker, cfg.PluginID, instID, cfg.Options),
-		AttachmentStore: o.attStore,
-		KVStore:         o.kvStore,
-		CollectionStore: colStore,
-		HostModules:     o.opts.HostModules,
-		AccessChecker:   o.opts.AccessChecker,
-		LogSink:         o.pluginLogSink,
-		TimerWheel:      o.wheel,
-		SpaceNet:        o.spaceNet,
+	colStore := o.buildCollectionStoreFromArchive(loaded.Archive)
+	// Preserve startup cancellation for loading/compilation, while decoupling post-startup
+	// VM lifetime from ar.ctx so Disconnect() can invoke Lua disconnect() before teardown.
+	inst, err := plugin.StartLoaded(ctx, loaded, plugin.InstanceConfig{
+		InstanceID:       instID,
+		LifecycleContext: context.WithoutCancel(ctx),
+		Secrets:          plugin.ExtractWriteOnlySecretsFromArchive(loaded.Archive, o.opts.AccessChecker, cfg.PluginID, instID, cfg.Options),
+		AttachmentStore:  o.attStore,
+		KVStore:          o.kvStore,
+		CollectionStore:  colStore,
+		HostModules:      o.opts.HostModules,
+		AccessChecker:    o.opts.AccessChecker,
+		LogSink:          o.pluginLogSink,
+		TimerWheel:       o.wheel,
+		SpaceNet:         o.spaceNet,
 	})
 	if err != nil {
 		return nil, err
@@ -979,21 +996,29 @@ func (o *Orchestrator) startBridgePlugin(ctx context.Context, cfg config.PluginC
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	loaded, err := o.opts.PluginSource.LoadPlugin(ctx, cfg.PluginID)
+	if err != nil {
+		return nil, err
+	}
+	if loaded == nil || loaded.Archive == nil {
+		return nil, fmt.Errorf("plugin %q returned empty archive", cfg.PluginID)
+	}
 	instID := "bridge-" + cfg.ID
-	colStore := o.buildCollectionStore(cfg.PluginID)
-	// Decouple the plugin VM lifetime from o.ctx so bridge.Adapter.Stop() can invoke Lua stop()
-	// before terminating the instance cleanly.
-	inst, err := plugin.StartFromSource(context.WithoutCancel(ctx), o.opts.PluginSource, cfg.PluginID, plugin.InstanceConfig{
-		InstanceID:      instID,
-		Secrets:         plugin.ExtractWriteOnlySecretsFromSource(ctx, o.opts.PluginSource, o.opts.AccessChecker, cfg.PluginID, instID, cfg.Options),
-		KVStore:         o.kvStore,
-		CollectionStore: colStore,
-		HostAPIHandler:  o.HandleControl,
-		HostModules:     o.opts.HostModules,
-		AccessChecker:   o.opts.AccessChecker,
-		LogSink:         o.pluginLogSink,
-		TimerWheel:      o.wheel,
-		SpaceNet:        o.spaceNet,
+	colStore := o.buildCollectionStoreFromArchive(loaded.Archive)
+	// Preserve startup cancellation for loading/compilation, while decoupling post-startup
+	// VM lifetime from o.ctx so bridge.Adapter.Stop() can invoke Lua stop() before teardown.
+	inst, err := plugin.StartLoaded(ctx, loaded, plugin.InstanceConfig{
+		InstanceID:       instID,
+		LifecycleContext: context.WithoutCancel(ctx),
+		Secrets:          plugin.ExtractWriteOnlySecretsFromArchive(loaded.Archive, o.opts.AccessChecker, cfg.PluginID, instID, cfg.Options),
+		KVStore:          o.kvStore,
+		CollectionStore:  colStore,
+		HostAPIHandler:   o.HandleControl,
+		HostModules:      o.opts.HostModules,
+		AccessChecker:    o.opts.AccessChecker,
+		LogSink:          o.pluginLogSink,
+		TimerWheel:       o.wheel,
+		SpaceNet:         o.spaceNet,
 	})
 	if err != nil {
 		return nil, err
@@ -1010,16 +1035,12 @@ func (o *Orchestrator) startBridgePlugin(ctx context.Context, cfg config.PluginC
 	return &bridgeSlot{cfg: cfg, adapter: ad}, nil
 }
 
-func (o *Orchestrator) buildCollectionStore(pluginID string) host.CollectionStore {
-	if o.opts.PluginSource == nil {
+func (o *Orchestrator) buildCollectionStoreFromArchive(arc *plugin.Archive) host.CollectionStore {
+	if arc == nil || arc.Manifest == nil || len(arc.Manifest.Collections) == 0 {
 		return nil
 	}
-	loaded, err := o.opts.PluginSource.LoadPlugin(context.Background(), pluginID)
-	if err != nil || loaded == nil || loaded.Archive == nil || loaded.Archive.Manifest == nil || len(loaded.Archive.Manifest.Collections) == 0 {
-		return nil
-	}
-	schemas := make(map[string]map[string]string, len(loaded.Archive.Manifest.Collections))
-	for name, spec := range loaded.Archive.Manifest.Collections {
+	schemas := make(map[string]map[string]string, len(arc.Manifest.Collections))
+	for name, spec := range arc.Manifest.Collections {
 		schemas[name] = spec.Indexes
 	}
 	return storage.NewPluginCollectionStore(o.dbSrc, schemas)
@@ -1825,8 +1846,12 @@ func (o *Orchestrator) HandleControl(ctx context.Context, method string, params 
 		o.mu.RLock()
 		cfg := o.cfg
 		o.mu.RUnlock()
+		masked, err := o.maskConfigSecrets(ctx, cfg)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{
-			"config":   o.maskConfigSecrets(cfg),
+			"config":   masked,
 			"revision": cfg.Revision,
 		}, nil
 
@@ -1917,7 +1942,10 @@ func (o *Orchestrator) handleConfigSave(ctx context.Context, params map[string]a
 	cur := o.cfg
 	o.mu.RUnlock()
 
-	merged := o.mergeConfigSecrets(cur, incoming)
+	merged, err := o.mergeConfigSecrets(ctx, cur, incoming)
+	if err != nil {
+		return nil, err
+	}
 	saved, err := o.opts.ConfigSource.Save(ctx, merged, expectedRev)
 	if err != nil {
 		return nil, err
@@ -1925,8 +1953,12 @@ func (o *Orchestrator) handleConfigSave(ctx context.Context, params map[string]a
 	if err := o.ApplyConfig(ctx, saved); err != nil {
 		return nil, err
 	}
+	masked, err := o.maskConfigSecrets(ctx, saved)
+	if err != nil {
+		return nil, err
+	}
 	return map[string]any{
-		"config":   o.maskConfigSecrets(saved),
+		"config":   masked,
 		"revision": saved.Revision,
 	}, nil
 }
@@ -1978,34 +2010,102 @@ func asInt64Param(v any) (int64, bool) {
 	}
 }
 
-func (o *Orchestrator) writeOnlyFields(pluginID string) []string {
-	return plugin.WriteOnlyFieldsFromSource(context.Background(), o.opts.PluginSource, pluginID)
+type writeOnlyFieldCache struct {
+	src     plugin.Source
+	listed  bool
+	summary map[string][]string
+	loaded  map[string][]string
 }
 
-func (o *Orchestrator) maskConfigSecrets(cfg config.Config) config.Config {
+func (c *writeOnlyFieldCache) fieldsFor(ctx context.Context, pluginID string) ([]string, error) {
+	if fields, ok := c.loaded[pluginID]; ok {
+		return fields, nil
+	}
+	if c.src == nil {
+		return nil, errors.New("orchestrator: nil plugin source")
+	}
+	if !c.listed {
+		recs, err := c.src.ListPlugins(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("resolve plugin secret metadata: %w", err)
+		}
+		c.summary = make(map[string][]string, len(recs))
+		for _, r := range recs {
+			if len(r.WriteOnlyFields) > 0 {
+				c.summary[r.ID] = slices.Clone(r.WriteOnlyFields)
+			}
+		}
+		c.listed = true
+	}
+	if fields, ok := c.summary[pluginID]; ok {
+		if c.loaded == nil {
+			c.loaded = make(map[string][]string)
+		}
+		c.loaded[pluginID] = fields
+		return fields, nil
+	}
+	lp, err := c.src.LoadPlugin(ctx, pluginID)
+	if err != nil {
+		return nil, fmt.Errorf("resolve secret metadata for plugin %q: %w", pluginID, err)
+	}
+	if lp == nil || lp.Archive == nil || lp.Archive.Manifest == nil {
+		return nil, fmt.Errorf("resolve secret metadata for plugin %q: empty manifest", pluginID)
+	}
+	fields := lp.Archive.Manifest.WriteOnlyFields()
+	if c.loaded == nil {
+		c.loaded = make(map[string][]string)
+	}
+	c.loaded[pluginID] = fields
+	return fields, nil
+}
+
+func (o *Orchestrator) maskConfigSecrets(ctx context.Context, cfg config.Config) (config.Config, error) {
+	cache := &writeOnlyFieldCache{src: o.opts.PluginSource}
 	out := cfg
 	out.Agents = slices.Clone(cfg.Agents)
 	for i := range out.Agents {
 		out.Agents[i].Channels = slices.Clone(out.Agents[i].Channels)
 		for j := range out.Agents[i].Channels {
 			p := &out.Agents[i].Channels[j]
-			p.Options = config.MaskSecrets(p.Options, o.writeOnlyFields(p.PluginID))
+			if len(p.Options) == 0 {
+				continue
+			}
+			fields, err := cache.fieldsFor(ctx, p.PluginID)
+			if err != nil {
+				return config.Config{}, err
+			}
+			p.Options = config.MaskSecrets(p.Options, fields)
 		}
 		out.Agents[i].Harnesses = slices.Clone(out.Agents[i].Harnesses)
 		for j := range out.Agents[i].Harnesses {
 			p := &out.Agents[i].Harnesses[j]
-			p.Options = config.MaskSecrets(p.Options, o.writeOnlyFields(p.PluginID))
+			if len(p.Options) == 0 {
+				continue
+			}
+			fields, err := cache.fieldsFor(ctx, p.PluginID)
+			if err != nil {
+				return config.Config{}, err
+			}
+			p.Options = config.MaskSecrets(p.Options, fields)
 		}
 	}
 	out.Bridges = slices.Clone(cfg.Bridges)
 	for i := range out.Bridges {
 		p := &out.Bridges[i]
-		p.Options = config.MaskSecrets(p.Options, o.writeOnlyFields(p.PluginID))
+		if len(p.Options) == 0 {
+			continue
+		}
+		fields, err := cache.fieldsFor(ctx, p.PluginID)
+		if err != nil {
+			return config.Config{}, err
+		}
+		p.Options = config.MaskSecrets(p.Options, fields)
 	}
-	return out
+	return out, nil
 }
 
-func (o *Orchestrator) mergeConfigSecrets(cur, incoming config.Config) config.Config {
+func (o *Orchestrator) mergeConfigSecrets(ctx context.Context, cur, incoming config.Config) (config.Config, error) {
+	cache := &writeOnlyFieldCache{src: o.opts.PluginSource}
 	curAgents := make(map[string]config.AgentConfig, len(cur.Agents))
 	for _, a := range cur.Agents {
 		curAgents[a.ID] = a
@@ -2032,26 +2132,38 @@ func (o *Orchestrator) mergeConfigSecrets(cur, incoming config.Config) config.Co
 		out.Agents[i].Channels = slices.Clone(out.Agents[i].Channels)
 		for j := range out.Agents[i].Channels {
 			p := &out.Agents[i].Channels[j]
-			if prev, ok := oldChans[p.ID]; ok && prev.PluginID == p.PluginID {
-				p.Options = config.MergePreservingSecrets(prev.Options, p.Options, o.writeOnlyFields(p.PluginID))
+			if prev, ok := oldChans[p.ID]; ok && prev.PluginID == p.PluginID && len(prev.Options) > 0 {
+				fields, err := cache.fieldsFor(ctx, p.PluginID)
+				if err != nil {
+					return config.Config{}, err
+				}
+				p.Options = config.MergePreservingSecrets(prev.Options, p.Options, fields)
 			}
 		}
 		out.Agents[i].Harnesses = slices.Clone(out.Agents[i].Harnesses)
 		for j := range out.Agents[i].Harnesses {
 			p := &out.Agents[i].Harnesses[j]
-			if prev, ok := oldHarns[p.ID]; ok && prev.PluginID == p.PluginID {
-				p.Options = config.MergePreservingSecrets(prev.Options, p.Options, o.writeOnlyFields(p.PluginID))
+			if prev, ok := oldHarns[p.ID]; ok && prev.PluginID == p.PluginID && len(prev.Options) > 0 {
+				fields, err := cache.fieldsFor(ctx, p.PluginID)
+				if err != nil {
+					return config.Config{}, err
+				}
+				p.Options = config.MergePreservingSecrets(prev.Options, p.Options, fields)
 			}
 		}
 	}
 	out.Bridges = slices.Clone(incoming.Bridges)
 	for i := range out.Bridges {
 		p := &out.Bridges[i]
-		if prev, ok := curBridges[p.ID]; ok && prev.PluginID == p.PluginID {
-			p.Options = config.MergePreservingSecrets(prev.Options, p.Options, o.writeOnlyFields(p.PluginID))
+		if prev, ok := curBridges[p.ID]; ok && prev.PluginID == p.PluginID && len(prev.Options) > 0 {
+			fields, err := cache.fieldsFor(ctx, p.PluginID)
+			if err != nil {
+				return config.Config{}, err
+			}
+			p.Options = config.MergePreservingSecrets(prev.Options, p.Options, fields)
 		}
 	}
-	return out
+	return out, nil
 }
 
 func (o *Orchestrator) ensureBCCShim() (string, error) {

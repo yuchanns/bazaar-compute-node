@@ -737,3 +737,156 @@ func TestSDKHandleControlConfigSaveEnforcesInt64ExpectedRevision(t *testing.T) {
 		t.Fatalf("expected revision 2, got %#v", res2)
 	}
 }
+
+type failingPluginSource struct {
+	listErr error
+	loadErr error
+	blockCh <-chan struct{}
+	inner   bcn.PluginSource
+}
+
+func (f *failingPluginSource) LoadPlugin(ctx context.Context, id string) (*bcn.PluginSpec, error) {
+	if f.blockCh != nil {
+		select {
+		case <-f.blockCh:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if f.loadErr != nil {
+		return nil, f.loadErr
+	}
+	return f.inner.LoadPlugin(ctx, id)
+}
+
+func (f *failingPluginSource) ListPlugins(ctx context.Context) ([]bcn.PluginSummary, error) {
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	return f.inner.ListPlugins(ctx)
+}
+
+func TestSDKMemoryExecOverridesStartupCancellationAndSecretMaskFailClosed(t *testing.T) {
+	ctx := t.Context()
+
+	// 1. MemoryPluginSource preserves ExecOverrides across LoadPlugin roundtrip.
+	memSrc, err := bcn.MemoryPluginSource(bcn.PluginSpec{
+		ID:            "exec-bridge",
+		Kind:          bcn.KindBridge,
+		ExecOverrides: map[string]string{"mytool": "/opt/custom/mytool"},
+		Files: map[string][]byte{
+			"index.lua": []byte("local M = {}; function M.start() return {} end; function M.stop() return {} end; return M"),
+		},
+	})
+	if err != nil {
+		t.Fatalf("MemoryPluginSource: %v", err)
+	}
+	spec, err := memSrc.LoadPlugin(ctx, "exec-bridge")
+	if err != nil {
+		t.Fatalf("LoadPlugin(exec-bridge): %v", err)
+	}
+	if spec.ExecOverrides["mytool"] != "/opt/custom/mytool" {
+		t.Fatalf("expected ExecOverrides preserved in MemoryPluginSource, got %#v", spec.ExecOverrides)
+	}
+
+	// 2. Startup cancellation aborts a blocked custom PluginSource.LoadPlugin during Node.Start.
+	home1 := t.TempDir()
+	stDB1, err := sqlitetest.Open(ctx, filepath.Join(home1, "cancel.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	blockCh := make(chan struct{})
+	defer close(blockCh)
+	cancelCfg := bcn.DefaultConfig()
+	cancelCfg.Agents = []bcn.AgentConfig{{
+		ID:      bcn.NewAgentID(),
+		Name:    "slow_agent",
+		Mode:    bcn.ModeSession,
+		Sandbox: bcn.SandboxWorkspaceWrite,
+		Channels: []bcn.PluginConfig{{
+			ID:       "c1",
+			PluginID: "slow-channel",
+		}},
+		Harnesses: []bcn.PluginConfig{{
+			ID:       "h1",
+			PluginID: "slow-harness",
+		}},
+	}}
+	slowNode, err := bcn.New(
+		bcn.WithHomeDir(home1),
+		bcn.WithConfigSource(bcn.StaticConfigSource(cancelCfg)),
+		bcn.WithDBSource(bcn.NewDB(stDB1.SQL, bcn.NewSQLiteDialect())),
+		bcn.WithPluginSource(&failingPluginSource{blockCh: blockCh}),
+	)
+	if err != nil {
+		t.Fatalf("bcn.New(slowNode): %v", err)
+	}
+	defer func() { _ = slowNode.Close() }()
+	startCtx, cancel := context.WithTimeout(ctx, 120*time.Millisecond)
+	defer cancel()
+	if err := slowNode.Start(startCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected Node.Start to abort with context.DeadlineExceeded when PluginSource blocks, got %v", err)
+	}
+
+	// 3. config.get fails closed when secret metadata cannot be resolved from PluginSource.
+	home2 := t.TempDir()
+	stDB2, err := sqlitetest.Open(ctx, filepath.Join(home2, "mask.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var failLookups atomic.Bool
+	baseSrc, err := bcn.MemoryPluginSource(bcn.PluginSpec{
+		ID:        "secret-bridge",
+		Kind:      bcn.KindBridge,
+		WriteOnly: []string{"apiSecret"},
+		Files: map[string][]byte{
+			"index.lua": []byte("local M = {}; function M.start() return {} end; function M.stop() return {} end; return M"),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dynSrc := &dynamicFailSource{base: baseSrc, fail: &failLookups}
+	secCfg := bcn.DefaultConfig()
+	secCfg.Bridges = []bcn.PluginConfig{{
+		ID:       "b1",
+		PluginID: "secret-bridge",
+		Options:  map[string]any{"apiSecret": "super-secret-value"},
+	}}
+	secNode, err := bcn.New(
+		bcn.WithHomeDir(home2),
+		bcn.WithConfigSource(bcn.StaticConfigSource(secCfg)),
+		bcn.WithDBSource(bcn.NewDB(stDB2.SQL, bcn.NewSQLiteDialect())),
+		bcn.WithPluginSource(dynSrc),
+	)
+	if err != nil {
+		t.Fatalf("bcn.New(secNode): %v", err)
+	}
+	defer func() { _ = secNode.Close() }()
+	if err := secNode.Start(ctx); err != nil {
+		t.Fatalf("secNode.Start: %v", err)
+	}
+	failLookups.Store(true)
+	if _, err := secNode.HandleControl(ctx, "config.get", nil); err == nil {
+		t.Fatal("expected config.get to fail closed when PluginSource metadata lookup fails")
+	}
+}
+
+type dynamicFailSource struct {
+	base bcn.PluginSource
+	fail *atomic.Bool
+}
+
+func (d *dynamicFailSource) LoadPlugin(ctx context.Context, id string) (*bcn.PluginSpec, error) {
+	if d.fail.Load() {
+		return nil, errors.New("transient plugin source failure")
+	}
+	return d.base.LoadPlugin(ctx, id)
+}
+
+func (d *dynamicFailSource) ListPlugins(ctx context.Context) ([]bcn.PluginSummary, error) {
+	if d.fail.Load() {
+		return nil, errors.New("transient plugin source failure")
+	}
+	return d.base.ListPlugins(ctx)
+}

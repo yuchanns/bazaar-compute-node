@@ -72,14 +72,15 @@ func (s *diskPluginSource) ListPlugins(ctx context.Context) ([]bcn.PluginSummary
 	out := make([]bcn.PluginSummary, len(recs))
 	for i, r := range recs {
 		out[i] = bcn.PluginSummary{
-			ID:          r.ID,
-			Name:        r.Name,
-			Description: r.Description,
-			Kind:        bcn.PluginKind(r.Kind),
-			Version:     r.Version,
-			Source:      r.Source,
-			Enabled:     r.Enabled,
-			Status:      string(r.Status),
+			ID:              r.ID,
+			Name:            r.Name,
+			Description:     r.Description,
+			Kind:            bcn.PluginKind(r.Kind),
+			Version:         r.Version,
+			Source:          r.Source,
+			Enabled:         r.Enabled,
+			Status:          string(r.Status),
+			WriteOnlyFields: slices.Clone(r.WriteOnlyFields),
 		}
 	}
 	return out, nil

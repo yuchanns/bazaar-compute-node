@@ -117,17 +117,17 @@ return M
 		t.Fatalf("NewMemorySource: %v", err)
 	}
 
-	combined := plugin.CombineSources(fsSrc, memSrc)
-	list, err := combined.ListPlugins(ctx)
-	if err != nil {
-		t.Fatalf("ListPlugins: %v", err)
+	fsList, err := fsSrc.ListPlugins(ctx)
+	if err != nil || len(fsList) != 1 {
+		t.Fatalf("fsSrc.ListPlugins: len=%d err=%v", len(fsList), err)
 	}
-	if len(list) != 2 {
-		t.Fatalf("expected 2 plugins in combined source, got %d", len(list))
+	memList, err := memSrc.ListPlugins(ctx)
+	if err != nil || len(memList) != 1 {
+		t.Fatalf("memSrc.ListPlugins: len=%d err=%v", len(memList), err)
 	}
 
 	// Start the in-memory bridge with default AllowAllAccessChecker (no [permissions] or private_hosts needed).
-	memInst, err := plugin.StartFromSource(ctx, combined, "mem-bridge", plugin.InstanceConfig{
+	memInst, err := plugin.StartFromSource(ctx, memSrc, "mem-bridge", plugin.InstanceConfig{
 		InstanceID: "inst-mem-1",
 	})
 	if err != nil {
@@ -143,7 +143,7 @@ return M
 	}
 
 	// Start the fs.FS channel plugin and exercise Sync + Async host module calls.
-	inst, err := plugin.StartFromSource(ctx, combined, "emb-channel", plugin.InstanceConfig{
+	inst, err := plugin.StartFromSource(ctx, fsSrc, "emb-channel", plugin.InstanceConfig{
 		InstanceID:  "inst-emb-1",
 		HostModules: mods,
 	})
@@ -321,6 +321,61 @@ return M
 	rm, _ := res.(map[string]any)
 	if rm["ok"] != false || !strings.Contains(fmt.Sprint(rm["err"]), "network denied by custom checker") {
 		t.Fatalf("expected custom AccessChecker to block HTTP request, got %#v", res)
+	}
+}
+
+func TestAccessCheckerDeniesStorageAndSecretsModules(t *testing.T) {
+	ctx := t.Context()
+	src, err := plugin.NewMemorySource(plugin.PluginSpec{
+		ID:          "storage-bridge",
+		Kind:        plugin.KindBridge,
+		Collections: map[string]map[string]string{"items": {"name": "string"}},
+		Files: map[string][]byte{
+			"index.lua": []byte(`
+local M = {}
+function M.start()
+	local okKV = pcall(require, "bazaar.kv")
+	local okCol = pcall(require, "bazaar.collections")
+	local okSec = pcall(require, "bazaar.secrets")
+	return { kv = okKV, col = okCol, sec = okSec }
+end
+function M.stop() return {} end
+return M
+`),
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMemorySource: %v", err)
+	}
+	denyStorage := func(req host.AccessRequest) error {
+		if req.Action == host.AccessModule {
+			switch req.Target {
+			case "bazaar.kv", "bazaar.collections", "bazaar.secrets":
+				return errors.New("denied " + req.Target)
+			}
+		}
+		return nil
+	}
+	inst, err := plugin.StartFromSource(ctx, src, "storage-bridge", plugin.InstanceConfig{
+		InstanceID:    "st-1",
+		Secrets:       map[string]string{"token": "top-secret-token-value"},
+		AccessChecker: denyStorage,
+	})
+	if err != nil {
+		t.Fatalf("StartFromSource: %v", err)
+	}
+	defer inst.Stop()
+	got, err := inst.Call(ctx, "start")
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	m, _ := got.(map[string]any)
+	if m["kv"] != false || m["col"] != false || m["sec"] != false {
+		t.Fatalf("expected denied storage/secrets modules to fail require, got %#v", got)
+	}
+	// Secret redaction remains active even when bazaar.secrets module is denied.
+	if redacted := inst.Redact("leak top-secret-token-value here"); strings.Contains(redacted, "top-secret-token-value") {
+		t.Fatalf("expected instance secret to remain redacted, got %q", redacted)
 	}
 }
 

@@ -33,14 +33,15 @@ type PluginSpec struct {
 
 // PluginSummary is a lightweight metadata entry returned by PluginSource.ListPlugins.
 type PluginSummary struct {
-	ID          string     `json:"id"`
-	Name        string     `json:"name"`
-	Description string     `json:"description,omitempty"`
-	Kind        PluginKind `json:"kind"`
-	Version     string     `json:"version"`
-	Source      string     `json:"source,omitempty"`
-	Enabled     bool       `json:"enabled"`
-	Status      string     `json:"status,omitempty"`
+	ID              string     `json:"id"`
+	Name            string     `json:"name"`
+	Description     string     `json:"description,omitempty"`
+	Kind            PluginKind `json:"kind"`
+	Version         string     `json:"version"`
+	Source          string     `json:"source,omitempty"`
+	Enabled         bool       `json:"enabled"`
+	Status          string     `json:"status,omitempty"`
+	WriteOnlyFields []string   `json:"writeOnlyFields,omitempty"`
 }
 
 // PluginSource resolves plugin bundles by ID and lists available plugins.
@@ -83,17 +84,6 @@ func FSPluginSource(fsys fs.FS) (PluginSource, error) {
 	return &internalSourceWrapper{inner: src}, nil
 }
 
-// CombinePluginSources layers multiple PluginSource implementations in priority order (first match wins).
-func CombinePluginSources(sources ...PluginSource) PluginSource {
-	adapted := make([]plugin.Source, 0, len(sources))
-	for _, s := range sources {
-		if s != nil {
-			adapted = append(adapted, toInternalPluginSource(s))
-		}
-	}
-	return &internalSourceWrapper{inner: plugin.CombineSources(adapted...)}
-}
-
 type internalSourceWrapper struct {
 	inner plugin.Source
 }
@@ -114,14 +104,15 @@ func (w *internalSourceWrapper) ListPlugins(ctx context.Context) ([]PluginSummar
 	out := make([]PluginSummary, len(recs))
 	for i, r := range recs {
 		out[i] = PluginSummary{
-			ID:          r.ID,
-			Name:        r.Name,
-			Description: r.Description,
-			Kind:        PluginKind(r.Kind),
-			Version:     r.Version,
-			Source:      r.Source,
-			Enabled:     r.Enabled,
-			Status:      string(r.Status),
+			ID:              r.ID,
+			Name:            r.Name,
+			Description:     r.Description,
+			Kind:            PluginKind(r.Kind),
+			Version:         r.Version,
+			Source:          r.Source,
+			Enabled:         r.Enabled,
+			Status:          string(r.Status),
+			WriteOnlyFields: slices.Clone(r.WriteOnlyFields),
 		}
 	}
 	return out, nil
@@ -196,14 +187,15 @@ func (a *pluginSourceAdapter) ListPlugins(ctx context.Context) ([]plugin.Receipt
 			status = plugin.StatusApproved
 		}
 		out[i] = plugin.Receipt{
-			ID:          it.ID,
-			Name:        it.Name,
-			Description: it.Description,
-			Kind:        plugin.Kind(it.Kind),
-			Version:     it.Version,
-			Source:      it.Source,
-			Enabled:     it.Enabled,
-			Status:      status,
+			ID:              it.ID,
+			Name:            it.Name,
+			Description:     it.Description,
+			Kind:            plugin.Kind(it.Kind),
+			Version:         it.Version,
+			Source:          it.Source,
+			Enabled:         it.Enabled,
+			Status:          status,
+			WriteOnlyFields: slices.Clone(it.WriteOnlyFields),
 		}
 	}
 	return out, nil
@@ -226,17 +218,23 @@ func toInternalPluginSpec(s PluginSpec) plugin.PluginSpec {
 			cols[cn] = idxCopy
 		}
 	}
+	var execOverrides map[string]string
+	if len(s.ExecOverrides) > 0 {
+		execOverrides = make(map[string]string, len(s.ExecOverrides))
+		maps.Copy(execOverrides, s.ExecOverrides)
+	}
 	return plugin.PluginSpec{
-		ID:           s.ID,
-		Name:         s.Name,
-		Description:  s.Description,
-		Kind:         plugin.Kind(s.Kind),
-		Version:      s.Version,
-		Main:         s.Main,
-		Capabilities: slices.Clone(s.Capabilities),
-		Files:        files,
-		WriteOnly:    slices.Clone(s.WriteOnly),
-		Collections:  cols,
+		ID:            s.ID,
+		Name:          s.Name,
+		Description:   s.Description,
+		Kind:          plugin.Kind(s.Kind),
+		Version:       s.Version,
+		Main:          s.Main,
+		Capabilities:  slices.Clone(s.Capabilities),
+		Files:         files,
+		WriteOnly:     slices.Clone(s.WriteOnly),
+		Collections:   cols,
+		ExecOverrides: execOverrides,
 	}
 }
 

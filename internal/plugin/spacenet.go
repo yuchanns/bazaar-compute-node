@@ -334,18 +334,28 @@ func (s *pluginActorService) Init(actor *spnrt.Actor, launchToken string) error 
 		}))
 	}
 
+	for _, v := range spec.cfg.Secrets {
+		inst.redactor.Add(v)
+	}
+
 	if err := loop.RegisterTaskModule(); err != nil {
 		return err
 	}
 	inst.timerMgr = host.NewTimerManager(loop, spec.instCtx, spec.cfg.TimerWheel)
-	if err := inst.timerMgr.RegisterModule(); err != nil {
-		return err
+	if allowModule("bazaar.timers") {
+		if err := inst.timerMgr.RegisterModule(); err != nil {
+			return err
+		}
 	}
-	if err := preloadMap("bazaar.log", host.NewLogNamespace(state, spec.arc.Manifest.ID, spec.instID, inst.redactor, spec.cfg.LogSink)); err != nil {
-		return err
+	if allowModule("bazaar.log") {
+		if err := preloadMap("bazaar.log", host.NewLogNamespace(state, spec.arc.Manifest.ID, spec.instID, inst.redactor, spec.cfg.LogSink)); err != nil {
+			return err
+		}
 	}
-	if err := preloadMap("bazaar.secrets", host.NewSecretsNamespace(spec.cfg.Secrets, inst.redactor)); err != nil {
-		return err
+	if allowModule("bazaar.secrets") {
+		if err := preloadMap("bazaar.secrets", host.NewSecretsNamespace(spec.cfg.Secrets, inst.redactor)); err != nil {
+			return err
+		}
 	}
 
 	if allowModule("bazaar.http") {
@@ -386,15 +396,17 @@ func (s *pluginActorService) Init(actor *spnrt.Actor, launchToken string) error 
 		}
 	}
 
-	kvStore := spec.cfg.KVStore
-	if kvStore == nil {
-		kvStore = host.NewMemoryKVStore()
-	}
-	if err := host.RegisterKVModule(loop, spec.instCtx, kvStore, spec.arc.Manifest.ID, spec.instID); err != nil {
-		return err
+	if allowModule("bazaar.kv") {
+		kvStore := spec.cfg.KVStore
+		if kvStore == nil {
+			kvStore = host.NewMemoryKVStore()
+		}
+		if err := host.RegisterKVModule(loop, spec.instCtx, kvStore, spec.arc.Manifest.ID, spec.instID); err != nil {
+			return err
+		}
 	}
 
-	if len(policy.Collections) > 0 {
+	if len(policy.Collections) > 0 && allowModule("bazaar.collections") {
 		colStore := spec.cfg.CollectionStore
 		if colStore == nil {
 			colStore = host.NewMemoryCollectionStore()

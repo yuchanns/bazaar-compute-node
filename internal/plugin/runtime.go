@@ -43,8 +43,9 @@ type Stats = luatask.Stats
 
 // InstanceConfig configures a resident SpaceNet-hosted moelua plugin actor.
 type InstanceConfig struct {
-	InstanceID      string
-	MemoryLimit     int64
+	InstanceID       string
+	LifecycleContext context.Context
+	MemoryLimit      int64
 	WorkspaceDir    string
 	Secrets         map[string]string
 	AttachmentStore host.AttachmentStore
@@ -122,9 +123,7 @@ func StartInstance(ctx context.Context, store *PackageStore, id string, cfg Inst
 	return StartFromSource(ctx, store, id, cfg)
 }
 
-// StartFromSource resolves id from src, validates startup and module access through cfg.AccessChecker
-// (defaulting to host.AllowAllAccessChecker when nil), compiles and verifies the Lua module, and starts
-// the resident SpaceNet plugin actor.
+// StartFromSource resolves id from src using ctx, then starts the loaded plugin via StartLoaded.
 func StartFromSource(ctx context.Context, src Source, id string, cfg InstanceConfig) (*Instance, error) {
 	if src == nil {
 		return nil, errors.New("plugin: nil plugin Source")
@@ -133,8 +132,21 @@ func StartFromSource(ctx context.Context, src Source, id string, cfg InstanceCon
 	if err != nil {
 		return nil, err
 	}
+	return StartLoaded(ctx, loaded, cfg)
+}
+
+// StartLoaded validates startup and module access through cfg.AccessChecker (defaulting to
+// host.AllowAllAccessChecker when nil), compiles and verifies the Lua module under ctx, and starts
+// the resident SpaceNet plugin actor. Post-startup VM lifetime is governed by cfg.LifecycleContext
+// when provided (otherwise ctx).
+func StartLoaded(ctx context.Context, loaded *LoadedPlugin, cfg InstanceConfig) (*Instance, error) {
 	if loaded == nil || loaded.Archive == nil || loaded.Archive.Manifest == nil {
 		return nil, errors.New("plugin: nil archive or manifest")
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 	arc := loaded.Archive
 	if !arc.Manifest.Kind.UsesCode() {
@@ -194,6 +206,11 @@ func StartFromSource(ctx context.Context, src Source, id string, cfg InstanceCon
 	if err != nil {
 		return nil, err
 	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 
 	snNode := cfg.SpaceNet
 	if snNode == nil {
@@ -212,7 +229,10 @@ func StartFromSource(ctx context.Context, src Source, id string, cfg InstanceCon
 		memLimit = DefaultMemoryLimit
 	}
 
-	parent := ctx
+	parent := cfg.LifecycleContext
+	if parent == nil {
+		parent = ctx
+	}
 	if parent == nil {
 		parent = context.Background()
 	}

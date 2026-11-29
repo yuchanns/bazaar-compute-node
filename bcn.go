@@ -80,9 +80,9 @@ func WithDBSource(src DBSource) Option {
 }
 
 // WithPluginSource sets the PluginSource resolving plugin bundles by ID and listing available plugins.
-// Built-in implementations include MemoryPluginSource, FSPluginSource, and CombinePluginSources;
-// callers may also provide any custom PluginSource implementation. When omitted, the Node starts
-// with an empty in-memory PluginSource and never reads ~/.bcn/plugins/ from disk.
+// Built-in implementations include MemoryPluginSource and FSPluginSource; callers may also provide
+// any custom PluginSource implementation. When omitted, the Node starts with an empty in-memory
+// PluginSource and never reads ~/.bcn/plugins/ from disk.
 func WithPluginSource(src PluginSource) Option {
 	return func(o *nodeOptions) error {
 		if src == nil {

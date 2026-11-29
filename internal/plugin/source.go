@@ -40,16 +40,17 @@ type UpdateChecker interface {
 
 // PluginSpec defines a plugin purely in memory (no plugin.toml or filesystem required).
 type PluginSpec struct {
-	ID           string
-	Name         string
-	Description  string
-	Kind         Kind
-	Version      string
-	Main         string
-	Capabilities []string
-	Files        map[string][]byte
-	WriteOnly    []string
-	Collections  map[string]map[string]string
+	ID            string
+	Name          string
+	Description   string
+	Kind          Kind
+	Version       string
+	Main          string
+	Capabilities  []string
+	Files         map[string][]byte
+	WriteOnly     []string
+	Collections   map[string]map[string]string
+	ExecOverrides map[string]string
 }
 
 // MemorySource is an in-memory Source constructed from Go PluginSpec definitions
@@ -178,13 +179,19 @@ func (m *MemorySource) Add(spec PluginSpec) error {
 		WriteOnlyFields: manifest.WriteOnlyFields(),
 	}
 
+	var execOverrides map[string]string
+	if len(spec.ExecOverrides) > 0 {
+		execOverrides = make(map[string]string, len(spec.ExecOverrides))
+		maps.Copy(execOverrides, spec.ExecOverrides)
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, dup := m.plugins[id]; dup {
 		return fmt.Errorf("plugin: duplicate plugin id %q in memory source", id)
 	}
 	m.order = append(m.order, id)
-	m.plugins[id] = &LoadedPlugin{Archive: arc}
+	m.plugins[id] = &LoadedPlugin{Archive: arc, ExecOverrides: execOverrides}
 	m.summary[id] = rec
 	return nil
 }
@@ -196,7 +203,15 @@ func (m *MemorySource) LoadPlugin(_ context.Context, id string) (*LoadedPlugin, 
 	if !ok || lp == nil {
 		return nil, fmt.Errorf("%w: %s", ErrNotInstalled, id)
 	}
-	return lp, nil
+	var overrides map[string]string
+	if len(lp.ExecOverrides) > 0 {
+		overrides = make(map[string]string, len(lp.ExecOverrides))
+		maps.Copy(overrides, lp.ExecOverrides)
+	}
+	return &LoadedPlugin{
+		Archive:       lp.Archive,
+		ExecOverrides: overrides,
+	}, nil
 }
 
 func (m *MemorySource) ListPlugins(_ context.Context) ([]Receipt, error) {
@@ -276,76 +291,33 @@ func (s *FSSource) ListPlugins(_ context.Context) ([]Receipt, error) {
 	return out, nil
 }
 
-// CompositeSource resolves plugins across multiple sources in priority order.
-type CompositeSource struct {
-	sources []Source
-}
-
-// CombineSources layers multiple Sources in priority order (first match wins).
-func CombineSources(sources ...Source) Source {
-	var clean []Source
-	for _, s := range sources {
-		if s != nil {
-			clean = append(clean, s)
-		}
-	}
-	if len(clean) == 1 {
-		return clean[0]
-	}
-	return &CompositeSource{sources: clean}
-}
-
-func (c *CompositeSource) LoadPlugin(ctx context.Context, id string) (*LoadedPlugin, error) {
-	for _, src := range c.sources {
-		lp, err := src.LoadPlugin(ctx, id)
-		if err == nil {
-			return lp, nil
-		}
-		if !errors.Is(err, ErrNotInstalled) {
-			return nil, err
-		}
-	}
-	return nil, fmt.Errorf("%w: %s", ErrNotInstalled, id)
-}
-
-func (c *CompositeSource) ListPlugins(ctx context.Context) ([]Receipt, error) {
-	merged := make(map[string]Receipt)
-	for _, src := range c.sources {
-		list, err := src.ListPlugins(ctx)
-		if err != nil {
-			return nil, err
-		}
-		for _, r := range list {
-			if _, exists := merged[r.ID]; !exists {
-				merged[r.ID] = r
-			}
-		}
-	}
-	out := make([]Receipt, 0, len(merged))
-	for _, r := range merged {
-		out = append(out, r)
-	}
-	slices.SortFunc(out, func(a, b Receipt) int {
-		return strings.Compare(a.ID, b.ID)
-	})
-	return out, nil
-}
-
 // WriteOnlyFieldsFromSource returns manifest-declared write_only config fields for pluginID.
-func WriteOnlyFieldsFromSource(ctx context.Context, src Source, pluginID string) []string {
+// It consults ListPlugins metadata first (so disk receipts keep redaction working even if an
+// archive is missing) and falls back to LoadPlugin, failing closed on any lookup error.
+func WriteOnlyFieldsFromSource(ctx context.Context, src Source, pluginID string) ([]string, error) {
 	if src == nil || pluginID == "" {
-		return nil
+		return nil, errors.New("plugin: nil source or empty plugin id")
+	}
+	recs, err := src.ListPlugins(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range recs {
+		if r.ID == pluginID && len(r.WriteOnlyFields) > 0 {
+			return slices.Clone(r.WriteOnlyFields), nil
+		}
 	}
 	lp, err := src.LoadPlugin(ctx, pluginID)
-	if err != nil || lp == nil || lp.Archive == nil || lp.Archive.Manifest == nil {
-		return nil
+	if err != nil {
+		return nil, err
 	}
-	return lp.Archive.Manifest.WriteOnlyFields()
+	if lp == nil || lp.Archive == nil || lp.Archive.Manifest == nil {
+		return nil, fmt.Errorf("plugin: %q returned empty manifest", pluginID)
+	}
+	return lp.Archive.Manifest.WriteOnlyFields(), nil
 }
 
-// ExtractWriteOnlySecretsFromSource extracts write_only secret values for pluginID using src.
-// Environment variable references (*Env / *_env) are resolved via os.Getenv only when checker
-// allows AccessEnv (defaulting to host.AllowAllAccessChecker when checker is nil).
+// ExtractWriteOnlySecretsFromSource loads pluginID from src and extracts write_only secret values.
 func ExtractWriteOnlySecretsFromSource(
 	ctx context.Context,
 	src Source,
@@ -357,17 +329,32 @@ func ExtractWriteOnlySecretsFromSource(
 		return nil
 	}
 	lp, err := src.LoadPlugin(ctx, pluginID)
-	if err != nil || lp == nil || lp.Archive == nil || lp.Archive.Manifest == nil {
+	if err != nil || lp == nil {
 		return nil
 	}
-	fields := lp.Archive.Manifest.WriteOnlyFields()
+	return ExtractWriteOnlySecretsFromArchive(lp.Archive, checker, pluginID, instanceID, opts)
+}
+
+// ExtractWriteOnlySecretsFromArchive extracts write_only secret values for a loaded Archive.
+// Environment variable references (*Env / *_env) are resolved via os.Getenv only when checker
+// allows AccessEnv (defaulting to host.AllowAllAccessChecker when checker is nil).
+func ExtractWriteOnlySecretsFromArchive(
+	arc *Archive,
+	checker host.AccessChecker,
+	pluginID, instanceID string,
+	opts map[string]any,
+) map[string]string {
+	if len(opts) == 0 || arc == nil || arc.Manifest == nil || pluginID == "" {
+		return nil
+	}
+	fields := arc.Manifest.WriteOnlyFields()
 	if len(fields) == 0 {
 		return nil
 	}
 	if checker == nil {
 		checker = host.AllowAllAccessChecker
 	}
-	kindStr := string(lp.Archive.Manifest.Kind)
+	kindStr := string(arc.Manifest.Kind)
 	out := make(map[string]string)
 	for _, field := range fields {
 		if s, ok := opts[field].(string); ok && strings.TrimSpace(s) != "" {
@@ -643,7 +630,6 @@ func (s *PackageStore) CheckPluginUpdates(ctx context.Context) (any, error) {
 var (
 	_ Source        = (*MemorySource)(nil)
 	_ Source        = (*FSSource)(nil)
-	_ Source        = (*CompositeSource)(nil)
 	_ Source        = (*PackageStore)(nil)
 	_ UpdateChecker = (*PackageStore)(nil)
 )
