@@ -219,11 +219,13 @@ type Loop struct {
 	// Scheduler-owner-only state (never accessed concurrently).
 	nextOpID      int64
 	nextCallID    int64
+	nextHookID    int64
 	activeCallID  int64
 	activeIsChild bool
 	calls         map[int64]func(val any, err error)
 	callCtxs      map[int64]*callContextState
 	callCleanups  map[int64]func()
+	callOnCancels map[int64]map[int64]func()
 	drainPending  bool
 
 	// Lock-free cross-goroutine lifecycle and mailbox counters.
@@ -281,10 +283,11 @@ func New(actor *spnrt.Actor, state *moelua.State, opts Options) (*Loop, error) {
 		onIdle:       opts.OnIdle,
 		onWake:       opts.OnWake,
 		onClose:      opts.OnClose,
-		calls:        make(map[int64]func(any, error)),
-		callCtxs:     make(map[int64]*callContextState),
-		callCleanups: make(map[int64]func()),
-		doneCh:       make(chan struct{}),
+		calls:         make(map[int64]func(any, error)),
+		callCtxs:      make(map[int64]*callContextState),
+		callCleanups:  make(map[int64]func()),
+		callOnCancels: make(map[int64]map[int64]func()),
+		doneCh:        make(chan struct{}),
 	}
 
 	failInit := func(wrapErr error) (*Loop, error) {
@@ -317,6 +320,11 @@ func New(actor *spnrt.Actor, state *moelua.State, opts Options) (*Loop, error) {
 		if cleanup, cok := l.callCleanups[cid]; cok {
 			delete(l.callCleanups, cid)
 			cleanup()
+		}
+		if !callOK {
+			l.runCallCancelHooks(cid)
+		} else {
+			delete(l.callOnCancels, cid)
 		}
 		if !keepCtx {
 			delete(l.callCtxs, cid)
@@ -524,11 +532,15 @@ func (l *Loop) cleanupWithState(s *moelua.State, closeState bool) {
 		}
 		for cid, cb := range l.calls {
 			delete(l.calls, cid)
+			l.runCallCancelHooks(cid)
 			if cleanup, cok := l.callCleanups[cid]; cok {
 				delete(l.callCleanups, cid)
 				cleanup()
 			}
 			cb(nil, ErrLoopClosed)
+		}
+		for cid := range l.callOnCancels {
+			l.runCallCancelHooks(cid)
 		}
 		for _, st := range l.callCtxs {
 			if st != nil {
@@ -845,10 +857,55 @@ func (l *Loop) DispatchWithContext(ctx context.Context, fn moelua.Value, args []
 	return nil
 }
 
+// OnCurrentCallCancel registers a synchronous actor-loop cleanup callback invoked before
+// the currently active top-level Go->Lua call's completion callback settles on cancellation
+// or failure (B5 / F80: eliminates goroutine races with context.AfterFunc without locks).
+// Must be called on the scheduler goroutine. Returns (unregister, registered).
+func (l *Loop) OnCurrentCallCancel(fn func()) (func(), bool) {
+	cid := l.activeCallID
+	if cid <= 0 || l.activeIsChild || fn == nil {
+		return nil, false
+	}
+	l.nextHookID++
+	hid := l.nextHookID
+	hooks := l.callOnCancels[cid]
+	if hooks == nil {
+		hooks = make(map[int64]func())
+		l.callOnCancels[cid] = hooks
+	}
+	hooks[hid] = fn
+	return func() {
+		_ = l.Post(func(_ *moelua.State) {
+			if m := l.callOnCancels[cid]; m != nil {
+				delete(m, hid)
+				if len(m) == 0 {
+					delete(l.callOnCancels, cid)
+				}
+			}
+		})
+	}, true
+}
+
+func (l *Loop) runCallCancelHooks(cid int64) {
+	hooks := l.callOnCancels[cid]
+	if len(hooks) == 0 {
+		return
+	}
+	delete(l.callOnCancels, cid)
+	for _, fn := range hooks {
+		if fn != nil {
+			fn()
+		}
+	}
+}
+
 func (l *Loop) cancelCallOnLoop(s *moelua.State, cid int64, errText string) {
 	if _, ok := l.calls[cid]; !ok {
 		return
 	}
+	// Run registered host-side synchronous cancel hooks (e.g. timer waiter release) BEFORE
+	// resuming/closing the Lua call or settling the Go caller's callback.
+	l.runCallCancelHooks(cid)
 	msgVal, err := s.TryString(errText)
 	if err != nil {
 		l.reportError(WrapError(err))
@@ -877,6 +934,7 @@ func (l *Loop) forceFinishCallOnLoop(cid int64, errText string) {
 		return
 	}
 	delete(l.calls, cid)
+	l.runCallCancelHooks(cid)
 	if st, cok := l.callCtxs[cid]; cok {
 		delete(l.callCtxs, cid)
 		st.release()

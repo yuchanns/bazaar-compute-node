@@ -324,10 +324,14 @@ func (m *TimerManager) startTimerWaitAsync(tm *timerwheel.Timer, alwaysUntrack b
 
 	opID, resolve := m.loop.NewAsyncOp()
 	var settled atomic.Bool
+	var stopHook atomic.Pointer[func()]
 	var stopCall atomic.Pointer[func() bool]
 	var stopBase atomic.Pointer[func() bool]
 
 	cleanupWatches := func() {
+		if p := stopHook.Swap(nil); p != nil {
+			(*p)()
+		}
 		if p := stopCall.Swap(nil); p != nil {
 			(*p)()
 		}
@@ -365,15 +369,32 @@ func (m *TimerManager) startTimerWaitAsync(tm *timerwheel.Timer, alwaysUntrack b
 		return opID, nil
 	}
 
-	sc := context.AfterFunc(callCtx, func() {
+	cancelWait := func(err error) {
+		if !settled.CompareAndSwap(false, true) {
+			return
+		}
 		release(true)
-		settle(callCtx.Err())
-	})
-	stopCall.Store(&sc)
+		cleanupWatches()
+		m.untrack(tm.ID())
+		if err == nil {
+			err = context.Canceled
+		}
+		luatask.ResolveErr(resolve, err)
+	}
+
+	if unhook, ok := m.loop.OnCurrentCallCancel(func() {
+		cancelWait(callCtx.Err())
+	}); ok {
+		stopHook.Store(&unhook)
+	} else {
+		sc := context.AfterFunc(callCtx, func() {
+			cancelWait(callCtx.Err())
+		})
+		stopCall.Store(&sc)
+	}
 	if m.base != callCtx {
 		sb := context.AfterFunc(m.base, func() {
-			release(true)
-			settle(m.base.Err())
+			cancelWait(m.base.Err())
 		})
 		stopBase.Store(&sb)
 	}

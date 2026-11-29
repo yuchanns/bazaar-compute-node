@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"os/user"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -211,7 +212,7 @@ func RenderSystemdUnit(spec Spec) (string, error) {
 	if strings.TrimSpace(spec.HomeDir) == "" {
 		return "", errors.New("service: HomeDir is required")
 	}
-	runningPath := filepath.Join(spec.HomeDir, "runtime", "bcn.running")
+	runningPath := path.Join(strings.TrimRight(spec.HomeDir, "/"), "runtime", "bcn.running")
 	homeEnv := ""
 	if parent := bcnHomeEnvDir(spec.HomeDir); parent != "" {
 		homeEnv = systemdQuote("BCN_HOME="+parent, true)

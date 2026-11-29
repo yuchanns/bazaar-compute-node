@@ -72,9 +72,10 @@ type Timer struct {
 	expiredGen uint64
 	hasExpired bool
 	consumed   bool
-	waiter      chan error
-	asyncWaiter func(error)
-	doneCh      chan struct{}
+	waiter         chan error
+	asyncWaiter    func(error)
+	asyncWaiterSeq uint64
+	doneCh         chan struct{}
 	doneClosed  bool
 	callback    func()
 }
@@ -215,10 +216,16 @@ func (t *Timer) WaitAsync(onDone func(error)) (release func(cancelActive bool), 
 		return nil, true, nil
 	}
 	t.asyncWaiter = onDone
+	t.asyncWaiterSeq++
+	seq := t.asyncWaiterSeq
 	w.mu.Unlock()
 
 	return func(cancelActive bool) {
 		w.mu.Lock()
+		if t.asyncWaiterSeq != seq {
+			w.mu.Unlock()
+			return
+		}
 		t.asyncWaiter = nil
 		if cancelActive && t.active {
 			w.removeLocked(t)

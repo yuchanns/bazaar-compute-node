@@ -81,7 +81,18 @@ func TestNativeSystemServiceLifecycle(t *testing.T) {
 		cmd.Env = env
 		out, err := cmd.CombinedOutput()
 		if err != nil {
-			t.Fatalf("bcn %v failed: %v\n%s", args, err, string(out))
+			var extra string
+			if runtime.GOOS == "linux" {
+				if stOut, _ := exec.Command("systemctl", "--user", "status", service.SystemdUnit).CombinedOutput(); len(stOut) > 0 {
+					extra += "\n--- systemctl status ---\n" + string(stOut)
+				}
+				if uHome, hErr := os.UserHomeDir(); hErr == nil {
+					if raw, rErr := os.ReadFile(service.ServiceConfigPath("linux", uHome)); rErr == nil {
+						extra += "\n--- unit file ---\n" + string(raw)
+					}
+				}
+			}
+			t.Fatalf("bcn %v failed: %v\n%s%s", args, err, string(out), extra)
 		}
 		return string(out)
 	}
