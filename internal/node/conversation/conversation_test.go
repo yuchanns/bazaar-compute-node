@@ -2,8 +2,10 @@ package conversation_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,8 +15,9 @@ import (
 
 	"github.com/yuchanns/bazaar-compute-node/internal/node/channel"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/conversation"
-	"github.com/yuchanns/bazaar-compute-node/internal/storage"
+	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
 	"github.com/yuchanns/bazaar-compute-node/internal/sqlitetest"
+	"github.com/yuchanns/bazaar-compute-node/internal/storage"
 )
 
 func newTestStore(t *testing.T) (*conversation.Store, *atomic.Int64) {
@@ -32,31 +35,337 @@ func newTestStore(t *testing.T) (*conversation.Store, *atomic.Int64) {
 	return st, &now
 }
 
-type fakeTransport struct {
+type testSendStep struct {
+	kind   string
+	part   map[string]any
+	result map[string]any
+	errMsg string
+}
+
+type testSendCall struct {
+	channelID   string
+	hasOnDeliv  bool
+	steps       chan testSendStep
+	ack         chan struct{}
+}
+
+// testChannelTransport drives a real Lua test-channel plugin through channel.Adapter
+// (matching 0.3 contrib/messages/tests/installed_smoke.py TestChannel without any memory stub).
+type testChannelTransport struct {
+	adapter     *channel.Adapter
 	mu          sync.Mutex
 	sendFn      func(ctx context.Context, channelID string, req channel.SendRequest) (channel.SendResult, error)
+	afterSend   func()
 	resolveDMFn func(ctx context.Context, channelID, query string, contact channel.DMResolveContact) (string, string, error)
 	sendCalls   int
 	lastReq     channel.SendRequest
+
+	callsMu  sync.Mutex
+	nextCall int64
+	calls    map[string]*testSendCall
+	dmChID   string
+	dmKeys   map[string]string
 }
 
-func (f *fakeTransport) Send(ctx context.Context, channelID string, req channel.SendRequest) (channel.SendResult, error) {
+type testChannelOpts struct {
+	sendFn      func(ctx context.Context, channelID string, req channel.SendRequest) (channel.SendResult, error)
+	afterSend   func()
+	resolveDMFn func(ctx context.Context, channelID, query string, contact channel.DMResolveContact) (string, string, error)
+}
+
+func newTestChannel(t *testing.T, opts testChannelOpts) *testChannelTransport {
+	t.Helper()
+	tr := newTestChannelTransport(t, opts.sendFn, opts.resolveDMFn)
+	tr.afterSend = opts.afterSend
+	return tr
+}
+
+func newTestChannelTransport(
+	t *testing.T,
+	sendFn func(ctx context.Context, channelID string, req channel.SendRequest) (channel.SendResult, error),
+	resolveDMFn func(ctx context.Context, channelID, query string, contact channel.DMResolveContact) (string, string, error),
+) *testChannelTransport {
+	t.Helper()
+	tr := &testChannelTransport{
+		sendFn:      sendFn,
+		resolveDMFn: resolveDMFn,
+		calls:       make(map[string]*testSendCall),
+		dmKeys:      make(map[string]string),
+	}
+
+	const luaSrc = `
+local ch = require("test.channel")
+local M = {}
+
+function M.connect(_ctx, _cfg, _emit)
+	return {}
+end
+
+function M.disconnect()
+	return {}
+end
+
+function M.send(req, onDelivery)
+	local callId = ""
+	if type(req) == "table" and type(req.meta) == "table" and type(req.meta._testCallId) == "string" then
+		callId = req.meta._testCallId
+	end
+	ch.beginSend(callId, req)
+	while true do
+		local step = ch.nextStep(callId)
+		if step.kind == "part" then
+			if onDelivery then
+				onDelivery(step.part)
+			end
+			ch.ackPart(callId)
+		else
+			if step.err and step.err ~= "" then
+				error(step.err, 0)
+			end
+			return step.result
+		end
+	end
+end
+
+function M.resolveDM(query, contact)
+	return ch.resolveDM(query, contact)
+end
+
+function M.conversationKey(target)
+	return ch.conversationKey(target)
+end
+
+return M
+`
+	src, err := plugin.NewMemorySource(plugin.PluginSpec{
+		ID:           "test-channel",
+		Name:         "Test Channel",
+		Kind:         plugin.KindChannel,
+		Version:      "0.4.0",
+		Capabilities: []string{"dm_resolve", "conversation_key"},
+		Files:        map[string][]byte{"index.lua": []byte(luaSrc)},
+	})
+	if err != nil {
+		t.Fatalf("NewMemorySource(test-channel): %v", err)
+	}
+	inst, err := plugin.StartFromSource(t.Context(), src, "test-channel", plugin.InstanceConfig{
+		InstanceID: "test-channel-1",
+		HostModules: map[string]plugin.HostModule{
+			"test.channel": {
+				Sync: map[string]plugin.HostSyncFunc{
+					"beginSend": func(callCtx context.Context, _ plugin.PluginInfo, args []any) (any, error) {
+						callID, _ := args[0].(string)
+						tr.callsMu.Lock()
+						tc := tr.calls[callID]
+						tr.callsMu.Unlock()
+						if tc == nil {
+							return nil, fmt.Errorf("unknown test channel call %q", callID)
+						}
+						var req channel.SendRequest
+						if len(args) > 1 && args[1] != nil {
+							b, _ := json.Marshal(args[1])
+							_ = json.Unmarshal(b, &req)
+						}
+						if req.Meta != nil {
+							delete(req.Meta, "_testCallId")
+							if len(req.Meta) == 0 {
+								req.Meta = nil
+							}
+						}
+						tr.mu.Lock()
+						tr.sendCalls++
+						tr.lastReq = req
+						fn := tr.sendFn
+						tr.mu.Unlock()
+
+						if tc.hasOnDeliv {
+							req.OnDelivery = func(part channel.DeliveredPart) error {
+								b, _ := json.Marshal(part)
+								var pm map[string]any
+								_ = json.Unmarshal(b, &pm)
+								select {
+								case tc.steps <- testSendStep{kind: "part", part: pm}:
+								case <-callCtx.Done():
+									return callCtx.Err()
+								}
+								select {
+								case <-tc.ack:
+									return nil
+								case <-callCtx.Done():
+									return callCtx.Err()
+								}
+							}
+						}
+						go func() {
+							var res channel.SendResult
+							var serr error
+							if fn != nil {
+								res, serr = fn(callCtx, tc.channelID, req)
+							} else {
+								res = channel.SendResult{Status: "sent", IDs: []string{"prov-out-1"}}
+							}
+							var step testSendStep
+							step.kind = "done"
+							if res.Status != "" {
+								if res.Error == "" && serr != nil {
+									res.Error = serr.Error()
+								}
+								b, _ := json.Marshal(res)
+								var rm map[string]any
+								_ = json.Unmarshal(b, &rm)
+								step.result = rm
+							} else if serr != nil {
+								step.errMsg = serr.Error()
+							}
+							select {
+							case tc.steps <- step:
+							case <-callCtx.Done():
+							}
+						}()
+						return true, nil
+					},
+					"ackPart": func(_ context.Context, _ plugin.PluginInfo, args []any) (any, error) {
+						callID, _ := args[0].(string)
+						tr.callsMu.Lock()
+						tc := tr.calls[callID]
+						tr.callsMu.Unlock()
+						if tc != nil {
+							select {
+							case tc.ack <- struct{}{}:
+							default:
+							}
+						}
+						return true, nil
+					},
+					"resolveDM": func(callCtx context.Context, _ plugin.PluginInfo, args []any) (any, error) {
+						query, _ := args[0].(string)
+						var contact channel.DMResolveContact
+						if len(args) > 1 && args[1] != nil {
+							b, _ := json.Marshal(args[1])
+							_ = json.Unmarshal(b, &contact)
+						}
+						tr.mu.Lock()
+						fn := tr.resolveDMFn
+						tr.mu.Unlock()
+						tr.callsMu.Lock()
+						chID := tr.dmChID
+						tr.callsMu.Unlock()
+						var target, convKey string
+						var rerr error
+						if fn != nil {
+							target, convKey, rerr = fn(callCtx, chID, query, contact)
+						} else {
+							target = "dm-target:" + contact.SenderID
+							convKey = "dm-key:" + contact.SenderID
+						}
+						if rerr != nil {
+							return nil, rerr
+						}
+						tr.callsMu.Lock()
+						tr.dmKeys[target] = convKey
+						tr.callsMu.Unlock()
+						return target, nil
+					},
+					"conversationKey": func(_ context.Context, _ plugin.PluginInfo, args []any) (any, error) {
+						target, _ := args[0].(string)
+						tr.callsMu.Lock()
+						key := tr.dmKeys[target]
+						tr.callsMu.Unlock()
+						if key != "" {
+							return key, nil
+						}
+						return target, nil
+					},
+				},
+				Async: map[string]plugin.HostAsyncFunc{
+					"nextStep": func(callCtx context.Context, _ plugin.PluginInfo, args []any) (any, error) {
+						callID, _ := args[0].(string)
+						tr.callsMu.Lock()
+						tc := tr.calls[callID]
+						tr.callsMu.Unlock()
+						if tc == nil {
+							return nil, fmt.Errorf("unknown test channel call %q", callID)
+						}
+						select {
+						case step := <-tc.steps:
+							out := map[string]any{"kind": step.kind}
+							if step.part != nil {
+								out["part"] = step.part
+							}
+							if step.result != nil {
+								out["result"] = step.result
+							}
+							if step.errMsg != "" {
+								out["err"] = step.errMsg
+							}
+							return out, nil
+						case <-callCtx.Done():
+							return nil, callCtx.Err()
+						}
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartFromSource(test-channel): %v", err)
+	}
+	t.Cleanup(func() { _ = inst.Stop() })
+
+	ad, err := channel.NewAdapter("test-channel-1", inst, nil)
+	if err != nil {
+		t.Fatalf("channel.NewAdapter(test-channel): %v", err)
+	}
+	if err := ad.Connect(t.Context(), func(channel.InboundEvent) {}); err != nil {
+		t.Fatalf("channel.Adapter.Connect(test-channel): %v", err)
+	}
+	t.Cleanup(func() { _ = ad.Disconnect(context.Background()) })
+	tr.adapter = ad
+	return tr
+}
+
+func (f *testChannelTransport) Send(ctx context.Context, channelID string, req channel.SendRequest) (channel.SendResult, error) {
+	f.callsMu.Lock()
+	f.nextCall++
+	callID := fmt.Sprintf("c-%d", f.nextCall)
+	tc := &testSendCall{
+		channelID:  channelID,
+		hasOnDeliv: req.OnDelivery != nil,
+		steps:      make(chan testSendStep),
+		ack:        make(chan struct{}),
+	}
+	f.calls[callID] = tc
+	f.callsMu.Unlock()
+	defer func() {
+		f.callsMu.Lock()
+		delete(f.calls, callID)
+		f.callsMu.Unlock()
+	}()
+
+	cloned := req
+	cloned.Meta = make(map[string]any, len(req.Meta)+1)
+	maps.Copy(cloned.Meta, req.Meta)
+	cloned.Meta["_testCallId"] = callID
+
+	res, err := f.adapter.Send(ctx, cloned)
 	f.mu.Lock()
-	f.sendCalls++
-	f.lastReq = req
-	fn := f.sendFn
+	after := f.afterSend
 	f.mu.Unlock()
-	if fn != nil {
-		return fn(ctx, channelID, req)
+	if after != nil {
+		after()
 	}
-	return channel.SendResult{Status: "sent", IDs: []string{"prov-out-1"}}, nil
+	return res, err
 }
 
-func (f *fakeTransport) ResolveDM(ctx context.Context, channelID, query string, contact channel.DMResolveContact) (string, string, error) {
-	if f.resolveDMFn != nil {
-		return f.resolveDMFn(ctx, channelID, query, contact)
+func (f *testChannelTransport) ResolveDM(ctx context.Context, channelID, query string, contact channel.DMResolveContact) (string, string, error) {
+	f.callsMu.Lock()
+	f.dmChID = channelID
+	f.callsMu.Unlock()
+	target, err := f.adapter.ResolveDM(ctx, query, contact)
+	if err != nil {
+		return "", "", err
 	}
-	return "dm-target:" + contact.SenderID, "dm-key:" + contact.SenderID, nil
+	return target, f.adapter.ConversationKey(ctx, target), nil
 }
 
 func TestGroupFollowingDefaultsMentionRefollowAndUnfollow(t *testing.T) {
@@ -543,7 +852,7 @@ func TestCheckMessagesPaginationCapsAt100(t *testing.T) {
 func TestTwoPhaseFreshnessHoldDraftSendDraftAndOutcomes(t *testing.T) {
 	ctx := context.Background()
 	st, _ := newTestStore(t)
-	tr := &fakeTransport{}
+	tr := newTestChannelTransport(t, nil, nil)
 
 	r1, err := st.RecordInbound(ctx, "ag-1", "tg-1", "bot1", channel.InboundEvent{
 		ConversationKey: "telegram:1:5001",
@@ -654,11 +963,11 @@ func TestReplyToEditOfMultiChunkIDsAndSilentEchoSuppression(t *testing.T) {
 	}
 
 	// Outbound send returns 3 chunk provider IDs.
-	tr := &fakeTransport{
+	tr := newTestChannel(t, testChannelOpts{
 		sendFn: func(context.Context, string, channel.SendRequest) (channel.SendResult, error) {
 			return channel.SendResult{Status: "sent", IDs: []string{"out-c1", "out-c2", "out-c3"}}, nil
 		},
-	}
+	})
 	sent, err := st.SendMessage(ctx, conversation.SendInput{
 		AgentID:   "ag-1",
 		AgentName: "bot",
@@ -775,7 +1084,7 @@ func TestBotToBotDMOpeningAndDeferredPersistence(t *testing.T) {
 	}
 
 	// Session-scoped actor must NOT open new DMs.
-	tr := &fakeTransport{}
+	tr := newTestChannelTransport(t, nil, nil)
 	if _, err := st.SendMessage(ctx, conversation.SendInput{
 		AgentID:             "ag-1",
 		ScopeConversationID: grp.Conversation.ID,
@@ -979,7 +1288,7 @@ func TestProviderTargetPreservedSeparatelyFromConversationKey(t *testing.T) {
 	}
 
 	var sentTargets []string
-	tr := &fakeTransport{
+	tr := newTestChannel(t, testChannelOpts{
 		sendFn: func(_ context.Context, _ string, req channel.SendRequest) (channel.SendResult, error) {
 			sentTargets = append(sentTargets, req.Target)
 			return channel.SendResult{Status: "sent", IDs: []string{fmt.Sprintf("out-%d", len(sentTargets))}}, nil
@@ -987,7 +1296,7 @@ func TestProviderTargetPreservedSeparatelyFromConversationKey(t *testing.T) {
 		resolveDMFn: func(_ context.Context, _, _ string, c channel.DMResolveContact) (string, string, error) {
 			return "open_id:" + c.SenderID, "lark:bot:ou_bot:dm:" + c.SenderID, nil
 		},
-	}
+	})
 	if _, err := st.SendMessage(ctx, conversation.SendInput{
 		AgentID:   "ag-1",
 		AgentName: "bot",
@@ -1068,14 +1377,14 @@ func TestMultiBotFanOutFreshnessOnlyAdvancesPresentedHold(t *testing.T) {
 
 	var sentMu sync.Mutex
 	var sentTo []string
-	tr := &fakeTransport{
+	tr := newTestChannel(t, testChannelOpts{
 		sendFn: func(_ context.Context, chID string, req channel.SendRequest) (channel.SendResult, error) {
 			sentMu.Lock()
 			sentTo = append(sentTo, chID+":"+req.Target)
 			sentMu.Unlock()
 			return channel.SendResult{Status: "sent", IDs: []string{"out-" + chID}}, nil
 		},
-	}
+	})
 
 	// 1st send: 0.3 parity (F26 / service.py:1094-1111): hold returns the first target's hold
 	// while advancing freshness snapshots for EVERY held target in the broadcast.
@@ -1131,11 +1440,11 @@ func TestConcurrentInboundCheckAndSendSerialization(t *testing.T) {
 	convID := seed.Conversation.ID
 	target := seed.Conversation.Target
 
-	tr := &fakeTransport{
+	tr := newTestChannel(t, testChannelOpts{
 		sendFn: func(_ context.Context, _ string, _ channel.SendRequest) (channel.SendResult, error) {
 			return channel.SendResult{Status: "sent", IDs: []string{"prov-conc"}}, nil
 		},
-	}
+	})
 
 	var wg sync.WaitGroup
 	errCh := make(chan error, 64)
@@ -1252,14 +1561,14 @@ func TestBroadcastDraftIsolatedFromSingleConversationDraft(t *testing.T) {
 
 	var sentMu sync.Mutex
 	sentBodies := make(map[string]string)
-	tr := &fakeTransport{
+	tr := newTestChannel(t, testChannelOpts{
 		sendFn: func(_ context.Context, chID string, req channel.SendRequest) (channel.SendResult, error) {
 			sentMu.Lock()
 			sentBodies[chID] = req.Body
 			sentMu.Unlock()
 			return channel.SendResult{Status: "sent", IDs: []string{"iso-out-" + chID}}, nil
 		},
-	}
+	})
 
 	// 1. Hold a broadcast draft targeting dm:@iso_alice (spans both A and B).
 	out1, err := st.SendMessage(ctx, conversation.SendInput{
@@ -1365,11 +1674,11 @@ func TestSearchAndProviderIDLikeEscapingSpecialCharacters(t *testing.T) {
 	if _, err := st.CheckMessages(ctx, "ag-1", ""); err != nil {
 		t.Fatal(err)
 	}
-	tr := &fakeTransport{
+	tr := newTestChannel(t, testChannelOpts{
 		sendFn: func(context.Context, string, channel.SendRequest) (channel.SendResult, error) {
 			return channel.SendResult{Status: "sent", IDs: []string{"chunk-1", "chunk_2%special!id"}}, nil
 		},
-	}
+	})
 	sent, err := st.SendMessage(ctx, conversation.SendInput{
 		AgentID:   "ag-1",
 		AgentName: "bot",
@@ -1484,12 +1793,12 @@ func TestAutoCreatedParentPreservesParentTarget(t *testing.T) {
 	}
 
 	var sentTo string
-	tr := &fakeTransport{
+	tr := newTestChannel(t, testChannelOpts{
 		sendFn: func(_ context.Context, _ string, req channel.SendRequest) (channel.SendResult, error) {
 			sentTo = req.Target
 			return channel.SendResult{Status: "sent", IDs: []string{"p-out-1"}}, nil
 		},
-	}
+	})
 	if _, err := st.SendMessage(ctx, conversation.SendInput{
 		AgentID:   "ag-1",
 		AgentName: "bot",
@@ -1526,12 +1835,12 @@ func TestSendDraftRevalidatesAttachmentsBeforeDelivery(t *testing.T) {
 	}
 
 	called := false
-	tr := &fakeTransport{
+	tr := newTestChannel(t, testChannelOpts{
 		sendFn: func(context.Context, string, channel.SendRequest) (channel.SendResult, error) {
 			called = true
 			return channel.SendResult{Status: "sent", IDs: []string{"att-out-1"}}, nil
 		},
-	}
+	})
 
 	// First send holds on freshness and saves the draft with original SHA-256.
 	hold, err := st.SendMessage(ctx, conversation.SendInput{
@@ -1773,12 +2082,12 @@ func TestSendMessagePersistsDeliveredMessageAfterContextCanceled(t *testing.T) {
 	}
 
 	reqCtx1, cancel1 := context.WithCancel(ctx)
-	tr1 := &fakeTransport{
+	tr1 := newTestChannel(t, testChannelOpts{
 		sendFn: func(context.Context, string, channel.SendRequest) (channel.SendResult, error) {
-			cancel1()
 			return channel.SendResult{Status: "sent", IDs: []string{"prov-cancel-1"}}, nil
 		},
-	}
+		afterSend: cancel1,
+	})
 	out1, err := st.SendMessage(reqCtx1, conversation.SendInput{
 		AgentID:   "ag-1",
 		AgentName: "bot",
@@ -1816,12 +2125,12 @@ func TestSendMessagePersistsDeliveredMessageAfterContextCanceled(t *testing.T) {
 		t.Fatal(err)
 	}
 	reqCtx2, cancel2 := context.WithCancel(ctx)
-	tr2 := &fakeTransport{
+	tr2 := newTestChannel(t, testChannelOpts{
 		sendFn: func(context.Context, string, channel.SendRequest) (channel.SendResult, error) {
-			cancel2()
 			return channel.SendResult{Status: "sent", IDs: []string{"prov-cancel-dm-1"}}, nil
 		},
-	}
+		afterSend: cancel2,
+	})
 	out2, err := st.SendMessage(reqCtx2, conversation.SendInput{
 		AgentID:   "ag-1",
 		AgentName: "bot",

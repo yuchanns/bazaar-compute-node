@@ -1,7 +1,7 @@
 local M = {}
 
 function M.inspect()
-  return { available = true, models = { "mock-1" } }
+  return { available = true, models = { "test-model-1" } }
 end
 
 function M.readQuota()

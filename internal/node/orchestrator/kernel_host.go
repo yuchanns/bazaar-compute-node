@@ -944,13 +944,14 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 			o.cancelPendingApprovalsForSession(agentID, sessionID, "session_closed")
 		}
 		slot := h.kernel.lookupSlot(slotGen)
-		ar := o.lookupAgent(agentID)
 		// 0.3 parity (loop.py:695-767, F11): actor transitions to Dormant immediately while
-		// session teardown runs asynchronously with the full 600s budget tracked on slot.pendingTeardowns.
+		// session teardown runs asynchronously with the full 600s budget tracked on slot.
+		// Track on slot.teardownWg (not o.lookupAgent) so shutdown/hot-reload removals that
+		// already deleted o.agents[agentID] still await CloseSession before stopping the VM.
 		if slot != nil && slot.adapter != nil {
 			evCtx := h.kernel.actorCtx(context.Background(), agentID, actorID)
 			slot.pendingTeardowns.Add(1)
-			runClose := func() {
+			slot.teardownWg.Go(func() {
 				defer slot.pendingTeardowns.Add(-1)
 				_, _ = o.events.Publish(evCtx, "harness.session.stopping", agentID, actorID, pluginID, map[string]any{
 					"sessionId": sessionID,
@@ -973,12 +974,7 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 						"harnessId": slotID,
 					})
 				}
-			}
-			if ar != nil {
-				ar.teardownWg.Go(runClose)
-			} else {
-				go runClose()
-			}
+			})
 		}
 		return []any{true}
 

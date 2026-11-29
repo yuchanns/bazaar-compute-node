@@ -21,7 +21,7 @@ func TestAdapterHandleWebhookPreservesBinaryGzipBody(t *testing.T) {
 
 	data, err := plugin.PackArchive(map[string][]byte{
 		"plugin.toml": []byte(`
-id = "mock-binary-webhook"
+id = "test-binary-webhook"
 name = "Binary Webhook Channel"
 kind = "channel"
 version = "0.4.0"
@@ -64,7 +64,7 @@ webhook = true
 	}); err != nil {
 		t.Fatal(err)
 	}
-	inst, err := plugin.StartInstance(ctx, store, "mock-binary-webhook", plugin.InstanceConfig{
+	inst, err := plugin.StartInstance(ctx, store, "test-binary-webhook", plugin.InstanceConfig{
 		InstanceID: "wh-1",
 	})
 	if err != nil {

@@ -27,8 +27,8 @@ func TestFileStoreOptimisticConcurrencyAndSecretMasking(t *testing.T) {
 			Name:               "Alpha",
 			Mode:               config.ModeDangerousIndividual,
 			IdleTimeoutSeconds: 600,
-			Channels:           []config.PluginConfig{{ID: "ch-1", PluginID: "mock-channel", Options: map[string]any{"token": "secret-123"}}},
-			Harnesses:          []config.PluginConfig{{ID: "h-1", PluginID: "mock-harness"}},
+			Channels:           []config.PluginConfig{{ID: "ch-1", PluginID: "test-channel", Options: map[string]any{"token": "secret-123"}}},
+			Harnesses:          []config.PluginConfig{{ID: "h-1", PluginID: "test-harness"}},
 		},
 	}
 
@@ -83,8 +83,8 @@ func TestFileStoreConcurrentSaveSerializesRevisionCheck(t *testing.T) {
 				Name:      name,
 				Mode:      config.ModeSession,
 				Sandbox:   config.SandboxWorkspaceWrite,
-				Channels:  []config.PluginConfig{{ID: "c1", PluginID: "mock-ch"}},
-				Harnesses: []config.PluginConfig{{ID: "h1", PluginID: "mock-h"}},
+				Channels:  []config.PluginConfig{{ID: "c1", PluginID: "test-ch"}},
+				Harnesses: []config.PluginConfig{{ID: "h1", PluginID: "test-h"}},
 			}},
 		}
 	}

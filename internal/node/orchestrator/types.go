@@ -184,6 +184,7 @@ type harnessSlot struct {
 	bannedUntil      time.Time
 	stopping         atomic.Bool
 	pendingTeardowns atomic.Int64
+	teardownWg       sync.WaitGroup
 }
 
 type openedSession struct {
@@ -241,10 +242,9 @@ type agentRuntime struct {
 	bccCommand   string
 	startedAtMs  int64
 
-	ctx        context.Context
-	cancel     context.CancelFunc
-	wg         sync.WaitGroup
-	teardownWg sync.WaitGroup
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
 
 	mu              sync.Mutex
 	cfg             config.AgentConfig

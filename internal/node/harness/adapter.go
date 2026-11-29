@@ -829,8 +829,14 @@ func (a *Adapter) HasBackgroundJob(ctx context.Context, sessionID string) (bool,
 
 // CloseSession invokes Lua closeSession FIRST so trailing session events are still captured,
 // then drains the FIFO event dispatcher cleanly before returning (fixes P1 #2).
+// If the caller cancels or times out before Lua closeSession finishes, the session stays
+// tracked so a subsequent CloseSession or Adapter.Stop() still tears it down cleanly and
+// flushes harness.source.closed (0.3 lifecycle parity).
 func (a *Adapter) CloseSession(ctx context.Context, sessionID string) error {
 	_, err := a.inst.Call(ctx, "closeSession", sessionID)
+	if err != nil && ctx.Err() != nil {
+		return errors.New(a.inst.Redact(err.Error()))
+	}
 
 	a.mu.Lock()
 	ss := a.sessions[sessionID]
@@ -848,8 +854,22 @@ func (a *Adapter) CloseSession(ctx context.Context, sessionID string) error {
 	return nil
 }
 
-// Stop stops the underlying moelua instance, aborts all session dispatchers, and terminates spawned process trees.
+// Stop closes any still-open harness sessions cleanly (0.3 lifespan exit parity),
+// then stops the underlying moelua instance, aborts remaining dispatchers, and terminates spawned process trees.
 func (a *Adapter) Stop() error {
+	a.mu.Lock()
+	openIDs := make([]string, 0, len(a.sessions))
+	for id := range a.sessions {
+		openIDs = append(openIDs, id)
+	}
+	a.mu.Unlock()
+
+	for _, id := range openIDs {
+		cctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_ = a.CloseSession(cctx, id)
+		cancel()
+	}
+
 	stopErr := a.inst.Stop()
 
 	a.mu.Lock()

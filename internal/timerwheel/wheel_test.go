@@ -187,11 +187,11 @@ func TestClosingWheelWakesWaitersAndRejectsNewTimers(t *testing.T) {
 }
 
 func TestWheelLevelPlacementCascadeAndRebuild(t *testing.T) {
-	var fakeNs atomic.Int64
+	var clockNs atomic.Int64
 	w := New(Options{
 		Tick:         DefaultTick,
 		LockOSThread: new(false),
-		nowNs:        func() int64 { return fakeNs.Load() },
+		nowNs:        func() int64 { return clockNs.Load() },
 	})
 	// Mark started without spinning the real wall-clock driver for deterministic tick stepping.
 	w.mu.Lock()
@@ -285,7 +285,7 @@ func TestWheelLevelPlacementCascadeAndRebuild(t *testing.T) {
 	}
 
 	// 4. Large catch-up jump expires due timers and rebuilds retained ones accurately.
-	fakeNs.Store(int64(w.currentTick) * w.tickNs)
+	clockNs.Store(int64(w.currentTick) * w.tickNs)
 	exp, err := w.Create(10 * time.Millisecond)
 	if err != nil {
 		t.Fatal(err)
@@ -383,11 +383,11 @@ func TestWheelRejectsInvalidDelaysAndSupportsAfterFunc(t *testing.T) {
 }
 
 func TestTimerDeadlineMatches03TickCeilFormula(t *testing.T) {
-	var fakeNs atomic.Int64
+	var clockNs atomic.Int64
 	w := New(Options{
 		Tick:         DefaultTick, // 10ms
 		LockOSThread: new(false),
-		nowNs:        func() int64 { return fakeNs.Load() },
+		nowNs:        func() int64 { return clockNs.Load() },
 	})
 	w.mu.Lock()
 	w.currentTick = 0
@@ -396,7 +396,7 @@ func TestTimerDeadlineMatches03TickCeilFormula(t *testing.T) {
 
 	// 0.3 parity (F74 / wheel.py:323-327): deadline = currentTick + max(1, ceil(delay / tick)).
 	// At wheel time 9ms (currentTick=0), a 10ms timer schedules for tick 0 + 1 = 1 (10ms).
-	fakeNs.Store(int64(9 * time.Millisecond))
+	clockNs.Store(int64(9 * time.Millisecond))
 	tm, err := w.Create(10 * time.Millisecond)
 	if err != nil {
 		t.Fatalf("Create failed: %v", err)
@@ -415,7 +415,7 @@ func TestTimerDeadlineMatches03TickCeilFormula(t *testing.T) {
 	}
 
 	// Resetting at wheel time 19ms (currentTick advances to 1) for 10ms -> tick 1 + 1 = 2 (20ms).
-	fakeNs.Store(int64(19 * time.Millisecond))
+	clockNs.Store(int64(19 * time.Millisecond))
 	if err := tm11.Reset(10 * time.Millisecond); err != nil {
 		t.Fatalf("Reset failed: %v", err)
 	}
@@ -424,7 +424,7 @@ func TestTimerDeadlineMatches03TickCeilFormula(t *testing.T) {
 	}
 
 	// Exact tick boundary (20ms -> currentTick=2) + 10ms -> tick 3 (30ms).
-	fakeNs.Store(int64(20 * time.Millisecond))
+	clockNs.Store(int64(20 * time.Millisecond))
 	tmExact, err := w.Create(10 * time.Millisecond)
 	if err != nil {
 		t.Fatalf("Create at exact tick failed: %v", err)

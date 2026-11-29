@@ -342,7 +342,7 @@ func TestLaunchdWrapperExecutesBinaryAndProtectsHomeAndExecutable(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	binPath := filepath.Join(dir, "fake bcn")
+	binPath := filepath.Join(dir, "test bcn")
 	binScript := "#!/bin/sh\nprintf 'args=%s|home=%s|envfile=%s|derived=%s\\n' \"$*\" \"$BCN_HOME\" \"${BCN_ENV_FILE:-unset}\" \"${DERIVED_TOKEN:-}\"\n"
 	if err := os.WriteFile(binPath, []byte(binScript), 0o700); err != nil {
 		t.Fatal(err)

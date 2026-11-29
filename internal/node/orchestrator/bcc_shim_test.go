@@ -23,8 +23,8 @@ import (
 )
 
 func TestBCCShimSubprocessE2E(t *testing.T) {
-	chSrv := newFakeChannelServer(t)
-	harnSrv := newFakeHarnessServer(t)
+	chSrv := newTestChannelHost(t)
+	harnSrv := newWorkbenchHarnessHost(t)
 
 	var (
 		mu          sync.Mutex
@@ -67,12 +67,12 @@ func TestBCCShimSubprocessE2E(t *testing.T) {
 			Sandbox: config.SandboxWorkspaceWrite,
 			Channels: []config.PluginConfig{{
 				ID:       "ch-1",
-				PluginID: "chan-fake",
+				PluginID: "test-channel",
 				Options:  map[string]any{"baseUrl": chSrv.srv.URL},
 			}},
 			Harnesses: []config.PluginConfig{{
 				ID:       "h-1",
-				PluginID: "harn-fake",
+				PluginID: "test-workbench",
 				Options:  map[string]any{"baseUrl": harnSrv.srv.URL},
 			}},
 		}},
@@ -86,7 +86,7 @@ func TestBCCShimSubprocessE2E(t *testing.T) {
 	chSrv.push(map[string]any{
 		"type":            "message",
 		"target":          "dm:shim-user",
-		"conversationKey": "fake:dm:shim-user",
+		"conversationKey": "test:dm:shim-user",
 		"kind":            "dm",
 		"providerMsgId":   "pm-shim-1",
 		"senderId":        "u-shim",
@@ -121,7 +121,7 @@ func TestBCCShimSubprocessE2E(t *testing.T) {
 	chSrv.push(map[string]any{
 		"type":            "message",
 		"target":          "dm:shim-user",
-		"conversationKey": "fake:dm:shim-user",
+		"conversationKey": "test:dm:shim-user",
 		"kind":            "dm",
 		"providerMsgId":   "pm-shim-2",
 		"senderId":        "u-shim",
@@ -309,8 +309,8 @@ func TestBCCWrapperRemovalErrorPropagatesOnAgentRemoval(t *testing.T) {
 	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
 		t.Skip("chmod 0o500 directory unlink restriction is non-root Unix only")
 	}
-	chSrv := newFakeChannelServer(t)
-	harnSrv := newFakeHarnessServer(t)
+	chSrv := newTestChannelHost(t)
+	harnSrv := newWorkbenchHarnessHost(t)
 
 	var homeDir string
 	cfg := config.Config{
@@ -322,12 +322,12 @@ func TestBCCWrapperRemovalErrorPropagatesOnAgentRemoval(t *testing.T) {
 			Sandbox: config.SandboxWorkspaceWrite,
 			Channels: []config.PluginConfig{{
 				ID:       "ch-1",
-				PluginID: "chan-fake",
+				PluginID: "test-channel",
 				Options:  map[string]any{"baseUrl": chSrv.srv.URL},
 			}},
 			Harnesses: []config.PluginConfig{{
 				ID:       "h-1",
-				PluginID: "harn-fake",
+				PluginID: "test-workbench",
 				Options:  map[string]any{"baseUrl": harnSrv.srv.URL},
 			}},
 		}},

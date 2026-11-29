@@ -1,6 +1,6 @@
-id = "mock-channel"
-name = "Mock Channel"
-description = "Minimal mock channel fixture for Bazaar Compute integration tests"
+id = "test-channel"
+name = "Test Channel"
+description = "Minimal test channel fixture for Bazaar Compute integration tests"
 kind = "channel"
 version = "0.4.0"
 api_version = 1

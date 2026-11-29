@@ -179,7 +179,7 @@ func startRealHarnessAdapter(t *testing.T, env e2eHarnessEnv, appName string, ho
 	if err != nil {
 		t.Fatalf("plugin.NewSpaceNetNode: %v", err)
 	}
-	wheel := timerwheel.New(timerwheel.Options{Tick: 10 * time.Millisecond})
+	wheel := timerwheel.StartNew(timerwheel.Options{Tick: 10 * time.Millisecond})
 	auditRec := &recordedAudit{}
 	if env.artifactsDir != "" {
 		_ = os.MkdirAll(env.artifactsDir, 0o755)
@@ -680,11 +680,13 @@ func TestHarnessE2ESteering(t *testing.T) {
 		if ev.TurnID != "" {
 			evMu.Lock()
 			turnEvs[ev.TurnID] = append(turnEvs[ev.TurnID], ev)
-			if ch := startedChs[ev.TurnID]; ch != nil {
-				select {
-				case <-ch:
-				default:
-					close(ch)
+			if ev.Type == "turn_started" {
+				if ch := startedChs[ev.TurnID]; ch != nil {
+					select {
+					case <-ch:
+					default:
+						close(ch)
+					}
 				}
 			}
 			if ev.Type == "turn_completed" || ev.Type == "turn_failed" || ev.Type == "turn_cancelled" {

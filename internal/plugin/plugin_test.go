@@ -429,7 +429,7 @@ func TestStaticCompileAndExportVerificationRunsZeroLua(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("testdata fixtures compile and pass static verification", func(t *testing.T) {
-		for _, fixture := range []string{"mock-channel", "mock-harness"} {
+		for _, fixture := range []string{"test-channel", "test-harness"} {
 			zipData := packDir(t, filepath.Join("..", "..", "testdata", "plugins", fixture))
 			arc, err := plugin.InspectArchiveBytes(zipData, plugin.HostNode, "0.4.0", plugin.DefaultArchiveLimits())
 			if err != nil {
@@ -694,7 +694,7 @@ network = ["api.alpha.example", "evil.example"]
 func TestCatalogClientSearchAndGitHubReleaseVerify(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
-	zipBytes := packDir(t, filepath.Join("..", "..", "testdata", "plugins", "mock-channel"))
+	zipBytes := packDir(t, filepath.Join("..", "..", "testdata", "plugins", "test-channel"))
 	sum := sha256.Sum256(zipBytes)
 	hexSum := hex.EncodeToString(sum[:])
 
@@ -707,13 +707,13 @@ func TestCatalogClientSearchAndGitHubReleaseVerify(t *testing.T) {
 				"items": []map[string]any{
 					{
 						"id":          1001,
-						"full_name":   "open-bazaar/plugin-mock-channel",
+						"full_name":   "open-bazaar/plugin-test-channel",
 						"description": "Test channel",
 						"owner":       map[string]any{"login": "open-bazaar"},
 					},
 				},
 			})
-		case "/repos/open-bazaar/plugin-mock-channel/releases":
+		case "/repos/open-bazaar/plugin-test-channel/releases":
 			_ = json.NewEncoder(w).Encode([]map[string]any{{
 				"id":       2001,
 				"tag_name": "v0.4.0",
@@ -730,7 +730,7 @@ func TestCatalogClientSearchAndGitHubReleaseVerify(t *testing.T) {
 					},
 				},
 			}})
-		case "/repos/open-bazaar/plugin-mock-channel/releases/tags/v0.4.0":
+		case "/repos/open-bazaar/plugin-test-channel/releases/tags/v0.4.0":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"id":       2001,
 				"tag_name": "v0.4.0",
@@ -760,18 +760,18 @@ func TestCatalogClientSearchAndGitHubReleaseVerify(t *testing.T) {
 	client := plugin.NewCatalogClient(tmp)
 	client.GitHubAPIBase = srv.URL
 
-	entries, err := client.Search(ctx, "mock", plugin.KindChannel)
-	if err != nil || len(entries) != 1 || entries[0].ID != "mock-channel" {
+	entries, err := client.Search(ctx, "test", plugin.KindChannel)
+	if err != nil || len(entries) != 1 || entries[0].ID != "test-channel" {
 		t.Fatalf("unexpected topic discovery search result: %+v err=%v", entries, err)
 	}
 
-	resolved, err := client.Resolve(ctx, "mock-channel")
+	resolved, err := client.Resolve(ctx, "test-channel")
 	if err != nil {
 		t.Fatalf("resolve from topic discovery: %v", err)
 	}
 	defer resolved.Cleanup()
 
-	if resolved.Source != "github:open-bazaar/plugin-mock-channel" {
+	if resolved.Source != "github:open-bazaar/plugin-test-channel" {
 		t.Fatalf("unexpected bound source: %s", resolved.Source)
 	}
 	if resolved.ExpectedSHA256 != hexSum {

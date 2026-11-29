@@ -54,7 +54,7 @@ func TestSendPerPartImmediatePersistenceAndMidSendQuotedReply03Parity(t *testing
 	chunk1Delivered := make(chan struct{})
 	allowChunk2 := make(chan struct{})
 
-	tr := &fakeTransport{
+	tr := newTestChannel(t, testChannelOpts{
 		sendFn: func(_ context.Context, _ string, req channel.SendRequest) (channel.SendResult, error) {
 			if req.OnDelivery == nil {
 				t.Error("expected non-nil OnDelivery callback")
@@ -92,7 +92,7 @@ func TestSendPerPartImmediatePersistenceAndMidSendQuotedReply03Parity(t *testing
 				IDs:    []string{"prov-part-1", "prov-part-2", "prov-part-3"},
 			}, nil
 		},
-	}
+	})
 
 	fullReport := "Part one: summary. Part two: details. Part three: attachment."
 	type sendRes struct {
@@ -257,11 +257,11 @@ func TestPartialReceiptAndPrePeerFailure03Parity(t *testing.T) {
 	}
 
 	// 1. Pre-peer failure: nothing delivered -> ZERO outbound rows in messages, draft saved.
-	failTr := &fakeTransport{
+	failTr := newTestChannel(t, testChannelOpts{
 		sendFn: func(_ context.Context, _ string, _ channel.SendRequest) (channel.SendResult, error) {
 			return channel.SendResult{Status: "failed", Error: "network refused"}, errors.New("network refused")
 		},
-	}
+	})
 	_, err = st.SendMessage(ctx, conversation.SendInput{
 		AgentID:   "ag-1",
 		AgentName: "Cloud",
@@ -283,7 +283,7 @@ func TestPartialReceiptAndPrePeerFailure03Parity(t *testing.T) {
 	}
 
 	// 2. Partial delivery: part 1 reaches peer via OnDelivery, part 2 fails.
-	partialTr := &fakeTransport{
+	partialTr := newTestChannel(t, testChannelOpts{
 		sendFn: func(_ context.Context, _ string, req channel.SendRequest) (channel.SendResult, error) {
 			if req.OnDelivery != nil {
 				_ = req.OnDelivery(channel.DeliveredPart{
@@ -297,7 +297,7 @@ func TestPartialReceiptAndPrePeerFailure03Parity(t *testing.T) {
 			return channel.SendResult{Status: "partial", IDs: []string{"prov-partial-1"}, Error: "chunk 2 failed"},
 				&channel.SendOutcomeError{Status: "partial", Message: "chunk 2 failed"}
 		},
-	}
+	})
 	_, err = st.SendMessage(ctx, conversation.SendInput{
 		AgentID:   "ag-1",
 		AgentName: "Cloud",
@@ -435,7 +435,7 @@ func TestMultiTargetBroadcastRunsConcurrently03Parity(t *testing.T) {
 	bothArrived := make(chan struct{})
 	var once sync.Once
 
-	tr := &fakeTransport{
+	tr := newTestChannel(t, testChannelOpts{
 		sendFn: func(_ context.Context, _ string, req channel.SendRequest) (channel.SendResult, error) {
 			cur := inFlight.Add(1)
 			for {
@@ -455,7 +455,7 @@ func TestMultiTargetBroadcastRunsConcurrently03Parity(t *testing.T) {
 			inFlight.Add(-1)
 			return channel.SendResult{Status: conversation.DeliverySent, IDs: []string{"ok-" + req.Target}}, nil
 		},
-	}
+	})
 
 	out, err := st.SendMessage(ctx, conversation.SendInput{
 		AgentID:   "ag-1",

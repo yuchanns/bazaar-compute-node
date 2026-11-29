@@ -306,8 +306,8 @@ retention_days = 14
 		Name:      "KeepLogging",
 		Mode:      bcn.ModeSession,
 		Sandbox:   bcn.SandboxWorkspaceWrite,
-		Channels:  []bcn.PluginConfig{{ID: "ch-1", PluginID: "mock-ch"}},
-		Harnesses: []bcn.PluginConfig{{ID: "h-1", PluginID: "mock-h"}},
+		Channels:  []bcn.PluginConfig{{ID: "ch-1", PluginID: "test-ch"}},
+		Harnesses: []bcn.PluginConfig{{ID: "h-1", PluginID: "test-h"}},
 	}}
 	saved, err := src.Save(t.Context(), cfg, 1)
 	if err != nil {

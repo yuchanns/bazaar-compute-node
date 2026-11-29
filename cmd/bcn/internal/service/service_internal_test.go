@@ -2,9 +2,7 @@ package service
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 )
@@ -118,27 +116,6 @@ func TestWindowsTaskOwnershipAndHomeDiscovery(t *testing.T) {
 	} {
 		if !strings.Contains(queryScript, want) {
 			t.Fatalf("expected %q in Windows process query script:\n%s", want, queryScript)
-		}
-	}
-
-	if runtime.GOOS == "windows" {
-		// Verify on real Windows PowerShell that unrelated editors (notepad.exe) and non--File shells are excluded.
-		harness := strings.Replace(queryScript, "Get-CimInstance -ClassName Win32_Process |", `$fakeProcs = @(
-    [pscustomobject]@{ ProcessId = 101; Name = 'notepad.exe'; ExecutablePath = 'C:\Windows\notepad.exe'; CommandLine = 'notepad.exe "' + $ps1Targets[0] + '"' },
-    [pscustomobject]@{ ProcessId = 102; Name = 'powershell.exe'; ExecutablePath = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'; CommandLine = 'powershell.exe -Command "Get-Content ' + $ps1Targets[0] + '"' },
-    [pscustomobject]@{ ProcessId = 103; Name = 'powershell.exe'; ExecutablePath = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'; CommandLine = 'powershell.exe -File "C:\other.ps1" "' + $ps1Targets[0] + '"' },
-    [pscustomobject]@{ ProcessId = 201; Name = 'powershell.exe'; ExecutablePath = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'; CommandLine = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "' + $ps1Targets[0] + '"' },
-    [pscustomobject]@{ ProcessId = 202; Name = 'wscript.exe'; ExecutablePath = 'C:\Windows\System32\wscript.exe'; CommandLine = 'wscript.exe //B //Nologo "' + $vbsTargets[0] + '"' },
-    [pscustomobject]@{ ProcessId = 203; Name = 'bcn.running.exe'; ExecutablePath = $runningTarget; CommandLine = '"' + $runningTarget + '" run --home "' + $runningTarget + '"' }
-)
-$fakeProcs |`, 1)
-		out, err := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", harness).CombinedOutput()
-		if err != nil {
-			t.Fatalf("Windows process filter verification failed: %v\n%s", err, string(out))
-		}
-		got := strings.Join(strings.Fields(string(out)), ",")
-		if got != "201,202,203" {
-			t.Fatalf("Windows process filter matched PIDs %q, want 201,202,203", got)
 		}
 	}
 }

@@ -444,11 +444,12 @@ func (ar *agentRuntime) openHarnessSession(
 			return
 		}
 		// 0.3 parity (loop.py:695-767, F11): cleanup teardown uses the full 600s
-		// close budget asynchronously tracked on slot.pendingTeardowns & ar.teardownWg.
+		// close budget asynchronously tracked on slot.pendingTeardowns & slot.teardownWg.
+		baseCtx := context.WithoutCancel(ctx)
 		slot.pendingTeardowns.Add(1)
-		ar.teardownWg.Go(func() {
+		slot.teardownWg.Go(func() {
 			defer slot.pendingTeardowns.Add(-1)
-			cctx, ccancel := context.WithTimeout(context.Background(), defaultCloseSessionTimeout)
+			cctx, ccancel := context.WithTimeout(baseCtx, defaultCloseSessionTimeout)
 			_ = slot.adapter.CloseSession(cctx, sid)
 			ccancel()
 		})

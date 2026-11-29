@@ -95,7 +95,7 @@ func TestAttachmentsContentDispositionAndPartContentType(t *testing.T) {
 		case "/download":
 			w.Header().Set("Content-Disposition", `attachment; filename="voice-note.opus"`)
 			w.Header().Set("Content-Type", "application/octet-stream")
-			_, _ = w.Write([]byte("fake-opus-audio"))
+			_, _ = w.Write([]byte("sample-opus-audio"))
 		case "/upload":
 			mr, err := r.MultipartReader()
 			if err != nil {
@@ -871,7 +871,7 @@ network = ["example.com"]
 		t.Fatalf("expected true, got %v", res)
 	}
 	if srvErr := <-errCh; srvErr != nil {
-		t.Fatalf("mock raw ws server error: %v", srvErr)
+		t.Fatalf("loopback raw ws server error: %v", srvErr)
 	}
 
 	rawHeaderMu.Lock()

@@ -1,6 +1,6 @@
-id = "mock-harness"
-name = "Mock Harness"
-description = "Minimal Lua mock harness fixture for integration tests"
+id = "test-harness"
+name = "Test Harness"
+description = "Minimal Lua test harness fixture for integration tests"
 kind = "harness"
 version = "0.4.0"
 api_version = 1
@@ -11,4 +11,4 @@ capabilities = ["inspect", "quota"]
 
 [permissions]
 exec = ["echo"]
-fs_read = ["~/.mock-harness-state"]
+fs_read = ["~/.test-harness-state"]

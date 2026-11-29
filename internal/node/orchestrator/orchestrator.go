@@ -1055,6 +1055,7 @@ func (o *Orchestrator) stopHarnessSlot(ar *agentRuntime, old *harnessSlot) error
 	if old == nil {
 		return nil
 	}
+	old.teardownWg.Wait()
 	o.removeRetiringHarness(ar, old)
 	o.quotaWatcher.InvalidateAdapter(ar.id, old.cfg.ID, old.adapter)
 	o.kernel.unregisterSlot(old)
@@ -1604,8 +1605,6 @@ func (o *Orchestrator) stopAgentRuntime(ctx context.Context, ar *agentRuntime) e
 		o.stopAgentActors(ctx, ar.id)
 	}
 	ar.wg.Wait()
-	// 0.3 parity (F11): wait for async 600s session teardowns before stopping harness VMs.
-	ar.teardownWg.Wait()
 
 	ar.mu.Lock()
 	chans := make([]*channelSlot, 0, len(ar.channels))
@@ -1617,6 +1616,14 @@ func (o *Orchestrator) stopAgentRuntime(ctx context.Context, ar *agentRuntime) e
 	ar.harnesses = nil
 	ar.retiringHarnesses = nil
 	ar.mu.Unlock()
+
+	// 0.3 parity (F11): wait for async 600s session teardowns on every harness slot
+	// before disconnecting channels or stopping harness VMs.
+	for _, hs := range harns {
+		if hs != nil {
+			hs.teardownWg.Wait()
+		}
+	}
 
 	var errs []error
 	for _, cs := range chans {

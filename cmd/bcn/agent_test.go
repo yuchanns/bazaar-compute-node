@@ -23,8 +23,8 @@ func TestAgentCommandsHonorConfigFlag(t *testing.T) {
 
 	out, _, err := runCLI(home, "", false, "agent", "--config", customCfgPath, "add",
 		"--name", "CustomSourceBot",
-		"--channel", "mock-ch",
-		"--harness", "mock-h",
+		"--channel", "test-ch",
+		"--harness", "test-h",
 	)
 	if err != nil {
 		t.Fatalf("agent add failed: %v", err)
@@ -116,7 +116,7 @@ capabilities = ["inspect", "quota"]
 		Name:      "QuotaCLI",
 		Mode:      config.ModeSession,
 		Sandbox:   config.SandboxWorkspaceWrite,
-		Channels:  []config.PluginConfig{{ID: "c1", PluginID: "mock-ch"}},
+		Channels:  []config.PluginConfig{{ID: "c1", PluginID: "test-ch"}},
 		Harnesses: []config.PluginConfig{{ID: "h1", PluginID: "h-cli-q"}},
 	}}
 	if _, err := config.NewFileStore(home).Save(cfg, 0); err != nil {
@@ -147,7 +147,7 @@ func TestRenderQuotaReportsDisplaysStaleRefreshErrors(t *testing.T) {
 		AgentName: "StaleBot",
 		Runtimes: []orchestrator.RuntimeStatus{{
 			ID:       "h1",
-			PluginID: "h-mock",
+			PluginID: "test-harness",
 			State:    "running",
 			Quota: &harness.QuotaSnapshot{
 				ObservedAtMs: observedMs,

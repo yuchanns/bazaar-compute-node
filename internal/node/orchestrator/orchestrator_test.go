@@ -49,7 +49,7 @@ func installInlinePlugin(t *testing.T, store *plugin.PackageStore, manifestJSON,
 	}
 }
 
-type fakeChannelServer struct {
+type testChannelHost struct {
 	mu           sync.Mutex
 	sent         []map[string]any
 	prompts      []map[string]any
@@ -60,9 +60,9 @@ type fakeChannelServer struct {
 	srv          *httptest.Server
 }
 
-func newFakeChannelServer(t *testing.T) *fakeChannelServer {
+func newTestChannelHost(t *testing.T) *testChannelHost {
 	t.Helper()
-	fc := &fakeChannelServer{
+	fc := &testChannelHost{
 		inboundCh: make(chan map[string]any, 64),
 	}
 	fc.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -111,11 +111,11 @@ func newFakeChannelServer(t *testing.T) *fakeChannelServer {
 	return fc
 }
 
-func (fc *fakeChannelServer) push(ev map[string]any) {
+func (fc *testChannelHost) push(ev map[string]any) {
 	fc.inboundCh <- ev
 }
 
-func (fc *fakeChannelServer) sentList() []map[string]any {
+func (fc *testChannelHost) sentList() []map[string]any {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
 	out := make([]map[string]any, len(fc.sent))
@@ -123,7 +123,7 @@ func (fc *fakeChannelServer) sentList() []map[string]any {
 	return out
 }
 
-func (fc *fakeChannelServer) promptList() []map[string]any {
+func (fc *testChannelHost) promptList() []map[string]any {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
 	out := make([]map[string]any, len(fc.prompts))
@@ -131,7 +131,7 @@ func (fc *fakeChannelServer) promptList() []map[string]any {
 	return out
 }
 
-func (fc *fakeChannelServer) cancelList() []map[string]any {
+func (fc *testChannelHost) cancelList() []map[string]any {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
 	out := make([]map[string]any, len(fc.cancels))
@@ -139,17 +139,17 @@ func (fc *fakeChannelServer) cancelList() []map[string]any {
 	return out
 }
 
-func (fc *fakeChannelServer) disconnectCount() int {
+func (fc *testChannelHost) disconnectCount() int {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
 	return fc.disconnects
 }
 
-func installFakeChannelPlugin(t *testing.T, store *plugin.PackageStore) {
+func installTestChannelPlugin(t *testing.T, store *plugin.PackageStore) {
 	t.Helper()
 	installInlinePlugin(t, store, `
-id = "chan-fake"
-name = "Fake Channel"
+id = "test-channel"
+name = "Test Channel"
 kind = "channel"
 version = "0.4.0"
 api_version = 1
@@ -170,7 +170,7 @@ private_hosts = ["127.0.0.1"]
 		function M.connect(ctx, cfg, emit)
 			baseUrl = cfg.baseUrl
 			stopping = false
-			emit({ type = "connected", identity = { id = cfg.botId or "bot-1", name = cfg.botName or "FakeBot", username = cfg.botUser or "fakebot" } })
+			emit({ type = "connected", identity = { id = cfg.botId or "bot-1", name = cfg.botName or "TestBot", username = cfg.botUser or "testbot" } })
 			task.fork(function()
 				while not stopping do
 					local ok, res = pcall(http.request, { url = baseUrl .. "/poll", method = "GET", timeoutMs = 2000 })
@@ -242,7 +242,7 @@ private_hosts = ["127.0.0.1"]
 	`)
 }
 
-type fakeHarnessServer struct {
+type workbenchHarnessHost struct {
 	mu            sync.Mutex
 	opens         []map[string]any
 	turns         []map[string]any
@@ -257,9 +257,9 @@ type fakeHarnessServer struct {
 	srv           *httptest.Server
 }
 
-func newFakeHarnessServer(t *testing.T) *fakeHarnessServer {
+func newWorkbenchHarnessHost(t *testing.T) *workbenchHarnessHost {
 	t.Helper()
-	fh := &fakeHarnessServer{
+	fh := &workbenchHarnessHost{
 		steerAccepted: true,
 	}
 	fh.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -326,7 +326,7 @@ func newFakeHarnessServer(t *testing.T) *fakeHarnessServer {
 	return fh
 }
 
-func (fh *fakeHarnessServer) openList() []map[string]any {
+func (fh *workbenchHarnessHost) openList() []map[string]any {
 	fh.mu.Lock()
 	defer fh.mu.Unlock()
 	out := make([]map[string]any, len(fh.opens))
@@ -334,7 +334,7 @@ func (fh *fakeHarnessServer) openList() []map[string]any {
 	return out
 }
 
-func (fh *fakeHarnessServer) turnList() []map[string]any {
+func (fh *workbenchHarnessHost) turnList() []map[string]any {
 	fh.mu.Lock()
 	defer fh.mu.Unlock()
 	out := make([]map[string]any, len(fh.turns))
@@ -342,7 +342,7 @@ func (fh *fakeHarnessServer) turnList() []map[string]any {
 	return out
 }
 
-func (fh *fakeHarnessServer) steerList() []map[string]any {
+func (fh *workbenchHarnessHost) steerList() []map[string]any {
 	fh.mu.Lock()
 	defer fh.mu.Unlock()
 	out := make([]map[string]any, len(fh.steers))
@@ -350,7 +350,7 @@ func (fh *fakeHarnessServer) steerList() []map[string]any {
 	return out
 }
 
-func (fh *fakeHarnessServer) approvalList() []map[string]any {
+func (fh *workbenchHarnessHost) approvalList() []map[string]any {
 	fh.mu.Lock()
 	defer fh.mu.Unlock()
 	out := make([]map[string]any, len(fh.approvals))
@@ -358,11 +358,11 @@ func (fh *fakeHarnessServer) approvalList() []map[string]any {
 	return out
 }
 
-func installFakeHarnessPlugin(t *testing.T, store *plugin.PackageStore) {
+func installWorkbenchHarnessPlugin(t *testing.T, store *plugin.PackageStore) {
 	t.Helper()
 	installInlinePlugin(t, store, `
-id = "harn-fake"
-name = "Fake Harness"
+id = "test-workbench"
+name = "Test Workbench"
 kind = "harness"
 version = "0.4.0"
 api_version = 1
@@ -538,8 +538,8 @@ func newTestOrchestrator(t *testing.T, cfg config.Config, mutateOpts func(*orche
 	t.Cleanup(func() { _ = db.Close() })
 
 	store := plugin.NewPackageStore(home, plugin.HostNode, "0.4.0")
-	installFakeChannelPlugin(t, store)
-	installFakeHarnessPlugin(t, store)
+	installTestChannelPlugin(t, store)
+	installWorkbenchHarnessPlugin(t, store)
 
 	fs := config.NewFileStore(home)
 	if _, err := fs.Save(cfg, -1); err != nil {
@@ -574,8 +574,8 @@ func newTestOrchestrator(t *testing.T, cfg config.Config, mutateOpts func(*orche
 }
 
 func TestEndToEndReviewApprovalNoticeBCCSendAndUsage(t *testing.T) {
-	chSrv := newFakeChannelServer(t)
-	harnSrv := newFakeHarnessServer(t)
+	chSrv := newTestChannelHost(t)
+	harnSrv := newWorkbenchHarnessHost(t)
 
 	var ipcEndpoint, sessionToken string
 	var capturedMu sync.Mutex
@@ -617,12 +617,12 @@ func TestEndToEndReviewApprovalNoticeBCCSendAndUsage(t *testing.T) {
 			ReviewReply: "Pending approval, hang tight!",
 			Channels: []config.PluginConfig{{
 				ID:       "ch-1",
-				PluginID: "chan-fake",
+				PluginID: "test-channel",
 				Options:  map[string]any{"baseUrl": chSrv.srv.URL, "botName": "KanaBot"},
 			}},
 			Harnesses: []config.PluginConfig{{
 				ID:       "h-1",
-				PluginID: "harn-fake",
+				PluginID: "test-workbench",
 				Options:  map[string]any{"baseUrl": harnSrv.srv.URL},
 			}},
 		}},
@@ -727,10 +727,10 @@ func TestEndToEndReviewApprovalNoticeBCCSendAndUsage(t *testing.T) {
 }
 
 func TestMultiAgentChannelIsolationWhenSharingChannelID(t *testing.T) {
-	chA := newFakeChannelServer(t)
-	chB := newFakeChannelServer(t)
-	harnA := newFakeHarnessServer(t)
-	harnB := newFakeHarnessServer(t)
+	chA := newTestChannelHost(t)
+	chB := newTestChannelHost(t)
+	harnA := newWorkbenchHarnessHost(t)
+	harnB := newWorkbenchHarnessHost(t)
 
 	replyHandler := func(tag string) func(map[string]any) map[string]any {
 		return func(turn map[string]any) map[string]any {
@@ -762,17 +762,17 @@ func TestMultiAgentChannelIsolationWhenSharingChannelID(t *testing.T) {
 				Name:    "AgentA",
 				Mode:    config.ModeSession,
 				Sandbox: config.SandboxWorkspaceWrite,
-				// BOTH agents intentionally share the SAME channel ID "chan-fake-1"!
-				Channels:  []config.PluginConfig{{ID: "chan-fake-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chA.srv.URL, "botId": "bot-a"}}},
-				Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnA.srv.URL}}},
+				// BOTH agents intentionally share the SAME channel ID "test-channel-1"!
+				Channels:  []config.PluginConfig{{ID: "test-channel-1", PluginID: "test-channel", Options: map[string]any{"baseUrl": chA.srv.URL, "botId": "bot-a"}}},
+				Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "test-workbench", Options: map[string]any{"baseUrl": harnA.srv.URL}}},
 			},
 			{
 				ID:        agentB,
 				Name:      "AgentB",
 				Mode:      config.ModeSession,
 				Sandbox:   config.SandboxWorkspaceWrite,
-				Channels:  []config.PluginConfig{{ID: "chan-fake-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chB.srv.URL, "botId": "bot-b"}}},
-				Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnB.srv.URL}}},
+				Channels:  []config.PluginConfig{{ID: "test-channel-1", PluginID: "test-channel", Options: map[string]any{"baseUrl": chB.srv.URL, "botId": "bot-b"}}},
+				Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "test-workbench", Options: map[string]any{"baseUrl": harnB.srv.URL}}},
 			},
 		},
 	}
@@ -782,7 +782,7 @@ func TestMultiAgentChannelIsolationWhenSharingChannelID(t *testing.T) {
 	// Pre-approve DM conversations on both agents using the same provider target "chat-shared".
 	for _, pair := range []struct {
 		agent string
-		ch    *fakeChannelServer
+		ch    *testChannelHost
 	}{{agentA, chA}, {agentB, chB}} {
 		pair.ch.push(map[string]any{
 			"type": "message", "target": "chat-shared", "conversationKey": "chat-shared",
@@ -815,9 +815,9 @@ func TestMultiAgentChannelIsolationWhenSharingChannelID(t *testing.T) {
 }
 
 func TestHarnessFallbackBanReleaseCancelledVsInterrupted(t *testing.T) {
-	chSrv := newFakeChannelServer(t)
-	h1 := newFakeHarnessServer(t)
-	h2 := newFakeHarnessServer(t)
+	chSrv := newTestChannelHost(t)
+	h1 := newWorkbenchHarnessHost(t)
+	h2 := newWorkbenchHarnessHost(t)
 
 	h1.nextAction = func(turn map[string]any) map[string]any {
 		return map[string]any{"outcome": "failed", "error": "rate limit exceeded", "failureReason": "execution"}
@@ -840,11 +840,11 @@ func TestHarnessFallbackBanReleaseCancelledVsInterrupted(t *testing.T) {
 			Mode:    config.ModeSession,
 			Sandbox: config.SandboxWorkspaceWrite,
 			Channels: []config.PluginConfig{{
-				ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL},
+				ID: "ch-1", PluginID: "test-channel", Options: map[string]any{"baseUrl": chSrv.srv.URL},
 			}},
 			Harnesses: []config.PluginConfig{
-				{ID: "h-primary", PluginID: "harn-fake", Options: map[string]any{"baseUrl": h1.srv.URL}},
-				{ID: "h-backup", PluginID: "harn-fake", Options: map[string]any{"baseUrl": h2.srv.URL}},
+				{ID: "h-primary", PluginID: "test-workbench", Options: map[string]any{"baseUrl": h1.srv.URL}},
+				{ID: "h-backup", PluginID: "test-workbench", Options: map[string]any{"baseUrl": h2.srv.URL}},
 			},
 		}},
 	}
@@ -947,8 +947,8 @@ func TestHarnessFallbackBanReleaseCancelledVsInterrupted(t *testing.T) {
 }
 
 func TestSteerDeclinedRetainsPendingForNextTurn(t *testing.T) {
-	chSrv := newFakeChannelServer(t)
-	harnSrv := newFakeHarnessServer(t)
+	chSrv := newTestChannelHost(t)
+	harnSrv := newWorkbenchHarnessHost(t)
 
 	harnSrv.steerAccepted = false // Decline steer (P0 #5)!
 	turn1Entered := make(chan struct{}, 1)
@@ -990,8 +990,8 @@ func TestSteerDeclinedRetainsPendingForNextTurn(t *testing.T) {
 			Name:      "SteerBot",
 			Mode:      config.ModeSession,
 			Sandbox:   config.SandboxWorkspaceWrite,
-			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
-			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
+			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "test-channel", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "test-workbench", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
 		}},
 	}
 	orch, _ := newTestOrchestrator(t, cfg, nil)
@@ -1029,8 +1029,8 @@ func TestSteerDeclinedRetainsPendingForNextTurn(t *testing.T) {
 }
 
 func TestApprovalRoutingAuthorizationDangerFullAccessAndTurnScopedCancel(t *testing.T) {
-	chSrv := newFakeChannelServer(t)
-	harnSrv := newFakeHarnessServer(t)
+	chSrv := newTestChannelHost(t)
+	harnSrv := newWorkbenchHarnessHost(t)
 
 	harnSrv.nextAction = func(turn map[string]any) map[string]any {
 		env, _ := turn["env"].(map[string]any)
@@ -1057,8 +1057,8 @@ func TestApprovalRoutingAuthorizationDangerFullAccessAndTurnScopedCancel(t *test
 			Name:      "ApprovalBot",
 			Mode:      config.ModeSession,
 			Sandbox:   config.SandboxWorkspaceWrite,
-			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
-			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
+			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "test-channel", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "test-workbench", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
 		}},
 	}
 	orch, _ := newTestOrchestrator(t, cfg, nil)
@@ -1174,8 +1174,8 @@ func TestApprovalRoutingAuthorizationDangerFullAccessAndTurnScopedCancel(t *test
 }
 
 func TestDangerFullAccessAutoApprovesWithExplicitScopeAndReminderWakesAgent(t *testing.T) {
-	chSrv := newFakeChannelServer(t)
-	harnSrv := newFakeHarnessServer(t)
+	chSrv := newTestChannelHost(t)
+	harnSrv := newWorkbenchHarnessHost(t)
 
 	harnSrv.nextAction = func(turn map[string]any) map[string]any {
 		env, _ := turn["env"].(map[string]any)
@@ -1201,8 +1201,8 @@ func TestDangerFullAccessAutoApprovesWithExplicitScopeAndReminderWakesAgent(t *t
 			Name:      "FullAccessBot",
 			Mode:      config.ModeDangerousIndividual,
 			Sandbox:   config.SandboxDangerFullAccess,
-			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
-			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
+			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "test-channel", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "test-workbench", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
 		}},
 	}
 	orch, _ := newTestOrchestrator(t, cfg, nil)
@@ -1273,8 +1273,8 @@ func conversationInbound(target, provID, senderID string) channel.InboundEvent {
 }
 
 func TestIdleTimeoutBackgroundCheckFailSafeAndResumeSessionID(t *testing.T) {
-	chSrv := newFakeChannelServer(t)
-	harnSrv := newFakeHarnessServer(t)
+	chSrv := newTestChannelHost(t)
+	harnSrv := newWorkbenchHarnessHost(t)
 
 	harnSrv.failBgJob = true // Fail-safe: error on hasBackgroundJob must keep session alive!
 	harnSrv.nextAction = func(turn map[string]any) map[string]any {
@@ -1294,8 +1294,8 @@ func TestIdleTimeoutBackgroundCheckFailSafeAndResumeSessionID(t *testing.T) {
 			Mode:               config.ModeSession,
 			Sandbox:            config.SandboxWorkspaceWrite,
 			IdleTimeoutSeconds: 1,
-			Channels:           []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
-			Harnesses:          []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
+			Channels:           []config.PluginConfig{{ID: "ch-1", PluginID: "test-channel", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses:          []config.PluginConfig{{ID: "h-1", PluginID: "test-workbench", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
 		}},
 	}
 	orch, _ := newTestOrchestrator(t, cfg, nil)
@@ -1358,9 +1358,9 @@ func TestIdleTimeoutBackgroundCheckFailSafeAndResumeSessionID(t *testing.T) {
 }
 
 func TestHotReloadPreservesSecretsAndReconcilesLive(t *testing.T) {
-	chSrv := newFakeChannelServer(t)
-	harn1 := newFakeHarnessServer(t)
-	harn2 := newFakeHarnessServer(t)
+	chSrv := newTestChannelHost(t)
+	harn1 := newWorkbenchHarnessHost(t)
+	harn2 := newWorkbenchHarnessHost(t)
 
 	home := t.TempDir()
 	db, err := sqlitetest.Open(t.Context(), ":memory:")
@@ -1398,7 +1398,7 @@ write_only = true
 		function M.disconnect() end
 		return M
 	`)
-	installFakeHarnessPlugin(t, store)
+	installWorkbenchHarnessPlugin(t, store)
 
 	agentID := config.NewAgentID()
 	cfg := config.Config{
@@ -1415,7 +1415,7 @@ write_only = true
 			}},
 			Harnesses: []config.PluginConfig{{
 				ID:       "h-1",
-				PluginID: "harn-fake",
+				PluginID: "test-workbench",
 				Options:  map[string]any{"baseUrl": harn1.srv.URL},
 			}},
 		}},
@@ -1453,7 +1453,7 @@ write_only = true
 	// 2. config.save sends masked "***" + adds a second harness -> real secret preserved on disk, 2 harnesses live!
 	maskedCfg.Agents[0].Harnesses = append(maskedCfg.Agents[0].Harnesses, config.PluginConfig{
 		ID:       "h-2",
-		PluginID: "harn-fake",
+		PluginID: "test-workbench",
 		Options:  map[string]any{"baseUrl": harn2.srv.URL},
 	})
 	if _, err := orch.HandleControl(t.Context(), "config.save", map[string]any{
@@ -1477,8 +1477,8 @@ write_only = true
 }
 
 func TestSandboxHotReloadRecreatesSessionsWithUpdatedPolicy(t *testing.T) {
-	chSrv := newFakeChannelServer(t)
-	harnSrv := newFakeHarnessServer(t)
+	chSrv := newTestChannelHost(t)
+	harnSrv := newWorkbenchHarnessHost(t)
 	harnSrv.nextAction = func(turn map[string]any) map[string]any {
 		env, _ := turn["env"].(map[string]any)
 		c := &bcc.Client{Endpoint: env["BCN_IPC_ENDPOINT"].(string), Token: env["BCN_SESSION_TOKEN"].(string)}
@@ -1495,8 +1495,8 @@ func TestSandboxHotReloadRecreatesSessionsWithUpdatedPolicy(t *testing.T) {
 			Name:      "SandboxBot",
 			Mode:      config.ModeSession,
 			Sandbox:   config.SandboxDangerFullAccess,
-			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
-			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
+			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "test-channel", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "test-workbench", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
 		}},
 	}
 	orch, _ := newTestOrchestrator(t, cfg, nil)
@@ -1538,8 +1538,8 @@ func TestSandboxHotReloadRecreatesSessionsWithUpdatedPolicy(t *testing.T) {
 }
 
 func TestHotReloadEnablingHarnessRecoversUnreadMessages(t *testing.T) {
-	chSrv := newFakeChannelServer(t)
-	harnSrv := newFakeHarnessServer(t)
+	chSrv := newTestChannelHost(t)
+	harnSrv := newWorkbenchHarnessHost(t)
 	harnSrv.nextAction = func(turn map[string]any) map[string]any {
 		env, _ := turn["env"].(map[string]any)
 		c := &bcc.Client{Endpoint: env["BCN_IPC_ENDPOINT"].(string), Token: env["BCN_SESSION_TOKEN"].(string)}
@@ -1558,8 +1558,8 @@ func TestHotReloadEnablingHarnessRecoversUnreadMessages(t *testing.T) {
 			Name:      "RecoverHarnessBot",
 			Mode:      config.ModeSession,
 			Sandbox:   config.SandboxWorkspaceWrite,
-			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
-			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Enabled: &disabled, Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
+			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "test-channel", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "test-workbench", Enabled: &disabled, Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
 		}},
 	}
 	orch, _ := newTestOrchestrator(t, cfg, nil)
@@ -1587,9 +1587,9 @@ func TestHotReloadEnablingHarnessRecoversUnreadMessages(t *testing.T) {
 }
 
 func TestHotReloadFailureRollsBackStagedHarnessesAndPreservesExisting(t *testing.T) {
-	chSrv := newFakeChannelServer(t)
-	harnOrig := newFakeHarnessServer(t)
-	harnStaged := newFakeHarnessServer(t)
+	chSrv := newTestChannelHost(t)
+	harnOrig := newWorkbenchHarnessHost(t)
+	harnStaged := newWorkbenchHarnessHost(t)
 
 	harnOrig.nextAction = func(turn map[string]any) map[string]any {
 		env, _ := turn["env"].(map[string]any)
@@ -1607,8 +1607,8 @@ func TestHotReloadFailureRollsBackStagedHarnessesAndPreservesExisting(t *testing
 			Name:      "RollbackBot",
 			Mode:      config.ModeSession,
 			Sandbox:   config.SandboxWorkspaceWrite,
-			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
-			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnOrig.srv.URL}}},
+			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "test-channel", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "test-workbench", Options: map[string]any{"baseUrl": harnOrig.srv.URL}}},
 		}},
 	}
 	orch, _ := newTestOrchestrator(t, cfg, nil)
@@ -1625,7 +1625,7 @@ func TestHotReloadFailureRollsBackStagedHarnessesAndPreservesExisting(t *testing
 	badCfg := cfg
 	badCfg.Agents = []config.AgentConfig{cfg.Agents[0]}
 	badCfg.Agents[0].Harnesses = []config.PluginConfig{
-		{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnStaged.srv.URL}},
+		{ID: "h-1", PluginID: "test-workbench", Options: map[string]any{"baseUrl": harnStaged.srv.URL}},
 		{ID: "h-2", PluginID: "missing-harness-plugin"},
 	}
 	if err := orch.ApplyConfig(t.Context(), badCfg); err == nil {
@@ -1645,8 +1645,8 @@ func TestHotReloadFailureRollsBackStagedHarnessesAndPreservesExisting(t *testing
 }
 
 func TestHotReloadRemovingChannelDrainsInFlightSendAndBlocksNewInbound(t *testing.T) {
-	chSrv := newFakeChannelServer(t)
-	harnSrv := newFakeHarnessServer(t)
+	chSrv := newTestChannelHost(t)
+	harnSrv := newWorkbenchHarnessHost(t)
 
 	turnStarted := make(chan struct{})
 	allowSend := make(chan struct{})
@@ -1679,8 +1679,8 @@ func TestHotReloadRemovingChannelDrainsInFlightSendAndBlocksNewInbound(t *testin
 			Name:      "DrainChanBot",
 			Mode:      config.ModeSession,
 			Sandbox:   config.SandboxWorkspaceWrite,
-			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
-			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
+			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "test-channel", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "test-workbench", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
 		}},
 	}
 	orch, _ := newTestOrchestrator(t, cfg, nil)
@@ -1711,7 +1711,7 @@ func TestHotReloadRemovingChannelDrainsInFlightSendAndBlocksNewInbound(t *testin
 	nextCfg.Agents = []config.AgentConfig{cfg.Agents[0]}
 	nextCfg.Agents[0].Channels = []config.PluginConfig{{
 		ID:       "ch-1",
-		PluginID: "chan-fake",
+		PluginID: "test-channel",
 		Enabled:  &disabled,
 		Options:  map[string]any{"baseUrl": chSrv.srv.URL},
 	}}
@@ -1762,8 +1762,8 @@ func TestHotReloadRemovingChannelDrainsInFlightSendAndBlocksNewInbound(t *testin
 }
 
 func TestStartupUnreadRecoveryMaterializesPendingAttachments(t *testing.T) {
-	chSrv := newFakeChannelServer(t)
-	harnSrv := newFakeHarnessServer(t)
+	chSrv := newTestChannelHost(t)
+	harnSrv := newWorkbenchHarnessHost(t)
 	harnSrv.nextAction = func(turn map[string]any) map[string]any {
 		env, _ := turn["env"].(map[string]any)
 		c := &bcc.Client{Endpoint: env["BCN_IPC_ENDPOINT"].(string), Token: env["BCN_SESSION_TOKEN"].(string)}
@@ -1813,8 +1813,8 @@ func TestStartupUnreadRecoveryMaterializesPendingAttachments(t *testing.T) {
 	}
 
 	store := plugin.NewPackageStore(home, plugin.HostNode, "0.4.0")
-	installFakeChannelPlugin(t, store)
-	installFakeHarnessPlugin(t, store)
+	installTestChannelPlugin(t, store)
+	installWorkbenchHarnessPlugin(t, store)
 	cfg := config.Config{
 		Version: config.CurrentVersion,
 		Agents: []config.AgentConfig{{
@@ -1822,8 +1822,8 @@ func TestStartupUnreadRecoveryMaterializesPendingAttachments(t *testing.T) {
 			Name:      "AttRecoverBot",
 			Mode:      config.ModeSession,
 			Sandbox:   config.SandboxWorkspaceWrite,
-			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
-			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
+			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "test-channel", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "test-workbench", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
 		}},
 	}
 	if _, err := config.NewFileStore(home).Save(cfg, -1); err != nil {
@@ -1871,8 +1871,8 @@ func TestStartupUnreadRecoveryMaterializesPendingAttachments(t *testing.T) {
 }
 
 func TestHostNoticeDeliveredOncePerSessionAndReDeliveredOnChange(t *testing.T) {
-	chSrv := newFakeChannelServer(t)
-	harnSrv := newFakeHarnessServer(t)
+	chSrv := newTestChannelHost(t)
+	harnSrv := newWorkbenchHarnessHost(t)
 
 	var (
 		mu      sync.Mutex
@@ -1894,8 +1894,8 @@ func TestHostNoticeDeliveredOncePerSessionAndReDeliveredOnChange(t *testing.T) {
 			Name:      "NoticeBot",
 			Mode:      config.ModeSession,
 			Sandbox:   config.SandboxWorkspaceWrite,
-			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
-			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
+			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "test-channel", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "test-workbench", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
 		}},
 	}
 	orch, _ := newTestOrchestrator(t, cfg, nil)
@@ -1970,8 +1970,8 @@ func TestHostNoticeDeliveredOncePerSessionAndReDeliveredOnChange(t *testing.T) {
 }
 
 func TestApprovingParentGroupWakesPendingChildTopic(t *testing.T) {
-	chSrv := newFakeChannelServer(t)
-	harnSrv := newFakeHarnessServer(t)
+	chSrv := newTestChannelHost(t)
+	harnSrv := newWorkbenchHarnessHost(t)
 
 	var drainedBodies []string
 	var bodyMu sync.Mutex
@@ -1997,8 +1997,8 @@ func TestApprovingParentGroupWakesPendingChildTopic(t *testing.T) {
 			Name:      "CascadeBot",
 			Mode:      config.ModeSession,
 			Sandbox:   config.SandboxWorkspaceWrite,
-			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
-			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
+			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "test-channel", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "test-workbench", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
 		}},
 	}
 	orch, _ := newTestOrchestrator(t, cfg, nil)
@@ -2110,8 +2110,8 @@ func TestApprovingParentGroupWakesPendingChildTopic(t *testing.T) {
 }
 
 func TestSpaceNetKernelServicesAndAgentActorLifecycle(t *testing.T) {
-	chSrv := newFakeChannelServer(t)
-	harnSrv := newFakeHarnessServer(t)
+	chSrv := newTestChannelHost(t)
+	harnSrv := newWorkbenchHarnessHost(t)
 	harnSrv.nextAction = func(turn map[string]any) map[string]any {
 		return map[string]any{"status": "completed"}
 	}
@@ -2124,8 +2124,8 @@ func TestSpaceNetKernelServicesAndAgentActorLifecycle(t *testing.T) {
 			Name:      "KernelBot",
 			Mode:      config.ModeSession,
 			Sandbox:   config.SandboxWorkspaceWrite,
-			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
-			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
+			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "test-channel", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "test-workbench", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
 		}},
 	}
 
@@ -2217,8 +2217,8 @@ func TestSpaceNetKernelServicesAndAgentActorLifecycle(t *testing.T) {
 			Name:      "LiveAddedBot",
 			Mode:      config.ModeSession,
 			Sandbox:   config.SandboxWorkspaceWrite,
-			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
-			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
+			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "test-channel", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "test-workbench", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
 		}},
 	}
 	if err := orch.ApplyConfig(t.Context(), addCfg); err != nil {
@@ -2230,8 +2230,8 @@ func TestSpaceNetKernelServicesAndAgentActorLifecycle(t *testing.T) {
 }
 
 func TestSessionExpiredPreserveThreadVsRefresh(t *testing.T) {
-	chSrv := newFakeChannelServer(t)
-	harnSrv := newFakeHarnessServer(t)
+	chSrv := newTestChannelHost(t)
+	harnSrv := newWorkbenchHarnessHost(t)
 
 	// Make hasBackgroundJob fail to prove processDead bypasses the fail-safe bg check on crash recovery.
 	harnSrv.failBgJob = true
@@ -2263,8 +2263,8 @@ func TestSessionExpiredPreserveThreadVsRefresh(t *testing.T) {
 			Name:      "RecoveryBot",
 			Mode:      config.ModeSession,
 			Sandbox:   config.SandboxWorkspaceWrite,
-			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
-			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
+			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "test-channel", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "test-workbench", Options: map[string]any{"baseUrl": harnSrv.srv.URL}}},
 		}},
 	}
 	orch, _ := newTestOrchestrator(t, cfg, nil)
@@ -2336,8 +2336,8 @@ func TestSessionExpiredPreserveThreadVsRefresh(t *testing.T) {
 }
 
 func TestMidTurnSteerGatedOnTurnStartedEvent(t *testing.T) {
-	chSrv := newFakeChannelServer(t)
-	harnSrv := newFakeHarnessServer(t)
+	chSrv := newTestChannelHost(t)
+	harnSrv := newWorkbenchHarnessHost(t)
 	harnSrv.steerAccepted = true
 
 	turn1Entered := make(chan struct{}, 1)
@@ -2371,8 +2371,8 @@ func TestMidTurnSteerGatedOnTurnStartedEvent(t *testing.T) {
 			Name:      "PreparingSteerGateBot",
 			Mode:      config.ModeSession,
 			Sandbox:   config.SandboxWorkspaceWrite,
-			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
-			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnSrv.srv.URL, "skipTurnStarted": true}}},
+			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "test-channel", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "test-workbench", Options: map[string]any{"baseUrl": harnSrv.srv.URL, "skipTurnStarted": true}}},
 		}},
 	}
 	orch, _ := newTestOrchestrator(t, cfg, nil)
@@ -2410,8 +2410,8 @@ func TestMidTurnSteerGatedOnTurnStartedEvent(t *testing.T) {
 }
 
 func TestReusedDeadSessionReconcilesAndResumesOnceWithoutBan(t *testing.T) {
-	chSrv := newFakeChannelServer(t)
-	harnSrv := newFakeHarnessServer(t)
+	chSrv := newTestChannelHost(t)
+	harnSrv := newWorkbenchHarnessHost(t)
 
 	var turnCalls atomic.Int32
 	harnSrv.nextAction = func(turn map[string]any) map[string]any {
@@ -2446,8 +2446,8 @@ func TestReusedDeadSessionReconcilesAndResumesOnceWithoutBan(t *testing.T) {
 			Name:      "DeadIdleRetryBot",
 			Mode:      config.ModeSession,
 			Sandbox:   config.SandboxWorkspaceWrite,
-			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
-			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": harnSrv.srv.URL, "skipTurnStarted": true}}},
+			Channels:  []config.PluginConfig{{ID: "ch-1", PluginID: "test-channel", Options: map[string]any{"baseUrl": chSrv.srv.URL}}},
+			Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "test-workbench", Options: map[string]any{"baseUrl": harnSrv.srv.URL, "skipTurnStarted": true}}},
 		}},
 	}
 	orch, _ := newTestOrchestrator(t, cfg, nil)
