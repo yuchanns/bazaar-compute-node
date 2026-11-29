@@ -508,12 +508,17 @@ func dialLocalWithRetry(ctx context.Context, endpoint string) (net.Conn, error) 
 		select {
 		case <-ctx.Done():
 			t.Stop()
-			return nil, ctx.Err()
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return nil, ctx.Err()
+			}
+			// A short probe deadline (e.g. 500ms service readiness check) expired while backing off
+			// after an unreachable dial attempt; preserve the underlying connection error as DialError.
+			return nil, &DialError{Endpoint: endpoint, Err: lastErr}
 		case <-t.C:
 		}
 		delay = min(delay*2, lastRetryDelay)
 	}
-	return nil, lastErr
+	return nil, &DialError{Endpoint: endpoint, Err: lastErr}
 }
 
 // Call invokes a local IPC method directly (used by built-in bcc and CLI admin commands).
@@ -526,8 +531,11 @@ func Call(ctx context.Context, endpoint, token, method string, params any, resul
 	}
 	conn, err := dialLocalWithRetry(ctx, endpoint)
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return ctx.Err()
+		}
+		if dialErr, ok := errors.AsType[*DialError](err); ok {
+			return dialErr
 		}
 		return &DialError{Endpoint: endpoint, Err: err}
 	}
@@ -686,8 +694,8 @@ func CallAdmin(ctx context.Context, homeDir, controlMethod string, params map[st
 		"params": params,
 	}, resultOut)
 	if err != nil {
-		if _, ok := errors.AsType[*DialError](err); ok && ctx.Err() == nil {
-			// Socket/pipe unreachable (stale descriptor from crashed process) -> treat as offline.
+		if _, ok := errors.AsType[*DialError](err); ok && !errors.Is(ctx.Err(), context.Canceled) {
+			// Socket/pipe/port unreachable before any request reached the node -> treat as offline.
 			return false, nil
 		}
 		return true, err
