@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime/debug"
 	"strings"
 
@@ -12,10 +13,19 @@ import (
 
 	"github.com/yuchanns/bazaar-compute-node/cmd/bcn-migrate/internal/v03"
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
-	"github.com/yuchanns/bazaar-compute-node/internal/upgrade"
 )
 
 const defaultHostVersion = "0.4.0"
+
+var (
+	semverTagRe     = regexp.MustCompile(`^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$`)
+	pseudoVersionRe = regexp.MustCompile(`(?:[-.]0\.|-)\d{14}-[0-9a-f]{12}$`)
+)
+
+func isReleaseTag(v string) bool {
+	v = strings.TrimSpace(v)
+	return semverTagRe.MatchString(v) && !pseudoVersionRe.MatchString(v)
+}
 
 // HostVersion is the target 0.4 semver version reported when inspecting destination plugins during migration.
 var HostVersion = defaultHostVersion
@@ -26,7 +36,7 @@ func init() {
 	}
 	if info, ok := debug.ReadBuildInfo(); ok {
 		v := strings.TrimSpace(info.Main.Version)
-		if strings.HasPrefix(v, "v") && !strings.Contains(v, "+dirty") && upgrade.IsReleaseTag(v) {
+		if strings.HasPrefix(v, "v") && !strings.Contains(v, "+dirty") && isReleaseTag(v) {
 			HostVersion = strings.TrimPrefix(v, "v")
 		}
 	}

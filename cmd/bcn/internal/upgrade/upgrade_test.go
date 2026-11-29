@@ -19,7 +19,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/yuchanns/bazaar-compute-node/internal/upgrade"
+	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/upgrade"
 )
 
 func makeArchive(t *testing.T, goos string, binBytes []byte) []byte {

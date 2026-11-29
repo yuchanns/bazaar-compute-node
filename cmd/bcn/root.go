@@ -12,7 +12,7 @@ import (
 	"golang.org/x/term"
 
 	bcn "github.com/yuchanns/bazaar-compute-node"
-	"github.com/yuchanns/bazaar-compute-node/internal/upgrade"
+	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/upgrade"
 )
 
 const defaultHostVersion = "0.4.0"
