@@ -67,6 +67,7 @@ type InboundEvent struct {
 // SendRequest is passed to a channel plugin's send() export.
 type SendRequest struct {
 	Target          string         `json:"target"`
+	TargetKind      string         `json:"targetKind,omitempty"`
 	Body            string         `json:"body"`
 	ReplyToID       string         `json:"replyToId,omitempty"`
 	AttachmentIDs   []string       `json:"attachmentIds,omitempty"`
@@ -105,6 +106,7 @@ type InteractionAction struct {
 type InteractionPrompt struct {
 	PromptID       string              `json:"promptId"`
 	Target         string              `json:"target"`
+	TargetKind     string              `json:"targetKind,omitempty"`
 	ReplyToID      string              `json:"replyToId,omitempty"`
 	AllowedActorID string              `json:"allowedActorId,omitempty"`
 	Title          string              `json:"title"`

@@ -2,6 +2,9 @@ package host
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/md5"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -9,10 +12,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,8 +29,12 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin/luatask"
 )
 
-// DefaultMaxAttachmentBytes caps streaming attachment transfers (64 MiB).
-const DefaultMaxAttachmentBytes int64 = 64 << 20
+const (
+	// DefaultMaxAttachmentBytes caps streaming attachment transfers (64 MiB).
+	DefaultMaxAttachmentBytes int64 = 64 << 20
+	// maxAttachmentReadChunkBytes caps one host.attachments.readChunk call to protect Lua Arena memory.
+	maxAttachmentReadChunkBytes int64 = 2 << 20
+)
 
 // AttachmentMeta describes an opaque host-managed attachment stored outside the Lua Arena.
 type AttachmentMeta struct {
@@ -64,13 +73,68 @@ func (m AttachmentMeta) MarshalLua(s *moelua.State) (moelua.Value, error) {
 	return tbl.Value(), nil
 }
 
+type attachmentDecryptSpec struct {
+	Algorithm        string
+	Key              []byte
+	IV               []byte
+	PaddingBlockSize int
+}
+
+func (d *attachmentDecryptSpec) UnmarshalLua(s *moelua.State, v moelua.Value) error {
+	if !v.IsTable() {
+		return errors.New("decrypt must be a table")
+	}
+	tbl := s.TableOf(v)
+	var err error
+	if d.Algorithm, err = luatask.TableString(s, tbl, "algorithm"); err != nil {
+		return err
+	}
+	d.Algorithm = strings.ToLower(strings.TrimSpace(d.Algorithm))
+	if d.Algorithm != "aes-cbc" {
+		return fmt.Errorf("decrypt.algorithm %q is unsupported (expected aes-cbc)", d.Algorithm)
+	}
+	kv := tbl.GetString("key")
+	if !kv.IsString() {
+		return errors.New("decrypt.key must be a binary string")
+	}
+	keyStr, _ := s.ToString(kv)
+	d.Key = []byte(keyStr)
+	if len(d.Key) != 16 && len(d.Key) != 24 && len(d.Key) != 32 {
+		return errors.New("decrypt.key must be 16, 24, or 32 bytes")
+	}
+	ivv := tbl.GetString("iv")
+	if !ivv.IsString() {
+		return errors.New("decrypt.iv must be a binary string")
+	}
+	ivStr, _ := s.ToString(ivv)
+	d.IV = []byte(ivStr)
+	if len(d.IV) != aes.BlockSize {
+		return errors.New("decrypt.iv must be 16 bytes")
+	}
+	padSize, err := luatask.TableInt64(tbl, "paddingBlockSize")
+	if err != nil {
+		return err
+	}
+	switch padSize {
+	case 0:
+		d.PaddingBlockSize = aes.BlockSize
+	case 16, 32:
+		d.PaddingBlockSize = int(padSize)
+	default:
+		return errors.New("decrypt.paddingBlockSize must be 16 or 32")
+	}
+	return nil
+}
+
 type attachmentDownloadSpec struct {
-	URL         string
-	Headers     map[string]string
-	Filename    string
-	ContentType string
-	MaxBytes    int64
-	TimeoutMs   int64
+	URL            string
+	Headers        map[string]string
+	Filename       string
+	ContentType    string
+	MaxBytes       int64
+	TimeoutMs      int64
+	AllowRedirects *bool
+	Decrypt        *attachmentDecryptSpec
 }
 
 func (spec *attachmentDownloadSpec) UnmarshalLua(s *moelua.State, v moelua.Value) error {
@@ -96,6 +160,20 @@ func (spec *attachmentDownloadSpec) UnmarshalLua(s *moelua.State, v moelua.Value
 	}
 	if spec.TimeoutMs, err = luatask.TableInt64(tbl, "timeoutMs"); err != nil {
 		return err
+	}
+	if arv := tbl.GetString("allowRedirects"); !arv.IsNil() {
+		if !arv.IsBool() {
+			return errors.New("allowRedirects must be a boolean")
+		}
+		b := arv.IsTrue()
+		spec.AllowRedirects = &b
+	}
+	if dv := tbl.GetString("decrypt"); !dv.IsNil() {
+		var dec attachmentDecryptSpec
+		if err := dec.UnmarshalLua(s, dv); err != nil {
+			return err
+		}
+		spec.Decrypt = &dec
 	}
 	return nil
 }
@@ -365,7 +443,7 @@ func NewAttachmentBridge(loop *luatask.Loop, ctx context.Context, guard *Network
 // RegisterModule registers the lazy "bazaar.attachments" module into package.preload.
 func (b *AttachmentBridge) RegisterModule() error {
 	return luatask.WrapError(b.loop.State().Preload("bazaar.attachments", func(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
-		tbl, err := s.TryNewTable(0, 3)
+		tbl, err := s.TryNewTable(0, 5)
 		if err != nil {
 			return nil, luatask.WrapError(err)
 		}
@@ -376,6 +454,12 @@ func (b *AttachmentBridge) RegisterModule() error {
 			return nil, err
 		}
 		if err := b.loop.SetSimpleAsyncMethod(tbl, "upload", "bazaar.attachments.upload", b.luaUploadStart); err != nil {
+			return nil, err
+		}
+		if err := b.loop.SetSimpleAsyncMethod(tbl, "readChunk", "bazaar.attachments.readChunk", b.luaReadChunkStart); err != nil {
+			return nil, err
+		}
+		if err := b.loop.SetSimpleAsyncMethod(tbl, "hash", "bazaar.attachments.hash", b.luaHashStart); err != nil {
 			return nil, err
 		}
 		statFn, err := s.TryNewFunc1("bazaar.attachments.stat", b.luaStat)
@@ -416,6 +500,11 @@ func (b *AttachmentBridge) luaDownloadStart(s *moelua.State, args []moelua.Value
 	opID, resolve := b.loop.NewAsyncOp()
 	go func() {
 		client := b.guard.NewHTTPClient(timeout)
+		if reqSpec.AllowRedirects != nil && !*reqSpec.AllowRedirects {
+			client.CheckRedirect = func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			}
+		}
 		httpReq, err := http.NewRequestWithContext(callCtx, http.MethodGet, reqSpec.URL, nil)
 		if err != nil {
 			luatask.ResolveErr(resolve, err)
@@ -443,7 +532,15 @@ func (b *AttachmentBridge) luaDownloadStart(s *moelua.State, args []moelua.Value
 			if cd := resp.Header.Get("Content-Disposition"); cd != "" {
 				if _, params, parseErr := mime.ParseMediaType(cd); parseErr == nil {
 					if fn := strings.TrimSpace(params["filename"]); fn != "" {
-						filename = filepath.Base(fn)
+						if strings.Contains(fn, "%") && !strings.Contains(strings.ToLower(cd), "filename*=") {
+							if unescaped, uerr := url.PathUnescape(fn); uerr == nil && strings.TrimSpace(unescaped) != "" {
+								fn = unescaped
+							}
+						}
+						fn = strings.ReplaceAll(fn, "\\", "/")
+						if base := filepath.Base(fn); base != "" && base != "." && base != ".." && base != "/" {
+							filename = base
+						}
 					}
 				}
 			}
@@ -452,10 +549,41 @@ func (b *AttachmentBridge) luaDownloadStart(s *moelua.State, args []moelua.Value
 		if idx := strings.IndexByte(contentType, ';'); idx >= 0 {
 			contentType = strings.TrimSpace(contentType[:idx])
 		}
-		if (contentType == "" || strings.EqualFold(contentType, "application/octet-stream")) && strings.TrimSpace(reqSpec.ContentType) != "" {
-			contentType = strings.TrimSpace(reqSpec.ContentType)
+		guessByFilename := func(name string) string {
+			if name == "" {
+				return ""
+			}
+			g := strings.TrimSpace(mime.TypeByExtension(filepath.Ext(name)))
+			if idx := strings.IndexByte(g, ';'); idx >= 0 {
+				g = strings.TrimSpace(g[:idx])
+			}
+			return g
 		}
-		meta, err := b.store.PutStream(callCtx, filename, contentType, resp.Body, limit)
+		if reqSpec.Decrypt != nil {
+			// An encrypted download's Content-Type describes the ciphertext, not the plaintext.
+			contentType = strings.TrimSpace(reqSpec.ContentType)
+			if contentType == "" {
+				contentType = guessByFilename(filename)
+			}
+		} else if contentType == "" || strings.EqualFold(contentType, "application/octet-stream") {
+			if ct := strings.TrimSpace(reqSpec.ContentType); ct != "" {
+				contentType = ct
+			} else if guessed := guessByFilename(filename); guessed != "" {
+				contentType = guessed
+			}
+		}
+		var bodyReader io.Reader = resp.Body
+		if reqSpec.Decrypt != nil {
+			padSize := reqSpec.Decrypt.PaddingBlockSize
+			cipherCap := limit + int64(padSize)*2 + aes.BlockSize
+			dec, decErr := newAESCBCDecryptReader(io.LimitReader(resp.Body, cipherCap), reqSpec.Decrypt.Key, reqSpec.Decrypt.IV, padSize)
+			if decErr != nil {
+				luatask.ResolveErr(resolve, fmt.Errorf("host.attachments.download: %w", decErr))
+				return
+			}
+			bodyReader = dec
+		}
+		meta, err := b.store.PutStream(callCtx, filename, contentType, bodyReader, limit)
 		if err != nil {
 			luatask.ResolveErr(resolve, err)
 			return
@@ -619,6 +747,274 @@ func (b *AttachmentBridge) luaUploadStart(s *moelua.State, args []moelua.Value) 
 		})
 	}()
 	return opID, nil
+}
+
+func (b *AttachmentBridge) luaReadChunkStart(s *moelua.State, args []moelua.Value) (int64, error) {
+	if b.store == nil {
+		return 0, errors.New("host.attachments: store unavailable")
+	}
+	id, err := luatask.ArgString(s, args, 0)
+	if err != nil || id == "" {
+		return 0, errors.New("host.attachments.readChunk: attachmentId is required")
+	}
+	var offset int64
+	if ov := luatask.Arg(args, 1); !ov.IsNil() {
+		if ov.IsInt() {
+			offset = ov.Int()
+		} else if ov.IsFloat() {
+			f := ov.Float()
+			if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f > float64(math.MaxInt64-1024) || math.Trunc(f) != f {
+				return 0, errors.New("host.attachments.readChunk: offset must be a non-negative integer")
+			}
+			offset = int64(f)
+		} else {
+			return 0, errors.New("host.attachments.readChunk: offset must be a non-negative integer")
+		}
+		if offset < 0 {
+			return 0, errors.New("host.attachments.readChunk: offset must be a non-negative integer")
+		}
+	}
+	var length int64 = 512 * 1024
+	if lv := luatask.Arg(args, 2); !lv.IsNil() {
+		if lv.IsInt() {
+			length = lv.Int()
+		} else if lv.IsFloat() {
+			f := lv.Float()
+			if math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 || f > float64(math.MaxInt64-1024) || math.Trunc(f) != f {
+				return 0, errors.New("host.attachments.readChunk: length must be a positive integer")
+			}
+			length = int64(f)
+		} else {
+			return 0, errors.New("host.attachments.readChunk: length must be a positive integer")
+		}
+		if length <= 0 {
+			return 0, errors.New("host.attachments.readChunk: length must be a positive integer")
+		}
+	}
+	if length > maxAttachmentReadChunkBytes {
+		length = maxAttachmentReadChunkBytes
+	}
+
+	callCtx := b.loop.CurrentCallContext()
+	opID, resolve := b.loop.NewAsyncOp()
+	go func() {
+		if err := callCtx.Err(); err != nil {
+			luatask.ResolveErr(resolve, err)
+			return
+		}
+		rc, meta, err := b.store.Open(id)
+		if err != nil {
+			luatask.ResolveErr(resolve, err)
+			return
+		}
+		defer rc.Close()
+
+		if offset >= meta.Size {
+			luatask.ResolveNil(resolve)
+			return
+		}
+		if offset > 0 {
+			if seeker, ok := rc.(io.ReadSeeker); ok {
+				if _, err := seeker.Seek(offset, io.SeekStart); err != nil {
+					luatask.ResolveErr(resolve, fmt.Errorf("host.attachments.readChunk: seek: %w", err))
+					return
+				}
+			} else if _, err := io.CopyN(io.Discard, rc, offset); err != nil {
+				if errors.Is(err, io.EOF) {
+					luatask.ResolveNil(resolve)
+					return
+				}
+				luatask.ResolveErr(resolve, fmt.Errorf("host.attachments.readChunk: skip: %w", err))
+				return
+			}
+		}
+		want := min(length, meta.Size-offset)
+		buf := make([]byte, want)
+		n, rerr := io.ReadFull(rc, buf)
+		if rerr != nil && !errors.Is(rerr, io.EOF) && !errors.Is(rerr, io.ErrUnexpectedEOF) {
+			luatask.ResolveErr(resolve, fmt.Errorf("host.attachments.readChunk: read: %w", rerr))
+			return
+		}
+		if n == 0 {
+			luatask.ResolveNil(resolve)
+			return
+		}
+		data := string(buf[:n])
+		luatask.ResolveValue(resolve, func(s *moelua.State) (moelua.Value, error) {
+			return s.TryString(data)
+		})
+	}()
+	return opID, nil
+}
+
+func (b *AttachmentBridge) luaHashStart(s *moelua.State, args []moelua.Value) (int64, error) {
+	if b.store == nil {
+		return 0, errors.New("host.attachments: store unavailable")
+	}
+	id, err := luatask.ArgString(s, args, 0)
+	if err != nil || id == "" {
+		return 0, errors.New("host.attachments.hash: attachmentId is required")
+	}
+	alg, err := luatask.ArgString(s, args, 1)
+	if err != nil {
+		return 0, errors.New("host.attachments.hash: algorithm is required (md5 or sha256)")
+	}
+	alg = strings.ToLower(strings.TrimSpace(alg))
+	if alg != "md5" && alg != "sha256" {
+		return 0, fmt.Errorf("host.attachments.hash: unsupported algorithm %q (expected md5 or sha256)", alg)
+	}
+
+	callCtx := b.loop.CurrentCallContext()
+	opID, resolve := b.loop.NewAsyncOp()
+	go func() {
+		if err := callCtx.Err(); err != nil {
+			luatask.ResolveErr(resolve, err)
+			return
+		}
+		if alg == "sha256" {
+			if meta, statErr := b.store.Stat(id); statErr == nil && meta.SHA256 != "" {
+				digest := meta.SHA256
+				luatask.ResolveValue(resolve, func(s *moelua.State) (moelua.Value, error) {
+					return s.TryString(digest)
+				})
+				return
+			}
+		}
+		rc, _, err := b.store.Open(id)
+		if err != nil {
+			luatask.ResolveErr(resolve, err)
+			return
+		}
+		defer rc.Close()
+
+		var h interface {
+			io.Writer
+			Sum([]byte) []byte
+		}
+		if alg == "md5" {
+			h = md5.New()
+		} else {
+			h = sha256.New()
+		}
+		buf := make([]byte, 64*1024)
+		for {
+			if err := callCtx.Err(); err != nil {
+				luatask.ResolveErr(resolve, err)
+				return
+			}
+			n, rerr := rc.Read(buf)
+			if n > 0 {
+				_, _ = h.Write(buf[:n])
+			}
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			if rerr != nil {
+				luatask.ResolveErr(resolve, fmt.Errorf("host.attachments.hash: read: %w", rerr))
+				return
+			}
+		}
+		digest := hex.EncodeToString(h.Sum(nil))
+		luatask.ResolveValue(resolve, func(s *moelua.State) (moelua.Value, error) {
+			return s.TryString(digest)
+		})
+	}()
+	return opID, nil
+}
+
+type aesCBCDecryptReader struct {
+	r            io.Reader
+	mode         cipher.BlockMode
+	padBlockSize int
+	inBuf        []byte
+	rawBuf       [32 * 1024]byte
+	plain        []byte
+	totalCipher  int64
+	eof          bool
+	err          error
+}
+
+func newAESCBCDecryptReader(r io.Reader, key, iv []byte, padBlockSize int) (*aesCBCDecryptReader, error) {
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	if len(iv) != aes.BlockSize {
+		return nil, errors.New("aes-cbc iv must be 16 bytes")
+	}
+	if padBlockSize != 16 && padBlockSize != 32 {
+		return nil, errors.New("aes-cbc paddingBlockSize must be 16 or 32")
+	}
+	return &aesCBCDecryptReader{
+		r:            r,
+		mode:         cipher.NewCBCDecrypter(block, iv),
+		padBlockSize: padBlockSize,
+	}, nil
+}
+
+func (d *aesCBCDecryptReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	for {
+		if !d.eof {
+			avail := len(d.plain) - d.padBlockSize
+			if avail > 0 {
+				n := copy(p, d.plain[:avail])
+				copy(d.plain, d.plain[n:])
+				d.plain = d.plain[:len(d.plain)-n]
+				return n, nil
+			}
+		} else {
+			if len(d.plain) > 0 {
+				n := copy(p, d.plain)
+				copy(d.plain, d.plain[n:])
+				d.plain = d.plain[:len(d.plain)-n]
+				return n, nil
+			}
+			if d.err != nil {
+				return 0, d.err
+			}
+			return 0, io.EOF
+		}
+
+		nr, rerr := d.r.Read(d.rawBuf[:])
+		if nr > 0 {
+			d.totalCipher += int64(nr)
+			d.inBuf = append(d.inBuf, d.rawBuf[:nr]...)
+			full := (len(d.inBuf) / aes.BlockSize) * aes.BlockSize
+			if full > 0 {
+				start := len(d.plain)
+				d.plain = append(d.plain, d.inBuf[:full]...)
+				d.mode.CryptBlocks(d.plain[start:], d.plain[start:])
+				rem := len(d.inBuf) - full
+				copy(d.inBuf, d.inBuf[full:])
+				d.inBuf = d.inBuf[:rem]
+			}
+		}
+		if errors.Is(rerr, io.EOF) {
+			d.eof = true
+			if d.totalCipher == 0 || len(d.inBuf) != 0 {
+				d.plain = nil
+				d.err = errors.New("invalid encrypted media")
+				return 0, d.err
+			}
+			unpadded, uerr := pkcs7Unpad(d.plain, d.padBlockSize)
+			if uerr != nil {
+				d.plain = nil
+				d.err = fmt.Errorf("invalid encrypted media padding: %w", uerr)
+				return 0, d.err
+			}
+			d.plain = unpadded
+			continue
+		}
+		if rerr != nil {
+			d.eof = true
+			d.plain = nil
+			d.err = rerr
+			return 0, d.err
+		}
+	}
 }
 
 func (b *AttachmentBridge) luaStat(s *moelua.State, args []moelua.Value) (moelua.Value, error) {

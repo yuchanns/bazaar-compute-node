@@ -408,6 +408,7 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 		}
 		sendRes, sendErr := transport.Send(ctx, p.conv.ChannelID, channel.SendRequest{
 			Target:          p.conv.DeliveryTarget(),
+			TargetKind:      p.conv.Kind,
 			Body:            p.draft.Body,
 			ReplyToID:       p.replyToProvID,
 			AttachmentPaths: attPaths,
@@ -539,6 +540,7 @@ func (s *Store) tryOpenDM(ctx context.Context, in SendInput, attSpecs []Attachme
 	}
 	sendRes, sendErr := transport.Send(ctx, known.ChannelID, channel.SendRequest{
 		Target:          resolvedTarget,
+		TargetKind:      KindDM,
 		Body:            in.Body,
 		AttachmentPaths: attPaths,
 	})

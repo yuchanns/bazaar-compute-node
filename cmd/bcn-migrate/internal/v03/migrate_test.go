@@ -765,3 +765,152 @@ mode = "session"
 		t.Fatalf("synthetic v0.2 timestamp overwrote 0.4 decision: %+v", conv)
 	}
 }
+
+func TestMigrateWeComConfigAndTopicConversations(t *testing.T) {
+	ctx := context.Background()
+	srcDir := t.TempDir()
+	dstDir := t.TempDir()
+
+	legacyCfg := `
+[[contribs]]
+package = "bazaar-compute-node"
+[[contribs.enabled]]
+entry = "agent"
+[contribs.enabled.config]
+[[contribs.enabled.config.agents]]
+id = "cloud"
+name = "Cloud"
+mode = "dangerous_individual"
+  [[contribs.enabled.config.agents.channel]]
+  kind = "wecom"
+  bot_id = "aib_test_1"
+  secret_env = "WECOM_BOT_SECRET"
+  websocket_url = "wss://openws.work.weixin.qq.com"
+  [[contribs.enabled.config.agents.harness]]
+  kind = "codex"
+`
+	if err := os.WriteFile(filepath.Join(srcDir, "config.toml"), []byte(legacyCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	srcDBPath := filepath.Join(srcDir, "bcn.sqlite3")
+	srcDB, err := sql.Open("sqlite", srcDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`CREATE TABLE channel_sessions (
+			id TEXT PRIMARY KEY,
+			agent_id TEXT,
+			channel TEXT,
+			provider_thread_id TEXT,
+			target_kind TEXT,
+			following INTEGER,
+			review TEXT,
+			target_display_name TEXT,
+			target_handle TEXT,
+			channel_identity TEXT,
+			created_at_ms INTEGER,
+			updated_at_ms INTEGER
+		)`,
+		`CREATE TABLE messages (
+			message_id TEXT PRIMARY KEY,
+			seq INTEGER,
+			direction TEXT,
+			agent_id TEXT,
+			thread_id TEXT,
+			channel_session_id TEXT,
+			channel TEXT,
+			provider_thread_id TEXT,
+			provider_message_id TEXT,
+			received_at_ms INTEGER,
+			created_at_ms INTEGER,
+			provider_time_ms INTEGER,
+			sender TEXT,
+			message_type TEXT,
+			target TEXT,
+			target_kind TEXT,
+			reply_to_message_id TEXT,
+			body TEXT,
+			mentions_agent INTEGER,
+			notifies_runtime INTEGER,
+			metadata_json TEXT
+		)`,
+		`INSERT INTO channel_sessions VALUES ('c-dm', 'cloud', 'wecom', 'wecom:aib_test_1:zhangsan', 'dm', 1, 'approved', 'Zhang San', 'zhangsan', 'aib_test_1', 1000, 1000)`,
+		`INSERT INTO channel_sessions VALUES ('c-grp', 'cloud', 'wecom', 'wecom:aib_test_1:wr_room_1', 'group', 1, 'approved', 'Room 1', '', 'aib_test_1', 1000, 1000)`,
+		`INSERT INTO channel_sessions VALUES ('c-topic', 'cloud', 'wecom', 'wecom:aib_test_1:topic:topic_1', 'group', 1, 'approved', 'Engineering', '', 'aib_test_1', 1000, 1000)`,
+		`INSERT INTO channel_sessions VALUES ('c-post', 'cloud', 'wecom', 'wecom:aib_test_1:topic:topic_1:post:post_1', 'group', 1, 'approved', 'Engineering · post_1', '', 'aib_test_1', 1000, 1000)`,
+	} {
+		if _, err := srcDB.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = srcDB.Close()
+
+	rep, err := v03.Run(ctx, v03.Options{
+		FromDir: srcDir,
+		ToDir:   dstDir,
+		InstalledPlugins: []v03.InstalledPlugin{
+			{
+				ID:            "channel-wecom",
+				Kind:          "channel",
+				StrictOptions: true,
+				AllowedOptions: map[string]bool{
+					"botId":        true,
+					"secret":       true,
+					"secretEnv":    true,
+					"websocketUrl": true,
+					"apiBase":      true,
+				},
+			},
+			{ID: "harness-codex", Kind: "harness"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("v03.Run failed: %v", err)
+	}
+	if rep.ConversationsCreated != 4 {
+		t.Fatalf("expected 4 migrated WeCom conversations, got %+v", rep)
+	}
+
+	cfg, err := config.NewFileStore(dstDir).Load()
+	if err != nil {
+		t.Fatalf("load migrated config: %v", err)
+	}
+	if len(cfg.Agents) != 1 || len(cfg.Agents[0].Channels) != 1 {
+		t.Fatalf("unexpected migrated agents/channels: %+v", cfg.Agents)
+	}
+	ch := cfg.Agents[0].Channels[0]
+	if ch.PluginID != "channel-wecom" {
+		t.Fatalf("expected channel-wecom pluginId, got %q", ch.PluginID)
+	}
+	if ch.Options["botId"] != "aib_test_1" || ch.Options["secretEnv"] != "WECOM_BOT_SECRET" || ch.Options["websocketUrl"] != "wss://openws.work.weixin.qq.com" {
+		t.Fatalf("unexpected normalized WeCom options: %+v", ch.Options)
+	}
+
+	dstDB, err := v03.OpenSQLite(ctx, filepath.Join(dstDir, "node.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dstDB.Close()
+
+	store := conversation.NewStore(dstDB)
+	for id, want := range map[string]struct {
+		kind string
+		key  string
+	}{
+		"c-dm":    {kind: conversation.KindDM, key: "wecom:aib_test_1:zhangsan"},
+		"c-grp":   {kind: conversation.KindGroup, key: "wecom:aib_test_1:wr_room_1"},
+		"c-topic": {kind: conversation.KindGroup, key: "wecom:aib_test_1:topic:topic_1"},
+		"c-post":  {kind: conversation.KindThread, key: "wecom:aib_test_1:topic:topic_1:post:post_1"},
+	} {
+		conv, err := store.GetConversation(ctx, "cloud", id)
+		if err != nil || conv == nil {
+			t.Fatalf("GetConversation(%s): %v", id, err)
+		}
+		if conv.Kind != want.kind || conv.ConversationKey != want.key || conv.ProviderTarget != want.key || conv.ChannelID != ch.ID {
+			t.Fatalf("conv %s mismatch: got kind=%q key=%q target=%q ch=%q, want kind=%q key=%q ch=%q",
+				id, conv.Kind, conv.ConversationKey, conv.ProviderTarget, conv.ChannelID, want.kind, want.key, ch.ID)
+		}
+	}
+}

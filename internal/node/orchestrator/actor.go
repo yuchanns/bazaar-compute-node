@@ -794,6 +794,7 @@ func (ar *agentRuntime) handleApprovalRequest(actorID string, slot *harnessSlot,
 	if err := chAdapter.PromptInteraction(promptCtx, channel.InteractionPrompt{
 		PromptID:       promptID,
 		Target:         primary.conversation.DeliveryTarget(),
+		TargetKind:     primary.conversation.Kind,
 		ReplyToID:      primary.anchor.ProviderMsgID,
 		AllowedActorID: pa.allowedActorID,
 		Title:          title,
