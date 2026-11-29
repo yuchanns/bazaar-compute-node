@@ -33,6 +33,28 @@ func (h *processTreeHandle) Close() {
 	}
 }
 
+func buildExecCommand(binaryPath string, args []string) *exec.Cmd {
+	lower := strings.ToLower(strings.TrimSpace(binaryPath))
+	switch {
+	case strings.HasSuffix(lower, ".ps1"):
+		psArgs := make([]string, 0, len(args)+6)
+		psArgs = append(psArgs, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", binaryPath)
+		psArgs = append(psArgs, args...)
+		return exec.Command("powershell.exe", psArgs...)
+	case strings.HasSuffix(lower, ".cmd"), strings.HasSuffix(lower, ".bat"):
+		comspec := strings.TrimSpace(os.Getenv("ComSpec"))
+		if comspec == "" {
+			comspec = "cmd.exe"
+		}
+		cmdArgs := make([]string, 0, len(args)+3)
+		cmdArgs = append(cmdArgs, "/d", "/c", binaryPath)
+		cmdArgs = append(cmdArgs, args...)
+		return exec.Command(comspec, cmdArgs...)
+	default:
+		return exec.Command(binaryPath, args...)
+	}
+}
+
 func configureProcessTree(cmd *exec.Cmd) {
 	// Start the process suspended so we can assign it to the Job Object BEFORE any
 	// user code runs or spawns child processes that could otherwise escape job membership.

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -337,8 +338,9 @@ func shQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-func psQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+func psBase64UTF8Expr(s string) string {
+	enc := base64.StdEncoding.EncodeToString([]byte(s))
+	return fmt.Sprintf("[System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('%s'))", enc)
 }
 
 // installAgentBCCWrapper installs a per-agent, workspace-owned bcc launcher at
@@ -358,26 +360,30 @@ func installAgentBCCWrapper(agentID, mode, workspaceDir string) (string, error) 
 	if runtime.GOOS == "windows" {
 		cmdPath := filepath.Join(binDir, "bcc.cmd")
 		ps1Path := filepath.Join(binDir, "bcc.ps1")
-		removeAgentBCCWrapper(cmdPath)
+		if err := removeAgentBCCWrapper(cmdPath); err != nil {
+			return "", err
+		}
 		ps1Script := fmt.Sprintf(
-			"$ErrorActionPreference = 'Stop'\r\n$env:BCN_AGENT_ID = %s\r\n$env:BCN_AGENT_MODE = %s\r\n%s",
-			psQuote(agentID),
-			psQuote(mode),
+			"\xef\xbb\xbf$ErrorActionPreference = 'Stop'\r\n$env:BCN_AGENT_ID = %s\r\n$env:BCN_AGENT_MODE = %s\r\n%s",
+			psBase64UTF8Expr(agentID),
+			psBase64UTF8Expr(mode),
 			windowsBCCPowerShellBody,
 		)
 		if err := os.WriteFile(ps1Path, []byte(ps1Script), 0o700); err != nil {
-			removeAgentBCCWrapper(cmdPath)
+			_ = removeAgentBCCWrapper(cmdPath)
 			return "", err
 		}
 		if err := os.WriteFile(cmdPath, []byte(windowsBCCCmdScript), 0o700); err != nil {
-			removeAgentBCCWrapper(cmdPath)
+			_ = removeAgentBCCWrapper(cmdPath)
 			return "", err
 		}
 		return cmdPath, nil
 	}
 
 	cmdPath := filepath.Join(binDir, "bcc")
-	removeAgentBCCWrapper(cmdPath)
+	if err := removeAgentBCCWrapper(cmdPath); err != nil {
+		return "", err
+	}
 	unixScript := fmt.Sprintf(
 		"#!/bin/sh\nset -eu\nexport BCN_AGENT_ID=%s\nexport BCN_AGENT_MODE=%s\n%s",
 		shQuote(agentID),
@@ -385,25 +391,32 @@ func installAgentBCCWrapper(agentID, mode, workspaceDir string) (string, error) 
 		unixBCCShimBody,
 	)
 	if err := os.WriteFile(cmdPath, []byte(unixScript), 0o700); err != nil {
-		removeAgentBCCWrapper(cmdPath)
+		_ = removeAgentBCCWrapper(cmdPath)
 		return "", err
 	}
 	if err := os.Chmod(cmdPath, 0o700); err != nil {
-		removeAgentBCCWrapper(cmdPath)
+		_ = removeAgentBCCWrapper(cmdPath)
 		return "", err
 	}
 	return cmdPath, nil
 }
 
 // removeAgentBCCWrapper removes an agent's workspace-owned bcc launcher (and companion bcc.ps1
-// on Windows), matching 0.3 wrapper.remove.
-func removeAgentBCCWrapper(command string) {
+// on Windows), matching 0.3 wrapper.remove (ignoring only os.ErrNotExist).
+func removeAgentBCCWrapper(command string) error {
 	cmdPath := strings.TrimSpace(command)
 	if cmdPath == "" {
-		return
+		return nil
 	}
-	_ = os.Remove(cmdPath)
+	paths := []string{cmdPath}
 	if strings.HasSuffix(strings.ToLower(cmdPath), ".cmd") {
-		_ = os.Remove(strings.TrimSuffix(cmdPath, filepath.Ext(cmdPath)) + ".ps1")
+		paths = append(paths, strings.TrimSuffix(cmdPath, filepath.Ext(cmdPath))+".ps1")
 	}
+	var firstErr error
+	for _, p := range paths {
+		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }

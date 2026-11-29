@@ -38,6 +38,10 @@ func newProcTreeTag() string {
 	return strconv.FormatInt(time.Now().UnixNano(), 16)
 }
 
+func buildExecCommand(binaryPath string, args []string) *exec.Cmd {
+	return exec.Command(binaryPath, args...)
+}
+
 func configureProcessTree(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Setpgid: true,

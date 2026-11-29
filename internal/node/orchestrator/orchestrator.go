@@ -373,12 +373,14 @@ func (o *Orchestrator) Stop(ctx context.Context) error {
 			_ = bs.adapter.Stop(stopCtx)
 		}
 	}
+	var firstErr error
 	for _, ar := range agents {
-		o.stopAgentRuntime(stopCtx, ar)
+		if err := o.stopAgentRuntime(stopCtx, ar); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
 
 	ipc.RemoveAdminEndpoint(o.opts.HomeDir)
-	var firstErr error
 	if o.ipcServer != nil {
 		if err := o.ipcServer.Close(); err != nil && firstErr == nil {
 			firstErr = err
@@ -920,9 +922,9 @@ func (o *Orchestrator) cancelPendingApprovalsForSession(agentID, sessionID, reas
 	}
 }
 
-func (o *Orchestrator) stopAgentRuntime(ctx context.Context, ar *agentRuntime) {
+func (o *Orchestrator) stopAgentRuntime(ctx context.Context, ar *agentRuntime) error {
 	if ar == nil {
-		return
+		return nil
 	}
 	o.cancelPendingApprovalsForChannel(ar.id, "", 0, "channel_stopped")
 	ar.cancel()
@@ -956,7 +958,16 @@ func (o *Orchestrator) stopAgentRuntime(ctx context.Context, ar *agentRuntime) {
 			_ = hs.adapter.Stop()
 		}
 	}
-	removeAgentBCCWrapper(ar.bccCommand)
+	if err := removeAgentBCCWrapper(ar.bccCommand); err != nil {
+		o.logger.Error("failed to remove agent bcc wrapper",
+			slog.String("source", "orchestrator"),
+			slog.String("agent_id", ar.id),
+			slog.String("path", ar.bccCommand),
+			slog.String("error", err.Error()),
+		)
+		return err
+	}
+	return nil
 }
 
 func (o *Orchestrator) pluginLogSink(entry host.LogEntry) {
@@ -1006,7 +1017,11 @@ func (o *Orchestrator) startHarnessPlugin(ctx context.Context, ar *agentRuntime,
 		overrides := make(map[string]string, len(loaded.ExecOverrides)+1)
 		maps.Copy(overrides, loaded.ExecOverrides)
 		if strings.TrimSpace(overrides["bcc"]) == "" {
-			overrides["bcc"] = ar.bccCommand
+			bccTarget := ar.bccCommand
+			if runtime.GOOS == "windows" && strings.HasSuffix(strings.ToLower(bccTarget), ".cmd") {
+				bccTarget = strings.TrimSuffix(bccTarget, filepath.Ext(bccTarget)) + ".ps1"
+			}
+			overrides["bcc"] = bccTarget
 		}
 		cloned := *loaded
 		cloned.ExecOverrides = overrides

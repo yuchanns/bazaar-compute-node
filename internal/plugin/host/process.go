@@ -948,7 +948,7 @@ func (m *ProcessManager) startManagedProcess(spec processSpawnSpec) (*managedPro
 	}
 	m.mu.Unlock()
 
-	cmd := exec.Command(binaryPath, spec.Args...)
+	cmd := buildExecCommand(binaryPath, spec.Args)
 	if cwd != "" {
 		info, statErr := os.Stat(cwd)
 		if statErr != nil || !info.IsDir() {
