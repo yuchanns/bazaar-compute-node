@@ -261,3 +261,16 @@ func TestServiceInstallUsesConfigLogDir(t *testing.T) {
 		t.Fatalf("expected custom log dir in install summary:\n%s", out)
 	}
 }
+
+func TestServiceSuperviseSubcommandRemoved(t *testing.T) {
+	svcCmd, _ := newServiceCommandsWithBackend(CLIEnv{}, func() (string, error) { return t.TempDir(), nil }, nil, serviceBackend{})
+	for _, sub := range svcCmd.Commands() {
+		if sub.Name() == "supervise" {
+			t.Fatal("expected `bcn service supervise` subcommand to be removed")
+		}
+	}
+	found, _, _ := svcCmd.Find([]string{"supervise"})
+	if found != nil && found.Name() == "supervise" {
+		t.Fatal("expected `service supervise` lookup not to resolve a supervise subcommand")
+	}
+}

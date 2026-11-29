@@ -135,7 +135,7 @@ func TestOpenNodeLoggerJSONAndTextWithSlogFiltering(t *testing.T) {
 	}
 }
 
-func TestOpenServiceLogWriterRotatesSameSecondAndPreservesLaunchdOutputs(t *testing.T) {
+func TestOpenRotatingFileWriterRotatesSameSecondAndPreservesLaunchdOutputs(t *testing.T) {
 	dir := t.TempDir()
 	oldTime := time.Now().AddDate(0, 0, -10)
 
@@ -158,7 +158,7 @@ func TestOpenServiceLogWriterRotatesSameSecondAndPreservesLaunchdOutputs(t *test
 		Dir:           dir,
 		MaxSize:       "32B",
 		RetentionDays: 3,
-	}, serviceLogFilename)
+	}, "service.log")
 	if err != nil {
 		t.Fatalf("openRotatingFileWriter: %v", err)
 	}

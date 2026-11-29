@@ -3,15 +3,53 @@ package service_test
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"encoding/xml"
+	"errors"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
-	"time"
+	"unicode/utf16"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/service"
 )
+
+func decodeUTF16LE(t *testing.T, raw []byte) string {
+	t.Helper()
+	if len(raw) < 2 || raw[0] != 0xFF || raw[1] != 0xFE {
+		t.Fatalf("expected UTF-16 LE BOM (FF FE), got prefix %x", raw[:min(len(raw), 4)])
+	}
+	body := raw[2:]
+	if len(body)%2 != 0 {
+		t.Fatalf("expected even UTF-16 byte length, got %d", len(body))
+	}
+	units := make([]uint16, len(body)/2)
+	for i := range units {
+		units[i] = binary.LittleEndian.Uint16(body[i*2:])
+	}
+	return string(utf16.Decode(units))
+}
+
+func assertValidXML(t *testing.T, doc string) {
+	t.Helper()
+	dec := xml.NewDecoder(strings.NewReader(doc))
+	dec.CharsetReader = func(_ string, input io.Reader) (io.Reader, error) {
+		return input, nil
+	}
+	for {
+		_, err := dec.Token()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return
+			}
+			t.Fatalf("invalid XML: %v\n%s", err, doc)
+		}
+	}
+}
 
 func TestServiceTemplatesAndEnvFile(t *testing.T) {
 	spec := service.Spec{
@@ -22,40 +60,181 @@ func TestServiceTemplatesAndEnvFile(t *testing.T) {
 		Config:     "/home/alice/.bcn/config.04.toml",
 	}
 
-	plist, err := service.RenderLaunchdPlist(spec)
+	// 1. macOS launchd wrapper + plist (0.3 parity: no `supervise` subcommand).
+	wrapper, err := service.RenderLaunchdWrapper()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(plist, "<string>supervise</string>") || !strings.Contains(plist, "runtime.env") || !strings.Contains(plist, "config.04.toml") || !service.IsManagedContent([]byte(plist)) {
+	if !strings.HasPrefix(wrapper, "#!/bin/sh\n") ||
+		!strings.Contains(wrapper, `exec "$executable" run --home "$directory" "$@"`) ||
+		strings.Contains(wrapper, "supervise") ||
+		!service.IsManagedContent([]byte(wrapper)) {
+		t.Fatalf("unexpected launchd wrapper:\n%s", wrapper)
+	}
+
+	wrapperPath := service.LaunchdWrapperPath("/Users/alice")
+	plist, err := service.RenderLaunchdPlist(spec, wrapperPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertValidXML(t, plist)
+	for _, want := range []string{
+		"<string>" + service.LaunchdLabel + "</string>",
+		"<string>" + service.ManagedMarker + "</string>",
+		"<string>" + wrapperPath + "</string>",
+		"<key>BCN_EXECUTABLE</key>",
+		"<string>/usr/local/bin/bcn</string>",
+		"<key>BCN_ENV_FILE</key>",
+		"<string>/home/alice/.config/bcn/runtime.env</string>",
+		"<string>--config</string>",
+		"<string>/home/alice/.bcn/config.04.toml</string>",
+		"<key>ProcessType</key>",
+		"<string>Background</string>",
+		"<key>ThrottleInterval</key>",
+		"<integer>5</integer>",
+	} {
+		if !strings.Contains(plist, want) {
+			t.Fatalf("expected %q in launchd plist:\n%s", want, plist)
+		}
+	}
+	if strings.Contains(plist, "supervise") || !service.IsManagedContent([]byte(plist)) {
 		t.Fatalf("unexpected launchd plist:\n%s", plist)
 	}
 	if got := service.ParseRegisteredHomeDir("darwin", plist); got != spec.HomeDir {
 		t.Fatalf("ParseRegisteredHomeDir(darwin) = %q, want %q", got, spec.HomeDir)
 	}
 
+	// 2. Linux systemd --user unit (direct `bcn run`, unquoted EnvironmentFile=-, no `supervise`).
 	unit, err := service.RenderSystemdUnit(spec)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(unit, "service supervise --home") || !strings.Contains(unit, "runtime.env") || !strings.Contains(unit, "config.04.toml") || !service.IsManagedContent([]byte(unit)) {
+	for _, want := range []string{
+		"Description=Bazaar Compute Node",
+		"WorkingDirectory=/home/alice/.bcn",
+		"EnvironmentFile=-/home/alice/.config/bcn/runtime.env",
+		`Environment="BCN_HOME=/home/alice/.bcn"`,
+		`ExecStart="/usr/local/bin/bcn" run --home "/home/alice/.bcn" --config "/home/alice/.bcn/config.04.toml"`,
+		"Restart=always",
+		"RestartSec=5",
+		"KillSignal=SIGTERM",
+		"TimeoutStopSec=15",
+		"StandardOutput=journal",
+		"StandardError=journal",
+	} {
+		if !strings.Contains(unit, want) {
+			t.Fatalf("expected %q in systemd unit:\n%s", want, unit)
+		}
+	}
+	if strings.Contains(unit, "supervise") || !service.IsManagedContent([]byte(unit)) {
 		t.Fatalf("unexpected systemd unit:\n%s", unit)
 	}
 	if got := service.ParseRegisteredHomeDir("linux", unit); got != spec.HomeDir {
 		t.Fatalf("ParseRegisteredHomeDir(linux) = %q, want %q", got, spec.HomeDir)
 	}
 
-	ps1, err := service.RenderWindowsScript(spec)
+	// Percent escaping in systemd WorkingDirectory round-trips through ParseRegisteredHomeDir.
+	pctSpec := spec
+	pctSpec.HomeDir = "/home/100%user/.bcn"
+	pctUnit, err := service.RenderSystemdUnit(pctSpec)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(ps1, "service supervise --home") || !strings.Contains(ps1, "config.04.toml") || !service.IsManagedContent([]byte(ps1)) {
-		t.Fatalf("unexpected windows script:\n%s", ps1)
+	if !strings.Contains(pctUnit, "WorkingDirectory=/home/100%%user/.bcn") {
+		t.Fatalf("expected %% escaped in systemd unit:\n%s", pctUnit)
 	}
-	if got := service.ParseRegisteredHomeDir("windows", ps1); got != spec.HomeDir {
-		t.Fatalf("ParseRegisteredHomeDir(windows) = %q, want %q", got, spec.HomeDir)
+	if got := service.ParseRegisteredHomeDir("linux", pctUnit); got != pctSpec.HomeDir {
+		t.Fatalf("ParseRegisteredHomeDir(linux percent) = %q, want %q", got, pctSpec.HomeDir)
 	}
 
-	// Test ParseEnvFile.
+	// 3. Windows Task Scheduler trio: PowerShell wrapper (UTF-8 BOM) + VBS launcher (UTF-16 LE BOM) + XML task (UTF-16 LE BOM).
+	winSpec := service.Spec{
+		BinaryPath: `C:\Users\O'Neil & 有马加奈\bin\bcn.exe`,
+		HomeDir:    `C:\Users\O'Neil & 有马加奈\.bcn`,
+		LogDir:     `C:\Users\O'Neil & 有马加奈\.bcn\logs`,
+		EnvFile:    `C:\Users\O'Neil & 有马加奈\.config\bcn\runtime.ps1`,
+		Config:     `C:\Users\O'Neil & 有马加奈\configs\my config.toml`,
+	}
+	ps1Bytes, err := service.RenderWindowsWrapper(winSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.HasPrefix(ps1Bytes, []byte{0xEF, 0xBB, 0xBF}) {
+		t.Fatalf("expected UTF-8 BOM on windows.ps1, got prefix %x", ps1Bytes[:min(len(ps1Bytes), 4)])
+	}
+	ps1 := string(ps1Bytes[3:])
+	for _, want := range []string{
+		"# " + service.ManagedMarker,
+		`$executable = 'C:\Users\O''Neil & 有马加奈\bin\bcn.exe'`,
+		`$homeDir = 'C:\Users\O''Neil & 有马加奈\.bcn'`,
+		`$arguments = 'run --home "C:\Users\O''Neil & 有马加奈\.bcn" --config "C:\Users\O''Neil & 有马加奈\configs\my config.toml"'`,
+		`$logPath = 'C:\Users\O''Neil & 有马加奈\.bcn\logs\service.log'`,
+		"public static class BcnNoWindowProcess",
+		"bcn.running.exe",
+		"$env:BCN_BINARY_PATH = $executable",
+		"Import-BcnEnvironment $environmentScript",
+	} {
+		if !strings.Contains(ps1, want) {
+			t.Fatalf("expected %q in windows.ps1:\n%s", want, ps1)
+		}
+	}
+	if strings.Contains(ps1, "supervise") || !service.IsManagedContent(ps1Bytes) {
+		t.Fatalf("unexpected windows.ps1:\n%s", ps1)
+	}
+	if got := service.ParseRegisteredHomeDir("windows", string(ps1Bytes)); got != winSpec.HomeDir {
+		t.Fatalf("ParseRegisteredHomeDir(windows ps1) = %q, want %q", got, winSpec.HomeDir)
+	}
+
+	ps1Path := `C:\Users\O'Neil & 有马加奈\.bcn\service\bcn-system-service.ps1`
+	vbsBytes, err := service.RenderWindowsLauncher(ps1Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !service.IsManagedContent(vbsBytes) {
+		t.Fatal("expected UTF-16 LE windows.vbs to be recognized as managed")
+	}
+	vbs := decodeUTF16LE(t, vbsBytes)
+	for _, want := range []string{
+		"' " + service.ManagedMarker,
+		`CreateObject("WScript.Shell")`,
+		`shell.Run(command, 0, True)`,
+		`powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File ""C:\Users\O'Neil & 有马加奈\.bcn\service\bcn-system-service.ps1""`,
+	} {
+		if !strings.Contains(vbs, want) {
+			t.Fatalf("expected %q in windows.vbs:\n%s", want, vbs)
+		}
+	}
+
+	vbsPath := `C:\Users\O'Neil & 有马加奈\.bcn\service\bcn-system-service.vbs`
+	xmlBytes, err := service.RenderWindowsTask(winSpec, vbsPath, `WORKSTATION\O'Neil & Co`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !service.IsManagedContent(xmlBytes) {
+		t.Fatal("expected UTF-16 LE windows.xml to be recognized as managed")
+	}
+	xmlDoc := decodeUTF16LE(t, xmlBytes)
+	assertValidXML(t, xmlDoc)
+	for _, want := range []string{
+		"<Description>" + service.ManagedMarker + "</Description>",
+		"<Author>WORKSTATION\\O'Neil &amp; Co</Author>",
+		"<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>",
+		"<Command>wscript.exe</Command>",
+		`<Arguments>//B //Nologo "C:\Users\O'Neil &amp; 有马加奈\.bcn\service\bcn-system-service.vbs"</Arguments>`,
+		`<WorkingDirectory>C:\Users\O'Neil &amp; 有马加奈\.bcn</WorkingDirectory>`,
+	} {
+		if !strings.Contains(xmlDoc, want) {
+			t.Fatalf("expected %q in windows.xml:\n%s", want, xmlDoc)
+		}
+	}
+	if strings.Contains(xmlDoc, "supervise") {
+		t.Fatalf("windows.xml must not reference supervise:\n%s", xmlDoc)
+	}
+	if got := service.ParseRegisteredHomeDir("windows", string(xmlBytes)); got != winSpec.HomeDir {
+		t.Fatalf("ParseRegisteredHomeDir(windows utf16 xml) = %q, want %q", got, winSpec.HomeDir)
+	}
+
+	// 4. Test ParseEnvFile (Unix).
 	envPath := filepath.Join(t.TempDir(), "runtime.env")
 	if err := os.WriteFile(envPath, []byte("# comment\nexport FOO=\"bar\"\nBAZ=qux\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -68,9 +247,9 @@ func TestServiceTemplatesAndEnvFile(t *testing.T) {
 		t.Fatalf("unexpected parsed env: %+v", envMap)
 	}
 
-	// Test Windows PowerShell runtime.ps1 assignments & $env:PATH extension.
-	ps1Path := filepath.Join(t.TempDir(), "runtime.ps1")
-	ps1Body := strings.Join([]string{
+	// 5. Test Windows PowerShell runtime.ps1 assignments & $env:PATH extension (with UTF-8 BOM).
+	ps1EnvPath := filepath.Join(t.TempDir(), "runtime.ps1")
+	ps1Body := "\xEF\xBB\xBF" + strings.Join([]string{
 		"# Windows runtime env",
 		"<# block comment",
 		"$env:IGNORED = 'nope'",
@@ -81,11 +260,11 @@ func TestServiceTemplatesAndEnvFile(t *testing.T) {
 		`$env:PATH = "$env:PATH;C:\bcn\bin"`,
 		`$env:JOINED = 'a-' + $env:API_KEY + '-b'`,
 	}, "\n") + "\n"
-	if err := os.WriteFile(ps1Path, []byte(ps1Body), 0o600); err != nil {
+	if err := os.WriteFile(ps1EnvPath, []byte(ps1Body), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	baseEnv := map[string]string{"PATH": `C:\Windows\System32`}
-	psEnv, err := service.LoadEnvFile(context.Background(), ps1Path, baseEnv)
+	psEnv, err := service.LoadEnvFile(context.Background(), ps1EnvPath, baseEnv)
 	if err != nil {
 		t.Fatalf("LoadEnvFile(.ps1) failed: %v", err)
 	}
@@ -109,49 +288,110 @@ func TestServiceTemplatesAndEnvFile(t *testing.T) {
 	}
 }
 
-func TestRunSupervisorCopiesToRunningBinaryAndRespawns(t *testing.T) {
+func TestLaunchdWrapperExecutesBinaryAndProtectsHomeAndExecutable(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("unix shell stub executable test")
+		t.Skip("POSIX /bin/sh launchd wrapper test")
 	}
-	home := t.TempDir()
-	binPath := filepath.Join(t.TempDir(), "fake-bcn")
-	// Script echoes its argv[0], custom env var, BCN_HOME, BCN_BINARY_PATH, and BCN_SUPERVISED, then exits immediately.
-	script := "#!/bin/sh\necho \"exec=$0 env=$SUP_TEST_VAR home=$BCN_HOME bin=$BCN_BINARY_PATH sup=$BCN_SUPERVISED\"\nexit 0\n"
-	if err := os.WriteFile(binPath, []byte(script), 0o700); err != nil {
+	dir := t.TempDir()
+	home := filepath.Join(dir, "my home")
+	if err := os.MkdirAll(home, 0o700); err != nil {
 		t.Fatal(err)
 	}
 
-	envPath := filepath.Join(t.TempDir(), "runtime.env")
-	if err := os.WriteFile(envPath, []byte("SUP_TEST_VAR=loaded\nBCN_HOME=/should/be/overridden\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	var out bytes.Buffer
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	err := service.RunSupervisor(ctx, service.SupervisorOptions{
-		BinaryPath:  binPath,
-		HomeDir:     home,
-		EnvFile:     envPath,
-		Stdout:      &out,
-		Stderr:      &out,
-		MinBackoff:  20 * time.Millisecond,
-		MaxBackoff:  50 * time.Millisecond,
-		MaxRestarts: 2,
-	})
+	wrapperContent, err := service.RenderLaunchdWrapper()
 	if err != nil {
-		t.Fatalf("RunSupervisor returned error: %v", err)
+		t.Fatal(err)
+	}
+	wrapperPath := filepath.Join(dir, "io.github.yuchanns.bazaar-compute.sh")
+	if err := os.WriteFile(wrapperPath, []byte(wrapperContent), 0o700); err != nil {
+		t.Fatal(err)
 	}
 
-	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 2 {
-		t.Fatalf("expected 2 supervised runs, got %d:\n%s", len(lines), out.String())
+	binPath := filepath.Join(dir, "fake bcn")
+	binScript := "#!/bin/sh\nprintf 'args=%s|home=%s|var=%s|envfile=%s\\n' \"$*\" \"$BCN_HOME\" \"${LAUNCHD_TEST_VAR:-}\" \"${BCN_ENV_FILE:-unset}\"\n"
+	if err := os.WriteFile(binPath, []byte(binScript), 0o700); err != nil {
+		t.Fatal(err)
 	}
-	for _, line := range lines {
-		if !strings.Contains(line, "bcn.running") || !strings.Contains(line, "env=loaded") || !strings.Contains(line, "home="+home) || !strings.Contains(line, "bin="+binPath) || !strings.Contains(line, "sup=1") {
-			t.Fatalf("unexpected supervisor line: %q", line)
-		}
+
+	envPath := filepath.Join(dir, "runtime.env")
+	envBody := "LAUNCHD_TEST_VAR=from-env-file\nBCN_HOME=/should/be/ignored\nBCN_EXECUTABLE=/nonexistent/hijack\n"
+	if err := os.WriteFile(envPath, []byte(envBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgPath := filepath.Join(home, "custom.toml")
+	cmd := exec.Command(wrapperPath, "--config", cfgPath)
+	cmd.Env = append(os.Environ(),
+		"BCN_HOME="+home,
+		"BCN_EXECUTABLE="+binPath,
+		"BCN_ENV_FILE="+envPath,
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("launchd wrapper failed: %v\n%s", err, string(out))
+	}
+	want := "args=run --home " + home + " --config " + cfgPath + "|home=" + home + "|var=from-env-file|envfile=unset"
+	if got := strings.TrimSpace(string(out)); got != want {
+		t.Fatalf("launchd wrapper output:\n got: %q\nwant: %q", got, want)
+	}
+}
+
+func TestWindowsWrapperPowerShellSyntax(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows PowerShell AST validation runs on Windows")
+	}
+	dir := t.TempDir()
+	spec := service.Spec{
+		BinaryPath: filepath.Join(dir, "bcn.exe"),
+		HomeDir:    filepath.Join(dir, "O'Neil Home", ".bcn"),
+		LogDir:     filepath.Join(dir, "O'Neil Home", ".bcn", "logs"),
+		EnvFile:    filepath.Join(dir, "runtime.ps1"),
+		Config:     filepath.Join(dir, "my config.toml"),
+	}
+	ps1Bytes, err := service.RenderWindowsWrapper(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ps1Path := filepath.Join(dir, "bcn-system-service.ps1")
+	if err := os.WriteFile(ps1Path, ps1Bytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Validate PowerShell AST parses with zero syntax errors.
+	esc := strings.ReplaceAll(ps1Path, "'", "''")
+	parseScript := `$ErrorActionPreference = 'Stop'
+$tokens = $null
+$errors = $null
+[void][System.Management.Automation.Language.Parser]::ParseFile('` + esc + `', [ref]$tokens, [ref]$errors)
+if ($errors.Count -gt 0) {
+    $errors | ForEach-Object { $_.ToString() }
+    exit 1
+}
+`
+	out, err := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", parseScript).CombinedOutput()
+	if err != nil {
+		t.Fatalf("PowerShell AST parse failed: %v\n%s", err, string(out))
+	}
+
+	// Validate the embedded C# BcnNoWindowProcess compiles cleanly via Add-Type on Windows PowerShell.
+	ps1Text := string(ps1Bytes[3:])
+	_, afterStart, ok1 := strings.Cut(ps1Text, "Add-Type -TypeDefinition @'\n")
+	csCode, _, ok2 := strings.Cut(afterStart, "\n'@")
+	if !ok1 || !ok2 {
+		t.Fatal("failed to locate embedded C# Add-Type block in rendered windows.ps1")
+	}
+	csPath := filepath.Join(dir, "bcn_no_window.cs")
+	if err := os.WriteFile(csPath, []byte(csCode), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	compileScript := `$ErrorActionPreference = 'Stop'
+$src = Get-Content -LiteralPath '` + strings.ReplaceAll(csPath, "'", "''") + `' -Raw
+Add-Type -TypeDefinition $src
+if (-not ('BcnNoWindowProcess' -as [type])) { throw 'BcnNoWindowProcess type not loaded' }
+`
+	out, err = exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", compileScript).CombinedOutput()
+	if err != nil {
+		t.Fatalf("C# Add-Type compilation failed: %v\n%s", err, string(out))
 	}
 }
 
@@ -175,8 +415,28 @@ func TestWriteManagedFileAndStatusParsers(t *testing.T) {
 		t.Fatalf("expected managed overwrite to succeed, got %v", err)
 	}
 
+	// UTF-16 LE managed files (Windows XML/VBS) are recognized by WriteManagedFile.
+	xmlPath := filepath.Join(dir, "bcn-system-service.xml")
+	xmlBytes, err := service.RenderWindowsTask(service.Spec{HomeDir: `C:\Users\u\.bcn`}, `C:\Users\u\.bcn\service\bcn-system-service.vbs`, `HOST\u`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := service.WriteManagedFile(xmlPath, xmlBytes, 0o600, false); err != nil {
+		t.Fatalf("initial UTF-16 managed write failed: %v", err)
+	}
+	if err := service.WriteManagedFile(xmlPath, xmlBytes, 0o600, false); err != nil {
+		t.Fatalf("subsequent UTF-16 managed overwrite failed: %v", err)
+	}
+
+	// Status parsers.
 	if got := service.ParseLaunchdState("  pid = 1234\n  state = running\n"); got != "running" {
 		t.Fatalf("ParseLaunchdState = %q, want running", got)
+	}
+	if active, known := service.ParseWindowsTaskActive("running"); !known || !active {
+		t.Fatalf("expected bare running active=true, got active=%v known=%v", active, known)
+	}
+	if active, known := service.ParseWindowsTaskActive("ready"); !known || active {
+		t.Fatalf("expected bare ready active=false, got active=%v known=%v", active, known)
 	}
 	if active, known := service.ParseWindowsTaskActive("TaskName: \\BazaarComputeNode\nStatus: Running\n"); !known || !active {
 		t.Fatalf("expected English Running active=true, got active=%v known=%v", active, known)
@@ -185,17 +445,31 @@ func TestWriteManagedFileAndStatusParsers(t *testing.T) {
 		t.Fatalf("expected Chinese Ready active=false, got active=%v known=%v", active, known)
 	}
 
-	// Windows home path containing apostrophes (escaped as '' in PowerShell single-quoted literals).
-	winSpec := service.Spec{
-		BinaryPath: `C:\Users\O'Neil\bin\bcn.exe`,
-		HomeDir:    `C:\Users\O'Neil\.bcn`,
+	// Service path helpers.
+	if got := service.ServiceConfigPath("windows", "/Users/u"); !strings.HasSuffix(filepath.ToSlash(got), "/.bcn/service/bcn-system-service.xml") {
+		t.Fatalf("unexpected windows ServiceConfigPath: %q", got)
 	}
-	winScript, err := service.RenderWindowsScript(winSpec)
-	if err != nil {
-		t.Fatal(err)
+	if got := service.LaunchdWrapperPath("/Users/u"); !strings.HasSuffix(filepath.ToSlash(got), "/Library/LaunchAgents/"+service.LaunchdLabel+".sh") {
+		t.Fatalf("unexpected LaunchdWrapperPath: %q", got)
 	}
-	if got := service.ParseRegisteredHomeDir("windows", winScript); got != winSpec.HomeDir {
-		t.Fatalf("ParseRegisteredHomeDir(windows apostrophe) = %q, want %q", got, winSpec.HomeDir)
+	wx, wp, wv := service.WindowsServicePaths("/Users/u/.bcn")
+	if filepath.Base(wx) != "bcn-system-service.xml" || filepath.Base(wp) != "bcn-system-service.ps1" || filepath.Base(wv) != "bcn-system-service.vbs" {
+		t.Fatalf("unexpected WindowsServicePaths: %q %q %q", wx, wp, wv)
+	}
+
+	// Legacy Windows script argument extractor.
+	for _, tc := range []struct {
+		args string
+		want string
+	}{
+		{`-NoProfile -ExecutionPolicy Bypass -File "C:\Users\Alice Smith\.bcn\service\run-bcn.ps1"`, `C:\Users\Alice Smith\.bcn\service\run-bcn.ps1`},
+		{`-File C:\bcn\service\run-bcn.ps1`, `C:\bcn\service\run-bcn.ps1`},
+		{`-FileName C:\bcn\service\run-bcn.ps1`, ""},
+		{`-File "C:\other\custom.ps1"`, ""},
+	} {
+		if got := service.ExtractLegacyWindowsScriptPath(tc.args); got != tc.want {
+			t.Fatalf("ExtractLegacyWindowsScriptPath(%q) = %q, want %q", tc.args, got, tc.want)
+		}
 	}
 
 	// Legacy pre-marker BCN 0.4 service files are recognized as managed while unrelated files remain rejected.

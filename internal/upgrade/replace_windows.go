@@ -5,10 +5,15 @@ package upgrade
 import (
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
+	"time"
 )
 
 func replaceBinary(stagedPath, targetPath string) error {
-	oldPath := targetPath + ".old"
+	cleanupStaleOldBinaries(targetPath)
+
+	oldPath := fmt.Sprintf("%s.%d.%d.old", targetPath, os.Getpid(), time.Now().UnixNano())
 	_ = os.Remove(oldPath)
 
 	hadTarget := false
@@ -26,4 +31,24 @@ func replaceBinary(stagedPath, targetPath string) error {
 	}
 	_ = os.Remove(oldPath)
 	return nil
+}
+
+func cleanupStaleOldBinaries(targetPath string) {
+	_ = os.Remove(targetPath + ".old")
+	dir := filepath.Dir(targetPath)
+	base := filepath.Base(targetPath)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	prefix := strings.ToLower(base + ".")
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		lower := strings.ToLower(entry.Name())
+		if strings.HasPrefix(lower, prefix) && strings.HasSuffix(lower, ".old") {
+			_ = os.Remove(filepath.Join(dir, entry.Name()))
+		}
+	}
 }

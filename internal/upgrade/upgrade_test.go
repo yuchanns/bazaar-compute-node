@@ -226,6 +226,32 @@ func TestUpgradeCheckApplyChecksumAndSupervisorProtection(t *testing.T) {
 	if err != nil || !bytes.Equal(gotBytes, newBinContent) {
 		t.Fatalf("target binary was not replaced cleanly: got=%q err=%v", string(gotBytes), err)
 	}
+
+	// 6. Repeated swap cleans up any stale .old backup files on Windows without failing.
+	staleOld1 := targetBin + ".old"
+	staleOld2 := targetBin + ".99999.12345.old"
+	if err := os.WriteFile(staleOld1, []byte("stale1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(staleOld2, []byte("stale2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res2, err := upgrade.Apply(ctx, upgrade.Options{
+		CurrentVersion: "0.4.0",
+		GitHubAPIBase:  srv.URL,
+		TargetPath:     targetBin,
+		SkipVerify:     goos == "windows",
+	})
+	if err != nil || !res2.Applied {
+		t.Fatalf("second Apply failed: res=%+v err=%v", res2, err)
+	}
+	if goos == "windows" {
+		for _, stale := range []string{staleOld1, staleOld2} {
+			if _, err := os.Stat(stale); !os.IsNotExist(err) {
+				t.Fatalf("expected stale backup %s to be cleaned up on Windows, stat err=%v", stale, err)
+			}
+		}
+	}
 }
 
 func TestGoProxyDiscoveryDirectDownloadAndPrereleaseSelection(t *testing.T) {

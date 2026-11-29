@@ -5,21 +5,23 @@ import (
 	"bytes"
 	"context"
 	"embed"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"text/template"
 	"time"
-
-	"github.com/yuchanns/bazaar-compute-node/internal/timerwheel"
+	"unicode/utf16"
 )
 
 //go:embed *.tmpl
@@ -33,6 +35,16 @@ const (
 	SystemdUnit        = "bcn.service"
 	WindowsTask        = "BazaarComputeNode"
 	ManagedMarker      = "Managed by bazaar-compute-node."
+
+	windowsStopAttempts = 100
+	windowsStopInterval = 50 * time.Millisecond
+	windowsStopTimeout  = 10 * time.Second
+)
+
+var (
+	managedMarkerUTF8    = []byte(ManagedMarker)
+	managedMarkerUTF16LE = encodeUTF16Bytes(ManagedMarker, false)
+	managedMarkerUTF16BE = encodeUTF16Bytes(ManagedMarker, true)
 )
 
 // ErrNotInstalled indicates the user-level native host service has not been installed yet.
@@ -59,21 +71,7 @@ type Status struct {
 	Detail     string `json:"detail,omitempty"`
 }
 
-// SupervisorOptions controls the resident copy-and-respawn supervisor loop (N-MG-26, N-MG-27).
-type SupervisorOptions struct {
-	BinaryPath  string
-	HomeDir     string
-	EnvFile     string
-	Config      string
-	ExtraArgs   []string
-	Stdout      io.Writer
-	Stderr      io.Writer
-	MinBackoff  time.Duration
-	MaxBackoff  time.Duration
-	MaxRestarts int // 0 means unlimited (production resident mode)
-}
-
-// ServiceConfigPath returns the native service definition file path for the given OS.
+// ServiceConfigPath returns the canonical native service definition file path for the given OS.
 func ServiceConfigPath(goos, userHome string) string {
 	switch goos {
 	case "darwin":
@@ -84,8 +82,35 @@ func ServiceConfigPath(goos, userHome string) string {
 		}
 		return filepath.Join(userHome, ".config", "systemd", "user", SystemdUnit)
 	default:
-		return filepath.Join(userHome, ".bcn", "service", "run-bcn.ps1")
+		xmlPath, _, _ := WindowsServicePaths(filepath.Join(userHome, ".bcn"))
+		return xmlPath
 	}
+}
+
+// LaunchdWrapperPath returns the managed POSIX shell wrapper executed by the macOS launchd agent.
+func LaunchdWrapperPath(userHome string) string {
+	return filepath.Join(userHome, "Library", "LaunchAgents", LaunchdLabel+".sh")
+}
+
+// WindowsServicePaths returns the managed Task Scheduler XML, PowerShell copy-and-respawn wrapper,
+// and VBScript hidden launcher paths under <homeDir>/service/.
+func WindowsServicePaths(homeDir string) (xmlPath, ps1Path, vbsPath string) {
+	dir := filepath.Join(homeDir, "service")
+	return filepath.Join(dir, "bcn-system-service.xml"),
+		filepath.Join(dir, "bcn-system-service.ps1"),
+		filepath.Join(dir, "bcn-system-service.vbs")
+}
+
+func legacyWindowsScriptPath(homeDir string) string {
+	return filepath.Join(homeDir, "service", "run-bcn.ps1")
+}
+
+func windowsTaskFullName() string {
+	return `\` + windowsTaskShortName()
+}
+
+func windowsTaskShortName() string {
+	return strings.TrimLeft(WindowsTask, `\`)
 }
 
 // DefaultEnvFilePath returns ~/.config/bcn/runtime.env (or runtime.ps1 on Windows).
@@ -96,34 +121,61 @@ func DefaultEnvFilePath(goos, userHome string) string {
 	return filepath.Join(userHome, ".config", "bcn", "runtime.env")
 }
 
-// RenderLaunchdPlist renders a macOS launchd user-agent plist via launchd.plist.tmpl.
-func RenderLaunchdPlist(spec Spec) (string, error) {
-	data := map[string]string{
+// RenderLaunchdWrapper renders the POSIX /bin/sh wrapper used by macOS launchd.
+func RenderLaunchdWrapper() (string, error) {
+	return executeServiceTemplate("launchd.sh.tmpl", map[string]string{
 		"ManagedMarker": ManagedMarker,
-		"Label":         LaunchdLabel,
+	})
+}
+
+// RenderLaunchdPlist renders a macOS launchd user-agent plist via launchd.plist.tmpl.
+func RenderLaunchdPlist(spec Spec, wrapperPath string) (string, error) {
+	if strings.TrimSpace(spec.BinaryPath) == "" {
+		return "", errors.New("service: BinaryPath is required")
+	}
+	if strings.TrimSpace(spec.HomeDir) == "" {
+		return "", errors.New("service: HomeDir is required")
+	}
+	if strings.TrimSpace(wrapperPath) == "" {
+		return "", errors.New("service: wrapperPath is required")
+	}
+	logDir := spec.LogDir
+	if strings.TrimSpace(logDir) == "" {
+		logDir = filepath.Join(spec.HomeDir, "logs")
+	}
+	data := map[string]string{
+		"ManagedMarker": xmlEscape(ManagedMarker),
+		"Label":         xmlEscape(LaunchdLabel),
+		"WrapperPath":   xmlEscape(wrapperPath),
 		"BinaryPath":    xmlEscape(spec.BinaryPath),
 		"HomeDir":       xmlEscape(spec.HomeDir),
 		"EnvFile":       xmlEscape(spec.EnvFile),
 		"Config":        xmlEscape(spec.Config),
-		"StdoutLog":     xmlEscape(filepath.Join(spec.LogDir, "service.out.log")),
-		"StderrLog":     xmlEscape(filepath.Join(spec.LogDir, "service.err.log")),
+		"StdoutLog":     xmlEscape(filepath.Join(logDir, "service.out.log")),
+		"StderrLog":     xmlEscape(filepath.Join(logDir, "service.err.log")),
 	}
 	return executeServiceTemplate("launchd.plist.tmpl", data)
 }
 
 // RenderSystemdUnit renders a Linux systemd --user service unit via systemd.service.tmpl.
 func RenderSystemdUnit(spec Spec) (string, error) {
+	if strings.TrimSpace(spec.BinaryPath) == "" {
+		return "", errors.New("service: BinaryPath is required")
+	}
+	if strings.TrimSpace(spec.HomeDir) == "" {
+		return "", errors.New("service: HomeDir is required")
+	}
 	data := map[string]string{
 		"ManagedMarker": ManagedMarker,
 		"BinaryPath":    systemdQuote(spec.BinaryPath, true),
 		"HomeDir":       systemdQuote(spec.HomeDir, true),
 		"HomeDirRaw":    systemdQuote(spec.HomeDir, false),
 		"HomeEnv":       systemdQuote("BCN_HOME="+spec.HomeDir, true),
-		"EnvFile":       "",
+		"EnvFileRaw":    "",
 		"Config":        "",
 	}
 	if spec.EnvFile != "" {
-		data["EnvFile"] = systemdQuote(spec.EnvFile, true)
+		data["EnvFileRaw"] = systemdQuote(spec.EnvFile, false)
 	}
 	if spec.Config != "" {
 		data["Config"] = systemdQuote(spec.Config, true)
@@ -131,17 +183,216 @@ func RenderSystemdUnit(spec Spec) (string, error) {
 	return executeServiceTemplate("systemd.service.tmpl", data)
 }
 
-// RenderWindowsScript renders a Windows Task Scheduler script via windows.ps1.tmpl.
-func RenderWindowsScript(spec Spec) (string, error) {
-	esc := func(s string) string { return strings.ReplaceAll(s, "'", "''") }
+// RenderWindowsWrapper renders the UTF-8 (with BOM) PowerShell copy-and-respawn wrapper
+// so Windows upgrades can replace bcn.exe without holding an open handle on it.
+func RenderWindowsWrapper(spec Spec) ([]byte, error) {
+	if strings.TrimSpace(spec.BinaryPath) == "" {
+		return nil, errors.New("service: BinaryPath is required")
+	}
+	if strings.TrimSpace(spec.HomeDir) == "" {
+		return nil, errors.New("service: HomeDir is required")
+	}
+	logDir := spec.LogDir
+	if strings.TrimSpace(logDir) == "" {
+		logDir = joinWindowsPath(spec.HomeDir, "logs")
+	}
+	args := []string{"run", "--home", spec.HomeDir}
+	if strings.TrimSpace(spec.Config) != "" {
+		args = append(args, "--config", spec.Config)
+	}
+	logPath := joinWindowsPath(logDir, "service.log")
 	data := map[string]string{
 		"ManagedMarker": ManagedMarker,
-		"BinaryPathPS":  esc(spec.BinaryPath),
-		"HomeDirPS":     esc(spec.HomeDir),
-		"EnvFilePS":     esc(spec.EnvFile),
-		"ConfigPS":      esc(spec.Config),
+		"BinaryPathPS":  psLiteral(spec.BinaryPath),
+		"HomeDirPS":     psLiteral(spec.HomeDir),
+		"ArgumentsPS":   psLiteral(windowsCmdLine(args)),
+		"EnvFilePS":     psLiteral(spec.EnvFile),
+		"LogPathPS":     psLiteral(logPath),
 	}
-	return executeServiceTemplate("windows.ps1.tmpl", data)
+	rendered, err := executeServiceTemplate("windows.ps1.tmpl", data)
+	if err != nil {
+		return nil, err
+	}
+	// Windows PowerShell 5.1 reads BOM-less scripts using the ANSI code page, garbling non-ASCII paths.
+	out := make([]byte, 0, 3+len(rendered))
+	out = append(out, 0xEF, 0xBB, 0xBF)
+	out = append(out, rendered...)
+	return out, nil
+}
+
+// RenderWindowsLauncher renders the UTF-16 LE (with BOM) VBScript hidden launcher
+// invoked by Windows Task Scheduler to start the PowerShell wrapper without flashing a console.
+func RenderWindowsLauncher(wrapperPath string) ([]byte, error) {
+	if strings.TrimSpace(wrapperPath) == "" {
+		return nil, errors.New("service: wrapperPath is required")
+	}
+	cmdLine := fmt.Sprintf(
+		`powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "%s"`,
+		wrapperPath,
+	)
+	rendered, err := executeServiceTemplate("windows.vbs.tmpl", map[string]string{
+		"ManagedMarker": ManagedMarker,
+		"Command":       vbsLiteral(cmdLine),
+	})
+	if err != nil {
+		return nil, err
+	}
+	// wscript.exe reads BOM-less VBS files in the ANSI code page; UTF-16 LE + BOM preserves all Unicode paths.
+	return encodeUTF16LEWithBOM(rendered), nil
+}
+
+// RenderWindowsTask renders the UTF-16 LE (with BOM) Windows Task Scheduler XML definition.
+func RenderWindowsTask(spec Spec, launcherPath, currentUser string) ([]byte, error) {
+	if strings.TrimSpace(spec.HomeDir) == "" {
+		return nil, errors.New("service: HomeDir is required")
+	}
+	if strings.TrimSpace(launcherPath) == "" {
+		return nil, errors.New("service: launcherPath is required")
+	}
+	if strings.TrimSpace(currentUser) == "" {
+		return nil, errors.New("service: currentUser is required")
+	}
+	rendered, err := executeServiceTemplate("windows.xml.tmpl", map[string]string{
+		"User":          xmlEscapeText(currentUser),
+		"ManagedMarker": xmlEscapeText(ManagedMarker),
+		"Arguments":     xmlEscapeText(fmt.Sprintf(`//B //Nologo "%s"`, launcherPath)),
+		"HomeDir":       xmlEscapeText(spec.HomeDir),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return encodeUTF16LEWithBOM(rendered), nil
+}
+
+func psLiteral(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+func vbsLiteral(s string) string {
+	return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
+}
+
+func joinWindowsPath(dir, elem string) string {
+	if strings.Contains(dir, `\`) {
+		return strings.TrimRight(dir, `\/`) + `\` + elem
+	}
+	return filepath.Join(dir, elem)
+}
+
+func quoteWindowsArg(s string) string {
+	if len(s) == 0 {
+		return `""`
+	}
+	needsQuote := false
+	for i := range len(s) {
+		if s[i] == ' ' || s[i] == '\t' || s[i] == '"' {
+			needsQuote = true
+			break
+		}
+	}
+	if !needsQuote {
+		return s
+	}
+	var b strings.Builder
+	b.WriteByte('"')
+	slashes := 0
+	for i := range len(s) {
+		switch s[i] {
+		case '\\':
+			slashes++
+		case '"':
+			for range slashes*2 + 1 {
+				b.WriteByte('\\')
+			}
+			slashes = 0
+			b.WriteByte('"')
+		default:
+			for range slashes {
+				b.WriteByte('\\')
+			}
+			slashes = 0
+			b.WriteByte(s[i])
+		}
+	}
+	for range slashes * 2 {
+		b.WriteByte('\\')
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+func windowsCmdLine(args []string) string {
+	quoted := make([]string, len(args))
+	for i, arg := range args {
+		quoted[i] = quoteWindowsArg(arg)
+	}
+	return strings.Join(quoted, " ")
+}
+
+func encodeUTF16Bytes(s string, bigEndian bool) []byte {
+	units := utf16.Encode([]rune(s))
+	buf := make([]byte, len(units)*2)
+	for i, u := range units {
+		if bigEndian {
+			binary.BigEndian.PutUint16(buf[i*2:], u)
+		} else {
+			binary.LittleEndian.PutUint16(buf[i*2:], u)
+		}
+	}
+	return buf
+}
+
+func encodeUTF16LEWithBOM(s string) []byte {
+	body := encodeUTF16Bytes(s, false)
+	out := make([]byte, 2+len(body))
+	out[0] = 0xFF
+	out[1] = 0xFE
+	copy(out[2:], body)
+	return out
+}
+
+func decodeUTF16(raw []byte, bigEndian bool) (string, bool) {
+	if len(raw)%2 != 0 {
+		return "", false
+	}
+	units := make([]uint16, len(raw)/2)
+	for i := range units {
+		if bigEndian {
+			units[i] = binary.BigEndian.Uint16(raw[i*2:])
+		} else {
+			units[i] = binary.LittleEndian.Uint16(raw[i*2:])
+		}
+	}
+	return string(utf16.Decode(units)), true
+}
+
+func decodeServiceText(raw []byte) string {
+	if len(raw) >= 2 {
+		if raw[0] == 0xFF && raw[1] == 0xFE {
+			if decoded, ok := decodeUTF16(raw[2:], false); ok {
+				return decoded
+			}
+		}
+		if raw[0] == 0xFE && raw[1] == 0xFF {
+			if decoded, ok := decodeUTF16(raw[2:], true); ok {
+				return decoded
+			}
+		}
+	}
+	if bytes.HasPrefix(raw, []byte{0xEF, 0xBB, 0xBF}) {
+		return string(raw[3:])
+	}
+	if len(raw) >= 2 && len(raw)%2 == 0 && bytes.IndexByte(raw, 0) >= 0 {
+		if bytes.Contains(raw, managedMarkerUTF16BE) {
+			if decoded, ok := decodeUTF16(raw, true); ok {
+				return decoded
+			}
+		}
+		if decoded, ok := decodeUTF16(raw, false); ok {
+			return decoded
+		}
+	}
+	return string(raw)
 }
 
 func systemdQuote(value string, quote bool) string {
@@ -194,9 +445,9 @@ func LoadEnvFile(ctx context.Context, path string, baseEnv map[string]string) (m
 				return evalEnv, nil
 			}
 		}
-		return parsePowerShellEnv(string(raw), baseEnv), nil
+		return parsePowerShellEnv(decodeServiceText(raw), baseEnv), nil
 	}
-	return parseUnixEnv(string(raw)), nil
+	return parseUnixEnv(decodeServiceText(raw)), nil
 }
 
 func parseUnixEnv(content string) map[string]string {
@@ -433,8 +684,9 @@ func evalPowerShellEnvFile(ctx context.Context, path string, baseEnv map[string]
 	defer cancel()
 
 	escPath := strings.ReplaceAll(path, "'", "''")
-	script := fmt.Sprintf(`$ErrorActionPreference='Stop'; . '%s'; $m=@{}; Get-ChildItem Env: | ForEach-Object { $m[$_.Name]=$_.Value }; $m | ConvertTo-Json -Compress`, escPath)
+	script := fmt.Sprintf(`$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); . '%s'; $m=@{}; Get-ChildItem Env: | ForEach-Object { $m[$_.Name]=$_.Value }; $m | ConvertTo-Json -Compress`, escPath)
 	cmd := exec.CommandContext(evalCtx, shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script)
+	configureNativeCmd(cmd)
 	childBase := make(map[string]string, len(baseEnv)+6)
 	maps.Copy(childBase, baseEnv)
 	for _, sysKey := range []string{"SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "USERPROFILE", "PSModulePath"} {
@@ -491,177 +743,6 @@ func lookupCaseInsensitive(m map[string]string, key string) (string, bool) {
 		}
 	}
 	return "", false
-}
-
-func mergeEnvValue(envMap map[string]string, key, val string) {
-	if runtime.GOOS == "windows" {
-		for k := range envMap {
-			if strings.EqualFold(k, key) {
-				delete(envMap, k)
-				break
-			}
-		}
-	}
-	envMap[key] = val
-}
-
-// RunSupervisor copies BinaryPath to <home>/runtime/bcn.running[.exe] before each launch
-// so upgrades can replace the installed binary cleanly, then respawns on exit until ctx is canceled.
-func RunSupervisor(ctx context.Context, opts SupervisorOptions) error {
-	if opts.HomeDir == "" {
-		return errors.New("service: HomeDir is required")
-	}
-	binPath := opts.BinaryPath
-	if binPath == "" {
-		exe, err := os.Executable()
-		if err != nil {
-			return fmt.Errorf("service: resolve executable: %w", err)
-		}
-		binPath = exe
-	}
-	if absBin, err := filepath.Abs(binPath); err == nil {
-		binPath = absBin
-	}
-	if opts.MinBackoff <= 0 {
-		opts.MinBackoff = 500 * time.Millisecond
-	}
-	if opts.MaxBackoff <= 0 {
-		opts.MaxBackoff = 15 * time.Second
-	}
-	stdout := opts.Stdout
-	if stdout == nil {
-		stdout = os.Stdout
-	}
-	stderr := opts.Stderr
-	if stderr == nil {
-		stderr = os.Stderr
-	}
-
-	runtimeDir := filepath.Join(opts.HomeDir, "runtime")
-	if err := os.MkdirAll(runtimeDir, 0o700); err != nil {
-		return err
-	}
-	runningName := "bcn.running"
-	if runtime.GOOS == "windows" {
-		runningName = "bcn.running.exe"
-	}
-	runningPath := filepath.Join(runtimeDir, runningName)
-
-	wheel := timerwheel.StartNew()
-	defer wheel.Close()
-
-	backoff := opts.MinBackoff
-	restarts := 0
-
-	for {
-		if ctx.Err() != nil {
-			return nil
-		}
-
-		// Copy fresh binary into bcn.running before each spawn (enables atomic upgrade on restart, N-MG-27).
-		if err := copyExecutable(binPath, runningPath); err != nil {
-			return fmt.Errorf("service: stage running binary: %w", err)
-		}
-
-		args := []string{"run", "--home", opts.HomeDir}
-		if opts.Config != "" {
-			args = append(args, "--config", opts.Config)
-		}
-		args = append(args, opts.ExtraArgs...)
-
-		cmd := exec.CommandContext(ctx, runningPath, args...)
-		cmd.Cancel = func() error {
-			if cmd.Process == nil {
-				return nil
-			}
-			if err := cmd.Process.Signal(os.Interrupt); err != nil {
-				return cmd.Process.Kill()
-			}
-			return nil
-		}
-		cmd.WaitDelay = 8 * time.Second
-		cmd.Stdout = stdout
-		cmd.Stderr = stderr
-
-		envMap := make(map[string]string)
-		for _, kv := range os.Environ() {
-			if k, v, ok := strings.Cut(kv, "="); ok {
-				envMap[k] = v
-			}
-		}
-		if fileEnv, err := LoadEnvFile(ctx, opts.EnvFile, envMap); err == nil {
-			for k, v := range fileEnv {
-				mergeEnvValue(envMap, k, v)
-			}
-		}
-		// Recorded BCN_HOME, BCN_BINARY_PATH, and BCN_SUPERVISED always win (N-MG-26 / in-session upgrade).
-		mergeEnvValue(envMap, "BCN_HOME", opts.HomeDir)
-		mergeEnvValue(envMap, "BCN_BINARY_PATH", binPath)
-		mergeEnvValue(envMap, "BCN_SUPERVISED", "1")
-		envSlice := make([]string, 0, len(envMap))
-		for k, v := range envMap {
-			envSlice = append(envSlice, k+"="+v)
-		}
-		cmd.Env = envSlice
-
-		started := time.Now()
-		runErr := cmd.Run()
-		if ctx.Err() != nil {
-			return nil
-		}
-
-		restarts++
-		if opts.MaxRestarts > 0 && restarts >= opts.MaxRestarts {
-			return runErr
-		}
-		// Reset backoff if child exited cleanly (e.g. planned upgrade restart) or ran healthy for >= 10s.
-		if runErr == nil || time.Since(started) >= 10*time.Second {
-			backoff = opts.MinBackoff
-		}
-		if err := wheel.Sleep(ctx, backoff); err != nil {
-			return nil
-		}
-		if runErr != nil {
-			backoff *= 2
-			if backoff > opts.MaxBackoff {
-				backoff = opts.MaxBackoff
-			}
-		}
-	}
-}
-
-func copyExecutable(src, dst string) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-
-	dir := filepath.Dir(dst)
-	tmp, err := os.CreateTemp(dir, ".bcn-running-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	if err := tmp.Chmod(0o700); err != nil {
-		tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if _, err := io.Copy(tmp, in); err != nil {
-		tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := os.Rename(tmpPath, dst); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	return nil
 }
 
 func checkManagedOverwrite(path string, force bool) error {
@@ -726,10 +807,12 @@ func WriteManagedFile(path string, content []byte, mode os.FileMode, force bool)
 	return nil
 }
 
-// IsManagedContent reports whether raw contains the BCN ManagedMarker or a legacy
-// pre-marker BCN 0.4 supervisor service definition generated by an earlier build.
+// IsManagedContent reports whether raw contains the BCN ManagedMarker (in UTF-8 or UTF-16 LE/BE)
+// or a legacy pre-marker BCN 0.4 service definition generated by an earlier build.
 func IsManagedContent(raw []byte) bool {
-	if bytes.Contains(raw, []byte(ManagedMarker)) {
+	if bytes.Contains(raw, managedMarkerUTF8) ||
+		bytes.Contains(raw, managedMarkerUTF16LE) ||
+		bytes.Contains(raw, managedMarkerUTF16BE) {
 		return true
 	}
 	// Legacy BCN 0.4 macOS launchd plist (current or pre-rename label).
@@ -773,7 +856,9 @@ func requireManagedFile(path string) error {
 }
 
 func runNativeCmd(name string, args ...string) (string, error) {
-	out, err := exec.Command(name, args...).CombinedOutput()
+	cmd := exec.Command(name, args...)
+	configureNativeCmd(cmd)
+	out, err := cmd.CombinedOutput()
 	text := strings.TrimSpace(string(out))
 	if err != nil {
 		if text != "" {
@@ -782,6 +867,305 @@ func runNativeCmd(name string, args ...string) (string, error) {
 		return text, fmt.Errorf("%s %s: %w", name, strings.Join(args, " "), err)
 	}
 	return text, nil
+}
+
+func runPowerShell(script string) (string, error) {
+	fullScript := "$ProgressPreference = 'SilentlyContinue'\n" +
+		"[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n" +
+		script
+	cmd := exec.Command(
+		"powershell.exe",
+		"-NoProfile",
+		"-NonInteractive",
+		"-Command",
+		fullScript,
+	)
+	configureNativeCmd(cmd)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	outText := strings.TrimSpace(stdout.String())
+	if err != nil {
+		detail := strings.TrimSpace(stderr.String())
+		if detail == "" {
+			detail = outText
+		}
+		if detail != "" {
+			return outText, fmt.Errorf("powershell.exe: %w: %s", err, detail)
+		}
+		return outText, fmt.Errorf("powershell.exe: %w", err)
+	}
+	return outText, nil
+}
+
+func resolveWindowsUser() (string, error) {
+	if u, err := user.Current(); err == nil && strings.TrimSpace(u.Username) != "" {
+		return strings.TrimSpace(u.Username), nil
+	}
+	out, err := runNativeCmd("whoami")
+	if err == nil && strings.TrimSpace(out) != "" {
+		return strings.TrimSpace(out), nil
+	}
+	return "", errors.New("service: cannot resolve the current Windows user")
+}
+
+type windowsTaskInfo struct {
+	Exists           bool   `json:"exists"`
+	State            string `json:"state"`
+	Description      string `json:"description"`
+	WorkingDirectory string `json:"workingDirectory"`
+	Execute          string `json:"execute"`
+	Arguments        string `json:"arguments"`
+}
+
+func queryWindowsTaskInfo() (windowsTaskInfo, error) {
+	script := fmt.Sprintf(`$ErrorActionPreference = 'Stop'
+$task = Get-ScheduledTask -TaskPath %s -TaskName %s -ErrorAction SilentlyContinue
+if (-not $task) {
+    '{"exists":false}'
+} else {
+    $action = $task.Actions | Select-Object -First 1
+    @{
+        exists = $true
+        state = $task.State.ToString().ToLowerInvariant()
+        description = [string]$task.Description
+        workingDirectory = if ($action) { [string]$action.WorkingDirectory } else { '' }
+        execute = if ($action) { [string]$action.Execute } else { '' }
+        arguments = if ($action) { [string]$action.Arguments } else { '' }
+    } | ConvertTo-Json -Compress
+}
+`, psLiteral(`\`), psLiteral(windowsTaskShortName()))
+	out, err := runPowerShell(script)
+	if err != nil {
+		return windowsTaskInfo{}, err
+	}
+	var info windowsTaskInfo
+	if err := json.Unmarshal([]byte(out), &info); err != nil {
+		return windowsTaskInfo{}, fmt.Errorf("service: parse Windows scheduled task metadata: %w", err)
+	}
+	return info, nil
+}
+
+var legacyPSFileFlagRe = regexp.MustCompile(`(?i)(?:^|\s)-file\s+(?:"([^"]+)"|(\S+))`)
+
+// ExtractLegacyWindowsScriptPath extracts a legacy BCN 0.4 run-bcn.ps1 path from a scheduled task's
+// PowerShell command arguments, returning empty when the arguments do not reference run-bcn.ps1.
+func ExtractLegacyWindowsScriptPath(arguments string) string {
+	m := legacyPSFileFlagRe.FindStringSubmatch(arguments)
+	if m == nil {
+		return ""
+	}
+	candidate := m[1]
+	if candidate == "" {
+		candidate = m[2]
+	}
+	base := candidate
+	if i := strings.LastIndexAny(base, `\/`); i >= 0 {
+		base = base[i+1:]
+	}
+	if !strings.EqualFold(base, "run-bcn.ps1") {
+		return ""
+	}
+	return candidate
+}
+
+func isWindowsTaskUnmanaged(info windowsTaskInfo, readFile func(string) ([]byte, error)) bool {
+	if !info.Exists {
+		return false
+	}
+	if strings.TrimSpace(info.Description) == ManagedMarker {
+		return false
+	}
+	// Recognize legacy 0.4 tasks created via `schtasks /Create /TR "powershell.exe ... -File ...\run-bcn.ps1"`.
+	if legacyPath := ExtractLegacyWindowsScriptPath(info.Arguments); legacyPath != "" {
+		if readFile == nil {
+			readFile = os.ReadFile
+		}
+		if raw, err := readFile(legacyPath); err == nil && IsManagedContent(raw) {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveWindowsServiceHomeDir(userHome string, info windowsTaskInfo) string {
+	if info.Exists && strings.TrimSpace(info.Description) == ManagedMarker && strings.TrimSpace(info.WorkingDirectory) != "" {
+		return strings.TrimSpace(info.WorkingDirectory)
+	}
+	if info.Exists {
+		if legacyPath := ExtractLegacyWindowsScriptPath(info.Arguments); legacyPath != "" {
+			if raw, err := os.ReadFile(legacyPath); err == nil && IsManagedContent(raw) {
+				if parsed := ParseRegisteredHomeDir("windows", string(raw)); parsed != "" {
+					return parsed
+				}
+			}
+		}
+	}
+	return filepath.Join(userHome, ".bcn")
+}
+
+func managedWindowsMatchPaths(homeDir string, info windowsTaskInfo) []string {
+	_, ps1Path, vbsPath := WindowsServicePaths(homeDir)
+	seen := make(map[string]struct{}, 5)
+	var out []string
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		key := strings.ToLower(p)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, p)
+	}
+	add(ps1Path)
+	add(vbsPath)
+	add(legacyWindowsScriptPath(homeDir))
+	add(filepath.Join(homeDir, "runtime", "bcn.running.exe"))
+	if legacyPath := ExtractLegacyWindowsScriptPath(info.Arguments); legacyPath != "" {
+		add(legacyPath)
+	}
+	return out
+}
+
+func managedWindowsProcessIDs(matchPaths []string) ([]int, error) {
+	if len(matchPaths) == 0 {
+		return nil, nil
+	}
+	var targetExprs []string
+	for _, p := range matchPaths {
+		targetExprs = append(targetExprs, fmt.Sprintf("[IO.Path]::GetFullPath(%s).ToLowerInvariant()", psLiteral(p)))
+	}
+	script := fmt.Sprintf(`$ErrorActionPreference = 'Stop'
+$queryProcessId = $PID
+$targets = @(
+    %s
+)
+Get-CimInstance -ClassName Win32_Process |
+    Where-Object {
+        if ($_.ProcessId -eq $queryProcessId) { return $false }
+        $cmd = if ($_.CommandLine) { $_.CommandLine.ToLowerInvariant() } else { '' }
+        $exe = if ($_.ExecutablePath) { $_.ExecutablePath.ToLowerInvariant() } else { '' }
+        foreach ($t in $targets) {
+            if (($cmd -and $cmd.Contains($t)) -or ($exe -and $exe -eq $t)) {
+                return $true
+            }
+        }
+        return $false
+    } |
+    ForEach-Object { $_.ProcessId }
+`, strings.Join(targetExprs, ",\n    "))
+	out, err := runPowerShell(script)
+	if err != nil {
+		return nil, err
+	}
+	pidSet := make(map[int]struct{})
+	for line := range strings.SplitSeq(out, "\n") {
+		val := strings.TrimSpace(line)
+		if val == "" {
+			continue
+		}
+		pid, convErr := strconv.Atoi(val)
+		if convErr != nil || pid <= 0 {
+			continue
+		}
+		pidSet[pid] = struct{}{}
+	}
+	pids := make([]int, 0, len(pidSet))
+	for pid := range pidSet {
+		pids = append(pids, pid)
+	}
+	slices.Sort(pids)
+	return pids, nil
+}
+
+func stopWindowsService(userHome string) error {
+	info, err := queryWindowsTaskInfo()
+	if err != nil {
+		return err
+	}
+	return stopWindowsServiceWithInfo(userHome, info)
+}
+
+func stopWindowsServiceWithInfo(userHome string, info windowsTaskInfo) error {
+	homeDir := resolveWindowsServiceHomeDir(userHome, info)
+	matchPaths := managedWindowsMatchPaths(homeDir, info)
+
+	initialPIDs, err := managedWindowsProcessIDs(matchPaths)
+	if err != nil {
+		return err
+	}
+	if info.Exists {
+		_, _ = runNativeCmd("schtasks", "/End", "/TN", windowsTaskFullName())
+	}
+
+	deadline := time.Now().Add(windowsStopTimeout)
+	var lastPIDs []int
+	var lastDetail string
+
+	for attempt := 0; attempt < windowsStopAttempts; attempt++ {
+		pids, pidErr := managedWindowsProcessIDs(matchPaths)
+		if pidErr != nil {
+			return pidErr
+		}
+		lastPIDs = pids
+
+		killSet := make(map[int]struct{}, len(pids)+len(initialPIDs))
+		for _, pid := range pids {
+			killSet[pid] = struct{}{}
+		}
+		if attempt == 0 {
+			for _, pid := range initialPIDs {
+				killSet[pid] = struct{}{}
+			}
+		}
+		if len(killSet) > 0 {
+			toKill := make([]int, 0, len(killSet))
+			for pid := range killSet {
+				toKill = append(toKill, pid)
+			}
+			slices.Sort(toKill)
+			for _, pid := range toKill {
+				_, _ = runNativeCmd("taskkill", "/PID", strconv.Itoa(pid), "/T", "/F")
+			}
+		}
+
+		curInfo, qErr := queryWindowsTaskInfo()
+		if qErr != nil {
+			return qErr
+		}
+		active := false
+		lastDetail = "task is absent"
+		if curInfo.Exists {
+			isActive, known := ParseWindowsTaskActive(curInfo.State)
+			active = isActive
+			if known {
+				if isActive {
+					lastDetail = "state=running"
+				} else {
+					lastDetail = "state=" + strings.ToLower(strings.TrimSpace(curInfo.State))
+				}
+			} else {
+				lastDetail = "registered"
+			}
+		}
+		if len(pids) == 0 && !active {
+			return nil
+		}
+		if attempt >= 2 && time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(windowsStopInterval)
+	}
+
+	rem := make([]string, len(lastPIDs))
+	for i, pid := range lastPIDs {
+		rem[i] = strconv.Itoa(pid)
+	}
+	return fmt.Errorf("Windows native service did not stop: remaining_pids=%s detail=%s", strings.Join(rem, ","), lastDetail)
 }
 
 func launchdDomain() string {
@@ -880,6 +1264,9 @@ func MigrateLegacyDarwinService(userHome string, runner func(name string, args .
 
 // Install writes the native user-service definition and registers it with the OS service manager.
 func Install(spec Spec) (string, error) {
+	if strings.TrimSpace(spec.HomeDir) == "" {
+		return "", errors.New("service: HomeDir is required")
+	}
 	userHome, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
@@ -890,52 +1277,105 @@ func Install(spec Spec) (string, error) {
 	if err := os.MkdirAll(spec.LogDir, 0o700); err != nil {
 		return "", err
 	}
-	cfgPath := ServiceConfigPath(runtime.GOOS, userHome)
 
-	var content string
 	switch runtime.GOOS {
 	case "darwin":
-		content, err = RenderLaunchdPlist(spec)
-	case "linux":
-		content, err = RenderSystemdUnit(spec)
-	case "windows":
-		content, err = RenderWindowsScript(spec)
-	default:
-		return "", fmt.Errorf("service: unsupported OS %s", runtime.GOOS)
-	}
-	if err != nil {
-		return "", err
-	}
-
-	if err := checkManagedOverwrite(cfgPath, spec.Force); err != nil {
-		return "", err
-	}
-	if runtime.GOOS == "darwin" {
+		cfgPath := ServiceConfigPath("darwin", userHome)
+		wrapperPath := LaunchdWrapperPath(userHome)
+		wrapperContent, err := RenderLaunchdWrapper()
+		if err != nil {
+			return "", err
+		}
+		plistContent, err := RenderLaunchdPlist(spec, wrapperPath)
+		if err != nil {
+			return "", err
+		}
+		if err := checkManagedOverwrite(wrapperPath, spec.Force); err != nil {
+			return "", err
+		}
+		if err := checkManagedOverwrite(cfgPath, spec.Force); err != nil {
+			return "", err
+		}
 		if _, err := MigrateLegacyDarwinService(userHome, runNativeCmd); err != nil {
 			return "", err
 		}
-	}
-	if err := WriteManagedFile(cfgPath, []byte(content), 0o600, spec.Force); err != nil {
-		return "", err
-	}
+		if err := WriteManagedFile(wrapperPath, []byte(wrapperContent), 0o700, spec.Force); err != nil {
+			return "", err
+		}
+		if err := WriteManagedFile(cfgPath, []byte(plistContent), 0o600, spec.Force); err != nil {
+			return "", err
+		}
+		return cfgPath, nil
 
-	switch runtime.GOOS {
-	case "darwin":
-		// Legacy pre-rename plist was already unloaded and removed prior to writing cfgPath.
 	case "linux":
+		cfgPath := ServiceConfigPath("linux", userHome)
+		unitContent, err := RenderSystemdUnit(spec)
+		if err != nil {
+			return "", err
+		}
+		if err := WriteManagedFile(cfgPath, []byte(unitContent), 0o600, spec.Force); err != nil {
+			return "", err
+		}
 		if _, err := runNativeCmd("systemctl", "--user", "daemon-reload"); err != nil {
 			return "", err
 		}
 		if _, err := runNativeCmd("systemctl", "--user", "enable", SystemdUnit); err != nil {
 			return "", err
 		}
+		return cfgPath, nil
+
 	case "windows":
-		if _, err := runNativeCmd("schtasks", "/Create", "/TN", WindowsTask, "/SC", "ONLOGON", "/F",
-			"/TR", fmt.Sprintf(`powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "%s"`, cfgPath)); err != nil {
+		info, err := queryWindowsTaskInfo()
+		if err != nil {
 			return "", err
 		}
+		if !spec.Force && isWindowsTaskUnmanaged(info, os.ReadFile) {
+			return "", fmt.Errorf("refusing to overwrite unmanaged scheduled task %s; pass --force to replace it", windowsTaskFullName())
+		}
+		currentUser, err := resolveWindowsUser()
+		if err != nil {
+			return "", err
+		}
+		xmlPath, ps1Path, vbsPath := WindowsServicePaths(spec.HomeDir)
+		ps1Bytes, err := RenderWindowsWrapper(spec)
+		if err != nil {
+			return "", err
+		}
+		vbsBytes, err := RenderWindowsLauncher(ps1Path)
+		if err != nil {
+			return "", err
+		}
+		xmlBytes, err := RenderWindowsTask(spec, vbsPath, currentUser)
+		if err != nil {
+			return "", err
+		}
+		for _, p := range []string{ps1Path, vbsPath, xmlPath} {
+			if err := checkManagedOverwrite(p, spec.Force); err != nil {
+				return "", err
+			}
+		}
+		if err := WriteManagedFile(ps1Path, ps1Bytes, 0o600, spec.Force); err != nil {
+			return "", err
+		}
+		if err := WriteManagedFile(vbsPath, vbsBytes, 0o600, spec.Force); err != nil {
+			return "", err
+		}
+		if err := WriteManagedFile(xmlPath, xmlBytes, 0o600, spec.Force); err != nil {
+			return "", err
+		}
+		if _, err := runNativeCmd("schtasks", "/Create", "/TN", windowsTaskFullName(), "/XML", xmlPath, "/F"); err != nil {
+			return "", err
+		}
+		// Clean up legacy 0.4 run-bcn.ps1 if managed.
+		legacyPS1 := legacyWindowsScriptPath(spec.HomeDir)
+		if raw, rerr := os.ReadFile(legacyPS1); rerr == nil && IsManagedContent(raw) {
+			_ = os.Remove(legacyPS1)
+		}
+		return xmlPath, nil
+
+	default:
+		return "", fmt.Errorf("service: unsupported OS %s", runtime.GOOS)
 	}
-	return cfgPath, nil
 }
 
 // Uninstall stops and removes the native user-service registration.
@@ -950,30 +1390,92 @@ func UninstallWithForce(force bool) error {
 	if err != nil {
 		return err
 	}
-	cfgPath := ServiceConfigPath(runtime.GOOS, userHome)
-	if !force {
-		if err := requireManagedFile(cfgPath); err != nil {
-			return fmt.Errorf("%w; pass --force to remove it anyway", err)
-		}
-	}
-	_ = Stop()
 	switch runtime.GOOS {
 	case "darwin":
+		cfgPath := ServiceConfigPath("darwin", userHome)
+		wrapperPath := LaunchdWrapperPath(userHome)
+		var registeredHome string
+		if raw, rerr := os.ReadFile(cfgPath); rerr == nil {
+			registeredHome = ParseRegisteredHomeDir("darwin", string(raw))
+		}
+		if !force {
+			if err := requireManagedFile(cfgPath); err != nil {
+				return fmt.Errorf("%w; pass --force to remove it anyway", err)
+			}
+			if err := requireManagedFile(wrapperPath); err != nil {
+				return fmt.Errorf("%w; pass --force to remove it anyway", err)
+			}
+		}
+		_ = Stop()
 		_ = os.Remove(cfgPath)
+		_ = os.Remove(wrapperPath)
+		if registeredHome != "" {
+			_ = os.Remove(filepath.Join(registeredHome, "runtime", "bcn.running"))
+		}
 		if _, err := MigrateLegacyDarwinService(userHome, runNativeCmd); err != nil {
 			return err
 		}
+		return nil
+
 	case "linux":
+		cfgPath := ServiceConfigPath("linux", userHome)
+		var registeredHome string
+		if raw, rerr := os.ReadFile(cfgPath); rerr == nil {
+			registeredHome = ParseRegisteredHomeDir("linux", string(raw))
+		}
+		if !force {
+			if err := requireManagedFile(cfgPath); err != nil {
+				return fmt.Errorf("%w; pass --force to remove it anyway", err)
+			}
+		}
+		_ = Stop()
 		_, _ = runNativeCmd("systemctl", "--user", "disable", "--now", SystemdUnit)
 		_ = os.Remove(cfgPath)
+		if registeredHome != "" {
+			_ = os.Remove(filepath.Join(registeredHome, "runtime", "bcn.running"))
+		}
 		_, _ = runNativeCmd("systemctl", "--user", "daemon-reload")
+		return nil
+
 	case "windows":
-		_, _ = runNativeCmd("schtasks", "/Delete", "/TN", WindowsTask, "/F")
-		_ = os.Remove(cfgPath)
+		info, err := queryWindowsTaskInfo()
+		if err != nil {
+			return err
+		}
+		homeDir := resolveWindowsServiceHomeDir(userHome, info)
+		xmlPath, ps1Path, vbsPath := WindowsServicePaths(homeDir)
+		legacyPS1 := legacyWindowsScriptPath(homeDir)
+		if !force {
+			if isWindowsTaskUnmanaged(info, os.ReadFile) {
+				return fmt.Errorf("refusing to remove unmanaged scheduled task %s; pass --force to remove it anyway", windowsTaskFullName())
+			}
+			for _, p := range []string{xmlPath, vbsPath, ps1Path, legacyPS1} {
+				if err := requireManagedFile(p); err != nil {
+					return fmt.Errorf("%w; pass --force to remove it anyway", err)
+				}
+			}
+		}
+		if err := stopWindowsServiceWithInfo(userHome, info); err != nil {
+			return err
+		}
+		if info.Exists {
+			if _, err := runNativeCmd("schtasks", "/Delete", "/TN", windowsTaskFullName(), "/F"); err != nil {
+				return err
+			}
+		}
+		for _, p := range []string{xmlPath, vbsPath, ps1Path, legacyPS1, filepath.Join(homeDir, "runtime", "bcn.running.exe")} {
+			_ = os.Remove(p)
+		}
+		if extraLegacy := ExtractLegacyWindowsScriptPath(info.Arguments); extraLegacy != "" && !strings.EqualFold(extraLegacy, legacyPS1) {
+			if raw, rerr := os.ReadFile(extraLegacy); rerr == nil && (force || IsManagedContent(raw)) {
+				_ = os.Remove(extraLegacy)
+			}
+		}
+		return nil
+
 	default:
-		_ = os.Remove(cfgPath)
+		return fmt.Errorf("service: unsupported OS %s", runtime.GOOS)
 	}
-	return nil
 }
 
 // RequireInstalled returns ErrNotInstalled when the native service has not been installed yet.
@@ -994,7 +1496,8 @@ func Start() error {
 	if err != nil {
 		return err
 	}
-	if runtime.GOOS == "darwin" {
+	switch runtime.GOOS {
+	case "darwin":
 		label, cfgPath, _, registered := ResolveDarwinService(userHome)
 		if !registered {
 			return ErrNotInstalled
@@ -1006,18 +1509,26 @@ func Start() error {
 		}
 		_, err := runNativeCmd("launchctl", "bootstrap", launchdDomain(), cfgPath)
 		return err
-	}
-	cfgPath := ServiceConfigPath(runtime.GOOS, userHome)
-	if _, err := os.Stat(cfgPath); errors.Is(err, os.ErrNotExist) {
-		return ErrNotInstalled
-	}
-	switch runtime.GOOS {
+
 	case "linux":
+		cfgPath := ServiceConfigPath("linux", userHome)
+		if _, err := os.Stat(cfgPath); errors.Is(err, os.ErrNotExist) {
+			return ErrNotInstalled
+		}
 		_, err := runNativeCmd("systemctl", "--user", "start", SystemdUnit)
 		return err
+
 	case "windows":
-		_, err := runNativeCmd("schtasks", "/Run", "/TN", WindowsTask)
+		info, err := queryWindowsTaskInfo()
+		if err != nil {
+			return err
+		}
+		if !info.Exists {
+			return ErrNotInstalled
+		}
+		_, err = runNativeCmd("schtasks", "/Run", "/TN", windowsTaskFullName())
 		return err
+
 	default:
 		return fmt.Errorf("service: unsupported OS %s", runtime.GOOS)
 	}
@@ -1039,8 +1550,11 @@ func Stop() error {
 		_, err := runNativeCmd("systemctl", "--user", "stop", SystemdUnit)
 		return err
 	case "windows":
-		_, _ = runNativeCmd("schtasks", "/End", "/TN", WindowsTask)
-		return nil
+		userHome, err := os.UserHomeDir()
+		if err != nil {
+			return err
+		}
+		return stopWindowsService(userHome)
 	default:
 		return fmt.Errorf("service: unsupported OS %s", runtime.GOOS)
 	}
@@ -1055,7 +1569,9 @@ func Restart() error {
 		_, err := runNativeCmd("systemctl", "--user", "restart", SystemdUnit)
 		return err
 	case "windows":
-		_ = Stop()
+		if err := Stop(); err != nil {
+			return err
+		}
 		return Start()
 	default:
 		return fmt.Errorf("service: unsupported OS %s", runtime.GOOS)
@@ -1068,7 +1584,8 @@ func QueryStatus() (Status, error) {
 	if err != nil {
 		return Status{}, err
 	}
-	if runtime.GOOS == "darwin" {
+	switch runtime.GOOS {
+	case "darwin":
 		label, cfgPath, raw, registered := ResolveDarwinService(userHome)
 		st := Status{
 			Platform:   runtime.GOOS,
@@ -1094,24 +1611,21 @@ func QueryStatus() (Status, error) {
 			st.Detail = "launchd job loaded"
 		}
 		return st, nil
-	}
-	cfgPath := ServiceConfigPath(runtime.GOOS, userHome)
-	raw, readErr := os.ReadFile(cfgPath)
-	registered := readErr == nil
-	st := Status{
-		Platform:   runtime.GOOS,
-		Registered: registered,
-		ConfigPath: cfgPath,
-	}
-	if registered {
-		st.HomeDir = ParseRegisteredHomeDir(runtime.GOOS, string(raw))
-	}
-	switch runtime.GOOS {
+
 	case "linux":
+		cfgPath := ServiceConfigPath("linux", userHome)
+		raw, readErr := os.ReadFile(cfgPath)
+		registered := readErr == nil
+		st := Status{
+			Platform:   runtime.GOOS,
+			Registered: registered,
+			ConfigPath: cfgPath,
+		}
 		if !registered {
 			st.Detail = "unit file is absent"
 			return st, nil
 		}
+		st.HomeDir = ParseRegisteredHomeDir("linux", string(raw))
 		enOut, enErr := exec.Command("systemctl", "--user", "is-enabled", SystemdUnit).CombinedOutput()
 		actOut, actErr := exec.Command("systemctl", "--user", "is-active", SystemdUnit).CombinedOutput()
 		enStr := strings.TrimSpace(string(enOut))
@@ -1125,28 +1639,44 @@ func QueryStatus() (Status, error) {
 		st.Enabled = enErr == nil
 		st.Active = actErr == nil && actStr == "active"
 		st.Detail = fmt.Sprintf("enabled=%s active=%s", enStr, actStr)
+		return st, nil
+
 	case "windows":
-		out, err := exec.Command("schtasks", "/Query", "/TN", WindowsTask, "/FO", "LIST").CombinedOutput()
+		info, err := queryWindowsTaskInfo()
 		if err != nil {
-			st.Registered = false
+			return Status{}, err
+		}
+		homeDir := resolveWindowsServiceHomeDir(userHome, info)
+		xmlPath, _, _ := WindowsServicePaths(homeDir)
+		st := Status{
+			Platform:   runtime.GOOS,
+			Registered: info.Exists,
+			ConfigPath: xmlPath,
+		}
+		if !info.Exists {
 			st.Detail = "task is absent"
 			return st, nil
 		}
-		st.Registered = true
-		st.Enabled = true
-		active, known := ParseWindowsTaskActive(string(out))
+		st.HomeDir = homeDir
+		st.Enabled = !strings.EqualFold(strings.TrimSpace(info.State), "disabled")
+		active, known := ParseWindowsTaskActive(info.State)
 		st.Active = active
 		if known {
 			if active {
 				st.Detail = "state=running"
+			} else if !st.Enabled {
+				st.Detail = "state=disabled"
 			} else {
 				st.Detail = "state=ready"
 			}
 		} else {
 			st.Detail = "registered"
 		}
+		return st, nil
+
+	default:
+		return Status{Platform: runtime.GOOS, Detail: "unsupported OS"}, nil
 	}
-	return st, nil
 }
 
 // ParseLaunchdState extracts the `state = <value>` field from `launchctl print` output.
@@ -1160,7 +1690,8 @@ func ParseLaunchdState(output string) string {
 	return ""
 }
 
-// ParseWindowsTaskActive extracts running vs inactive state from `schtasks /Query /FO LIST` output.
+// ParseWindowsTaskActive extracts running vs inactive state from `Get-ScheduledTask` state
+// or `schtasks /Query /FO LIST` output.
 func ParseWindowsTaskActive(output string) (active bool, known bool) {
 	for line := range strings.SplitSeq(output, "\n") {
 		trimmed := strings.TrimSpace(line)
@@ -1184,24 +1715,33 @@ func ParseWindowsTaskActive(output string) (active bool, known bool) {
 }
 
 var (
-	plistHomeRe   = regexp.MustCompile(`(?s)<key>BCN_HOME</key>\s*<string>([^<]+)</string>`)
-	systemdHomeRe = regexp.MustCompile(`(?m)^WorkingDirectory=(.+)$`)
-	psHomeRe      = regexp.MustCompile(`(?im)^\$env:BCN_HOME\s*=\s*'((?:[^']|'')*)'`)
+	plistHomeRe      = regexp.MustCompile(`(?s)<key>BCN_HOME</key>\s*<string>([^<]+)</string>`)
+	systemdHomeRe    = regexp.MustCompile(`(?m)^WorkingDirectory=(.+)$`)
+	windowsXMLHomeRe = regexp.MustCompile(`(?s)<WorkingDirectory>([^<]+)</WorkingDirectory>`)
+	psHomeVarRe      = regexp.MustCompile(`(?im)^\$homeDir\s*=\s*'((?:[^']|'')*)'`)
+	psLegacyHomeRe   = regexp.MustCompile(`(?im)^\$env:BCN_HOME\s*=\s*'((?:[^']|'')*)'`)
 )
 
 // ParseRegisteredHomeDir extracts the recorded BCN_HOME path from a managed service config file.
 func ParseRegisteredHomeDir(goos, content string) string {
+	decoded := decodeServiceText([]byte(content))
 	switch goos {
 	case "darwin":
-		if m := plistHomeRe.FindStringSubmatch(content); len(m) == 2 {
+		if m := plistHomeRe.FindStringSubmatch(decoded); len(m) == 2 {
 			return xmlUnescape(strings.TrimSpace(m[1]))
 		}
 	case "linux":
-		if m := systemdHomeRe.FindStringSubmatch(content); len(m) == 2 {
+		if m := systemdHomeRe.FindStringSubmatch(decoded); len(m) == 2 {
 			return strings.ReplaceAll(strings.TrimSpace(m[1]), "%%", "%")
 		}
 	case "windows":
-		if m := psHomeRe.FindStringSubmatch(content); len(m) == 2 {
+		if m := windowsXMLHomeRe.FindStringSubmatch(decoded); len(m) == 2 {
+			return xmlUnescape(strings.TrimSpace(m[1]))
+		}
+		if m := psHomeVarRe.FindStringSubmatch(decoded); len(m) == 2 {
+			return strings.ReplaceAll(strings.TrimSpace(m[1]), "''", "'")
+		}
+		if m := psLegacyHomeRe.FindStringSubmatch(decoded); len(m) == 2 {
 			return strings.ReplaceAll(strings.TrimSpace(m[1]), "''", "'")
 		}
 	}
@@ -1209,11 +1749,16 @@ func ParseRegisteredHomeDir(goos, content string) string {
 }
 
 func xmlEscape(s string) string {
-	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", "\"", "&quot;", "'", "&apos;")
+	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;", "'", "&apos;")
+	return r.Replace(s)
+}
+
+func xmlEscapeText(s string) string {
+	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
 	return r.Replace(s)
 }
 
 func xmlUnescape(s string) string {
-	r := strings.NewReplacer("&apos;", "'", "&quot;", "\"", "&gt;", ">", "&lt;", "<", "&amp;", "&")
+	r := strings.NewReplacer("&apos;", "'", "&quot;", `"`, "&gt;", ">", "&lt;", "<", "&amp;", "&")
 	return r.Replace(s)
 }

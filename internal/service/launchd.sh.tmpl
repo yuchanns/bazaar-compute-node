@@ -1,0 +1,16 @@
+#!/bin/sh
+# {{.ManagedMarker}}
+set -eu
+
+directory=$BCN_HOME
+executable=$BCN_EXECUTABLE
+env_file=${BCN_ENV_FILE:-}
+unset BCN_ENV_FILE
+if [ -n "$env_file" ] && [ -f "$env_file" ]; then
+    set -a
+    . "$env_file"
+    set +a
+fi
+
+export BCN_HOME="$directory"
+exec "$executable" run --home "$directory" "$@"

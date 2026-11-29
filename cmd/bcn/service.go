@@ -4,13 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -133,14 +130,14 @@ func newServiceCommandsWithBackend(
 	svcCmd := &cobra.Command{
 		Use:     "service",
 		Aliases: []string{"system-service"},
-		Short:   "Install and control the native cross-platform bcn supervisor service",
+		Short:   "Install and control the native cross-platform bcn system service",
 	}
 
 	var installEnvFile, installConfig string
 	var installForce bool
 	installCmd := &cobra.Command{
 		Use:   "install",
-		Short: "Register bcn supervisor as a user-level service (launchd / systemd / Windows Task)",
+		Short: "Register bcn as a user-level system service (launchd / systemd / Windows Task)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			home, err := resolveHome()
 			if err != nil {
@@ -149,6 +146,11 @@ func newServiceCommandsWithBackend(
 			exe, err := os.Executable()
 			if err != nil {
 				return err
+			}
+			if strings.HasPrefix(strings.ToLower(filepath.Base(exe)), "bcn.running") {
+				if realBin := strings.TrimSpace(os.Getenv("BCN_BINARY_PATH")); realBin != "" {
+					exe = realBin
+				}
 			}
 			envFile := strings.TrimSpace(installEnvFile)
 			if envFile == "" {
@@ -192,47 +194,9 @@ func newServiceCommandsWithBackend(
 			return nil
 		},
 	}
-	installCmd.Flags().StringVar(&installEnvFile, "env-file", "", "Optional runtime environment file loaded by supervisor")
+	installCmd.Flags().StringVar(&installEnvFile, "env-file", "", "Optional runtime environment file loaded by the service")
 	installCmd.Flags().StringVar(&installConfig, "config", "", "Optional config.toml path passed to bcn run")
 	installCmd.Flags().BoolVar(&installForce, "force", false, "Overwrite existing unmanaged service files")
-
-	var supEnvFile, supConfig string
-	superviseCmd := &cobra.Command{
-		Use:    "supervise",
-		Short:  "Run resident copy-and-respawn supervisor loop",
-		Hidden: true,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			home, err := resolveHome()
-			if err != nil {
-				return err
-			}
-			logCfg, err := loadCLILoggingConfig(home, supConfig)
-			if err != nil {
-				fmt.Fprintf(cmd.ErrOrStderr(), "warning: failed to load logging config for supervisor, using defaults: %v\n", err)
-				logCfg = defaultLoggingConfig(home)
-			}
-			var supOut io.Writer = cmd.OutOrStdout()
-			var supErr io.Writer = cmd.ErrOrStderr()
-			if rotLog, rotErr := openServiceLogWriter(logCfg); rotErr == nil {
-				defer func() { _ = rotLog.Close() }()
-				supOut = rotLog
-				supErr = rotLog
-			} else {
-				fmt.Fprintf(cmd.ErrOrStderr(), "warning: failed to open rotating supervisor log, falling back to stdio: %v\n", rotErr)
-			}
-			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
-			defer stop()
-			return service.RunSupervisor(ctx, service.SupervisorOptions{
-				HomeDir: home,
-				EnvFile: supEnvFile,
-				Config:  supConfig,
-				Stdout:  supOut,
-				Stderr:  supErr,
-			})
-		},
-	}
-	superviseCmd.Flags().StringVar(&supEnvFile, "env-file", "", "Optional environment file")
-	superviseCmd.Flags().StringVar(&supConfig, "config", "", "Optional config.toml path")
 
 	runStartOrRestart := func(cmd *cobra.Command, action string, waitTimeout time.Duration) error {
 		st, err := ops.requireInstalled()
@@ -358,7 +322,7 @@ func newServiceCommandsWithBackend(
 		},
 	}
 
-	svcCmd.AddCommand(installCmd, superviseCmd, uninstallCmd, startCmd, stopCmd, restartCmd, statusCmd)
+	svcCmd.AddCommand(installCmd, uninstallCmd, startCmd, stopCmd, restartCmd, statusCmd)
 
 	// Top-level deprecated shortcuts forwarding to `bcn service <action>` (0.3 parity).
 	deprecated := make([]*cobra.Command, 0, 3)
