@@ -52,11 +52,13 @@ type InstanceConfig struct {
 	Secrets         map[string]string
 	AttachmentStore host.AttachmentStore
 	KVStore         host.KVStore
-	CollectionStore host.CollectionStore
-	HostAPIHandler  host.HostAPIHandler
-	HostModules     map[string]HostModule
+	CollectionStore    host.CollectionStore
+	HostAPIHandler     host.HostAPIHandler
+	ReviewStatusLookup host.ReviewStatusLookup
+	HostModules        map[string]HostModule
 	AccessChecker   host.AccessChecker
 	LogSink         host.LogSink
+	AuditSink       host.AuditSink
 	TimerWheel      *timerwheel.Wheel
 	SpaceNet        *spacenet.Node
 	OnError         func(err error)
@@ -363,17 +365,9 @@ func (i *Instance) Call(ctx context.Context, exportName string, goArgs ...any) (
 	case out := <-resCh:
 		return out.val, out.err
 	case <-ctx.Done():
-		// Give cooperative/async cancellation a brief grace window to close the coroutine cleanly
-		// without disrupting sibling background tasks (e.g. connect() loops). If the loop goroutine
-		// remains wedged (e.g. CPU-bound infinite Lua loop), terminate the instance so execution stops.
-		grace := time.NewTimer(150 * time.Millisecond)
-		defer grace.Stop()
-		select {
-		case <-resCh:
-		case <-i.ctx.Done():
-		case <-grace.C:
-			_ = i.Stop()
-		}
+		// 0.3 parity (F80): cancelling a single call cancels only this call's coroutine
+		// via DispatchWithContext without terminating the entire plugin instance or
+		// disrupting sibling sessions/connect loops.
 		return nil, ctx.Err()
 	case <-i.ctx.Done():
 		return nil, ErrInstanceClosed

@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -48,14 +50,66 @@ func newAgentCmd(env CLIEnv, resolveHome func() (string, error), configPath *str
 	return agentCmd
 }
 
-func loadConfiguredConfig(ctx context.Context, home, configPath string) (config.Config, error) {
+var (
+	errConfigSourceMismatch = errors.New("the sidecar belongs to another configuration; select its configuration or endpoint")
+	// 0.3 parity (agent/command/cli.py:24, F57): exact path segment constraint for --set/--unset.
+	cliOptionPathRe = regexp.MustCompile(`^(?:[0-9]+\.)?[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*)*$`)
+)
+
+func canonicalFilePath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	p = expandHomeDir(p)
+	if abs, err := filepath.Abs(p); err == nil {
+		p = abs
+	}
+	if eval, err := filepath.EvalSymlinks(p); err == nil {
+		p = eval
+	}
+	return filepath.Clean(p)
+}
+
+// resolveOnlineAdmin checks whether an online node for home manages configPath (0.3 parity F55/F56).
+// When an explicit --config points to the same file as the running daemon, online=true so operations
+// route through live IPC coordination instead of bypassing the daemon.
+func resolveOnlineAdmin(ctx context.Context, home, configPath string) (bool, error) {
+	var info nodeInfoResp
+	online, err := ipc.CallAdmin(ctx, home, "node.info", nil, &info)
+	if !online {
+		return false, nil
+	}
+	if err != nil {
+		return true, err
+	}
 	if strings.TrimSpace(configPath) == "" {
+		return true, nil
+	}
+	selected := canonicalFilePath(resolveConfigPath(home, configPath))
+	running := strings.TrimSpace(info.ConfigPath)
+	if running == "" {
+		running = filepath.Join(home, "config.toml")
+	}
+	running = canonicalFilePath(running)
+	if selected != running {
+		return false, errConfigSourceMismatch
+	}
+	return true, nil
+}
+
+func loadConfiguredConfig(ctx context.Context, home, configPath string) (config.Config, error) {
+	online, checkErr := resolveOnlineAdmin(ctx, home, configPath)
+	if online {
+		if checkErr != nil {
+			return config.Config{}, checkErr
+		}
 		var resp struct {
 			Config   config.Config `json:"config"`
 			Revision int64         `json:"revision"`
 		}
-		online, err := ipc.CallAdmin(ctx, home, "config.get", nil, &resp)
-		if online {
+		ok, err := ipc.CallAdmin(ctx, home, "config.get", nil, &resp)
+		if ok {
 			if err != nil {
 				return config.Config{}, err
 			}
@@ -64,22 +118,34 @@ func loadConfiguredConfig(ctx context.Context, home, configPath string) (config.
 			}
 			return resp.Config, nil
 		}
+	} else if checkErr != nil && !errors.Is(checkErr, errConfigSourceMismatch) {
+		return config.Config{}, checkErr
 	}
-	return (&config.FileStore{Path: resolveConfigPath(home, configPath)}).Load()
+	return (&config.FileStore{
+		Path:                resolveConfigPath(home, configPath),
+		AllowedTopLevelKeys: []string{"logging"},
+	}).Load()
 }
 
 func saveConfiguredConfig(ctx context.Context, home, configPath string, cfg config.Config, expectedRevision int64) (config.Config, error) {
-	if strings.TrimSpace(configPath) == "" {
+	online, checkErr := resolveOnlineAdmin(ctx, home, configPath)
+	if checkErr != nil {
+		return config.Config{}, checkErr
+	}
+	if online {
 		var resp struct {
 			Config   config.Config `json:"config"`
 			Revision int64         `json:"revision"`
 		}
-		online, err := ipc.CallAdmin(ctx, home, "config.save", map[string]any{
+		ok, err := ipc.CallAdmin(ctx, home, "config.save", map[string]any{
 			"config":           cfg,
 			"expectedRevision": expectedRevision,
 		}, &resp)
-		if online {
+		if ok {
 			if err != nil {
+				if rpcErr, isRPC := errors.AsType[*ipc.RPCError](err); isRPC && rpcErr.Code == "CONFIG_APPLY_FAILED" {
+					return config.Config{}, fmt.Errorf("configuration saved but not applied: %s", rpcErr.Message)
+				}
 				return config.Config{}, err
 			}
 			if resp.Config.Revision == 0 && resp.Revision > 0 {
@@ -88,12 +154,18 @@ func saveConfiguredConfig(ctx context.Context, home, configPath string, cfg conf
 			return resp.Config, nil
 		}
 	}
-	saved, err := (&config.FileStore{Path: resolveConfigPath(home, configPath)}).SaveWith(cfg, expectedRevision, encodeCLIConfigDoc)
+	saved, err := (&config.FileStore{
+		Path:                resolveConfigPath(home, configPath),
+		AllowedTopLevelKeys: []string{"logging"},
+	}).SaveWith(cfg, expectedRevision, encodeCLIConfigDoc)
 	if err != nil {
 		return config.Config{}, err
 	}
-	if strings.TrimSpace(configPath) == "" {
-		_, _ = ipc.CallAdmin(ctx, home, "config.reload", nil, nil)
+	// If a node came online for this config source right as we wrote it, reload and propagate any apply error (0.3 F55).
+	if onlineNow, rerr := resolveOnlineAdmin(ctx, home, configPath); onlineNow && rerr == nil {
+		if ok, reloadErr := ipc.CallAdmin(ctx, home, "config.reload", nil, nil); ok && reloadErr != nil {
+			return saved, fmt.Errorf("configuration saved but not applied: %w", reloadErr)
+		}
 	}
 	return saved, nil
 }
@@ -119,12 +191,12 @@ func newAgentListCmd(env CLIEnv, resolveHome func() (string, error), configPath 
 			}
 			actByID := make(map[string]orchestrator.AgentActivity)
 			online := false
-			if strings.TrimSpace(*configPath) == "" {
+			if isOnline, checkErr := resolveOnlineAdmin(cmd.Context(), home, *configPath); isOnline && checkErr == nil {
 				var resp struct {
 					Agents []orchestrator.AgentActivity `json:"agents"`
 				}
 				if ok, rpcErr := ipc.CallAdmin(cmd.Context(), home, "agents.activity", map[string]any{
-					"refreshQuota": showQuota,
+					"refreshQuota": true,
 				}, &resp); ok && rpcErr == nil {
 					online = true
 					for _, a := range resp.Agents {
@@ -254,7 +326,10 @@ func newAgentQuotaCmd(env CLIEnv, resolveHome func() (string, error), configPath
 			}
 			var reports []orchestrator.AgentQuotaReport
 			usedOnline := false
-			if strings.TrimSpace(*configPath) == "" {
+			if isOnline, checkErr := resolveOnlineAdmin(cmd.Context(), home, *configPath); isOnline {
+				if checkErr != nil {
+					return checkErr
+				}
 				var resp struct {
 					Quotas []orchestrator.AgentQuotaReport `json:"quotas"`
 				}
@@ -277,7 +352,8 @@ func newAgentQuotaCmd(env CLIEnv, resolveHome func() (string, error), configPath
 				}
 				store := plugin.NewPackageStore(home, plugin.HostNode, HostVersion)
 				for _, a := range cfg.Agents {
-					if filter != "" && a.ID != filter && !strings.EqualFold(a.Name, filter) {
+					// 0.3 parity (F54): exact case-sensitive selector match.
+					if filter != "" && a.ID != filter && a.Name != filter {
 						continue
 					}
 					wsDir := filepath.Join(home, "workspaces", a.ID)
@@ -421,7 +497,10 @@ func newAgentInspectCmd(env CLIEnv, resolveHome func() (string, error), configPa
 			}
 			var reports []orchestrator.HarnessInspectReport
 			usedOnline := false
-			if strings.TrimSpace(*configPath) == "" {
+			if isOnline, checkErr := resolveOnlineAdmin(cmd.Context(), home, *configPath); isOnline {
+				if checkErr != nil {
+					return checkErr
+				}
 				var resp struct {
 					Inspections []orchestrator.HarnessInspectReport `json:"inspections"`
 				}
@@ -444,7 +523,8 @@ func newAgentInspectCmd(env CLIEnv, resolveHome func() (string, error), configPa
 				}
 				store := plugin.NewPackageStore(home, plugin.HostNode, HostVersion)
 				for _, a := range cfg.Agents {
-					if filter != "" && a.ID != filter && !strings.EqualFold(a.Name, filter) {
+					// 0.3 parity (F54): exact case-sensitive selector match.
+					if filter != "" && a.ID != filter && a.Name != filter {
 						continue
 					}
 					wsDir := filepath.Join(home, "workspaces", a.ID)
@@ -478,7 +558,8 @@ func newAgentInspectCmd(env CLIEnv, resolveHome func() (string, error), configPa
 							reports = append(reports, rep)
 							continue
 						}
-						ictx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
+						// 0.3 parity (management.py:352-373, F53): 10s inspect timeout.
+						ictx, cancel := context.WithTimeout(cmd.Context(), 10*time.Second)
 						res, inspectErr := ad.Inspect(ictx, wsDir)
 						cancel()
 						_ = ad.Stop()
@@ -513,7 +594,7 @@ func newAgentInspectCmd(env CLIEnv, resolveHome func() (string, error), configPa
 					ver,
 					strconv.Itoa(len(r.Result.Models)),
 					strconv.Itoa(len(r.Result.Skills)),
-					strconv.Itoa(len(r.Result.MCPServers)),
+					formatInspectMCPColumn(r.Result.MCPServers),
 					errText,
 				})
 			}
@@ -538,6 +619,32 @@ func newAgentInspectCmd(env CLIEnv, resolveHome func() (string, error), configPa
 	}
 	cmd.Flags().BoolVar(&refresh, "refresh", true, "Bypass cached inspection results when node is online")
 	return cmd
+}
+
+// formatInspectMCPColumn preserves both Connection and Auth dimensions for MCP servers (0.3 parity F95).
+func formatInspectMCPColumn(servers []harness.InspectMCPServer) string {
+	if len(servers) == 0 {
+		return "0"
+	}
+	parts := make([]string, 0, len(servers))
+	for _, s := range servers {
+		var dims []string
+		if s.Connection != "" {
+			dims = append(dims, "conn="+s.Connection)
+		}
+		if s.Auth != "" {
+			dims = append(dims, "auth="+s.Auth)
+		}
+		if len(dims) == 0 && s.Status != "" {
+			dims = append(dims, s.Status)
+		}
+		if len(dims) > 0 {
+			parts = append(parts, fmt.Sprintf("%s(%s)", s.Name, strings.Join(dims, ",")))
+		} else {
+			parts = append(parts, s.Name)
+		}
+	}
+	return fmt.Sprintf("%d [%s]", len(servers), strings.Join(parts, "; "))
 }
 
 func formatCompactTokens(n int64) string {
@@ -940,7 +1047,11 @@ func newAgentReviewCmd(env CLIEnv, resolveHome func() (string, error), configPat
 				}
 				var online bool
 				var rpcErr error
-				if strings.TrimSpace(*configPath) == "" {
+				isOnline, checkErr := resolveOnlineAdmin(cmd.Context(), home, *configPath)
+				if checkErr != nil && !errors.Is(checkErr, errConfigSourceMismatch) {
+					return checkErr
+				}
+				if isOnline {
 					online, rpcErr = ipc.CallAdmin(cmd.Context(), home, "reviews.list", map[string]any{
 						"agent":  agentID,
 						"status": conversation.ReviewPending,
@@ -1019,7 +1130,17 @@ func newReviewDecisionCmd(
 			}
 			var online bool
 			var rpcErr error
-			if configPath == nil || strings.TrimSpace(*configPath) == "" {
+			cfgPath := ""
+			if configPath != nil {
+				cfgPath = *configPath
+			}
+			// 0.3 parity (F56): ALWAYS coordinate review decisions through the online node when
+			// running for this config; refuse to bypass a mismatched running daemon.
+			isOnline, checkErr := resolveOnlineAdmin(cmd.Context(), home, cfgPath)
+			if checkErr != nil {
+				return checkErr
+			}
+			if isOnline {
 				online, rpcErr = ipc.CallAdmin(cmd.Context(), home, "reviews.decide", map[string]any{
 					"agentId":        agentID,
 					"conversationId": convID,
@@ -1054,18 +1175,8 @@ func newReviewDecisionCmd(
 }
 
 func parseTOMLOptionValue(raw string) any {
-	// Never allow multi-line TOML injection or accidental `#` comment truncation inside unquoted tokens/secrets.
-	if strings.ContainsAny(raw, "\r\n") {
-		return raw
-	}
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return raw
-	}
-	first := trimmed[0]
-	if first != '"' && first != '\'' && first != '[' && first != '{' && strings.ContainsRune(trimmed, '#') {
-		return raw
-	}
+	// 0.3 parity (agent/command/cli.py:45-48, F57): decode `value = <raw>` with TOML rules,
+	// falling back to the literal raw string on decode error or multi-key injection.
 	var holder struct {
 		Value any `toml:"value"`
 	}
@@ -1082,10 +1193,6 @@ func parseTOMLOptionValue(raw string) any {
 			return raw
 		}
 	}
-	// Keep date/time literals as strings so plugin option maps stay JSON/Lua-native.
-	if _, isTime := holder.Value.(time.Time); isTime {
-		return raw
-	}
 	return holder.Value
 }
 
@@ -1099,6 +1206,9 @@ func applySetFlags(agent *config.AgentConfig, sets []string, sandboxExplicit *bo
 		scope, rest, ok := strings.Cut(lhs, ".")
 		if !ok || scope == "" || rest == "" {
 			return fmt.Errorf("invalid --set key %q (expected SCOPE.KEY=VALUE)", lhs)
+		}
+		if !cliOptionPathRe.MatchString(rest) {
+			return fmt.Errorf("invalid --set path %q", lhs)
 		}
 
 		// 1. 0.3 agent.<field>=<value>
@@ -1193,6 +1303,9 @@ func applyUnsetFlags(agent *config.AgentConfig, unsets []string) error {
 		if !ok || scope == "" || rest == "" {
 			return fmt.Errorf("invalid --unset key %q (expected SCOPE.KEY)", expr)
 		}
+		if !cliOptionPathRe.MatchString(rest) {
+			return fmt.Errorf("invalid --unset path %q", expr)
+		}
 		if scope == "agent" {
 			switch rest {
 			case "review_reply", "reviewReply":
@@ -1253,12 +1366,57 @@ func applyAgentFieldSet(agent *config.AgentConfig, field string, val any, sandbo
 			return fmt.Errorf("agent.mode must be a string")
 		}
 		agent.Mode = s
-	case "sandbox", "session.config.sandbox.policy", "sandbox.policy":
+	case "sandbox", "session.config.sandbox.policy", "session.sandbox.policy", "sandbox.policy":
 		s, ok := val.(string)
 		if !ok {
 			return fmt.Errorf("agent.%s must be a string", field)
 		}
 		agent.Sandbox = s
+		if sandboxExplicit != nil {
+			*sandboxExplicit = true
+		}
+	case "session":
+		m, ok := val.(map[string]any)
+		if !ok {
+			return fmt.Errorf("agent.session must be a table")
+		}
+		if cfgMap, ok := m["config"].(map[string]any); ok {
+			if sbMap, ok := cfgMap["sandbox"].(map[string]any); ok {
+				if pol, ok := sbMap["policy"].(string); ok {
+					agent.Sandbox = pol
+					if sandboxExplicit != nil {
+						*sandboxExplicit = true
+					}
+					return nil
+				}
+			}
+		}
+		return fmt.Errorf("agent.session must specify config.sandbox.policy")
+	case "session.config":
+		m, ok := val.(map[string]any)
+		if !ok {
+			return fmt.Errorf("agent.session.config must be a table")
+		}
+		if sbMap, ok := m["sandbox"].(map[string]any); ok {
+			if pol, ok := sbMap["policy"].(string); ok {
+				agent.Sandbox = pol
+				if sandboxExplicit != nil {
+					*sandboxExplicit = true
+				}
+				return nil
+			}
+		}
+		return fmt.Errorf("agent.session.config must specify sandbox.policy")
+	case "session.config.sandbox":
+		m, ok := val.(map[string]any)
+		if !ok {
+			return fmt.Errorf("agent.session.config.sandbox must be a table")
+		}
+		pol, ok := m["policy"].(string)
+		if !ok {
+			return fmt.Errorf("agent.session.config.sandbox.policy must be a string")
+		}
+		agent.Sandbox = pol
 		if sandboxExplicit != nil {
 			*sandboxExplicit = true
 		}

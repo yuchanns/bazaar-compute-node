@@ -62,3 +62,34 @@ jobs:
       - name: Test all workspace modules
         shell: bash
         run: go test -race -count=1 ./... ./cmd/bcn/... ./cmd/bcn-migrate/...
+
+  system-service:
+    name: Native System Service (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      BCN_SYSTEM_SERVICE_RUNNER: isolated
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: "**/go.sum"
+
+      - name: Start user systemd manager on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo loginctl enable-linger "$USER"
+          sudo systemctl start "user@$(id -u).service"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
+
+      - name: Run native system service lifecycle E2E
+        shell: bash
+        run: go test -tags=system -v -count=1 -timeout=10m ./cmd/bcn -run TestNativeSystemServiceLifecycle

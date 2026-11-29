@@ -217,10 +217,12 @@ type InspectMCPTool struct {
 
 // InspectMCPServer describes an MCP server discovered during harness inspection.
 type InspectMCPServer struct {
-	Name   string           `json:"name"`
-	Status string           `json:"status,omitempty"`
-	Error  string           `json:"error,omitempty"`
-	Tools  []InspectMCPTool `json:"tools,omitempty"`
+	Name       string           `json:"name"`
+	Connection string           `json:"connection,omitempty"`
+	Auth       string           `json:"auth,omitempty"`
+	Status     string           `json:"status,omitempty"`
+	Error      string           `json:"error,omitempty"`
+	Tools      []InspectMCPTool `json:"tools,omitempty"`
 }
 
 // InspectResult summarizes runtime availability, version, models, skills, and MCP servers without opening a session.
@@ -563,18 +565,25 @@ func (a *Adapter) OpenSession(ctx context.Context, input OpenSessionInput, onEve
 		return OpenSessionResult{}, errors.New(a.redactString(err.Error(), secrets))
 	}
 
+	if raw == nil {
+		ss.abort()
+		<-ss.done
+		return OpenSessionResult{}, errors.New("harness: openSession returned nil result")
+	}
 	var res OpenSessionResult
 	if err := decodeAny(raw, &res); err != nil {
-		res = OpenSessionResult{SessionID: input.SessionID}
-	}
-	if res.SessionID == "" {
-		res.SessionID = input.SessionID
+		ss.abort()
+		<-ss.done
+		return OpenSessionResult{}, fmt.Errorf("harness: decode openSession result: %w", err)
 	}
 	if res.Error != "" {
 		res.Error = a.redactString(res.Error, secrets)
 	}
 
 	if strings.EqualFold(strings.TrimSpace(res.Status), "failed") {
+		if res.SessionID == "" {
+			res.SessionID = input.SessionID
+		}
 		failErr := &SessionFailureError{
 			SessionID: res.SessionID,
 			Reason:    strings.TrimSpace(res.FailureReason),
@@ -607,6 +616,14 @@ func (a *Adapter) OpenSession(ctx context.Context, input OpenSessionInput, onEve
 			prev.abort()
 		}
 		return res, failErr
+	}
+
+	// 0.3 parity (loop.py:659-664, F09): confirmed openSession MUST return a non-empty
+	// session ID strictly matching the requested SessionID.
+	if res.SessionID == "" || (input.SessionID != "" && res.SessionID != input.SessionID) {
+		ss.abort()
+		<-ss.done
+		return OpenSessionResult{}, fmt.Errorf("harness: openSession returned mismatched session id %q (expected %q)", res.SessionID, input.SessionID)
 	}
 
 	a.mu.Lock()

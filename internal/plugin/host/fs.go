@@ -276,7 +276,7 @@ func NewFSBridge(loop *luatask.Loop, ctx context.Context, guard *PathGuard) *FSB
 // RegisterFSModule registers the lazy "bazaar.fs" read-only filesystem module into package.preload.
 func (b *FSBridge) RegisterFSModule() error {
 	return luatask.WrapError(b.loop.State().Preload("bazaar.fs", func(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
-		tbl, err := s.TryNewTable(0, 5)
+		tbl, err := s.TryNewTable(0, 6)
 		if err != nil {
 			return nil, luatask.WrapError(err)
 		}
@@ -287,6 +287,9 @@ func (b *FSBridge) RegisterFSModule() error {
 			return nil, err
 		}
 		if err := b.loop.SetSimpleAsyncMethod(tbl, "readFileTail", "bazaar.fs.readFileTail", b.luaReadFileTailStart); err != nil {
+			return nil, err
+		}
+		if err := b.loop.SetSimpleAsyncMethod(tbl, "readRange", "bazaar.fs.readRange", b.luaReadRangeStart); err != nil {
 			return nil, err
 		}
 		if err := b.loop.SetSimpleAsyncMethod(tbl, "readDir", "bazaar.fs.readDir", b.luaReadDirStart); err != nil {
@@ -514,6 +517,74 @@ func (b *FSBridge) luaReadFileTailStart(s *moelua.State, args []moelua.Value) (i
 		}
 		luatask.ResolveValue(resolve, func(s *moelua.State) (moelua.Value, error) {
 			return s.TryString(string(data))
+		})
+	}()
+	return opID, nil
+}
+
+// luaReadRangeStart implements bazaar.fs.readRange(path, offset, length) so plugins can read
+// arbitrary slices of large files (e.g. SQLite DB/WAL pages > 8 MiB, F113) without loading the
+// entire file into memory. Single-call reads remain bounded to defaultMaxReadFileBytes.
+func (b *FSBridge) luaReadRangeStart(s *moelua.State, args []moelua.Value) (int64, error) {
+	rawPath, err := luatask.ArgString(s, args, 0)
+	if err != nil || rawPath == "" {
+		return 0, errors.New("host.fs.readRange: path is required")
+	}
+	offsetNum, err := luatask.ArgNumber(args, 1)
+	if err != nil || offsetNum < 0 {
+		return 0, errors.New("host.fs.readRange: offset must be a non-negative number")
+	}
+	lengthNum, err := luatask.ArgNumber(args, 2)
+	if err != nil || lengthNum < 0 {
+		return 0, errors.New("host.fs.readRange: length must be a non-negative number")
+	}
+	offset := int64(offsetNum)
+	length := int64(lengthNum)
+	if length > defaultMaxReadFileBytes {
+		return 0, fmt.Errorf("host.fs.readRange: length %d exceeds single-read limit (%d bytes)", length, defaultMaxReadFileBytes)
+	}
+	resolved, err := b.guard.Resolve(rawPath)
+	if err != nil {
+		return 0, err
+	}
+
+	callCtx := b.loop.CurrentCallContext()
+	opID, resolve := b.loop.NewAsyncOp()
+	go func() {
+		if err := callCtx.Err(); err != nil {
+			luatask.ResolveErr(resolve, err)
+			return
+		}
+		f, err := openRegularFileReadOnly(resolved)
+		if err != nil {
+			luatask.ResolveErr(resolve, err)
+			return
+		}
+		defer f.Close()
+
+		stopCancel := context.AfterFunc(callCtx, func() {
+			_ = f.Close()
+		})
+		defer stopCancel()
+
+		if length == 0 {
+			luatask.ResolveValue(resolve, func(s *moelua.State) (moelua.Value, error) {
+				return s.TryString("")
+			})
+			return
+		}
+		buf := make([]byte, length)
+		n, rerr := f.ReadAt(buf, offset)
+		if rerr != nil && !errors.Is(rerr, io.EOF) {
+			if ctxErr := callCtx.Err(); ctxErr != nil {
+				luatask.ResolveErr(resolve, ctxErr)
+				return
+			}
+			luatask.ResolveErr(resolve, rerr)
+			return
+		}
+		luatask.ResolveValue(resolve, func(s *moelua.State) (moelua.Value, error) {
+			return s.TryString(string(buf[:n]))
 		})
 	}()
 	return opID, nil

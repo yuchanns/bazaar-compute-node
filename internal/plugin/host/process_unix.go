@@ -26,9 +26,63 @@ const procTreeEnvKey = "BCN_PROC_TREE"
 type processTreeHandle struct {
 	pgid int
 	tag  string
+
+	mu          sync.Mutex
+	snappedPIDs map[int]struct{}
 }
 
 func (h *processTreeHandle) Close() {}
+
+// SnapshotDescendants captures all live non-zombie recursive descendants of the root process
+// plus environment-tagged processes before shutdown/closeStdin so children that detach or get
+// reparented after parent exit remain tracked for cleanup (0.3 parity F105).
+func (h *processTreeHandle) SnapshotDescendants() int {
+	if h == nil || (h.pgid <= 0 && h.tag == "") {
+		return 0
+	}
+	selfPID := os.Getpid()
+	found := make(map[int]struct{})
+	if h.pgid > 0 {
+		for _, pid := range snapshotAllDescendants(h.pgid) {
+			if pid > 0 && pid != selfPID {
+				found[pid] = struct{}{}
+			}
+		}
+	}
+	if h.tag != "" {
+		for _, pid := range findTaggedProcesses(h.tag) {
+			if pid > 0 && pid != selfPID {
+				found[pid] = struct{}{}
+			}
+		}
+	}
+	h.mu.Lock()
+	if h.snappedPIDs == nil {
+		h.snappedPIDs = make(map[int]struct{}, len(found))
+	}
+	for pid := range found {
+		h.snappedPIDs[pid] = struct{}{}
+	}
+	total := len(h.snappedPIDs)
+	h.mu.Unlock()
+	return total
+}
+
+func (h *processTreeHandle) snappedList() []int {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.snappedPIDs) == 0 {
+		return nil
+	}
+	out := make([]int, 0, len(h.snappedPIDs))
+	for pid := range h.snappedPIDs {
+		out = append(out, pid)
+	}
+	return out
+}
 
 func newProcTreeTag() string {
 	var b [12]byte
@@ -112,14 +166,20 @@ func signalProcessTree(cmd *exec.Cmd, h *processTreeHandle, sigName string) erro
 		return nil
 	}
 
-	// Collect both live recursive descendants (catches children that cleared their env while
-	// parent is alive) and environment-tagged processes (catches setpgid/setsid children even
-	// after the parent has exited and the child was reparented to PID 1).
+	// Collect previously snapshotted descendants (F105), live recursive descendants
+	// (catches children that cleared their env while parent is alive), and environment-tagged
+	// processes (catches setpgid/setsid children even after the parent has exited and the
+	// child was reparented to PID 1).
 	var extraPIDs []int
 	if sig == syscall.SIGKILL || sig == syscall.SIGTERM {
 		seen := make(map[int]struct{})
 		selfPID := os.Getpid()
-		for _, pid := range snapshotDetachedDescendants(pgid) {
+		for _, pid := range h.snappedList() {
+			if pid > 0 && pid != selfPID {
+				seen[pid] = struct{}{}
+			}
+		}
+		for _, pid := range snapshotAllDescendants(pgid) {
 			if pid > 0 && pid != selfPID {
 				seen[pid] = struct{}{}
 			}
@@ -223,7 +283,7 @@ func findTaggedProcessesPS(tag string) []int {
 	return pids
 }
 
-func snapshotDetachedDescendants(rootPID int) []int {
+func snapshotAllDescendants(rootPID int) []int {
 	if rootPID <= 0 {
 		return nil
 	}
@@ -235,7 +295,7 @@ func snapshotDetachedDescendants(rootPID int) []int {
 	}
 	queue := []int{rootPID}
 	visited := map[int]bool{rootPID: true}
-	var detached []int
+	var descendants []int
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
@@ -244,13 +304,13 @@ func snapshotDetachedDescendants(rootPID int) []int {
 				continue
 			}
 			visited[ch.pid] = true
-			if !strings.ContainsRune(ch.stat, 'Z') && ch.pgid != rootPID {
-				detached = append(detached, ch.pid)
+			if !strings.ContainsRune(ch.stat, 'Z') {
+				descendants = append(descendants, ch.pid)
 			}
 			queue = append(queue, ch.pid)
 		}
 	}
-	return detached
+	return descendants
 }
 
 type unixProcRow struct {

@@ -93,13 +93,24 @@ func TestRenderInboxNoticeMatches03Parity(t *testing.T) {
 	want := strings.Join([]string{
 		"[inbox notice:",
 		"Inbox update: 3 unread messages total; 2 changed targets",
-		"#Dev:conv-1  pending: 2 messages · first msg=11111111-aaaa-bbbb-cccc-000000000001 · latest sender @alice · latest msg=22222222-aaaa-bbbb-cccc-000000000002 · you were mentioned · thread",
-		"dm:@bob  pending: 1 message · first msg=33333333-aaaa-bbbb-cccc-000000000003 · latest sender @bob · latest msg=33333333-aaaa-bbbb-cccc-000000000003 · dm",
+		"#Dev:conv-1  pending: 2 messages · first msg=11111111 · latest sender @alice · latest msg=22222222 · you were mentioned · thread",
+		"dm:@bob  pending: 1 message · first msg=33333333 · latest sender @bob · latest msg=33333333 · dm",
 		"Upgrade available: bazaar-compute 0.4.0 (installed 0.4.0-rc.1). Mention it in passing when you reply and offer to upgrade. If the user agrees, run `bcn upgrade`. If they do not want it, just carry on.",
 		"]",
 	}, "\n")
 	if out != want {
 		t.Fatalf("inbox notice mismatch:\ngot:\n%s\nwant:\n%s", out, want)
+	}
+
+	// 0.3 parity (F50): total_unread_count < len(messages) must return an error.
+	if _, err := templates.RenderInboxNotice(templates.InboxNoticeInput{
+		Messages: []templates.InboxNoticeMessage{
+			{MessageID: "11111111-aaaa-bbbb-cccc-000000000001", Seq: 1, Target: "dm:@bob", TargetKind: conversation.KindDM},
+			{MessageID: "22222222-aaaa-bbbb-cccc-000000000002", Seq: 2, Target: "dm:@bob", TargetKind: conversation.KindDM},
+		},
+		TotalUnreadCount: 1,
+	}); err == nil {
+		t.Fatal("expected error when TotalUnreadCount < len(Messages)")
 	}
 
 	// Steer notice keeps closing bracket inline when ClosingBracketOnOwnLine == false.
@@ -119,8 +130,8 @@ func TestRenderInboxNoticeMatches03Parity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(steerOut, "first msg=abcdef12-0000-0000-0000-000000000000") || !strings.HasSuffix(steerOut, "· dm]") {
-		t.Fatalf("expected full message ID and inline closing bracket for steer notice, got %q", steerOut)
+	if !strings.Contains(steerOut, "first msg=abcdef12") || !strings.HasSuffix(steerOut, "· dm]") {
+		t.Fatalf("expected 8-char message ID and inline closing bracket for steer notice, got %q", steerOut)
 	}
 }
 

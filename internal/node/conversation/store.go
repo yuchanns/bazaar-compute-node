@@ -822,6 +822,37 @@ func (s *Store) SetSetting(ctx context.Context, agentID, key, value string) erro
 	return err
 }
 
+// DeleteSetting removes a per-agent persisted setting (e.g. clearing legacy "review.reply" when config updates, F84).
+func (s *Store) DeleteSetting(ctx context.Context, agentID, key string) error {
+	db, err := s.db(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = execSQL(ctx, db, db.SQL, `DELETE FROM settings WHERE agent_id = ? AND k = ?`, agentID, key)
+	return err
+}
+
+// GetReviewStatusByKey looks up a persisted conversation's review status for (agentID, channelID, conversationKey)
+// (used by channel plugins for pure-topic/root review checks, F126/F135).
+func (s *Store) GetReviewStatusByKey(ctx context.Context, agentID, channelID, conversationKey string) (string, bool, error) {
+	db, err := s.db(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	var status string
+	err = queryRowSQL(ctx, db, db.Reader(),
+		`SELECT review_status FROM conversations WHERE agent_id = ? AND channel_id = ? AND conversation_key = ? LIMIT 1`,
+		agentID, channelID, conversationKey,
+	).Scan(&status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return status, true, nil
+}
+
 func requireInReach(scopeConvID, convID, rawTarget string) error {
 	if scopeConvID != "" && scopeConvID != convID {
 		return &CommandError{

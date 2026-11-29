@@ -155,7 +155,7 @@ func RenderInboxNotice(in InboxNoticeInput) (string, error) {
 	}
 	total := in.TotalUnreadCount
 	if total < len(in.Messages) {
-		total = len(in.Messages)
+		return "", errors.New("templates: total unread count cannot be smaller than changed messages")
 	}
 
 	buckets := make(map[string][]InboxNoticeMessage)
@@ -196,9 +196,9 @@ func RenderInboxNotice(in InboxNoticeInput) (string, error) {
 			latestSeq:    latest.Seq,
 			Target:       target,
 			PendingCount: len(changed),
-			FirstID:      sanitizeSingleLine(first.MessageID),
+			FirstID:      shortNoticeID(sanitizeSingleLine(first.MessageID)),
 			LatestSender: strings.TrimSpace(strings.TrimPrefix(latest.SenderLabel, "@")),
-			LatestID:     sanitizeSingleLine(latest.MessageID),
+			LatestID:     shortNoticeID(sanitizeSingleLine(latest.MessageID)),
 			Flags:        flags,
 		})
 	}
@@ -239,6 +239,14 @@ func RenderRuntimeFailed(errText string, unknown bool) string {
 		return "Execution status is unknown: " + errText
 	}
 	return "Execution failed: " + errText
+}
+
+func shortNoticeID(s string) string {
+	r := []rune(s)
+	if len(r) > 8 {
+		return string(r[:8])
+	}
+	return s
 }
 
 func sanitizeSingleLine(s string) string {

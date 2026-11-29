@@ -653,6 +653,29 @@ func (m *ProcessManager) registerMetatable(s *moelua.State) error {
 		return err
 	}
 
+	if err := m.loop.SetSimpleAsyncMethod(methods, "snapshotChildren", "host.process.snapshotChildren", func(s *moelua.State, args []moelua.Value) (int64, error) {
+		p, err := checkProc(s, args, "snapshotChildren")
+		if err != nil {
+			return 0, err
+		}
+		// 0.3 parity (F105): pre-stop descendant capture runs shielded from caller
+		// cancellation so zero-budget/cancelled cleanup still snapshots live children
+		// before closing stdin or stopping the root process.
+		opID, resolve := p.mgr.loop.NewAsyncOp()
+		go func() {
+			count := 0
+			if p.tree != nil {
+				count = p.tree.SnapshotDescendants()
+			}
+			luatask.ResolveValue(resolve, func(*moelua.State) (moelua.Value, error) {
+				return moelua.Int(int64(count)), nil
+			})
+		}()
+		return opID, nil
+	}); err != nil {
+		return err
+	}
+
 	setSync := func(name string, fn moelua.GoFunc1) error {
 		v, err := s.TryNewFunc1("host.process."+name, fn)
 		if err != nil {
@@ -1353,6 +1376,9 @@ func (p *managedProcess) closeStreams() {
 }
 
 func (p *managedProcess) killTree() error {
+	if p.tree != nil {
+		p.tree.SnapshotDescendants()
+	}
 	p.closeStdin()
 	return signalProcessTree(p.cmd, p.tree, "SIGKILL")
 }

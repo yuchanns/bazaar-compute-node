@@ -1627,13 +1627,13 @@ network = ["127.0.0.1"]
 		}
 	})
 
-	t.Run("cancelling CPU-bound export terminates wedged instance", func(t *testing.T) {
+	t.Run("cancelling slow export does not terminate instance or disrupt sibling calls (F80)", func(t *testing.T) {
 		tmp := t.TempDir()
 		store := plugin.NewPackageStore(tmp, plugin.HostNode, "0.4.0")
-		zipPath := writeZip(t, tmp, "ch-cancel-cpu.zip", map[string][]byte{
+		zipPath := writeZip(t, tmp, "ch-cancel-f80.zip", map[string][]byte{
 			"plugin.toml": []byte(`
-id = "ch-cancel-cpu"
-name = "CancelCPU"
+id = "ch-cancel-f80"
+name = "CancelF80"
 kind = "channel"
 version = "0.4.0"
 api_version = 1
@@ -1641,12 +1641,17 @@ min_host_version = "0.4.0"
 main = "index.lua"
 `),
 			"index.lua": []byte(`
+				local time = require("bazaar.time")
 				return {
 					connect = function() end,
 					send = function()
-						while true do end
+						local deadline = time.nowMs() + 260
+						while time.nowMs() < deadline do end
+						return "finished"
 					end,
-					disconnect = function() end,
+					disconnect = function()
+						return "alive"
+					end,
 				}
 			`),
 		})
@@ -1657,23 +1662,20 @@ main = "index.lua"
 		if _, err := store.Install(ctx, plugin.InstallOptions{ArchivePath: zipPath, ApproveHash: insp.ApprovalHash}); err != nil {
 			t.Fatal(err)
 		}
-		inst, err := plugin.StartInstance(ctx, store, "ch-cancel-cpu", plugin.InstanceConfig{InstanceID: "c2"})
+		inst, err := plugin.StartInstance(ctx, store, "ch-cancel-f80", plugin.InstanceConfig{InstanceID: "c2"})
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer inst.Stop()
 
-		callCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		callCtx, cancel := context.WithTimeout(ctx, 40*time.Millisecond)
 		defer cancel()
-		start := time.Now()
 		if _, err := inst.Call(callCtx, "send"); !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("expected DeadlineExceeded for CPU-bound loop, got %v", err)
+			t.Fatalf("expected DeadlineExceeded, got %v", err)
 		}
-		if elapsed := time.Since(start); elapsed > 2*time.Second {
-			t.Fatalf("CPU-bound call cancellation took too long: %v", elapsed)
-		}
-		if _, err := inst.Call(ctx, "disconnect"); !errors.Is(err, plugin.ErrInstanceClosed) {
-			t.Fatalf("expected wedged instance to be terminated (ErrInstanceClosed), got %v", err)
+		got, err := inst.Call(ctx, "disconnect")
+		if err != nil || got != "alive" {
+			t.Fatalf("expected instance to remain alive after single call cancel (F80), got val=%v err=%v", got, err)
 		}
 	})
 }

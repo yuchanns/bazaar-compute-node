@@ -33,7 +33,6 @@ const (
 	defaultCloseSessionTimeout     = 600 * time.Second // 0.3 parity (loop.py:736)
 	defaultReconcileSessionTimeout = 60 * time.Second  // 0.3 parity (loop.py:828)
 	defaultNodeHealthInterval      = 60 * time.Second  // 0.3 parity (60s node.health heartbeat)
-	defaultHotReloadDrainTimeout   = 30 * time.Second
 )
 
 // Options configures a Node Orchestrator instance.
@@ -94,27 +93,32 @@ type Orchestrator struct {
 	startedAtMs int64
 	ctx         context.Context
 	cancel      context.CancelFunc
+	ipcCancel   context.CancelFunc
 
 	noticeMu sync.RWMutex
 	notices  map[string]string
 
 	saveMu   sync.Mutex
+	applyMu  sync.Mutex
 	reloadMu sync.Mutex
+
+	settleMu sync.Mutex
+	settling map[string]*agentSettleTask
 
 	healthWg     sync.WaitGroup
 	stopping     atomic.Bool
 	shutdownOnce sync.Once
 	shutdownCh   chan struct{}
 
-	sendMu        sync.Mutex
-	sendAccepting bool
-	sendInFlight  int
-	sendDrainedCh chan struct{}
-
 	approvalsMu sync.Mutex
 	approvals   map[string]*pendingApproval
 
 	attInFlight sync.Map // attID -> chan struct{} (deduplicates concurrent materialization per attachment)
+}
+
+type agentSettleTask struct {
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 type bridgeSlot struct {
@@ -134,14 +138,13 @@ type channelSlot struct {
 }
 
 type harnessSlot struct {
-	gen           uint64
-	cfg           config.PluginConfig
-	adapter       *harness.Adapter
-	priority      int
-	bannedUntil   time.Time
-	inspected     bool
-	cachedInspect harness.InspectResult
-	stopping      atomic.Bool
+	gen              uint64
+	cfg              config.PluginConfig
+	adapter          *harness.Adapter
+	priority         int
+	bannedUntil      time.Time
+	stopping         atomic.Bool
+	pendingTeardowns atomic.Int64
 }
 
 type openedSession struct {
@@ -199,12 +202,15 @@ type agentRuntime struct {
 	bccCommand   string
 	startedAtMs  int64
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	ctx        context.Context
+	cancel     context.CancelFunc
+	wg         sync.WaitGroup
+	teardownWg sync.WaitGroup
 
 	mu              sync.Mutex
 	cfg             config.AgentConfig
+	lifecycleState  string
+	lifecycleReason string
 	channels        map[string]*channelSlot
 	failedChannels  map[string]string
 	harnesses       []*harnessSlot

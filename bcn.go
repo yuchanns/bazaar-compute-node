@@ -276,9 +276,7 @@ func (n *Node) Run(ctx context.Context) error {
 	case <-ctx.Done():
 	case <-n.orch.ShutdownChan():
 	}
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	return n.Stop(shutdownCtx)
+	return n.Stop(context.Background())
 }
 
 // Close stops the Node (if running) and closes its configured DBSource and ConfigSource.
@@ -365,6 +363,15 @@ func (n *Node) ShutdownChan() <-chan struct{} {
 		return nil
 	}
 	return n.orch.ShutdownChan()
+}
+
+// RequestShutdown signals the hosting Run loop to perform a graceful shutdown without
+// prematurely cancelling IPC connections before command draining completes (F62).
+func (n *Node) RequestShutdown() {
+	if n == nil || n.orch == nil {
+		return
+	}
+	n.orch.RequestShutdown()
 }
 
 // Agents returns a concise status summary of all running agents.

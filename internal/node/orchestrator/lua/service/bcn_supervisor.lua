@@ -213,6 +213,25 @@ function CMD.snapshot_agent(agent_id)
 	}
 end
 
+function CMD.is_agent_busy(agent_id)
+	local by_agent = actors[agent_id]
+	if not by_agent then
+		return false
+	end
+	local handles = {}
+	for _, h in pairs(by_agent) do
+		handles[#handles + 1] = h
+	end
+	for _, h in ipairs(handles) do
+		local ok, busy = pcall(spacenet.call, h, "lua", "is_agent_busy")
+		-- 0.3 parity (F03): query error MUST fail safe as busy, never idle.
+		if (not ok) or busy then
+			return true
+		end
+	end
+	return false
+end
+
 function CMD.is_harness_busy(agent_id, slot_gen)
 	local by_agent = actors[agent_id]
 	if not by_agent then
@@ -224,7 +243,7 @@ function CMD.is_harness_busy(agent_id, slot_gen)
 	end
 	for _, h in ipairs(handles) do
 		local ok, busy = pcall(spacenet.call, h, "lua", "is_harness_busy", slot_gen)
-		if ok and busy then
+		if (not ok) or busy then
 			return true
 		end
 	end
@@ -242,7 +261,7 @@ function CMD.is_channel_busy(agent_id, channel_id, channel_gen)
 	end
 	for _, h in ipairs(handles) do
 		local ok, busy = pcall(spacenet.call, h, "lua", "is_channel_busy", channel_id, channel_gen)
-		if ok and busy then
+		if (not ok) or busy then
 			return true
 		end
 	end

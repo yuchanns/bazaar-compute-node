@@ -16,8 +16,10 @@ import (
 )
 
 type processTreeHandle struct {
-	mu  sync.Mutex
-	job windows.Handle
+	mu          sync.Mutex
+	job         windows.Handle
+	rootPID     uint32
+	snappedPIDs map[uint32]struct{}
 }
 
 func (h *processTreeHandle) Close() {
@@ -31,6 +33,62 @@ func (h *processTreeHandle) Close() {
 	if job != 0 {
 		_ = windows.CloseHandle(job)
 	}
+}
+
+// SnapshotDescendants records live recursive descendants on Windows in addition to the
+// Job Object so any process that broke away from the job remains tracked for cleanup (F105).
+func (h *processTreeHandle) SnapshotDescendants() int {
+	if h == nil || h.rootPID == 0 {
+		return 0
+	}
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return 0
+	}
+	defer windows.CloseHandle(snap)
+
+	var entry windows.ProcessEntry32
+	entry.Size = uint32(unsafe.Sizeof(entry))
+	if err := windows.Process32First(snap, &entry); err != nil {
+		return 0
+	}
+	children := make(map[uint32][]uint32)
+	for {
+		if entry.ProcessID != 0 && entry.ProcessID != entry.ParentProcessID {
+			children[entry.ParentProcessID] = append(children[entry.ParentProcessID], entry.ProcessID)
+		}
+		if err := windows.Process32Next(snap, &entry); err != nil {
+			break
+		}
+	}
+	selfPID := uint32(os.Getpid())
+	queue := []uint32{h.rootPID}
+	visited := map[uint32]bool{h.rootPID: true}
+	var found []uint32
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, ch := range children[cur] {
+			if visited[ch] {
+				continue
+			}
+			visited[ch] = true
+			if ch != selfPID {
+				found = append(found, ch)
+			}
+			queue = append(queue, ch)
+		}
+	}
+	h.mu.Lock()
+	if h.snappedPIDs == nil {
+		h.snappedPIDs = make(map[uint32]struct{}, len(found))
+	}
+	for _, pid := range found {
+		h.snappedPIDs[pid] = struct{}{}
+	}
+	total := len(h.snappedPIDs)
+	h.mu.Unlock()
+	return total
 }
 
 func buildExecCommand(binaryPath string, args []string) *exec.Cmd {
@@ -102,7 +160,7 @@ func afterProcessStart(cmd *exec.Cmd) (*processTreeHandle, error) {
 		_ = windows.CloseHandle(job)
 		return nil, err
 	}
-	return &processTreeHandle{job: job}, nil
+	return &processTreeHandle{job: job, rootPID: pid}, nil
 }
 
 func resumeProcessThreads(pid uint32) error {
@@ -142,20 +200,33 @@ func resumeProcessThreads(pid uint32) error {
 }
 
 func signalProcessTree(cmd *exec.Cmd, h *processTreeHandle, sigName string) error {
+	exitCode := uint32(1)
+	if strings.EqualFold(sigName, "SIGKILL") || strings.EqualFold(sigName, "KILL") {
+		exitCode = 137
+	}
+	var snapped []uint32
 	if h != nil {
 		h.mu.Lock()
 		job := h.job
+		for pid := range h.snappedPIDs {
+			snapped = append(snapped, pid)
+		}
 		h.mu.Unlock()
+		var jobErr error
 		if job != 0 {
-			exitCode := uint32(1)
-			if strings.EqualFold(sigName, "SIGKILL") || strings.EqualFold(sigName, "KILL") {
-				exitCode = 137
-			}
 			err := windows.TerminateJobObject(job, exitCode)
 			if err != nil && !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
-				return err
+				jobErr = err
 			}
-			return nil
+		}
+		for _, pid := range snapped {
+			if ph, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, pid); err == nil {
+				_ = windows.TerminateProcess(ph, exitCode)
+				_ = windows.CloseHandle(ph)
+			}
+		}
+		if job != 0 {
+			return jobErr
 		}
 	}
 	if cmd != nil && cmd.Process != nil {

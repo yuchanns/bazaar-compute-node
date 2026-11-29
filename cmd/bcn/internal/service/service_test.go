@@ -70,7 +70,8 @@ func TestServiceTemplatesAndEnvFile(t *testing.T) {
 	}
 	if strings.Contains(wrapper, "\r") ||
 		!strings.HasPrefix(wrapper, "#!/bin/sh\n") ||
-		!strings.Contains(wrapper, `exec "$executable" run --home "$directory" --env-file "$env_file" "$@"`) ||
+		!strings.Contains(wrapper, `. "$env_file"`) ||
+		!strings.Contains(wrapper, `exec "$executable" run --home "$directory" "$@"`) ||
 		strings.Contains(wrapper, "supervise") ||
 		!service.IsManagedContent([]byte(wrapper)) {
 		t.Fatalf("unexpected launchd wrapper:\n%q", wrapper)
@@ -101,7 +102,7 @@ func TestServiceTemplatesAndEnvFile(t *testing.T) {
 		"<key>ProcessType</key>",
 		"<string>Background</string>",
 		"<key>ThrottleInterval</key>",
-		"<integer>5</integer>",
+		"<integer>1</integer>",
 	} {
 		if !strings.Contains(plist, want) {
 			t.Fatalf("expected %q in launchd plist:\n%s", want, plist)
@@ -125,7 +126,7 @@ func TestServiceTemplatesAndEnvFile(t *testing.T) {
 		`Environment="BCN_HOME=/home/alice/.bcn"`,
 		`ExecStart=:"/usr/local/bin/bcn" run --home "/home/alice/.bcn" --env-file "/home/alice/.config/bcn/runtime.env" --config "/home/alice/.bcn/config.04.toml"`,
 		"Restart=always",
-		"RestartSec=5",
+		"RestartSec=1",
 		"KillSignal=SIGTERM",
 		"TimeoutStopSec=15",
 		"StandardOutput=journal",
@@ -324,21 +325,17 @@ func TestLaunchdWrapperExecutesBinaryAndProtectsHomeAndExecutable(t *testing.T) 
 	}
 
 	binPath := filepath.Join(dir, "fake bcn")
-	binScript := "#!/bin/sh\nprintf 'args=%s|home=%s|envfile=%s\\n' \"$*\" \"$BCN_HOME\" \"${BCN_ENV_FILE:-unset}\"\n"
+	binScript := "#!/bin/sh\nprintf 'args=%s|home=%s|envfile=%s|derived=%s\\n' \"$*\" \"$BCN_HOME\" \"${BCN_ENV_FILE:-unset}\" \"${DERIVED_TOKEN:-}\"\n"
 	if err := os.WriteFile(binPath, []byte(binScript), 0o700); err != nil {
 		t.Fatal(err)
 	}
 
-	// Include a literal `$UNSET_TOKEN_SUFFIX` value that would fail under POSIX `set -u` sourcing,
-	// verifying launchd.sh delegates env parsing to `bcn run --env-file` cleanly.
+	// 0.3 parity (F92): launchd.sh sources the env file via /bin/sh (`set -a; . "$env_file"; set +a`),
+	// supporting shell variable expansion while preserving BCN_HOME and BCN_EXECUTABLE.
 	envPath := filepath.Join(dir, "runtime.env")
-	envBody := "API_TOKEN=\"prefix$UNSET_TOKEN_SUFFIX\"\nBCN_HOME=/should/be/ignored\nBCN_EXECUTABLE=/nonexistent/hijack\n"
+	envBody := "BASE_TOKEN=alpha\nDERIVED_TOKEN=\"${BASE_TOKEN}-expanded\"\nBCN_HOME=/should/be/ignored\nBCN_EXECUTABLE=/nonexistent/hijack\n"
 	if err := os.WriteFile(envPath, []byte(envBody), 0o600); err != nil {
 		t.Fatal(err)
-	}
-	parsedEnv, err := service.ParseEnvFile(envPath)
-	if err != nil || parsedEnv["API_TOKEN"] != "prefix$UNSET_TOKEN_SUFFIX" {
-		t.Fatalf("ParseEnvFile literal $ token failed: env=%+v err=%v", parsedEnv, err)
 	}
 
 	// Seed an oversized service.out.log, an expired archive (must be pruned), and an unrelated file (must survive).
@@ -388,7 +385,7 @@ func TestLaunchdWrapperExecutesBinaryAndProtectsHomeAndExecutable(t *testing.T) 
 	if err != nil {
 		t.Fatalf("read rotated fresh service.out.log: %v", err)
 	}
-	want := "args=run --home " + home + " --env-file " + envPath + " --config " + cfgPath + "|home=" + home + "|envfile=unset"
+	want := "args=run --home " + home + " --config " + cfgPath + "|home=" + home + "|envfile=unset|derived=alpha-expanded"
 	if got := strings.TrimSpace(string(freshOut)); got != want {
 		t.Fatalf("launchd wrapper stdout log:\n got: %q\nwant: %q", got, want)
 	}

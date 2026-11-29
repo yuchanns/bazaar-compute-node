@@ -63,22 +63,36 @@ type SingleResult struct {
 	Reminder Reminder `json:"reminder"`
 }
 
+type activeReminderCall struct {
+	agentID string
+	cancel  context.CancelFunc
+}
+
 // Dispatcher wires reminder IPC handlers onto an ipc.Server with graceful admission control
-// and in-flight draining (mirroring 0.3 ReminderCommandDispatcher, R7/D11).
+// and in-flight draining (mirroring 0.3 ReminderCommandDispatcher, R7/D11/F16/F62).
 type Dispatcher struct {
 	store *Store
 
-	mu        sync.Mutex
-	accepting bool
-	inFlight  int
-	drainedCh chan struct{}
+	mu            sync.Mutex
+	accepting     bool
+	stoppedAgents map[string]bool
+	inFlight      int
+	agentInFlight map[string]int
+	drainedCh     chan struct{}
+	agentDrained  map[string]chan struct{}
+	nextCallID    uint64
+	activeCalls   map[uint64]activeReminderCall
 }
 
 // NewDispatcher creates a reminder IPC Dispatcher (accepting by default).
 func NewDispatcher(store *Store) *Dispatcher {
 	return &Dispatcher{
-		store:     store,
-		accepting: true,
+		store:         store,
+		accepting:     true,
+		stoppedAgents: make(map[string]bool),
+		agentInFlight: make(map[string]int),
+		agentDrained:  make(map[string]chan struct{}),
+		activeCalls:   make(map[uint64]activeReminderCall),
 	}
 }
 
@@ -96,7 +110,22 @@ func (d *Dispatcher) StopAccepting() {
 	d.mu.Unlock()
 }
 
-// Drain stops accepting new reminder commands and waits until all in-flight commands finish or ctx expires.
+// StartAcceptingAgent re-enables reminder command admission for agentID after restart.
+func (d *Dispatcher) StartAcceptingAgent(agentID string) {
+	d.mu.Lock()
+	delete(d.stoppedAgents, agentID)
+	d.mu.Unlock()
+}
+
+// StopAcceptingAgent rejects new reminder commands for agentID while draining in-flight ones (F16).
+func (d *Dispatcher) StopAcceptingAgent(agentID string) {
+	d.mu.Lock()
+	d.stoppedAgents[agentID] = true
+	d.mu.Unlock()
+}
+
+// Drain stops accepting new reminder commands and waits until all in-flight commands finish.
+// On ctx expiry (F62), cancels remaining in-flight handler contexts and waits for convergence.
 func (d *Dispatcher) Drain(ctx context.Context) error {
 	d.mu.Lock()
 	d.accepting = false
@@ -114,6 +143,60 @@ func (d *Dispatcher) Drain(ctx context.Context) error {
 	case <-ch:
 		return nil
 	case <-ctx.Done():
+		d.mu.Lock()
+		for _, ac := range d.activeCalls {
+			ac.cancel()
+		}
+		if d.inFlight == 0 {
+			d.mu.Unlock()
+			return ctx.Err()
+		}
+		if d.drainedCh == nil {
+			d.drainedCh = make(chan struct{})
+		}
+		waitCh := d.drainedCh
+		d.mu.Unlock()
+		<-waitCh
+		return ctx.Err()
+	}
+}
+
+// DrainAgent stops admitting new reminder commands for agentID and drains in-flight ones (F16/F62).
+func (d *Dispatcher) DrainAgent(ctx context.Context, agentID string) error {
+	d.mu.Lock()
+	d.stoppedAgents[agentID] = true
+	if d.agentInFlight[agentID] == 0 {
+		d.mu.Unlock()
+		return nil
+	}
+	ch := d.agentDrained[agentID]
+	if ch == nil {
+		ch = make(chan struct{})
+		d.agentDrained[agentID] = ch
+	}
+	d.mu.Unlock()
+
+	select {
+	case <-ch:
+		return nil
+	case <-ctx.Done():
+		d.mu.Lock()
+		for _, ac := range d.activeCalls {
+			if ac.agentID == agentID {
+				ac.cancel()
+			}
+		}
+		if d.agentInFlight[agentID] == 0 {
+			d.mu.Unlock()
+			return ctx.Err()
+		}
+		waitCh := d.agentDrained[agentID]
+		if waitCh == nil {
+			waitCh = make(chan struct{})
+			d.agentDrained[agentID] = waitCh
+		}
+		d.mu.Unlock()
+		<-waitCh
 		return ctx.Err()
 	}
 }
@@ -145,26 +228,42 @@ func (d *Dispatcher) Register(srv *ipc.Server) {
 	}
 	wrap := func(fn ipc.Handler) ipc.Handler {
 		return func(ctx context.Context, claims ipc.SessionClaims, raw json.RawMessage) (any, error) {
+			agentID := strings.TrimSpace(claims.AgentID)
 			d.mu.Lock()
-			if !d.accepting {
+			if !d.accepting || d.stoppedAgents[agentID] {
 				d.mu.Unlock()
 				return nil, &ipc.RPCError{
 					Code:    "SERVICE_NOT_READY",
 					Message: "reminder command service is not accepting requests",
 				}
 			}
-			if strings.TrimSpace(claims.AgentID) == "" {
+			if agentID == "" {
 				d.mu.Unlock()
 				return nil, &ipc.RPCError{
 					Code:    "SESSION_REQUIRED",
 					Message: "authenticated agent session is required",
 				}
 			}
+			callCtx, callCancel := context.WithCancel(ctx)
+			d.nextCallID++
+			callID := d.nextCallID
 			d.inFlight++
+			d.agentInFlight[agentID]++
+			d.activeCalls[callID] = activeReminderCall{agentID: agentID, cancel: callCancel}
 			d.mu.Unlock()
 			defer func() {
+				callCancel()
 				d.mu.Lock()
+				delete(d.activeCalls, callID)
 				d.inFlight--
+				d.agentInFlight[agentID]--
+				if d.agentInFlight[agentID] <= 0 {
+					delete(d.agentInFlight, agentID)
+					if ch := d.agentDrained[agentID]; ch != nil {
+						close(ch)
+						delete(d.agentDrained, agentID)
+					}
+				}
 				if d.inFlight == 0 && d.drainedCh != nil {
 					close(d.drainedCh)
 					d.drainedCh = nil
@@ -172,7 +271,7 @@ func (d *Dispatcher) Register(srv *ipc.Server) {
 				d.mu.Unlock()
 			}()
 
-			res, err := fn(ctx, claims, raw)
+			res, err := fn(callCtx, claims, raw)
 			if err != nil {
 				return nil, mapErr(err)
 			}

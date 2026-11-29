@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/yuchanns/bazaar-compute-node/internal/node/bridge"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/channel"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/harness"
 )
@@ -22,6 +23,7 @@ type UsageSummary struct {
 	CostUSD *float64 `json:"costUsd,omitempty"`
 }
 
+// since computes direct subtraction against earlier baseline (0.3 parity F51, activity.py:41-47).
 func (u UsageSummary) since(earlier UsageSummary) UsageSummary {
 	var cost *float64
 	if u.CostUSD != nil {
@@ -29,12 +31,12 @@ func (u UsageSummary) since(earlier UsageSummary) UsageSummary {
 		if earlier.CostUSD != nil {
 			prev = *earlier.CostUSD
 		}
-		cost = new(max(0.0, *u.CostUSD-prev))
+		cost = new(*u.CostUSD - prev)
 	}
 	return UsageSummary{
-		Input:   max(int64(0), u.Input-earlier.Input),
-		Output:  max(int64(0), u.Output-earlier.Output),
-		Cached:  max(int64(0), u.Cached-earlier.Cached),
+		Input:   u.Input - earlier.Input,
+		Output:  u.Output - earlier.Output,
+		Cached:  u.Cached - earlier.Cached,
 		CostUSD: cost,
 	}
 }
@@ -102,7 +104,8 @@ type AgentActivity struct {
 	ID          string          `json:"id"`
 	Name        string          `json:"name"`
 	Mode        string          `json:"mode"`
-	State       string          `json:"state"` // running | working | stopped
+	State       string          `json:"state"` // running | stopping | stopped | failed
+	Reason      string          `json:"reason,omitempty"`
 	Usage       UsageSummary    `json:"usage"`
 	Event       string          `json:"event,omitempty"`
 	EventAtMs   *int64          `json:"eventAtMs,omitempty"`
@@ -137,6 +140,7 @@ type channelLinkKey struct {
 
 type channelLinkState struct {
 	connected     bool
+	retrying      bool
 	identity      *channel.Identity
 	connectedAtMs int64
 	receivedAtMs  int64
@@ -181,16 +185,16 @@ func NewActivityTracker() *ActivityTracker {
 }
 
 func (a *ActivityTracker) rollLocked(t time.Time) {
-	day := t.Format("2006-01-02")
+	day := t.In(time.Local).Format("2006-01-02")
 	if day > a.day {
-		for sid := range a.closed {
-			delete(a.totals, sid)
-			delete(a.before, sid)
-			delete(a.closed, sid)
-		}
 		for sid, entry := range a.totals {
 			a.before[sid] = entry.total
 		}
+		for sid := range a.closed {
+			delete(a.before, sid)
+			delete(a.closed, sid)
+		}
+		a.totals = make(map[string]sessionUsageEntry)
 		a.day = day
 	}
 }
@@ -205,6 +209,85 @@ func (a *ActivityTracker) MarkSessionClosed(sessionID string) {
 	a.mu.Lock()
 	a.rollLocked(now)
 	a.closed[sessionID] = struct{}{}
+	a.mu.Unlock()
+}
+
+// ObserveAuditEvent updates last-event tracking and channel link health from EVERY
+// agent-scoped AuditEvent published on EventBus using its original OccurredAtMs (0.3 parity F52).
+func (a *ActivityTracker) ObserveAuditEvent(ev bridge.AuditEvent) {
+	if a == nil {
+		return
+	}
+	agentID := ev.AgentID
+	if agentID == "" {
+		agentID = ev.Context.AgentID
+	}
+	if agentID == "" || ev.Type == "" {
+		return
+	}
+	atMs := ev.OccurredAtMs
+	if atMs <= 0 {
+		atMs = ev.CreatedAt
+	}
+	if atMs <= 0 {
+		atMs = a.nowFunc().UnixMilli()
+	}
+	evTime := time.UnixMilli(atMs)
+
+	a.mu.Lock()
+	a.rollLocked(evTime)
+	connID := ev.Context.Connection
+	if connID == "" && ev.Payload != nil {
+		if cid, ok := ev.Payload["channelId"].(string); ok {
+			connID = cid
+		} else if cid, ok := ev.Payload["connection"].(string); ok {
+			connID = cid
+		}
+	}
+	switch ev.Type {
+	case "channel.connection.connected":
+		if connID != "" {
+			key := channelLinkKey{agentID: agentID, channelID: connID}
+			st := a.links[key]
+			if st == nil {
+				st = &channelLinkState{}
+				a.links[key] = st
+			}
+			st.connected = true
+			st.retrying = false
+			st.connectedAtMs = atMs
+			st.failures = 0
+			st.lastError = ""
+		}
+	case "channel.connection.failed":
+		if connID != "" {
+			key := channelLinkKey{agentID: agentID, channelID: connID}
+			st := a.links[key]
+			if st == nil {
+				st = &channelLinkState{}
+				a.links[key] = st
+			}
+			st.connected = false
+			st.failures++
+			retrying := false
+			if ev.Payload != nil {
+				if v, ok := ev.Payload["retry_in_ms"]; ok && v != nil {
+					retrying = true
+				} else if v, ok := ev.Payload["retryInMs"]; ok && v != nil {
+					retrying = true
+				}
+			}
+			st.retrying = retrying
+			if ev.Error != nil && ev.Error.Message != "" {
+				st.lastError = ev.Error.Message
+			} else if ev.Payload != nil {
+				if msg, ok := ev.Payload["error"].(string); ok && msg != "" {
+					st.lastError = msg
+				}
+			}
+		}
+	}
+	a.lastEv[agentID] = eventStamp{name: ev.Type, atMs: atMs}
 	a.mu.Unlock()
 }
 
@@ -235,6 +318,7 @@ func (a *ActivityTracker) ObserveChannelConnected(agentID, channelID string, ide
 		a.links[key] = st
 	}
 	st.connected = true
+	st.retrying = false
 	if identity != nil {
 		cp := *identity
 		st.identity = &cp
@@ -246,8 +330,9 @@ func (a *ActivityTracker) ObserveChannelConnected(agentID, channelID string, ide
 	a.mu.Unlock()
 }
 
-// ObserveChannelFailed records a channel disconnect or transport error.
-func (a *ActivityTracker) ObserveChannelFailed(agentID, channelID, eventName, errMsg string) {
+// ObserveChannelFailed records a channel disconnect or transport error, preserving
+// whether the channel is still retrying (retryInMs != nil => reconnecting vs disconnected, F52).
+func (a *ActivityTracker) ObserveChannelFailed(agentID, channelID, eventName, errMsg string, retrying bool) {
 	if a == nil {
 		return
 	}
@@ -261,6 +346,7 @@ func (a *ActivityTracker) ObserveChannelFailed(agentID, channelID, eventName, er
 		a.links[key] = st
 	}
 	st.connected = false
+	st.retrying = retrying
 	st.failures++
 	if errMsg != "" {
 		st.lastError = errMsg
@@ -289,6 +375,8 @@ func (a *ActivityTracker) ObserveChannelMessage(agentID, channelID string) {
 }
 
 // ObserveUsage updates cumulative token/cost totals for a runtime session from a harness usage_updated payload.
+// 0.3 parity (F51, F102, activity.py:155-173): replaces session totals verbatim (no monotonic max clamping,
+// allows decrease or nil cost, keeps all-zero total updates, and never double-sums cumulative costUsd).
 func (a *ActivityTracker) ObserveUsage(agentID, sessionID string, raw map[string]any) {
 	if a == nil || agentID == "" || len(raw) == 0 {
 		return
@@ -306,49 +394,69 @@ func (a *ActivityTracker) ObserveUsage(agentID, sessionID string, raw map[string
 	delete(a.closed, sessionID)
 	prev, exists := a.totals[sessionID]
 	if parsed.cumulative || !exists {
-		if exists && parsed.cumulative {
-			parsed.usage.Input = max(parsed.usage.Input, prev.total.Input)
-			parsed.usage.Output = max(parsed.usage.Output, prev.total.Output)
-			parsed.usage.Cached = max(parsed.usage.Cached, prev.total.Cached)
-			if parsed.usage.CostUSD == nil && prev.total.CostUSD != nil {
-				parsed.usage.CostUSD = new(*prev.total.CostUSD)
-			} else if parsed.usage.CostUSD != nil && prev.total.CostUSD != nil {
-				parsed.usage.CostUSD = new(max(*parsed.usage.CostUSD, *prev.total.CostUSD))
-			}
-		}
 		a.totals[sessionID] = sessionUsageEntry{agentID: agentID, total: parsed.usage}
 	} else {
-		a.totals[sessionID] = sessionUsageEntry{agentID: agentID, total: prev.total.plus(parsed.usage)}
+		// Non-cumulative delta update: sum token deltas, but replace cumulative costUsd
+		// directly instead of summing it twice (F102).
+		combined := UsageSummary{
+			Input:   prev.total.Input + parsed.usage.Input,
+			Output:  prev.total.Output + parsed.usage.Output,
+			Cached:  prev.total.Cached + parsed.usage.Cached,
+			CostUSD: parsed.usage.CostUSD,
+		}
+		if combined.CostUSD == nil && !parsed.costExplicitNil {
+			combined.CostUSD = prev.total.CostUSD
+		}
+		a.totals[sessionID] = sessionUsageEntry{agentID: agentID, total: combined}
 	}
 	a.lastEv[agentID] = eventStamp{name: "harness.usage_updated", atMs: now.UnixMilli()}
 	a.mu.Unlock()
 }
 
 type parsedUsage struct {
-	usage      UsageSummary
-	cumulative bool
+	usage           UsageSummary
+	cumulative      bool
+	costExplicitNil bool
 }
 
 func parseUsageMap(raw map[string]any) (parsedUsage, bool) {
 	src := raw
-	cumulative := false
-	if totalObj, ok := raw["total"].(map[string]any); ok && len(totalObj) > 0 {
+	cumulative := true
+	hasTotalObj := false
+	if totalVal, exists := raw["total"]; exists {
+		if totalVal == nil {
+			// Explicit total=nil (e.g. Claude without modelUsage, F102): no session token totals,
+			// only observe cumulative cost if explicitly present; do not fabricate totals from last.
+			cost, hasCost := firstFloat64(raw, "costUsd", "cost_usd", "total_cost_usd", "cost")
+			if !hasCost {
+				return parsedUsage{}, false
+			}
+			return parsedUsage{
+				usage:      UsageSummary{CostUSD: new(cost)},
+				cumulative: false,
+			}, true
+		}
+		if totalObj, ok := totalVal.(map[string]any); ok {
+			src = totalObj
+			hasTotalObj = true
+		}
+	} else if totalObj, ok := raw["totalTokenUsage"].(map[string]any); ok {
 		src = totalObj
-		cumulative = true
-	} else if totalObj, ok := raw["totalTokenUsage"].(map[string]any); ok && len(totalObj) > 0 {
-		src = totalObj
-		cumulative = true
+		hasTotalObj = true
 	}
 
-	input := firstInt64(src, "inputTokens", "input_tokens", "input")
-	cacheWrite := firstInt64(src, "cacheWriteInputTokens", "cache_write_input_tokens", "cache_creation_input_tokens")
-	cached := firstInt64(src, "cachedInputTokens", "cached_input_tokens", "cache_read_input_tokens", "cached")
-	output := firstInt64(src, "outputTokens", "output_tokens", "output")
+	input, hasIn := firstInt64OK(src, "inputTokens", "input_tokens", "input")
+	cacheWrite, hasCW := firstInt64OK(src, "cacheWriteInputTokens", "cache_write_input_tokens", "cache_creation_input_tokens")
+	cached, hasCached := firstInt64OK(src, "cachedInputTokens", "cached_input_tokens", "cache_read_input_tokens", "cached")
+	output, hasOut := firstInt64OK(src, "outputTokens", "output_tokens", "output")
 	cost, hasCost := firstFloat64(raw, "costUsd", "cost_usd", "total_cost_usd", "cost")
 	if !hasCost {
 		cost, hasCost = firstFloat64(src, "costUsd", "cost_usd", "total_cost_usd", "cost")
 	}
-	if input == 0 && cacheWrite == 0 && cached == 0 && output == 0 && !hasCost {
+	costExplicitNil := hasExplicitNilKey(raw, "costUsd", "cost_usd", "total_cost_usd", "cost") ||
+		hasExplicitNilKey(src, "costUsd", "cost_usd", "total_cost_usd", "cost")
+
+	if !hasTotalObj && !hasIn && !hasCW && !hasCached && !hasOut && !hasCost && !costExplicitNil {
 		return parsedUsage{}, false
 	}
 	if b, ok := raw["cumulative"].(bool); ok {
@@ -362,10 +470,10 @@ func parseUsageMap(raw map[string]any) (parsedUsage, bool) {
 	if hasCost {
 		u.CostUSD = new(cost)
 	}
-	return parsedUsage{usage: u, cumulative: cumulative}, true
+	return parsedUsage{usage: u, cumulative: cumulative, costExplicitNil: costExplicitNil}, true
 }
 
-func firstInt64(m map[string]any, keys ...string) int64 {
+func firstInt64OK(m map[string]any, keys ...string) (int64, bool) {
 	for _, k := range keys {
 		v, ok := m[k]
 		if !ok || v == nil {
@@ -373,18 +481,27 @@ func firstInt64(m map[string]any, keys ...string) int64 {
 		}
 		switch n := v.(type) {
 		case int64:
-			return n
+			return n, true
 		case int:
-			return int64(n)
+			return int64(n), true
 		case float64:
-			return int64(n)
+			return int64(n), true
 		case json.Number:
 			if i, err := n.Int64(); err == nil {
-				return i
+				return i, true
 			}
 		}
 	}
-	return 0
+	return 0, false
+}
+
+func hasExplicitNilKey(m map[string]any, keys ...string) bool {
+	for _, k := range keys {
+		if v, ok := m[k]; ok && v == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func firstFloat64(m map[string]any, keys ...string) (float64, bool) {
@@ -424,175 +541,67 @@ type quotaCacheKey struct {
 	harnessID string
 }
 
-type quotaCacheEntry struct {
-	adapter  *harness.Adapter
-	gen      uint64
+type quotaReadResult struct {
 	snapshot *harness.QuotaSnapshot
 	errMsg   string
 }
 
-const defaultSlotCallTimeout = 12 * time.Second
-
-func slotCallTimeout(ctx context.Context, base time.Duration) time.Duration {
-	if base <= 0 {
-		base = defaultSlotCallTimeout
-	}
-	if deadline, ok := ctx.Deadline(); ok {
-		const ipcHeadroom = 2 * time.Second
-		rem := time.Until(deadline)
-		if rem > ipcHeadroom {
-			return min(base, rem-ipcHeadroom)
-		}
-		if rem > 0 {
-			return min(base, max(rem/2, 100*time.Millisecond))
-		}
-	}
-	return base
+type quotaCacheEntry struct {
+	adapter  *harness.Adapter
+	snapshot *harness.QuotaSnapshot
 }
 
-// QuotaWatcher caches on-demand account quota snapshots for quota-capable harness runtimes
-// and supports bounded concurrent refreshes when requested by the caller.
+const defaultInspectTimeout = 10 * time.Second // 0.3 parity (command/management.py INSPECT_TIMEOUT = 10, F53)
+
+// QuotaWatcher performs live concurrent quota queries across running quota-capable harness
+// runtimes without stale-cache fallback or artificial per-slot timeouts (0.3 parity F53).
 type QuotaWatcher struct {
-	orch    *Orchestrator
-	timeout time.Duration
+	orch *Orchestrator
 
-	mu      sync.Mutex
-	nextGen uint64
-	cache   map[quotaCacheKey]quotaCacheEntry
+	mu       sync.Mutex
+	lastSeen map[quotaCacheKey]quotaCacheEntry
 }
 
-// NewQuotaWatcher creates an on-demand QuotaWatcher bound to orch.
+// NewQuotaWatcher creates a QuotaWatcher bound to orch.
 func NewQuotaWatcher(orch *Orchestrator) *QuotaWatcher {
 	return &QuotaWatcher{
-		orch:    orch,
-		timeout: defaultSlotCallTimeout,
-		cache:   make(map[quotaCacheKey]quotaCacheEntry),
+		orch:     orch,
+		lastSeen: make(map[quotaCacheKey]quotaCacheEntry),
 	}
 }
 
-// Cached returns the last observed quota snapshot and error for (agentID, harnessID)
-// only when the cached entry belongs to the exact current adapter instance.
-func (q *QuotaWatcher) Cached(agentID, harnessID string, adapter *harness.Adapter) (*harness.QuotaSnapshot, string) {
-	if q == nil || adapter == nil {
-		return nil, ""
-	}
-	q.mu.Lock()
-	entry := q.cache[quotaCacheKey{agentID: agentID, harnessID: harnessID}]
-	q.mu.Unlock()
-	if entry.adapter != adapter {
-		return nil, ""
-	}
-	return cloneQuotaSnapshot(entry.snapshot), entry.errMsg
-}
-
-// InvalidateAdapter removes any cached quota entry bound to old (or unconditionally when old == nil).
+// InvalidateAdapter removes any last-seen comparison entry bound to old (or unconditionally when old == nil).
 func (q *QuotaWatcher) InvalidateAdapter(agentID, harnessID string, old *harness.Adapter) {
 	if q == nil {
 		return
 	}
 	key := quotaCacheKey{agentID: agentID, harnessID: harnessID}
 	q.mu.Lock()
-	if cur, ok := q.cache[key]; ok && (old == nil || cur.adapter == old) {
-		delete(q.cache, key)
+	if cur, ok := q.lastSeen[key]; ok && (old == nil || cur.adapter == old) {
+		delete(q.lastSeen, key)
 	}
 	q.mu.Unlock()
 }
 
-// InvalidateAgent removes all cached quota entries belonging to agentID.
+// InvalidateAgent removes all last-seen comparison entries belonging to agentID.
 func (q *QuotaWatcher) InvalidateAgent(agentID string) {
 	if q == nil || agentID == "" {
 		return
 	}
 	q.mu.Lock()
-	for k := range q.cache {
+	for k := range q.lastSeen {
 		if k.agentID == agentID {
-			delete(q.cache, k)
+			delete(q.lastSeen, k)
 		}
 	}
 	q.mu.Unlock()
 }
 
-func (q *QuotaWatcher) nextRequestGen() uint64 {
-	q.mu.Lock()
-	q.nextGen++
-	gen := q.nextGen
-	q.mu.Unlock()
-	return gen
-}
-
-func (q *QuotaWatcher) commitResult(agentID, harnessID string, adapter *harness.Adapter, reqGen uint64, snap *harness.QuotaSnapshot, errMsg string) (*harness.QuotaSnapshot, bool) {
-	if q == nil || q.orch == nil || adapter == nil {
-		return nil, false
-	}
-	q.orch.mu.RLock()
-	ar := q.orch.agents[agentID]
-	if ar == nil {
-		q.orch.mu.RUnlock()
-		return nil, false
-	}
-	ar.mu.Lock()
-	isCurrent := false
-	for _, slot := range ar.harnesses {
-		if slot.cfg.ID == harnessID && slot.adapter == adapter {
-			isCurrent = true
-			break
-		}
-	}
-	if !isCurrent {
-		ar.mu.Unlock()
-		q.orch.mu.RUnlock()
-		return nil, false
-	}
-
-	key := quotaCacheKey{agentID: agentID, harnessID: harnessID}
-	q.mu.Lock()
-	prev := q.cache[key]
-	var prevSnap *harness.QuotaSnapshot
-	if prev.adapter == adapter {
-		if reqGen > 0 && prev.gen > reqGen {
-			q.mu.Unlock()
-			ar.mu.Unlock()
-			q.orch.mu.RUnlock()
-			return nil, false
-		}
-		if snap != nil && prev.snapshot != nil && snap.ObservedAtMs > 0 && prev.snapshot.ObservedAtMs > 0 && snap.ObservedAtMs < prev.snapshot.ObservedAtMs {
-			q.mu.Unlock()
-			ar.mu.Unlock()
-			q.orch.mu.RUnlock()
-			return nil, false
-		}
-		prevSnap = prev.snapshot
-	}
-	nextSnap := snap
-	if errMsg != "" && nextSnap == nil {
-		nextSnap = prevSnap
-	}
-	changed := !quotaSnapshotsEqual(prevSnap, nextSnap)
-	q.cache[key] = quotaCacheEntry{
-		adapter:  adapter,
-		gen:      reqGen,
-		snapshot: cloneQuotaSnapshot(nextSnap),
-		errMsg:   errMsg,
-	}
-	q.mu.Unlock()
-	ar.mu.Unlock()
-	q.orch.mu.RUnlock()
-	return nextSnap, changed
-}
-
-// RefreshAll concurrently queries ReadQuota across all running quota-capable harness slots.
-func (q *QuotaWatcher) RefreshAll(ctx context.Context, filterAgentID string) {
-	q.refresh(ctx, filterAgentID, false)
-}
-
-// RefreshMissing concurrently queries ReadQuota only for quota-capable slots with no cached entry yet.
-func (q *QuotaWatcher) RefreshMissing(ctx context.Context, filterAgentID string) {
-	q.refresh(ctx, filterAgentID, true)
-}
-
-func (q *QuotaWatcher) refresh(ctx context.Context, filterAgentID string, onlyMissing bool) {
+// readLive concurrently queries ReadQuota across all running quota-capable harness slots.
+// On error, it logs the failure and returns nil snapshot (never falling back to stale cache, F53).
+func (q *QuotaWatcher) readLive(ctx context.Context, filterAgentID string) map[quotaCacheKey]quotaReadResult {
 	if q == nil || q.orch == nil {
-		return
+		return nil
 	}
 	type target struct {
 		agentID      string
@@ -605,18 +614,10 @@ func (q *QuotaWatcher) refresh(ctx context.Context, filterAgentID string, onlyMi
 	q.orch.mu.RLock()
 	for _, ar := range q.orch.agents {
 		ar.mu.Lock()
-		match := filterAgentID == "" || ar.id == filterAgentID || strings.EqualFold(ar.cfg.Name, filterAgentID)
+		match := filterAgentID == "" || ar.id == filterAgentID || ar.cfg.Name == filterAgentID
 		if match {
 			for _, slot := range ar.harnesses {
-				if slot.adapter != nil && slot.adapter.HasCapability("quota") {
-					if onlyMissing {
-						q.mu.Lock()
-						entry, ok := q.cache[quotaCacheKey{agentID: ar.id, harnessID: slot.cfg.ID}]
-						q.mu.Unlock()
-						if ok && entry.adapter == slot.adapter {
-							continue
-						}
-					}
+				if slot.adapter != nil && !slot.stopping.Load() && slot.adapter.HasCapability("quota") {
 					targets = append(targets, target{
 						agentID:      ar.id,
 						harnessID:    slot.cfg.ID,
@@ -632,31 +633,52 @@ func (q *QuotaWatcher) refresh(ctx context.Context, filterAgentID string, onlyMi
 	q.orch.mu.RUnlock()
 
 	if len(targets) == 0 {
-		return
+		return nil
 	}
 
-	perSlotTimeout := slotCallTimeout(ctx, q.timeout)
+	results := make(map[quotaCacheKey]quotaReadResult, len(targets))
+	var resMu sync.Mutex
 	var wg sync.WaitGroup
 	for _, t := range targets {
-		reqGen := q.nextRequestGen()
 		wg.Go(func() {
-			rctx, cancel := context.WithTimeout(ctx, perSlotTimeout)
-			defer cancel()
-			snap, err := t.adapter.ReadQuota(rctx, t.workspaceDir)
-			var errMsg string
+			snap, err := t.adapter.ReadQuota(ctx, t.workspaceDir)
+			key := quotaCacheKey{agentID: t.agentID, harnessID: t.harnessID}
 			if err != nil {
-				errMsg = err.Error()
+				if q.orch.logger != nil {
+					q.orch.logger.Warn("runtime quota read failed",
+						"agent_id", t.agentID,
+						"harness_id", t.harnessID,
+						"plugin_id", t.pluginID,
+						"error", err,
+					)
+				}
+				resMu.Lock()
+				results[key] = quotaReadResult{snapshot: nil, errMsg: err.Error()}
+				resMu.Unlock()
+				return
 			}
-			nextSnap, changed := q.commitResult(t.agentID, t.harnessID, t.adapter, reqGen, snap, errMsg)
-			if changed && nextSnap != nil && q.orch.events != nil {
+			resMu.Lock()
+			results[key] = quotaReadResult{snapshot: cloneQuotaSnapshot(snap)}
+			resMu.Unlock()
+
+			q.mu.Lock()
+			prev := q.lastSeen[key]
+			changed := prev.adapter != t.adapter || !quotaSnapshotsEqual(prev.snapshot, snap)
+			q.lastSeen[key] = quotaCacheEntry{
+				adapter:  t.adapter,
+				snapshot: cloneQuotaSnapshot(snap),
+			}
+			q.mu.Unlock()
+			if changed && snap != nil && q.orch.events != nil {
 				_, _ = q.orch.events.Publish(ctx, "harness.quota_updated", t.agentID, "", t.pluginID, map[string]any{
 					"harnessId": t.harnessID,
-					"quota":     nextSnap,
+					"quota":     snap,
 				})
 			}
 		})
 	}
 	wg.Wait()
+	return results
 }
 
 func cloneQuotaSnapshot(in *harness.QuotaSnapshot) *harness.QuotaSnapshot {
@@ -705,10 +727,12 @@ func quotaSnapshotsEqual(a, b *harness.QuotaSnapshot) bool {
 	return true
 }
 
-// SnapshotActivity builds a live AgentActivity list matching 0.3 AgentActivity semantics.
-func (o *Orchestrator) SnapshotActivity(ctx context.Context, refreshQuota bool) []AgentActivity {
-	if refreshQuota {
-		o.quotaWatcher.RefreshAll(ctx, "")
+// SnapshotActivity builds a live AgentActivity list matching 0.3 AgentActivity semantics (F51-F53).
+// When includeQuota is true, running quota-capable runtimes are queried live (no stale cache fallback).
+func (o *Orchestrator) SnapshotActivity(ctx context.Context, includeQuota bool) []AgentActivity {
+	var liveQuotas map[quotaCacheKey]quotaReadResult
+	if includeQuota {
+		liveQuotas = o.quotaWatcher.readLive(ctx, "")
 	}
 	now := o.now()
 	nowMs := now.UnixMilli()
@@ -741,7 +765,6 @@ func (o *Orchestrator) SnapshotActivity(ctx context.Context, refreshQuota bool) 
 	for _, ar := range agents {
 		actorSnap := o.snapshotAgentActors(ctx, ar.id)
 		turns := actorSnap.turns
-		inUseSlots := actorSnap.inUseSlots
 		var earliestWork *WorkingStatus
 		if actorSnap.workingSinceMs > 0 {
 			earliestWork = &WorkingStatus{
@@ -750,9 +773,17 @@ func (o *Orchestrator) SnapshotActivity(ctx context.Context, refreshQuota bool) 
 			}
 		}
 
+		// 0.3 parity (F52, activity.py:323,377): runtime in_use reflects loop.select().
+		selectedSlot := ar.selectHarnessSlot(nil, nil)
+
 		ar.mu.Lock()
 		cfg := ar.cfg
 		startedAt := ar.startedAtMs
+		agentState := ar.lifecycleState
+		if agentState == "" {
+			agentState = "running"
+		}
+		agentReason := ar.lifecycleReason
 
 		channels := make([]ChannelStatus, 0, len(cfg.Channels))
 		for _, ccfg := range cfg.Channels {
@@ -764,7 +795,11 @@ func (o *Orchestrator) SnapshotActivity(ctx context.Context, refreshQuota bool) 
 			errText := link.lastError
 			if cs, ok := ar.channels[ccfg.ID]; ok && cs != nil && !cs.stopping.Load() && !cs.draining.Load() {
 				if link.failures > 0 && !link.connected {
-					state = "reconnecting"
+					if link.retrying {
+						state = "reconnecting"
+					} else {
+						state = "disconnected"
+					}
 				} else {
 					state = "running"
 				}
@@ -820,8 +855,14 @@ func (o *Orchestrator) SnapshotActivity(ctx context.Context, refreshQuota bool) 
 				state = "banned"
 				bannedPtr = new(slot.bannedUntil.UnixMilli())
 			}
-			_, inUse := inUseSlots[slot.cfg.ID]
-			snap, qErr := o.quotaWatcher.Cached(ar.id, slot.cfg.ID, slot.adapter)
+			inUse := selectedSlot != nil && selectedSlot == slot
+			var snap *harness.QuotaSnapshot
+			var qErr string
+			if includeQuota {
+				qr := liveQuotas[quotaCacheKey{agentID: ar.id, harnessID: slot.cfg.ID}]
+				snap = qr.snapshot
+				qErr = qr.errMsg
+			}
 			runtimes = append(runtimes, RuntimeStatus{
 				ID:            slot.cfg.ID,
 				PluginID:      slot.cfg.PluginID,
@@ -835,15 +876,12 @@ func (o *Orchestrator) SnapshotActivity(ctx context.Context, refreshQuota bool) 
 		ar.mu.Unlock()
 
 		slices.Sort(turns)
-		agentState := "running"
-		if len(turns) > 0 {
-			agentState = "working"
-		}
 		act := AgentActivity{
 			ID:       cfg.ID,
 			Name:     cfg.Name,
 			Mode:     cfg.Mode,
 			State:    agentState,
+			Reason:   agentReason,
 			Usage:    usageMap[cfg.ID],
 			Working:  earliestWork,
 			Turns:    turns,
@@ -869,32 +907,35 @@ func (o *Orchestrator) SnapshotActivity(ctx context.Context, refreshQuota bool) 
 	return out
 }
 
-// SnapshotQuotas returns quota reports for all agents (or a single agent matched by ID or name).
-// When refresh is true all matching slots are queried live; otherwise cached entries are reused
-// and only uncached slots are queried on demand.
-func (o *Orchestrator) SnapshotQuotas(ctx context.Context, agentFilter string, refresh bool) []AgentQuotaReport {
-	if refresh {
-		o.quotaWatcher.RefreshAll(ctx, agentFilter)
-	} else {
-		o.quotaWatcher.RefreshMissing(ctx, agentFilter)
-	}
+// SnapshotQuotas returns live quota reports for all agents (or a single agent matched
+// exactly by ID or Name, F53/F54) with no stale-cache fallback.
+func (o *Orchestrator) SnapshotQuotas(ctx context.Context, agentFilter string, _ bool) []AgentQuotaReport {
+	liveQuotas := o.quotaWatcher.readLive(ctx, agentFilter)
 	activities := o.SnapshotActivity(ctx, false)
 	out := make([]AgentQuotaReport, 0, len(activities))
 	for _, a := range activities {
-		if agentFilter != "" && a.ID != agentFilter && !strings.EqualFold(a.Name, agentFilter) {
+		if agentFilter != "" && a.ID != agentFilter && a.Name != agentFilter {
 			continue
+		}
+		runtimes := make([]RuntimeStatus, len(a.Runtimes))
+		copy(runtimes, a.Runtimes)
+		for i := range runtimes {
+			qr := liveQuotas[quotaCacheKey{agentID: a.ID, harnessID: runtimes[i].ID}]
+			runtimes[i].Quota = qr.snapshot
+			runtimes[i].QuotaError = qr.errMsg
 		}
 		out = append(out, AgentQuotaReport{
 			AgentID:   a.ID,
 			AgentName: a.Name,
-			Runtimes:  a.Runtimes,
+			Runtimes:  runtimes,
 		})
 	}
 	return out
 }
 
-// InspectAgentHarnesses inspects all configured harnesses on demand (NEVER called on OpenSession hot path!).
-func (o *Orchestrator) InspectAgentHarnesses(ctx context.Context, agentFilter string, refresh bool) ([]HarnessInspectReport, error) {
+// InspectAgentHarnesses probes all matching harnesses live with a 10s budget and no caching
+// (0.3 parity F53, management.py INSPECT_TIMEOUT = 10; NEVER called on OpenSession hot path).
+func (o *Orchestrator) InspectAgentHarnesses(ctx context.Context, agentFilter string, _ bool) ([]HarnessInspectReport, error) {
 	type job struct {
 		agentID   string
 		agentName string
@@ -906,7 +947,7 @@ func (o *Orchestrator) InspectAgentHarnesses(ctx context.Context, agentFilter st
 	for _, ar := range o.agents {
 		ar.mu.Lock()
 		agentName := ar.cfg.Name
-		if agentFilter == "" || ar.id == agentFilter || strings.EqualFold(agentName, agentFilter) {
+		if agentFilter == "" || ar.id == agentFilter || agentName == agentFilter {
 			for _, slot := range ar.harnesses {
 				jobs = append(jobs, job{
 					agentID:   ar.id,
@@ -928,7 +969,7 @@ func (o *Orchestrator) InspectAgentHarnesses(ctx context.Context, agentFilter st
 	var wg sync.WaitGroup
 	for i, j := range jobs {
 		wg.Go(func() {
-			res := o.inspectSlot(ctx, j.ar, j.slot, refresh)
+			res := o.inspectSlot(ctx, j.ar, j.slot)
 			results[i] = HarnessInspectReport{
 				AgentID:   j.agentID,
 				AgentName: j.agentName,
@@ -942,13 +983,8 @@ func (o *Orchestrator) InspectAgentHarnesses(ctx context.Context, agentFilter st
 	return results, nil
 }
 
-func (o *Orchestrator) inspectSlot(ctx context.Context, ar *agentRuntime, slot *harnessSlot, forceRefresh bool) harness.InspectResult {
+func (o *Orchestrator) inspectSlot(ctx context.Context, ar *agentRuntime, slot *harnessSlot) harness.InspectResult {
 	ar.mu.Lock()
-	if !forceRefresh && slot.inspected {
-		res := slot.cachedInspect
-		ar.mu.Unlock()
-		return res
-	}
 	ad := slot.adapter
 	wsDir := ar.workspaceDir
 	ar.mu.Unlock()
@@ -956,22 +992,11 @@ func (o *Orchestrator) inspectSlot(ctx context.Context, ar *agentRuntime, slot *
 	if ad == nil {
 		return harness.InspectResult{Available: false, Error: "harness adapter not running"}
 	}
-	ictx, cancel := context.WithTimeout(ctx, slotCallTimeout(ctx, defaultSlotCallTimeout))
+	ictx, cancel := context.WithTimeout(ctx, defaultInspectTimeout)
 	defer cancel()
 	res, err := ad.Inspect(ictx, wsDir)
 	if err != nil && res.Error == "" {
 		res.Error = err.Error()
 	}
-	ar.mu.Lock()
-	if slot.adapter == ad {
-		if err == nil && res.Available {
-			slot.cachedInspect = res
-			slot.inspected = true
-		} else {
-			slot.cachedInspect = harness.InspectResult{}
-			slot.inspected = false
-		}
-	}
-	ar.mu.Unlock()
 	return res
 }

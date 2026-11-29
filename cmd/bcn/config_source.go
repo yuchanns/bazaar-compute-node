@@ -89,6 +89,13 @@ func (s *cliConfigSource) Save(_ context.Context, cfg bcn.Config, expectedRevisi
 
 func (*cliConfigSource) Close() error { return nil }
 
+func (s *cliConfigSource) ConfigPath() string {
+	if s == nil || s.store == nil {
+		return ""
+	}
+	return s.store.Path
+}
+
 func cloneCLIBoolPtr(p *bool) *bool {
 	if p == nil {
 		return nil

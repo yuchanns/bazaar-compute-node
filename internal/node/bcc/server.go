@@ -12,6 +12,11 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/node/ipc"
 )
 
+type activeCall struct {
+	agentID string
+	cancel  context.CancelFunc
+}
+
 // Dispatcher wires conversation & collaboration IPC methods onto an ipc.Server with
 // graceful admission control and in-flight draining (mirroring 0.3 CommandDispatcher).
 type Dispatcher struct {
@@ -20,10 +25,15 @@ type Dispatcher struct {
 	agentName func(agentID string) string
 	onSend    func(agentID string, outcome *conversation.SendOutcome)
 
-	mu        sync.Mutex
-	accepting bool
-	inFlight  int
-	drainedCh chan struct{}
+	mu            sync.Mutex
+	accepting     bool
+	stoppedAgents map[string]bool
+	inFlight      int
+	agentInFlight map[string]int
+	drainedCh     chan struct{}
+	agentDrained  map[string]chan struct{}
+	nextCallID    uint64
+	activeCalls   map[uint64]activeCall
 }
 
 // DispatcherOptions configures optional hooks on a bcc Dispatcher.
@@ -35,11 +45,15 @@ type DispatcherOptions struct {
 // NewDispatcher creates a Dispatcher (call StartAccepting before serving live requests).
 func NewDispatcher(store *conversation.Store, transport conversation.ChannelTransport, opts DispatcherOptions) *Dispatcher {
 	return &Dispatcher{
-		store:     store,
-		transport: transport,
-		agentName: opts.AgentName,
-		onSend:    opts.OnSend,
-		accepting: true,
+		store:         store,
+		transport:     transport,
+		agentName:     opts.AgentName,
+		onSend:        opts.OnSend,
+		accepting:     true,
+		stoppedAgents: make(map[string]bool),
+		agentInFlight: make(map[string]int),
+		agentDrained:  make(map[string]chan struct{}),
+		activeCalls:   make(map[uint64]activeCall),
 	}
 }
 
@@ -57,7 +71,23 @@ func (d *Dispatcher) StopAccepting() {
 	d.mu.Unlock()
 }
 
-// Drain stops accepting new commands and waits until all in-flight commands finish or ctx expires.
+// StartAcceptingAgent re-enables command admission for agentID after an agent restart.
+func (d *Dispatcher) StartAcceptingAgent(agentID string) {
+	d.mu.Lock()
+	delete(d.stoppedAgents, agentID)
+	d.mu.Unlock()
+}
+
+// StopAcceptingAgent rejects new commands for agentID while letting in-flight commands drain (F16).
+func (d *Dispatcher) StopAcceptingAgent(agentID string) {
+	d.mu.Lock()
+	d.stoppedAgents[agentID] = true
+	d.mu.Unlock()
+}
+
+// Drain stops accepting new commands and waits until all in-flight commands finish.
+// On ctx timeout (0.3 parity F62, messages/node/dispatch.py:313-337), cancels remaining
+// in-flight handler contexts and waits for them to unwind before returning ctx.Err().
 func (d *Dispatcher) Drain(ctx context.Context) error {
 	d.mu.Lock()
 	d.accepting = false
@@ -75,6 +105,61 @@ func (d *Dispatcher) Drain(ctx context.Context) error {
 	case <-ch:
 		return nil
 	case <-ctx.Done():
+		d.mu.Lock()
+		for _, ac := range d.activeCalls {
+			ac.cancel()
+		}
+		if d.inFlight == 0 {
+			d.mu.Unlock()
+			return ctx.Err()
+		}
+		if d.drainedCh == nil {
+			d.drainedCh = make(chan struct{})
+		}
+		waitCh := d.drainedCh
+		d.mu.Unlock()
+		<-waitCh
+		return ctx.Err()
+	}
+}
+
+// DrainAgent stops admitting new commands for agentID and waits until agentID's in-flight
+// commands finish (cancelling & awaiting convergence on ctx expiry, 0.3 parity F16/F62).
+func (d *Dispatcher) DrainAgent(ctx context.Context, agentID string) error {
+	d.mu.Lock()
+	d.stoppedAgents[agentID] = true
+	if d.agentInFlight[agentID] == 0 {
+		d.mu.Unlock()
+		return nil
+	}
+	ch := d.agentDrained[agentID]
+	if ch == nil {
+		ch = make(chan struct{})
+		d.agentDrained[agentID] = ch
+	}
+	d.mu.Unlock()
+
+	select {
+	case <-ch:
+		return nil
+	case <-ctx.Done():
+		d.mu.Lock()
+		for _, ac := range d.activeCalls {
+			if ac.agentID == agentID {
+				ac.cancel()
+			}
+		}
+		if d.agentInFlight[agentID] == 0 {
+			d.mu.Unlock()
+			return ctx.Err()
+		}
+		waitCh := d.agentDrained[agentID]
+		if waitCh == nil {
+			waitCh = make(chan struct{})
+			d.agentDrained[agentID] = waitCh
+		}
+		d.mu.Unlock()
+		<-waitCh
 		return ctx.Err()
 	}
 }
@@ -82,42 +167,60 @@ func (d *Dispatcher) Drain(ctx context.Context) error {
 // Register binds all message, inbox, and thread IPC handlers on srv without artificial RPC deadlines
 // (matching 0.3 bcc timeout=None so large attachment uploads/retries are never cut off mid-flight).
 func (d *Dispatcher) Register(srv *ipc.Server) {
-	srv.RegisterNoTimeout(MethodInboxCheck, d.wrap(d.handleInboxCheck))
-	srv.RegisterNoTimeout(MethodMessageCheck, d.wrap(d.handleMessageCheck))
-	srv.RegisterNoTimeout(MethodMessageRead, d.wrap(d.handleMessageRead))
-	srv.RegisterNoTimeout(MethodMessageSend, d.wrap(d.handleMessageSend))
-	srv.RegisterNoTimeout(MethodMessageSearch, d.wrap(d.handleMessageSearch))
-	srv.RegisterNoTimeout(MethodThreadUnfollow, d.wrap(d.handleThreadUnfollow))
+	srv.RegisterNoTimeout(MethodInboxCheck, d.Wrap(d.handleInboxCheck))
+	srv.RegisterNoTimeout(MethodMessageCheck, d.Wrap(d.handleMessageCheck))
+	srv.RegisterNoTimeout(MethodMessageRead, d.Wrap(d.handleMessageRead))
+	srv.RegisterNoTimeout(MethodMessageSend, d.Wrap(d.handleMessageSend))
+	srv.RegisterNoTimeout(MethodMessageSearch, d.Wrap(d.handleMessageSearch))
+	srv.RegisterNoTimeout(MethodThreadUnfollow, d.Wrap(d.handleThreadUnfollow))
 }
 
-func (d *Dispatcher) wrap(fn ipc.Handler) ipc.Handler {
+// Wrap wraps an IPC handler with admission control, per-agent draining, and timeout cancellation.
+func (d *Dispatcher) Wrap(fn ipc.Handler) ipc.Handler {
 	return func(ctx context.Context, claims ipc.SessionClaims, params json.RawMessage) (any, error) {
+		agentID := strings.TrimSpace(claims.AgentID)
 		d.mu.Lock()
-		if !d.accepting {
+		if !d.accepting || d.stoppedAgents[agentID] {
 			d.mu.Unlock()
 			return nil, &ipc.RPCError{
 				Code:    "SERVICE_NOT_READY",
 				Message: "command service is not accepting requests",
 			}
 		}
-		if strings.TrimSpace(claims.AgentID) == "" {
+		if agentID == "" {
 			d.mu.Unlock()
 			return nil, &ipc.RPCError{
 				Code:    "SESSION_REQUIRED",
 				Message: "authenticated agent session is required",
 			}
 		}
+		callCtx, callCancel := context.WithCancel(ctx)
+		d.nextCallID++
+		callID := d.nextCallID
 		d.inFlight++
+		d.agentInFlight[agentID]++
+		d.activeCalls[callID] = activeCall{agentID: agentID, cancel: callCancel}
 		d.mu.Unlock()
 		defer func() {
+			callCancel()
 			d.mu.Lock()
+			delete(d.activeCalls, callID)
 			d.inFlight--
+			d.agentInFlight[agentID]--
+			if d.agentInFlight[agentID] <= 0 {
+				delete(d.agentInFlight, agentID)
+				if ch := d.agentDrained[agentID]; ch != nil {
+					close(ch)
+					delete(d.agentDrained, agentID)
+				}
+			}
 			if d.inFlight == 0 && d.drainedCh != nil {
 				close(d.drainedCh)
 				d.drainedCh = nil
 			}
 			d.mu.Unlock()
 		}()
+		ctx = callCtx
 
 		res, err := fn(ctx, claims, params)
 		if err != nil {

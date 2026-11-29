@@ -10,6 +10,12 @@ max_bytes=${BCN_LOG_MAX_BYTES:-20971520}
 retention_days=${BCN_LOG_RETENTION_DAYS:-7}
 unset BCN_ENV_FILE
 
+if [ -n "$env_file" ] && [ -f "$env_file" ]; then
+    set -a
+    . "$env_file"
+    set +a
+fi
+
 mkdir -p "$log_dir"
 
 rotate_log() {
@@ -46,7 +52,4 @@ rotate_log "$stdout_log"
 rotate_log "$stderr_log"
 
 export BCN_HOME="$directory"
-if [ -n "$env_file" ]; then
-    exec "$executable" run --home "$directory" --env-file "$env_file" "$@" >>"$stdout_log" 2>>"$stderr_log"
-fi
 exec "$executable" run --home "$directory" "$@" >>"$stdout_log" 2>>"$stderr_log"

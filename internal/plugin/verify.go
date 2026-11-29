@@ -192,6 +192,8 @@ var builtinHostModules = map[string]struct{}{
 	"bazaar.crypto":      {},
 	"bazaar.compress":    {},
 	"bazaar.log":         {},
+	"bazaar.audit":       {},
+	"bazaar.review":      {},
 	"bazaar.secrets":     {},
 	"bazaar.kv":          {},
 	"bazaar.http":        {},

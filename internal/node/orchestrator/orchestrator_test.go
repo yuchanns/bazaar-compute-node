@@ -55,6 +55,7 @@ type fakeChannelServer struct {
 	prompts      []map[string]any
 	cancels      []map[string]any
 	typingEvents []map[string]any
+	disconnects  int
 	inboundCh    chan map[string]any
 	srv          *httptest.Server
 }
@@ -97,6 +98,11 @@ func newFakeChannelServer(t *testing.T) *fakeChannelServer {
 			fc.typingEvents = append(fc.typingEvents, body)
 			fc.mu.Unlock()
 			w.WriteHeader(http.StatusOK)
+		case "/disconnect":
+			fc.mu.Lock()
+			fc.disconnects++
+			fc.mu.Unlock()
+			w.WriteHeader(http.StatusOK)
 		default:
 			http.NotFound(w, r)
 		}
@@ -131,6 +137,12 @@ func (fc *fakeChannelServer) cancelList() []map[string]any {
 	out := make([]map[string]any, len(fc.cancels))
 	copy(out, fc.cancels)
 	return out
+}
+
+func (fc *fakeChannelServer) disconnectCount() int {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	return fc.disconnects
 }
 
 func installFakeChannelPlugin(t *testing.T, store *plugin.PackageStore) {
@@ -222,6 +234,9 @@ private_hosts = ["127.0.0.1"]
 
 		function M.disconnect()
 			stopping = true
+			if baseUrl ~= "" then
+				pcall(http.request, { url = baseUrl .. "/disconnect", method = "POST", timeoutMs = 1000 })
+			end
 		end
 		return M
 	`)
@@ -1302,9 +1317,18 @@ func TestIdleTimeoutBackgroundCheckFailSafeAndResumeSessionID(t *testing.T) {
 
 	// Wait 1.3s while hasBackgroundJob errors -> session must NOT be reaped!
 	time.Sleep(1300 * time.Millisecond)
-	acts := orch.SnapshotActivity(t.Context(), false)
-	if len(acts) != 1 || len(acts[0].Runtimes) != 1 || !acts[0].Runtimes[0].InUse {
-		t.Fatalf("expected session to stay alive when hasBackgroundJob fails safe, got %+v", acts)
+	countSessionStopped := func() int {
+		n := 0
+		evs, _ := orch.EventBus().Since(t.Context(), 0, 200)
+		for _, ev := range evs {
+			if ev.Type == "harness.session.stopped" {
+				n++
+			}
+		}
+		return n
+	}
+	if countSessionStopped() != 0 {
+		t.Fatalf("expected session to stay alive when hasBackgroundJob fails safe, got %d stopped events", countSessionStopped())
 	}
 
 	// Now allow hasBackgroundJob=false -> idle reaper should close session within ~1.5s.
@@ -1314,8 +1338,7 @@ func TestIdleTimeoutBackgroundCheckFailSafeAndResumeSessionID(t *testing.T) {
 	harnSrv.mu.Unlock()
 
 	waitUntil(t, 3*time.Second, func() bool {
-		a := orch.SnapshotActivity(t.Context(), false)
-		return len(a) == 1 && len(a[0].Runtimes) == 1 && !a[0].Runtimes[0].InUse
+		return countSessionStopped() >= 1
 	}, "session reaped after idle timeout when no background job")
 
 	// 0.3 parity (loop.py:611-710, I09): idle timeout closes the session and clears provider context,
@@ -1680,7 +1703,9 @@ func TestHotReloadRemovingChannelDrainsInFlightSendAndBlocksNewInbound(t *testin
 		t.Fatal("timed out waiting for active turn to start")
 	}
 
-	// Disable ch-1 while the turn is active: ApplyConfig must block draining while keeping outbound sends working.
+	// Disable ch-1 while the turn is active: ApplyConfig schedules async settling (0.3 parity F08),
+	// immediately marks ch-1 draining (blocking new inbound), and keeps outbound sends working until
+	// the active turn completes.
 	disabled := false
 	nextCfg := cfg
 	nextCfg.Agents = []config.AgentConfig{cfg.Agents[0]}
@@ -1691,22 +1716,15 @@ func TestHotReloadRemovingChannelDrainsInFlightSendAndBlocksNewInbound(t *testin
 		Options:  map[string]any{"baseUrl": chSrv.srv.URL},
 	}}
 
-	reloadDone := make(chan error, 1)
-	go func() {
-		reloadDone <- orch.ApplyConfig(t.Context(), nextCfg)
-	}()
+	if err := orch.ApplyConfig(t.Context(), nextCfg); err != nil {
+		t.Fatalf("ApplyConfig failed: %v", err)
+	}
 
-	// Wait until Activity reflects channel no longer active (marked draining) while reload is still waiting.
+	// Activity reflects channel marked draining immediately while the active turn still drains.
 	waitUntil(t, 2*time.Second, func() bool {
 		acts := orch.SnapshotActivity(t.Context(), false)
 		return len(acts) == 1 && len(acts[0].Channels) == 0
 	}, "channel marked draining during reload")
-
-	select {
-	case err := <-reloadDone:
-		t.Fatalf("ApplyConfig returned early before active turn drained: %v", err)
-	default:
-	}
 
 	// New inbound messages arriving on the draining channel must be ignored.
 	chSrv.push(map[string]any{
@@ -1721,14 +1739,11 @@ func TestHotReloadRemovingChannelDrainsInFlightSendAndBlocksNewInbound(t *testin
 	if err := <-sendErrCh; err != nil {
 		t.Fatalf("expected outbound message.send to succeed while channel drains, got: %v", err)
 	}
-	select {
-	case err := <-reloadDone:
-		if err != nil {
-			t.Fatalf("ApplyConfig failed: %v", err)
-		}
-	case <-time.After(4 * time.Second):
-		t.Fatal("timed out waiting for ApplyConfig to complete after turn finished")
-	}
+
+	// Wait for the background settle task to disconnect ch-1 once the turn finishes.
+	waitUntil(t, 4*time.Second, func() bool {
+		return chSrv.disconnectCount() >= 1
+	}, "draining channel disconnected after turn finished")
 
 	sent := chSrv.sentList()
 	if len(sent) != 1 || sent[0]["body"] != "reply during channel drain" {

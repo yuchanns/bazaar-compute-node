@@ -23,3 +23,11 @@ func (f *FileConfigSource) Save(_ context.Context, cfg Config, expectedRevision 
 }
 
 func (*FileConfigSource) Close() error { return nil }
+
+// ConfigPath returns the backing TOML file path for online source matching (0.3 parity F55).
+func (f *FileConfigSource) ConfigPath() string {
+	if f == nil || f.Store == nil {
+		return ""
+	}
+	return f.Store.Path
+}

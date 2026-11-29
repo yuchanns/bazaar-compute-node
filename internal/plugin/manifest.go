@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/BurntSushi/toml"
 )
@@ -71,21 +72,27 @@ type Manifest struct {
 
 // ConfigSchema represents the supported schema subset for plugin configuration.
 type ConfigSchema struct {
-	Type                 string                    `json:"type" toml:"type"`
-	AdditionalProperties *bool                     `json:"additionalProperties,omitempty" toml:"additional_properties,omitempty"`
-	Required             []string                  `json:"required,omitempty" toml:"required,omitempty"`
-	Properties           map[string]ConfigProperty `json:"properties,omitempty" toml:"properties,omitempty"`
+	Type                 string                       `json:"type" toml:"type"`
+	AdditionalProperties *bool                        `json:"additionalProperties,omitempty" toml:"additional_properties,omitempty"`
+	Required             []string                     `json:"required,omitempty" toml:"required,omitempty"`
+	Properties           map[string]ConfigProperty    `json:"properties,omitempty" toml:"properties,omitempty"`
+	XLocales             map[string]map[string]string `json:"x-locales,omitempty" toml:"x-locales,omitempty"`
 }
 
 // ConfigProperty describes a single property in ConfigSchema.
 type ConfigProperty struct {
-	Type        string `json:"type" toml:"type"`
-	Title       string `json:"title,omitempty" toml:"title,omitempty"`
-	Description string `json:"description,omitempty" toml:"description,omitempty"`
-	Default     any    `json:"default,omitempty" toml:"default,omitempty"`
-	Enum        []any  `json:"enum,omitempty" toml:"enum,omitempty"`
-	WriteOnly   bool   `json:"writeOnly,omitempty" toml:"write_only,omitempty"`
-	XInspect    string `json:"x-inspect,omitempty" toml:"x_inspect,omitempty"`
+	Type        string                       `json:"type" toml:"type"`
+	Title       string                       `json:"title,omitempty" toml:"title,omitempty"`
+	Description string                       `json:"description,omitempty" toml:"description,omitempty"`
+	Empty       string                       `json:"empty,omitempty" toml:"empty,omitempty"`
+	Default     any                          `json:"default,omitempty" toml:"default,omitempty"`
+	Enum        []any                        `json:"enum,omitempty" toml:"enum,omitempty"`
+	WriteOnly   bool                         `json:"writeOnly,omitempty" toml:"write_only,omitempty"`
+	XInspect    string                       `json:"x-inspect,omitempty" toml:"x_inspect,omitempty"`
+	XLocales    map[string]map[string]string `json:"x-locales,omitempty" toml:"x-locales,omitempty"`
+	MinLength   *int                         `json:"minLength,omitempty" toml:"min_length,omitempty"`
+	Minimum     *float64                     `json:"minimum,omitempty" toml:"minimum,omitempty"`
+	Maximum     *float64                     `json:"maximum,omitempty" toml:"maximum,omitempty"`
 }
 
 // CollectionSpec declares a dialect-agnostic plugin collection and its indexed fields.
@@ -249,11 +256,13 @@ func allowedCapabilities(k Kind) map[string]bool {
 	switch k {
 	case KindChannel:
 		return map[string]bool{
-			"turn_events":        true,
-			"interactive_prompt": true,
-			"dm_resolve":         true,
-			"conversation_key":   true,
-			"webhook":            true,
+			"turn_events":         true,
+			"interactive_prompt":  true,
+			"dm_resolve":          true,
+			"conversation_key":    true,
+			"webhook":             true,
+			"lazy_attachments":    true,
+			"download_attachment": true,
 		}
 	case KindHarness:
 		return map[string]bool{
@@ -519,7 +528,169 @@ func (m *Manifest) validateConfigSchema() error {
 			return fmt.Errorf("plugin: config_schema required field %q is not defined in properties", req)
 		}
 	}
+	for locale, entries := range m.ConfigSchema.XLocales {
+		if strings.TrimSpace(locale) == "" {
+			return errors.New("plugin: config_schema x-locales locale key cannot be empty")
+		}
+		for k := range entries {
+			if strings.TrimSpace(k) == "" {
+				return fmt.Errorf("plugin: config_schema x-locales.%s key cannot be empty", locale)
+			}
+		}
+	}
 	return nil
+}
+
+// ValidateValues validates plugin option values against s before persisting configuration (F59).
+func (s *ConfigSchema) ValidateValues(values map[string]any) error {
+	if s == nil {
+		return nil
+	}
+	for _, req := range s.Required {
+		v, ok := values[req]
+		if !ok || v == nil {
+			return fmt.Errorf("missing required option %q", req)
+		}
+	}
+	for k, v := range values {
+		prop, ok := s.Properties[k]
+		if !ok {
+			if s.AdditionalProperties != nil && !*s.AdditionalProperties {
+				return fmt.Errorf("unknown option %q", k)
+			}
+			continue
+		}
+		if v == nil {
+			continue
+		}
+		if err := validateSchemaPropertyValue(k, prop, v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateSchemaPropertyValue(name string, prop ConfigProperty, v any) error {
+	switch prop.Type {
+	case "string":
+		str, ok := v.(string)
+		if !ok {
+			return fmt.Errorf("option %q must be a string", name)
+		}
+		if prop.MinLength != nil && utf8.RuneCountInString(str) < *prop.MinLength {
+			return fmt.Errorf("option %q must have length >= %d", name, *prop.MinLength)
+		}
+	case "boolean":
+		if _, ok := v.(bool); !ok {
+			return fmt.Errorf("option %q must be a boolean", name)
+		}
+	case "integer":
+		num, ok := schemaIntegerValue(v)
+		if !ok {
+			return fmt.Errorf("option %q must be an integer", name)
+		}
+		if prop.Minimum != nil && float64(num) < *prop.Minimum {
+			return fmt.Errorf("option %q must be >= %v", name, *prop.Minimum)
+		}
+		if prop.Maximum != nil && float64(num) > *prop.Maximum {
+			return fmt.Errorf("option %q must be <= %v", name, *prop.Maximum)
+		}
+	case "number":
+		num, ok := schemaNumberValue(v)
+		if !ok {
+			return fmt.Errorf("option %q must be a number", name)
+		}
+		if prop.Minimum != nil && num < *prop.Minimum {
+			return fmt.Errorf("option %q must be >= %v", name, *prop.Minimum)
+		}
+		if prop.Maximum != nil && num > *prop.Maximum {
+			return fmt.Errorf("option %q must be <= %v", name, *prop.Maximum)
+		}
+	case "array":
+		switch v.(type) {
+		case []any, []string, []int, []int64, []float64, []bool, []map[string]any:
+		default:
+			return fmt.Errorf("option %q must be an array", name)
+		}
+	case "object":
+		if _, ok := v.(map[string]any); !ok {
+			return fmt.Errorf("option %q must be an object", name)
+		}
+	}
+	if len(prop.Enum) > 0 {
+		matched := false
+		for _, allowed := range prop.Enum {
+			if schemaValuesEqual(v, allowed) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return fmt.Errorf("option %q value %v is not in allowed enum %v", name, v, prop.Enum)
+		}
+	}
+	return nil
+}
+
+func schemaIntegerValue(v any) (int64, bool) {
+	switch n := v.(type) {
+	case int:
+		return int64(n), true
+	case int8:
+		return int64(n), true
+	case int16:
+		return int64(n), true
+	case int32:
+		return int64(n), true
+	case int64:
+		return n, true
+	case uint:
+		return int64(n), true
+	case uint8:
+		return int64(n), true
+	case uint16:
+		return int64(n), true
+	case uint32:
+		return int64(n), true
+	case uint64:
+		return int64(n), true
+	case float64:
+		if n == float64(int64(n)) {
+			return int64(n), true
+		}
+	case json.Number:
+		if i, err := n.Int64(); err == nil {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func schemaNumberValue(v any) (float64, bool) {
+	if i, ok := schemaIntegerValue(v); ok {
+		return float64(i), true
+	}
+	switch n := v.(type) {
+	case float32:
+		return float64(n), true
+	case float64:
+		return n, true
+	case json.Number:
+		if f, err := n.Float64(); err == nil {
+			return f, true
+		}
+	}
+	return 0, false
+}
+
+func schemaValuesEqual(a, b any) bool {
+	if fa, okA := schemaNumberValue(a); okA {
+		if fb, okB := schemaNumberValue(b); okB {
+			return fa == fb
+		}
+		return false
+	}
+	return a == b
 }
 
 func (m *Manifest) validateCollections() error {

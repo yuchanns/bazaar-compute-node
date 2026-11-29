@@ -24,6 +24,7 @@ type nodeInfoResp struct {
 	Ready       bool                        `json:"ready"`
 	StartedAtMs int64                       `json:"startedAtMs"`
 	HomeDir     string                      `json:"homeDir"`
+	ConfigPath  string                      `json:"configPath"`
 	Endpoint    string                      `json:"endpoint"`
 	Agents      int                         `json:"agents"`
 	Bridges     []orchestrator.BridgeStatus `json:"bridges"`
@@ -49,6 +50,13 @@ type serviceBackend struct {
 	pollInterval     time.Duration
 }
 
+const (
+	// 0.3 parity (system-service/service.py:32,805-813, F89): 5m ready wait, 50ms poll, 500ms probe.
+	defaultServiceReadyTimeout = 5 * time.Minute
+	defaultServicePollInterval = 50 * time.Millisecond
+	defaultServiceProbeTimeout = 500 * time.Millisecond
+)
+
 func defaultServiceBackend() serviceBackend {
 	return serviceBackend{
 		install:          service.Install,
@@ -59,12 +67,12 @@ func defaultServiceBackend() serviceBackend {
 		queryStatus:      service.QueryStatus,
 		requireInstalled: service.RequireInstalled,
 		probeDaemon:      probeLocalDaemon,
-		pollInterval:     100 * time.Millisecond,
+		pollInterval:     defaultServicePollInterval,
 	}
 }
 
 func probeLocalDaemon(ctx context.Context, home string) daemonProbe {
-	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	probeCtx, cancel := context.WithTimeout(ctx, defaultServiceProbeTimeout)
 	defer cancel()
 
 	var info nodeInfoResp
@@ -116,7 +124,7 @@ func newServiceCommandsWithBackend(
 	rootConfigPath ...*string,
 ) (*cobra.Command, []*cobra.Command) {
 	if ops.pollInterval <= 0 {
-		ops.pollInterval = 100 * time.Millisecond
+		ops.pollInterval = defaultServicePollInterval
 	}
 
 	resolveServiceHome := func(st service.Status) (string, error) {
@@ -226,16 +234,18 @@ func newServiceCommandsWithBackend(
 		}
 
 		prevRunID := ""
-		if action == "restart" && pre.Info != nil {
+		if (action == "restart" || st.Active) && pre.Info != nil {
 			prevRunID = pre.Info.RunID
 		}
 
-		if action == "start" {
-			if err := ops.start(); err != nil {
+		// 0.3 parity (service.py:850-862, F88): both start and restart invoke restart semantics
+		// so an already-running service restarts with fresh config/binary.
+		if ops.restart != nil {
+			if err := ops.restart(); err != nil {
 				return err
 			}
-		} else {
-			if err := ops.restart(); err != nil {
+		} else if ops.start != nil {
+			if err := ops.start(); err != nil {
 				return err
 			}
 		}
@@ -266,7 +276,7 @@ func newServiceCommandsWithBackend(
 			return runStartOrRestart(cmd, "start", startWait)
 		},
 	}
-	startCmd.Flags().DurationVar(&startWait, "wait-timeout", 30*time.Second, "Maximum time to wait for node IPC readiness")
+	startCmd.Flags().DurationVar(&startWait, "wait-timeout", defaultServiceReadyTimeout, "Maximum time to wait for node IPC readiness")
 
 	var restartWait time.Duration
 	restartCmd := &cobra.Command{
@@ -276,7 +286,7 @@ func newServiceCommandsWithBackend(
 			return runStartOrRestart(cmd, "restart", restartWait)
 		},
 	}
-	restartCmd.Flags().DurationVar(&restartWait, "wait-timeout", 30*time.Second, "Maximum time to wait for node IPC readiness")
+	restartCmd.Flags().DurationVar(&restartWait, "wait-timeout", defaultServiceReadyTimeout, "Maximum time to wait for node IPC readiness")
 
 	runStop := func(cmd *cobra.Command) error {
 		st, err := ops.requireInstalled()
@@ -353,7 +363,7 @@ func newServiceCommandsWithBackend(
 			},
 		}
 		if action != "stop" {
-			depCmd.Flags().DurationVar(&depWait, "wait-timeout", 30*time.Second, "Maximum time to wait for node IPC readiness")
+			depCmd.Flags().DurationVar(&depWait, "wait-timeout", defaultServiceReadyTimeout, "Maximum time to wait for node IPC readiness")
 		}
 		deprecated = append(deprecated, depCmd)
 	}
@@ -368,7 +378,7 @@ func waitForManagedServiceReady(
 	timeout time.Duration,
 ) (daemonProbe, error) {
 	if timeout <= 0 {
-		timeout = 30 * time.Second
+		timeout = defaultServiceReadyTimeout
 	}
 	deadline := time.Now().Add(timeout)
 
@@ -378,8 +388,12 @@ func waitForManagedServiceReady(
 		if last.Health == "ready" {
 			rotated := prevRunID == "" || (last.Info != nil && last.Info.RunID != "" && last.Info.RunID != prevRunID)
 			if rotated {
+				// 0.3 parity (service.py:821-828, F90): native status query errors MUST propagate.
 				finalSt, stErr := ops.queryStatus()
-				if stErr == nil && !finalSt.Active {
+				if stErr != nil {
+					return last, fmt.Errorf("query native service status: %w", stErr)
+				}
+				if !finalSt.Active {
 					return last, fmt.Errorf("native service is not active (%s)", finalSt.Detail)
 				}
 				return last, nil

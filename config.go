@@ -128,6 +128,13 @@ func (f *fileConfigSource) Close() error {
 	return f.inner.Close()
 }
 
+func (f *fileConfigSource) ConfigPath() string {
+	if f == nil || f.inner == nil {
+		return ""
+	}
+	return f.inner.ConfigPath()
+}
+
 type staticConfigSource struct {
 	mu  sync.RWMutex
 	cfg Config
@@ -174,6 +181,16 @@ func (a *configSourceAdapter) Close() error {
 		a.closeErr = a.src.Close()
 	})
 	return a.closeErr
+}
+
+func (a *configSourceAdapter) ConfigPath() string {
+	if a == nil || a.src == nil {
+		return ""
+	}
+	if p, ok := a.src.(interface{ ConfigPath() string }); ok {
+		return p.ConfigPath()
+	}
+	return ""
 }
 
 func cloneBoolPtr(p *bool) *bool {

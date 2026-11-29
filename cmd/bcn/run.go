@@ -63,14 +63,24 @@ func newRunCmd(env CLIEnv, resolveHome func() (string, error), configPath *strin
 			signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 			defer signal.Stop(sigCh)
 
-			// Cancel ctx immediately if SIGINT/SIGTERM arrives during startup as well as steady-state run.
+			// 0.3 parity (app/cli.py:24-40, F62): during startup, SIGINT/SIGTERM aborts startup;
+			// once running, signals trigger graceful RequestShutdown() WITHOUT prematurely cancelling
+			// runCtx/IPC so node.Stop() can drain in-flight bcc and reminder commands for up to 30s.
 			var gotSig atomic.Value
+			var started atomic.Bool
+			var nodeRef atomic.Pointer[bcn.Node]
 			sigWatchDone := make(chan struct{})
 			defer close(sigWatchDone)
 			go func() {
 				select {
 				case sig := <-sigCh:
 					gotSig.Store(sig)
+					if started.Load() {
+						if n := nodeRef.Load(); n != nil {
+							n.RequestShutdown()
+							return
+						}
+					}
 					cancelRun()
 				case <-sigWatchDone:
 				case <-ctx.Done():
@@ -111,6 +121,7 @@ func newRunCmd(env CLIEnv, resolveHome func() (string, error), configPath *strin
 			}
 			defer func() { _ = node.Close() }()
 
+			nodeRef.Store(node)
 			if err := node.Start(ctx); err != nil {
 				if sig, _ := gotSig.Load().(os.Signal); sig == os.Interrupt {
 					return &exitCodeError{code: 130}
@@ -119,6 +130,7 @@ func newRunCmd(env CLIEnv, resolveHome func() (string, error), configPath *strin
 				}
 				return err
 			}
+			started.Store(true)
 
 			stopVersionWatcher := startUpgradeNoticeWatcher(ctx, node, HostVersion, time.Hour)
 			defer stopVersionWatcher()
@@ -128,13 +140,13 @@ func newRunCmd(env CLIEnv, resolveHome func() (string, error), configPath *strin
 
 			select {
 			case <-node.ShutdownChan():
-				cancelRun()
 			case <-ctx.Done():
 			}
 
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			_ = node.Stop(shutdownCtx)
+			// 0.3 parity (F62): let node.Stop() run its full 30s command drain + 15s plugin teardown
+			// BEFORE cancelling runCtx.
+			_ = node.Stop(context.Background())
+			cancelRun()
 			// 0.3 parity (run_cases.py:57): SIGTERM and graceful RPC shutdown exit 0; SIGINT exits non-zero.
 			if sig, _ := gotSig.Load().(os.Signal); sig == os.Interrupt {
 				return &exitCodeError{code: 130}

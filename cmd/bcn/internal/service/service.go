@@ -476,10 +476,10 @@ func LoadEnvFile(ctx context.Context, path string, baseEnv map[string]string) (m
 		}
 		return parsePowerShellEnv(decodeServiceText(raw), baseEnv), nil
 	}
-	return parseUnixEnv(decodeServiceText(raw)), nil
+	return parseUnixEnv(decodeServiceText(raw))
 }
 
-func parseUnixEnv(content string) map[string]string {
+func parseUnixEnv(content string) (map[string]string, error) {
 	out := make(map[string]string)
 	scanner := bufio.NewScanner(strings.NewReader(content))
 	for scanner.Scan() {
@@ -503,7 +503,10 @@ func parseUnixEnv(content string) map[string]string {
 		}
 		out[k] = parsePOSIXEnvValue(strings.TrimLeft(rawVal, " \t"))
 	}
-	return out
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("service: scan env file: %w", err)
+	}
+	return out, nil
 }
 
 // parsePOSIXEnvValue parses a single POSIX shell assignment RHS supporting concatenated
@@ -1590,35 +1593,53 @@ func UninstallWithForce(force bool) error {
 			}
 		}
 		_ = Stop()
-		_ = os.Remove(cfgPath)
-		_ = os.Remove(wrapperPath)
+		var errs []error
+		removeIfPresent := func(p string) {
+			if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, fmt.Errorf("remove %s: %w", p, err))
+			}
+		}
+		removeIfPresent(cfgPath)
+		removeIfPresent(wrapperPath)
 		if registeredHome != "" {
-			_ = os.Remove(filepath.Join(registeredHome, "runtime", "bcn.running"))
+			removeIfPresent(filepath.Join(registeredHome, "runtime", "bcn.running"))
 		}
 		if _, err := MigrateLegacyDarwinService(userHome, runNativeCmd); err != nil {
-			return err
+			errs = append(errs, err)
 		}
-		return nil
+		return errors.Join(errs...)
 
 	case "linux":
 		cfgPath := ServiceConfigPath("linux", userHome)
-		var registeredHome string
-		if raw, rerr := os.ReadFile(cfgPath); rerr == nil {
-			registeredHome = ParseRegisteredHomeDir("linux", string(raw))
+		raw, rerr := os.ReadFile(cfgPath)
+		if errors.Is(rerr, os.ErrNotExist) {
+			return nil
 		}
+		if rerr != nil {
+			return rerr
+		}
+		registeredHome := ParseRegisteredHomeDir("linux", string(raw))
 		if !force {
 			if err := requireManagedFile(cfgPath); err != nil {
 				return fmt.Errorf("%w; pass --force to remove it anyway", err)
 			}
 		}
-		_ = Stop()
-		_, _ = runNativeCmd("systemctl", "--user", "disable", "--now", SystemdUnit)
-		_ = os.Remove(cfgPath)
-		if registeredHome != "" {
-			_ = os.Remove(filepath.Join(registeredHome, "runtime", "bcn.running"))
+		var errs []error
+		if _, err := runNativeCmd("systemctl", "--user", "disable", "--now", SystemdUnit); err != nil {
+			errs = append(errs, fmt.Errorf("disable %s: %w", SystemdUnit, err))
 		}
-		_, _ = runNativeCmd("systemctl", "--user", "daemon-reload")
-		return nil
+		if err := os.Remove(cfgPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("remove %s: %w", cfgPath, err))
+		}
+		if registeredHome != "" {
+			if err := os.Remove(filepath.Join(registeredHome, "runtime", "bcn.running")); err != nil && !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, err)
+			}
+		}
+		if _, err := runNativeCmd("systemctl", "--user", "daemon-reload"); err != nil {
+			errs = append(errs, fmt.Errorf("systemd daemon-reload: %w", err))
+		}
+		return errors.Join(errs...)
 
 	case "windows":
 		info, err := queryWindowsTaskInfo()
@@ -1641,20 +1662,25 @@ func UninstallWithForce(force bool) error {
 		if err := stopWindowsServiceWithInfo(userHome, info); err != nil {
 			return err
 		}
+		var errs []error
 		if info.Exists {
 			if _, err := runNativeCmd("schtasks", "/Delete", "/TN", windowsTaskFullName(), "/F"); err != nil {
-				return err
+				errs = append(errs, err)
 			}
 		}
 		for _, p := range []string{xmlPath, vbsPath, ps1Path, legacyPS1, filepath.Join(homeDir, "runtime", "bcn.running.exe")} {
-			_ = os.Remove(p)
+			if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, fmt.Errorf("remove %s: %w", p, err))
+			}
 		}
 		if extraLegacy := ExtractLegacyWindowsScriptPath(info.Arguments); extraLegacy != "" && !strings.EqualFold(extraLegacy, legacyPS1) {
 			if raw, rerr := os.ReadFile(extraLegacy); rerr == nil && (force || IsManagedContent(raw)) {
-				_ = os.Remove(extraLegacy)
+				if err := os.Remove(extraLegacy); err != nil && !errors.Is(err, os.ErrNotExist) {
+					errs = append(errs, fmt.Errorf("remove %s: %w", extraLegacy, err))
+				}
 			}
 		}
-		return nil
+		return errors.Join(errs...)
 
 	default:
 		return fmt.Errorf("service: unsupported OS %s", runtime.GOOS)
@@ -1698,7 +1724,8 @@ func Start() error {
 		if _, err := os.Stat(cfgPath); errors.Is(err, os.ErrNotExist) {
 			return ErrNotInstalled
 		}
-		_, err := runNativeCmd("systemctl", "--user", "start", SystemdUnit)
+		// 0.3 parity (service.py:605-613, 850-862, F88): restart already-running service so new config/binary takes effect.
+		_, err := runNativeCmd("systemctl", "--user", "restart", SystemdUnit)
 		return err
 
 	case "windows":
@@ -1708,6 +1735,10 @@ func Start() error {
 		}
 		if !info.Exists {
 			return ErrNotInstalled
+		}
+		// 0.3 parity (service.py:609-611, 850-862, F88): stop before start so running instance restarts.
+		if err := stopWindowsServiceWithInfo(userHome, info); err != nil {
+			return err
 		}
 		_, err = runNativeCmd("schtasks", "/Run", "/TN", windowsTaskFullName())
 		return err

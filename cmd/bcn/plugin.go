@@ -11,6 +11,8 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/yuchanns/bazaar-compute-node/internal/node/ipc"
+	"github.com/yuchanns/bazaar-compute-node/internal/node/orchestrator"
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
 )
 
@@ -462,10 +464,13 @@ func newPluginApproveCmd(env CLIEnv, getStore func() (*plugin.PackageStore, erro
 	return cmd
 }
 
-func pluginReferencesInConfig(ctx context.Context, home, configPath, pluginID string) []string {
+// pluginReferencesInConfig inspects configured agents and bridges for active references to pluginID.
+// 0.3 parity (manager/service.py:423-480, F77): config read/parse errors MUST propagate so callers
+// never mistake a broken config for "no references".
+func pluginReferencesInConfig(ctx context.Context, home, configPath, pluginID string) ([]string, error) {
 	cfg, err := loadConfiguredConfig(ctx, home, configPath)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("check plugin references in configuration: %w", err)
 	}
 	var refs []string
 	for _, a := range cfg.Agents {
@@ -485,7 +490,50 @@ func pluginReferencesInConfig(ctx context.Context, home, configPath, pluginID st
 			refs = append(refs, fmt.Sprintf("bridge %q", b.ID))
 		}
 	}
-	return refs
+	return refs, nil
+}
+
+// notifyPluginStateChange triggers an online config.reload when a node is running for home,
+// returning whether the change still requires a node restart to take full effect (0.3 parity F78).
+func notifyPluginStateChange(ctx context.Context, home, pluginID string) (pendingRestart bool, detail string) {
+	if strings.TrimSpace(home) == "" {
+		return false, ""
+	}
+	var info nodeInfoResp
+	online, err := ipc.CallAdmin(ctx, home, "node.info", nil, &info)
+	if !online {
+		return false, ""
+	}
+	if err != nil {
+		return true, err.Error()
+	}
+	if ok, reloadErr := ipc.CallAdmin(ctx, home, "config.reload", nil, nil); ok && reloadErr != nil {
+		return true, reloadErr.Error()
+	}
+	// Check whether any live agent channel/harness or bridge is still running this plugin.
+	for _, b := range info.Bridges {
+		if b.PluginID == pluginID {
+			return true, fmt.Sprintf("bridge %q is still running %s", b.ID, pluginID)
+		}
+	}
+	var actResp struct {
+		Agents []orchestrator.AgentActivity `json:"agents"`
+	}
+	if ok, actErr := ipc.CallAdmin(ctx, home, "agents.activity", map[string]any{"refreshQuota": false}, &actResp); ok && actErr == nil {
+		for _, a := range actResp.Agents {
+			for _, ch := range a.Channels {
+				if ch.PluginID == pluginID {
+					return true, fmt.Sprintf("agent %q channel %q is still running %s", a.Name, ch.ID, pluginID)
+				}
+			}
+			for _, rt := range a.Runtimes {
+				if rt.PluginID == pluginID {
+					return true, fmt.Sprintf("agent %q harness %q is still running %s", a.Name, rt.ID, pluginID)
+				}
+			}
+		}
+	}
+	return false, ""
 }
 
 func newPluginEnableCmd(env CLIEnv, resolveHome func() (string, error), configPath *string, getStore func() (*plugin.PackageStore, error), enable bool) *cobra.Command {
@@ -501,11 +549,17 @@ func newPluginEnableCmd(env CLIEnv, resolveHome func() (string, error), configPa
 		Short: short,
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			home, err := resolveHome()
+			if err != nil {
+				return err
+			}
 			if !enable && !force {
-				if home, herr := resolveHome(); herr == nil {
-					if refs := pluginReferencesInConfig(cmd.Context(), home, *configPath, args[0]); len(refs) > 0 {
-						return fmt.Errorf("plugin %q is still referenced by %s (reconfigure first or pass --force)", args[0], strings.Join(refs, ", "))
-					}
+				refs, err := pluginReferencesInConfig(cmd.Context(), home, *configPath, args[0])
+				if err != nil {
+					return err
+				}
+				if len(refs) > 0 {
+					return fmt.Errorf("plugin %q is still referenced by %s (reconfigure first or pass --force)", args[0], strings.Join(refs, ", "))
 				}
 			}
 			store, err := getStore()
@@ -520,6 +574,15 @@ func newPluginEnableCmd(env CLIEnv, resolveHome func() (string, error), configPa
 				action = "Disabled"
 			}
 			ui := newCLIUI(env, cmd.OutOrStdout())
+			pendingRestart, detail := notifyPluginStateChange(cmd.Context(), home, args[0])
+			if pendingRestart {
+				if detail != "" {
+					ui.printf("%s %s (pending_restart: %s; changes will take effect on next restart).\n", action, args[0], detail)
+				} else {
+					ui.printf("%s %s (pending_restart: changes will take effect on next restart).\n", action, args[0])
+				}
+				return nil
+			}
 			ui.printf("%s %s.\n", action, args[0])
 			return nil
 		},
@@ -537,11 +600,17 @@ func newPluginRemoveCmd(env CLIEnv, resolveHome func() (string, error), configPa
 		Short: "Remove an installed plugin",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			home, err := resolveHome()
+			if err != nil {
+				return err
+			}
 			if !force {
-				if home, herr := resolveHome(); herr == nil {
-					if refs := pluginReferencesInConfig(cmd.Context(), home, *configPath, args[0]); len(refs) > 0 {
-						return fmt.Errorf("plugin %q is still referenced by %s (reconfigure first or pass --force)", args[0], strings.Join(refs, ", "))
-					}
+				refs, err := pluginReferencesInConfig(cmd.Context(), home, *configPath, args[0])
+				if err != nil {
+					return err
+				}
+				if len(refs) > 0 {
+					return fmt.Errorf("plugin %q is still referenced by %s (reconfigure first or pass --force)", args[0], strings.Join(refs, ", "))
 				}
 			}
 			store, err := getStore()
@@ -552,6 +621,15 @@ func newPluginRemoveCmd(env CLIEnv, resolveHome func() (string, error), configPa
 				return err
 			}
 			ui := newCLIUI(env, cmd.OutOrStdout())
+			pendingRestart, detail := notifyPluginStateChange(cmd.Context(), home, args[0])
+			if pendingRestart {
+				if detail != "" {
+					ui.printf("Removed %s (pending_restart: %s; changes will take effect on next restart).\n", args[0], detail)
+				} else {
+					ui.printf("Removed %s (pending_restart: changes will take effect on next restart).\n", args[0])
+				}
+				return nil
+			}
 			ui.printf("Removed %s.\n", args[0])
 			return nil
 		},

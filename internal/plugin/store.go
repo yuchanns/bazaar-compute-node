@@ -640,6 +640,9 @@ func (s *PackageStore) SetOverrides(id string, overrides PermissionOverrides) er
 }
 
 // Remove deletes an installed plugin's receipt and package directory.
+// The package directory is moved aside into staging before updating receipts.json so
+// receipt persistence failure can roll back cleanly and post-commit cleanup failures
+// preserve the committed stage without leaving an orphaned active package directory.
 func (s *PackageStore) Remove(id string) error {
 	unlock, err := s.lockStore()
 	if err != nil {
@@ -654,12 +657,35 @@ func (s *PackageStore) Remove(id string) error {
 	if _, ok := rf.Receipts[id]; !ok {
 		return fmt.Errorf("%w: %s", ErrNotInstalled, id)
 	}
+
+	pkgDir := s.PackageDir(id)
+	var stagedRemoveDir string
+	if _, statErr := os.Stat(pkgDir); statErr == nil {
+		if err := os.MkdirAll(s.StagingDir(), 0o700); err != nil {
+			return fmt.Errorf("plugin: prepare staging dir for remove: %w", err)
+		}
+		stagedRemoveDir = filepath.Join(s.StagingDir(), fmt.Sprintf("removing-%s-%d", id, time.Now().UnixNano()))
+		if err := os.Rename(pkgDir, stagedRemoveDir); err != nil {
+			return fmt.Errorf("plugin: stage package dir for removal: %w", err)
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("plugin: stat package dir: %w", statErr)
+	}
+
 	delete(rf.Receipts, id)
 	if err := s.saveReceipts(rf); err != nil {
+		if stagedRemoveDir != "" {
+			if rbErr := os.Rename(stagedRemoveDir, pkgDir); rbErr != nil {
+				return fmt.Errorf("plugin: persist receipts after remove (rollback failed: %v): %w", rbErr, err)
+			}
+			return fmt.Errorf("plugin: persist receipts after remove (rolled back): %w", err)
+		}
 		return err
 	}
-	if err := os.RemoveAll(s.PackageDir(id)); err != nil {
-		return fmt.Errorf("plugin: remove package dir: %w", err)
+	if stagedRemoveDir != "" {
+		if err := os.RemoveAll(stagedRemoveDir); err != nil {
+			return fmt.Errorf("plugin: receipt removed for %q, but remove staged package dir %s failed: %w", id, stagedRemoveDir, err)
+		}
 	}
 	return nil
 }
@@ -803,19 +829,35 @@ func (s *PackageStore) atomicReplacePackage(rf *receiptsFile, id, stagedPath str
 	}
 
 	if err := os.Rename(newPath, dstPath); err != nil {
-		_ = os.Remove(newPath)
+		var rollbackErrs []error
+		if rmErr := os.Remove(newPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			rollbackErrs = append(rollbackErrs, fmt.Errorf("remove staged new package: %w", rmErr))
+		}
 		if hadExisting {
-			_ = os.Rename(bakPath, dstPath)
+			if rbErr := os.Rename(bakPath, dstPath); rbErr != nil {
+				rollbackErrs = append(rollbackErrs, fmt.Errorf("restore backup package: %w", rbErr))
+			}
+		}
+		if len(rollbackErrs) > 0 {
+			return fmt.Errorf("plugin: activate new package (rollback failed: %v): %w", errors.Join(rollbackErrs...), err)
 		}
 		return fmt.Errorf("plugin: activate new package: %w", err)
 	}
 
 	rf.Receipts[id] = receipt
 	if err := s.saveReceipts(rf); err != nil {
-		// Roll back archive replacement on receipt write failure.
-		_ = os.Remove(dstPath)
+		// Roll back archive replacement on receipt write failure; report rollback errors faithfully.
+		var rollbackErrs []error
+		if rmErr := os.Remove(dstPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			rollbackErrs = append(rollbackErrs, fmt.Errorf("remove new package: %w", rmErr))
+		}
 		if hadExisting {
-			_ = os.Rename(bakPath, dstPath)
+			if rbErr := os.Rename(bakPath, dstPath); rbErr != nil {
+				rollbackErrs = append(rollbackErrs, fmt.Errorf("restore backup package: %w", rbErr))
+			}
+		}
+		if len(rollbackErrs) > 0 {
+			return fmt.Errorf("plugin: persist receipts (rollback failed: %v): %w", errors.Join(rollbackErrs...), err)
 		}
 		return fmt.Errorf("plugin: persist receipts (rolled back): %w", err)
 	}

@@ -352,6 +352,11 @@ func (s *pluginActorService) Init(actor *spnrt.Actor, launchToken string) error 
 			return err
 		}
 	}
+	if allowModule("bazaar.audit") {
+		if err := preloadMap("bazaar.audit", host.NewAuditNamespace(state, spec.arc.Manifest.ID, spec.instID, inst.redactor, spec.cfg.AuditSink)); err != nil {
+			return err
+		}
+	}
 	if allowModule("bazaar.secrets") {
 		if err := preloadMap("bazaar.secrets", host.NewSecretsNamespace(spec.cfg.Secrets, inst.redactor)); err != nil {
 			return err
@@ -418,6 +423,11 @@ func (s *pluginActorService) Init(actor *spnrt.Actor, launchToken string) error 
 
 	if allowModule("bazaar.api") && spec.cfg.HostAPIHandler != nil {
 		if err := host.RegisterHostAPIModuleWithChecker(loop, spec.instCtx, policy.PluginID, policy.Kind, policy.InstanceID, checker, spec.cfg.HostAPIHandler); err != nil {
+			return err
+		}
+	}
+	if allowModule("bazaar.review") && spec.cfg.ReviewStatusLookup != nil {
+		if err := host.RegisterReviewModule(loop, spec.instCtx, spec.cfg.ReviewStatusLookup); err != nil {
 			return err
 		}
 	}

@@ -436,13 +436,28 @@ func (ar *agentRuntime) openHarnessSession(
 	resumeID := strings.TrimSpace(resumeThreadID)
 	var recoveringSID, recoveringToken string
 
+	closeRecovering := func(sid, tok string) {
+		if tok != "" && ar.orch.ipcServer != nil {
+			ar.orch.ipcServer.RevokeToken(tok)
+		}
+		if sid == "" || slot == nil || slot.adapter == nil {
+			return
+		}
+		// 0.3 parity (loop.py:695-767, F11): cleanup teardown uses the full 600s
+		// close budget asynchronously tracked on slot.pendingTeardowns & ar.teardownWg.
+		slot.pendingTeardowns.Add(1)
+		ar.teardownWg.Go(func() {
+			defer slot.pendingTeardowns.Add(-1)
+			cctx, ccancel := context.WithTimeout(context.Background(), defaultCloseSessionTimeout)
+			_ = slot.adapter.CloseSession(cctx, sid)
+			ccancel()
+		})
+	}
+
 	for attempt := 0; attempt <= retries; attempt++ {
 		if ctx.Err() != nil {
 			if recoveringSID != "" {
-				cctx, ccancel := context.WithTimeout(context.Background(), 15*time.Second)
-				_ = slot.adapter.CloseSession(cctx, recoveringSID)
-				ccancel()
-				ar.orch.ipcServer.RevokeToken(recoveringToken)
+				closeRecovering(recoveringSID, recoveringToken)
 			}
 			return openedSession{}, ctx.Err()
 		}
@@ -547,10 +562,7 @@ func (ar *agentRuntime) openHarnessSession(
 			recRes, recErr := ar.reconcileHarnessSession(ctx, actorID, slot, recSID, "")
 			if recErr == nil && recRes.Status == "confirmed" {
 				if recRes.RecoveredTurn {
-					cctx, ccancel := context.WithTimeout(context.Background(), 15*time.Second)
-					_ = slot.adapter.CloseSession(cctx, recSID)
-					ccancel()
-					ar.orch.ipcServer.RevokeToken(token)
+					closeRecovering(recSID, token)
 					return openedSession{}, errors.New("session establishment recovered an active turn")
 				}
 				provThread := recRes.ResolvedProviderThreadID()
@@ -583,18 +595,14 @@ func (ar *agentRuntime) openHarnessSession(
 				recoveringSID = recSID
 				recoveringToken = token
 			} else {
-				cctx, ccancel := context.WithTimeout(context.Background(), 15*time.Second)
-				_ = slot.adapter.CloseSession(cctx, recSID)
-				ccancel()
+				closeRecovering(recSID, "")
 			}
 		} else if sf, ok := errors.AsType[*harness.SessionFailureError](openErr); ok && sf.Reconcile {
 			recSID := sf.SessionID
 			if recSID == "" {
 				recSID = sessionID
 			}
-			cctx, ccancel := context.WithTimeout(context.Background(), 15*time.Second)
-			_ = slot.adapter.CloseSession(cctx, recSID)
-			ccancel()
+			closeRecovering(recSID, "")
 		}
 
 		if !keepRecovering {
@@ -623,10 +631,7 @@ func (ar *agentRuntime) openHarnessSession(
 		if jitterMs > 0 {
 			if err := ar.orch.wheel.Sleep(ctx, time.Duration(jitterMs)*time.Millisecond); err != nil {
 				if recoveringSID != "" {
-					cctx, ccancel := context.WithTimeout(context.Background(), 15*time.Second)
-					_ = slot.adapter.CloseSession(cctx, recoveringSID)
-					ccancel()
-					ar.orch.ipcServer.RevokeToken(recoveringToken)
+					closeRecovering(recoveringSID, recoveringToken)
 				}
 				return openedSession{}, err
 			}
@@ -634,10 +639,7 @@ func (ar *agentRuntime) openHarnessSession(
 	}
 
 	if recoveringSID != "" {
-		cctx, ccancel := context.WithTimeout(context.Background(), 15*time.Second)
-		_ = slot.adapter.CloseSession(cctx, recoveringSID)
-		ccancel()
-		ar.orch.ipcServer.RevokeToken(recoveringToken)
+		closeRecovering(recoveringSID, recoveringToken)
 	}
 	if lastErr == nil {
 		lastErr = errors.New("harness session failed to open")

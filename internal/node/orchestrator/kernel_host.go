@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -450,6 +451,14 @@ func (h *bcnHostService) Dispatch(actor *spnrt.Actor, msg *spnrt.Message) error 
 		h.reply(actor, source, session, int64(tid))
 		return nil
 
+	case "timer_max_delay_ms":
+		maxMs := int64(0)
+		if h.kernel != nil && h.kernel.orch != nil && h.kernel.orch.wheel != nil {
+			maxMs = h.kernel.orch.wheel.MaxDelay().Milliseconds()
+		}
+		h.reply(actor, source, session, maxMs)
+		return nil
+
 	case "timer_cancel":
 		tid := asUint64(argAt(args, 0))
 		if raw, ok := h.kernel.timers.LoadAndDelete(tid); ok {
@@ -529,7 +538,18 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 			clientMsgID = primary.message.ID
 		}
 		turnID := "turn-" + clientMsgID
-		if exists, herr := ar.hasRuntimeAttempt(ctx, turnID); herr == nil && exists {
+		exists, herr := ar.hasRuntimeAttempt(ctx, turnID)
+		if herr != nil {
+			// 0.3 parity (loop.py:1260-1274, F10): never proceed when runtime_attempts lookup fails.
+			o.logger.Error("runtime_attempts lookup failed; aborting turn",
+				slog.String("source", "orchestrator"),
+				slog.String("agent_id", agentID),
+				slog.String("turn_id", turnID),
+				slog.String("error", herr.Error()),
+			)
+			return []any{map[string]any{"skip": true, "error": herr.Error()}, stringMapToAny(prevNotices)}
+		}
+		if exists {
 			return []any{map[string]any{"skip": true}, stringMapToAny(prevNotices)}
 		}
 
@@ -667,10 +687,21 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 		sessionID := asString(argAt(args, 2))
 		clientMsgID := asString(argAt(args, 3))
 		actorID := asString(argAt(args, 4))
-		if ar := o.lookupAgent(agentID); ar != nil {
-			_ = ar.recordRuntimeAttempt(h.kernel.actorCtx(ar.ctx, agentID, actorID), turnID, sessionID, clientMsgID)
+		ar := o.lookupAgent(agentID)
+		if ar == nil {
+			return []any{false, "agent runtime unavailable"}
 		}
-		return []any{true}
+		if err := ar.recordRuntimeAttempt(h.kernel.actorCtx(ar.ctx, agentID, actorID), turnID, sessionID, clientMsgID); err != nil {
+			// 0.3 parity (loop.py:1353-1370, F10): propagate write failure so the turn does not start.
+			o.logger.Error("record_runtime_attempt failed; aborting turn",
+				slog.String("source", "orchestrator"),
+				slog.String("agent_id", agentID),
+				slog.String("turn_id", turnID),
+				slog.String("error", err.Error()),
+			)
+			return []any{false, err.Error()}
+		}
+		return []any{true, ""}
 
 	case "begin_turn_attempt":
 		agentID := asString(argAt(args, 0))
@@ -809,17 +840,9 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 			// CancelInteraction and clean up immediately.
 			ta.cancel()
 			if waitUnwind {
-				done := make(chan struct{})
-				go func() {
-					ta.startWg.Wait()
-					close(done)
-				}()
-				unwind := time.NewTimer(300 * time.Millisecond)
-				select {
-				case <-done:
-				case <-unwind.C:
-				}
-				unwind.Stop()
+				// 0.3 parity (loop.py:1203-1207, F49): wait for startTurn stream close
+				// to complete without an artificial 300ms cutoff before publishing stream.closed.
+				ta.startWg.Wait()
 			}
 			h.kernel.clearActiveAttempt(ta.agentID, ta.actorID, ta)
 			pluginID := ""
@@ -921,28 +944,40 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 			o.cancelPendingApprovalsForSession(agentID, sessionID, "session_closed")
 		}
 		slot := h.kernel.lookupSlot(slotGen)
+		ar := o.lookupAgent(agentID)
+		// 0.3 parity (loop.py:695-767, F11): actor transitions to Dormant immediately while
+		// session teardown runs asynchronously with the full 600s budget tracked on slot.pendingTeardowns.
 		if slot != nil && slot.adapter != nil {
 			evCtx := h.kernel.actorCtx(context.Background(), agentID, actorID)
-			_, _ = o.events.Publish(evCtx, "harness.session.stopping", agentID, actorID, pluginID, map[string]any{
-				"sessionId": sessionID,
-				"harnessId": slotID,
-			})
-			closeBase, baseCancel := h.opCtx(evCtx)
-			closeCtx, cancel := context.WithTimeout(closeBase, defaultCloseSessionTimeout)
-			closeErr := slot.adapter.CloseSession(closeCtx, sessionID)
-			cancel()
-			baseCancel()
-			if closeErr != nil {
-				_, _ = o.events.Publish(evCtx, "harness.session.stop.failed", agentID, actorID, pluginID, map[string]any{
+			slot.pendingTeardowns.Add(1)
+			runClose := func() {
+				defer slot.pendingTeardowns.Add(-1)
+				_, _ = o.events.Publish(evCtx, "harness.session.stopping", agentID, actorID, pluginID, map[string]any{
 					"sessionId": sessionID,
 					"harnessId": slotID,
-					"error":     closeErr.Error(),
 				})
+				closeBase, baseCancel := h.opCtx(evCtx)
+				closeCtx, cancel := context.WithTimeout(closeBase, defaultCloseSessionTimeout)
+				closeErr := slot.adapter.CloseSession(closeCtx, sessionID)
+				cancel()
+				baseCancel()
+				if closeErr != nil {
+					_, _ = o.events.Publish(evCtx, "harness.session.stop.failed", agentID, actorID, pluginID, map[string]any{
+						"sessionId": sessionID,
+						"harnessId": slotID,
+						"error":     closeErr.Error(),
+					})
+				} else {
+					_, _ = o.events.Publish(evCtx, "harness.session.stopped", agentID, actorID, pluginID, map[string]any{
+						"sessionId": sessionID,
+						"harnessId": slotID,
+					})
+				}
+			}
+			if ar != nil {
+				ar.teardownWg.Go(runClose)
 			} else {
-				_, _ = o.events.Publish(evCtx, "harness.session.stopped", agentID, actorID, pluginID, map[string]any{
-					"sessionId": sessionID,
-					"harnessId": slotID,
-				})
+				go runClose()
 			}
 		}
 		return []any{true}
@@ -1175,22 +1210,43 @@ func (o *Orchestrator) snapshotAgentActors(ctx context.Context, agentID string) 
 	return out
 }
 
-func (o *Orchestrator) isHarnessBusy(ctx context.Context, agentID string, slotGen uint64) bool {
-	qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	res, err := o.supervisorCall(qctx, "is_harness_busy", agentID, int64(slotGen))
+func (o *Orchestrator) isAgentBusy(ctx context.Context, agentID string) bool {
+	res, err := o.supervisorCall(ctx, "is_agent_busy", agentID)
 	if err != nil || len(res) == 0 {
-		return false
+		// 0.3 parity (F03): query errors fail safe as busy, never idle.
+		return true
 	}
 	return asBool(res[0])
 }
 
-func (o *Orchestrator) isChannelBusy(ctx context.Context, agentID, channelID string, channelGen uint64) bool {
-	qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	res, err := o.supervisorCall(qctx, "is_channel_busy", agentID, channelID, int64(channelGen))
+func (o *Orchestrator) isHarnessBusy(ctx context.Context, agentID string, slot *harnessSlot) bool {
+	if slot != nil && slot.pendingTeardowns.Load() > 0 {
+		return true
+	}
+	var slotGen uint64
+	if slot != nil {
+		slotGen = slot.gen
+	}
+	res, err := o.supervisorCall(ctx, "is_harness_busy", agentID, int64(slotGen))
 	if err != nil || len(res) == 0 {
-		return false
+		// 0.3 parity (F03): query errors fail safe as busy, never idle.
+		return true
+	}
+	if asBool(res[0]) {
+		return true
+	}
+	// Re-check pendingTeardowns because is_harness_busy may have just started an async close_session.
+	if slot != nil && slot.pendingTeardowns.Load() > 0 {
+		return true
+	}
+	return false
+}
+
+func (o *Orchestrator) isChannelBusy(ctx context.Context, agentID, channelID string, channelGen uint64) bool {
+	res, err := o.supervisorCall(ctx, "is_channel_busy", agentID, channelID, int64(channelGen))
+	if err != nil || len(res) == 0 {
+		// 0.3 parity (F03): query errors fail safe as busy, never idle.
+		return true
 	}
 	return asBool(res[0])
 }

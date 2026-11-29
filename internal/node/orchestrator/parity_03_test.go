@@ -974,22 +974,24 @@ func TestSandboxHotReloadDrainDuplicateBotIdentityAndAttachmentSanitize03Parity(
 		t.Fatalf("expected 2 materialized attachments, checked %d", checkedAtts)
 	}
 
-	// 3. Hot-reload Sandbox while turn 1 is STILL blocked: ApplyConfig must WAIT for drain!
+	// 3. Hot-reload Sandbox while turn 1 is STILL blocked: ApplyConfig schedules async restart
+	// settling (0.3 parity F08) so the live agent finishes turn 1 before restarting.
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseTurn) }) }
+	t.Cleanup(release)
+
 	nextCfg := cfg
 	nextCfg.Agents = []config.AgentConfig{cfg.Agents[0]}
 	nextCfg.Agents[0].Sandbox = config.SandboxDangerFullAccess
 	nextCfg.Agents[0].Channels = []config.PluginConfig{cfg.Agents[0].Channels[0]}
 
-	reloadDone := make(chan error, 1)
-	go func() {
-		reloadDone <- orch.ApplyConfig(t.Context(), nextCfg)
-	}()
+	if err := orch.ApplyConfig(t.Context(), nextCfg); err != nil {
+		t.Fatalf("ApplyConfig(Sandbox) failed: %v", err)
+	}
 
 	time.Sleep(150 * time.Millisecond)
-	select {
-	case err := <-reloadDone:
-		t.Fatalf("ApplyConfig returned early instead of draining active turn on Sandbox change: %v", err)
-	default:
+	if chSrv1.disconnectCount() != 0 {
+		t.Fatalf("expected live agent channel to stay connected while active turn drains, got %d disconnects", chSrv1.disconnectCount())
 	}
 
 	// Outbound bcc message send WITH workspace attachment must STILL succeed during Sandbox drain,
@@ -1022,15 +1024,10 @@ func TestSandboxHotReloadDrainDuplicateBotIdentityAndAttachmentSanitize03Parity(
 		}
 	}
 
-	close(releaseTurn)
-	select {
-	case err := <-reloadDone:
-		if err != nil {
-			t.Fatalf("ApplyConfig(Sandbox) failed: %v", err)
-		}
-	case <-time.After(4 * time.Second):
-		t.Fatal("timed out waiting for ApplyConfig(Sandbox) after turn finished")
-	}
+	release()
+	waitUntil(t, 4*time.Second, func() bool {
+		return chSrv1.disconnectCount() >= 1
+	}, "old agent channel disconnected on deferred sandbox restart")
 }
 
 // Independent audit verification test from @gobugobot (R04 / I03):

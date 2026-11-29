@@ -45,6 +45,28 @@ type LogEntry struct {
 // LogSink receives redacted structured logs from plugin instances.
 type LogSink func(entry LogEntry)
 
+// AuditEntry is a structured audit event emitted by a plugin via bazaar.audit.emit.
+type AuditEntry struct {
+	PluginID     string         `json:"pluginId"`
+	InstanceID   string         `json:"instanceId"`
+	Type         string         `json:"type"`
+	Level        string         `json:"level,omitempty"`
+	OccurredAtMs int64          `json:"occurredAtMs,omitempty"`
+	MonotonicNs  int64          `json:"monotonicNs,omitempty"`
+	Context      map[string]any `json:"context,omitempty"`
+	Payload      map[string]any `json:"payload,omitempty"`
+	Error        map[string]any `json:"error,omitempty"`
+}
+
+// AuditSink receives redacted structured audit events from plugin instances.
+type AuditSink func(entry AuditEntry)
+
+var monotonicOrigin = time.Now()
+
+func monotonicNowNs() int64 {
+	return time.Since(monotonicOrigin).Nanoseconds()
+}
+
 // Redactor replaces known secret strings with "[REDACTED]" before logging.
 type Redactor struct {
 	secrets atomic.Pointer[[]string]
@@ -161,6 +183,82 @@ func NewLogNamespace(_ *moelua.State, pluginID, instanceID string, redactor *Red
 		"info":  emit("info"),
 		"warn":  emit("warn"),
 		"error": emit("error"),
+	}
+}
+
+// NewAuditNamespace exposes bazaar.audit.emit(eventType, payload, opts) with automatic secret redaction.
+func NewAuditNamespace(_ *moelua.State, pluginID, instanceID string, redactor *Redactor, sink AuditSink) map[string]any {
+	emit := moelua.GoFunc1(func(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
+		eventType, err := luatask.ArgString(s, args, 0)
+		if err != nil || strings.TrimSpace(eventType) == "" {
+			return moelua.Nil(), errors.New("bazaar.audit.emit: event type is required")
+		}
+		if sink == nil {
+			return moelua.Nil(), nil
+		}
+		entry := AuditEntry{
+			PluginID:     pluginID,
+			InstanceID:   instanceID,
+			Type:         strings.TrimSpace(eventType),
+			OccurredAtMs: time.Now().UnixMilli(),
+			MonotonicNs:  monotonicNowNs(),
+		}
+		if pv := luatask.Arg(args, 1); pv.IsTable() {
+			if raw, err := luatask.ToGo(s, pv); err == nil {
+				if m, ok := raw.(map[string]any); ok {
+					if redacted, ok := redactor.RedactValue(m).(map[string]any); ok {
+						entry.Payload = redacted
+					}
+				}
+			}
+		}
+		if ov := luatask.Arg(args, 2); ov.IsTable() {
+			if raw, err := luatask.ToGo(s, ov); err == nil {
+				if opts, ok := raw.(map[string]any); ok {
+					if lvl, ok := opts["level"].(string); ok && strings.TrimSpace(lvl) != "" {
+						entry.Level = strings.TrimSpace(lvl)
+					}
+					if v, ok := opts["occurredAtMs"]; ok {
+						if ms, ok := toFloat(v); ok && ms > 0 {
+							entry.OccurredAtMs = int64(ms)
+						}
+					} else if v, ok := opts["occurred_at_ms"]; ok {
+						if ms, ok := toFloat(v); ok && ms > 0 {
+							entry.OccurredAtMs = int64(ms)
+						}
+					}
+					if v, ok := opts["monotonicNs"]; ok {
+						if ns, ok := toFloat(v); ok && ns > 0 {
+							entry.MonotonicNs = int64(ns)
+						}
+					} else if v, ok := opts["monotonic_ns"]; ok {
+						if ns, ok := toFloat(v); ok && ns > 0 {
+							entry.MonotonicNs = int64(ns)
+						}
+					}
+					if ctxMap, ok := opts["context"].(map[string]any); ok {
+						if redacted, ok := redactor.RedactValue(ctxMap).(map[string]any); ok {
+							entry.Context = redacted
+						}
+					}
+					switch errVal := opts["error"].(type) {
+					case map[string]any:
+						if redacted, ok := redactor.RedactValue(errVal).(map[string]any); ok {
+							entry.Error = redacted
+						}
+					case string:
+						if strings.TrimSpace(errVal) != "" {
+							entry.Error = map[string]any{"message": redactor.RedactString(errVal)}
+						}
+					}
+				}
+			}
+		}
+		sink(entry)
+		return moelua.Nil(), nil
+	})
+	return map[string]any{
+		"emit": emit,
 	}
 }
 
@@ -608,6 +706,9 @@ func NewTimeNamespace() map[string]any {
 	return map[string]any{
 		"nowMs": moelua.GoFunc1(func(_ *moelua.State, _ []moelua.Value) (moelua.Value, error) {
 			return moelua.Int(time.Now().UnixMilli()), nil
+		}),
+		"monotonicNs": moelua.GoFunc1(func(_ *moelua.State, _ []moelua.Value) (moelua.Value, error) {
+			return moelua.Int(monotonicNowNs()), nil
 		}),
 		"isoNow": moelua.GoFunc1(func(s *moelua.State, _ []moelua.Value) (moelua.Value, error) {
 			return s.TryString(time.Now().UTC().Format(time.RFC3339Nano))
@@ -1396,6 +1497,54 @@ func RegisterCollectionsModule(
 // HostAPIHandler handles authorized bazaar.api.call(method, params) invocations from bridge/extension plugins.
 type HostAPIHandler func(ctx context.Context, method string, params map[string]any) (any, error)
 
+// ReviewStatusLookup queries the persisted review status ("approved", "pending", "denied") for a
+// conversation key scoped strictly to the owning channel plugin instance (F126/F135).
+type ReviewStatusLookup func(ctx context.Context, conversationKey string) (string, bool, error)
+
+// RegisterReviewModule registers the lazy "bazaar.review" read-only module into package.preload.
+func RegisterReviewModule(loop *luatask.Loop, ctx context.Context, lookup ReviewStatusLookup) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return luatask.WrapError(loop.State().Preload("bazaar.review", func(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+		tbl, err := s.TryNewTable(0, 1)
+		if err != nil {
+			return nil, luatask.WrapError(err)
+		}
+		pin := s.Pin(tbl.Value())
+		defer pin.Release()
+
+		if err := loop.SetSimpleAsyncMethod(tbl, "status", "bazaar.review.status", func(s *moelua.State, args []moelua.Value) (int64, error) {
+			if lookup == nil {
+				return 0, errors.New("bazaar.review: lookup not configured")
+			}
+			key, err := luatask.ArgString(s, args, 0)
+			if err != nil || strings.TrimSpace(key) == "" {
+				return 0, errors.New("bazaar.review.status: conversationKey is required")
+			}
+			callCtx := loop.CurrentCallContext()
+			opID, resolve := loop.NewAsyncOp()
+			go func() {
+				status, found, err := lookup(callCtx, key)
+				if err != nil {
+					luatask.ResolveErr(resolve, err)
+					return
+				}
+				luatask.ResolveValue(resolve, func(s *moelua.State) (moelua.Value, error) {
+					if !found || status == "" {
+						return moelua.Nil(), nil
+					}
+					return s.TryString(status)
+				})
+			}()
+			return opID, nil
+		}); err != nil {
+			return nil, err
+		}
+		return []moelua.Value{tbl.Value()}, nil
+	}))
+}
+
 // RegisterHostAPIModule registers the lazy "bazaar.api" module into package.preload
 // with static scope allowlist enforcement.
 func RegisterHostAPIModule(loop *luatask.Loop, ctx context.Context, grantedScopes []string, handler HostAPIHandler) error {
@@ -1447,10 +1596,39 @@ func RegisterHostAPIModuleWithChecker(loop *luatask.Loop, ctx context.Context, p
 					return 0, fmt.Errorf("bazaar.api.call: params: %w", err)
 				}
 			}
+			var timeout time.Duration
+			hasTimeout := false
+			if ov := luatask.Arg(args, 2); ov.IsTable() {
+				if tv := s.TableOf(ov).GetString("timeoutMs"); !tv.IsNil() {
+					hasTimeout = true
+					var ms float64
+					switch {
+					case tv.IsInt():
+						ms = float64(tv.Int())
+					case tv.IsFloat():
+						ms = tv.Float()
+					default:
+						return 0, errors.New("bazaar.api.call: opts.timeoutMs must be a number")
+					}
+					if math.IsNaN(ms) || math.IsInf(ms, 0) {
+						return 0, errors.New("bazaar.api.call: opts.timeoutMs must be finite")
+					}
+					if ms <= 0 {
+						return 0, context.DeadlineExceeded
+					}
+					timeout = time.Duration(ms * float64(time.Millisecond))
+				}
+			}
 			callCtx := loop.CurrentCallContext()
 			opID, resolve := loop.NewAsyncOp()
 			go func() {
-				res, err := handler(callCtx, method, params)
+				reqCtx := callCtx
+				if hasTimeout {
+					var cancel context.CancelFunc
+					reqCtx, cancel = context.WithTimeout(callCtx, timeout)
+					defer cancel()
+				}
+				res, err := handler(reqCtx, method, params)
 				if err != nil {
 					luatask.ResolveErr(resolve, err)
 					return

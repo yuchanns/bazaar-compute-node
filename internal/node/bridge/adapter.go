@@ -75,12 +75,14 @@ type AuditEvent struct {
 // PublishOptions provides full control over 0.3 audit event fields.
 type PublishOptions struct {
 	Type         string
+	Level        string
 	AgentID      string
 	ActorID      string
 	PluginID     string
 	Context      AuditContext
 	Payload      map[string]any
 	OccurredAtMs *int64
+	MonotonicNs  *int64
 	Error        *AuditError
 }
 
@@ -374,6 +376,9 @@ func (b *EventBus) PublishEvent(ctx context.Context, opts PublishOptions) (Audit
 		occurredMs = *opts.OccurredAtMs
 	}
 	monoNs := time.Since(monotonicOrigin).Nanoseconds()
+	if opts.MonotonicNs != nil && *opts.MonotonicNs > 0 {
+		monoNs = *opts.MonotonicNs
+	}
 
 	auditCtx := opts.Context
 	agentID := opts.AgentID
@@ -384,7 +389,10 @@ func (b *EventBus) PublishEvent(ctx context.Context, opts PublishOptions) (Audit
 	}
 
 	errCopy := cloneAuditError(opts.Error)
-	level := "info"
+	level := strings.TrimSpace(opts.Level)
+	if level == "" {
+		level = "info"
+	}
 	if errCopy != nil {
 		level = "error"
 	}

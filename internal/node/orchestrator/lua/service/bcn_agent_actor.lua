@@ -407,7 +407,12 @@ local function execute_turn(batch)
 		end
 
 		if not recorded then
-			host_call("record_runtime_attempt", agent_id, turn_id, session_id, client_msg_id, actor_id)
+			local rec_ok, rec_err = host_call("record_runtime_attempt", agent_id, turn_id, session_id, client_msg_id, actor_id)
+			if not rec_ok then
+				spacenet.error("bcn_agent_actor record_runtime_attempt failed: " .. tostring(rec_err or "unknown error"))
+				release_all_participants()
+				return
+			end
 			recorded = true
 		end
 
@@ -796,10 +801,17 @@ local function run_loop()
 					if not rem_ms or rem_ms <= 0 then
 						rem_ms = idle_sec * 1000
 					end
+					-- 0.3 parity (loop.py:1007-1037, F12): chunk idle wait by wheel.MaxDelay so
+					-- legal idle timeouts larger than one wheel horizon never exit run_loop.
+					local max_delay_ms = host_call("timer_max_delay_ms") or 0
+					local wait_ms = rem_ms
+					if max_delay_ms > 0 and wait_ms > max_delay_ms then
+						wait_ms = max_delay_ms
+					end
 					idle_seq = idle_seq + 1
 					local my_idle_seq = idle_seq
 					idle_fired = false
-					local tid = host_call("timer_create", rem_ms)
+					local tid = host_call("timer_create", wait_ms)
 					if not tid or tid == 0 then
 						break
 					end
@@ -829,9 +841,13 @@ local function run_loop()
 							break
 						end
 						if fired and #pending == 0 then
-							if has_background_job() then
+							local next_rem = rem_ms - wait_ms
+							if next_rem > 0 then
+								idle_remaining_ms = next_rem
+							elseif has_background_job() then
 								idle_remaining_ms = idle_sec * 1000
 							else
+								idle_remaining_ms = 0
 								close_session()
 							end
 						end
@@ -1038,12 +1054,41 @@ function CMD.snapshot()
 	}
 end
 
+function CMD.is_agent_busy()
+	if in_turn or active ~= nil or #pending > 0 or #mid_pending > 0 then
+		return true
+	end
+	if binding ~= nil then
+		local b = binding
+		if has_background_job() then
+			return true
+		end
+		-- 0.3 parity (registry.py:325-349, F03): re-check state/task/queue after async background check.
+		if in_turn or active ~= nil or #pending > 0 or #mid_pending > 0 or binding ~= b then
+			return true
+		end
+	end
+	return false
+end
+
 function CMD.is_harness_busy(slot_gen)
 	if active ~= nil and active.slotGen == slot_gen then
 		return true
 	end
-	if binding ~= nil and binding.slotGen == slot_gen and (in_turn or #pending > 0 or #mid_pending > 0) then
-		return true
+	if binding ~= nil and binding.slotGen == slot_gen then
+		if in_turn or #pending > 0 or #mid_pending > 0 then
+			return true
+		end
+		local b = binding
+		if has_background_job() then
+			return true
+		end
+		-- 0.3 parity (registry.py:326-349, F03): re-check after yielding and close idle session on expiring runtime.
+		if binding ~= b or in_turn or active ~= nil or #pending > 0 or #mid_pending > 0 then
+			return true
+		end
+		close_session()
+		return false
 	end
 	return false
 end
@@ -1076,7 +1121,8 @@ function CMD.is_channel_busy(channel_id, channel_gen)
 			return true
 		end
 	end
-	return false
+	-- 0.3 parity (registry.py:301, F03): replacing a channel waits for the agent to be idle including background jobs.
+	return CMD.is_agent_busy()
 end
 
 function CMD.stop()
