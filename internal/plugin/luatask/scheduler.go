@@ -852,6 +852,7 @@ func (l *Loop) cancelCallOnLoop(s *moelua.State, cid int64, errText string) {
 	msgVal, err := s.TryString(errText)
 	if err != nil {
 		l.reportError(WrapError(err))
+		l.forceFinishCallOnLoop(cid, errText)
 		return
 	}
 	pin := s.Pin(msgVal)
@@ -859,11 +860,35 @@ func (l *Loop) cancelCallOnLoop(s *moelua.State, cid int64, errText string) {
 	pin.Release()
 	if callErr != nil {
 		l.reportError(WrapError(callErr))
-		return
 	}
-	if more.IsTrue() {
+	// Guarantee the Go caller's completion callback settles deterministically even if
+	// scheduler.lua already closed or no longer indexed target_co (F80 / B5).
+	if _, stillPending := l.calls[cid]; stillPending {
+		l.forceFinishCallOnLoop(cid, errText)
+	}
+	if callErr == nil && more.IsTrue() {
 		l.scheduleDrain()
 	}
+}
+
+func (l *Loop) forceFinishCallOnLoop(cid int64, errText string) {
+	cb, ok := l.calls[cid]
+	if !ok {
+		return
+	}
+	delete(l.calls, cid)
+	if st, cok := l.callCtxs[cid]; cok {
+		delete(l.callCtxs, cid)
+		st.release()
+	}
+	if cleanup, cok := l.callCleanups[cid]; cok {
+		delete(l.callCleanups, cid)
+		cleanup()
+	}
+	if errText == "" {
+		errText = "context canceled"
+	}
+	cb(nil, errors.New(errText))
 }
 
 func (l *Loop) reportError(err error) {

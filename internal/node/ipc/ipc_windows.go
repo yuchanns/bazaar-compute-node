@@ -4,6 +4,7 @@ package ipc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -86,4 +87,38 @@ func cleanupLocal(homeDir string, _ string) {
 	if homeDir != "" {
 		_ = os.Remove(filepath.Join(homeDir, "runtime", "bcn.endpoint"))
 	}
+}
+
+// probeNodeOwnershipLock inspects Windows runtime/bcn.ipc.lock via non-blocking LockFileEx
+// to distinguish a dead node with stale admin-ipc.json (held=false, known=true) from a live
+// node whose IPC accept loop is hung/saturated (held=true, known=true) (B6).
+func probeNodeOwnershipLock(homeDir string) (held bool, known bool) {
+	if strings.TrimSpace(homeDir) == "" {
+		return false, false
+	}
+	lockPath := filepath.Join(homeDir, "runtime", "bcn.ipc.lock")
+	f, err := os.OpenFile(lockPath, os.O_RDWR, 0)
+	if err != nil {
+		return false, false
+	}
+	defer func() { _ = f.Close() }()
+
+	var ol windows.Overlapped
+	flags := uint32(windows.LOCKFILE_EXCLUSIVE_LOCK | windows.LOCKFILE_FAIL_IMMEDIATELY)
+	if err := windows.LockFileEx(windows.Handle(f.Fd()), flags, 0, 1, 0, &ol); err != nil {
+		if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
+			return true, true
+		}
+		return false, false
+	}
+	var uol windows.Overlapped
+	_ = windows.UnlockFileEx(windows.Handle(f.Fd()), 0, 1, 0, &uol)
+	return false, true
+}
+
+func isDefiniteOfflineDialErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, windows.WSAECONNREFUSED) || os.IsNotExist(err)
 }

@@ -72,10 +72,11 @@ type Timer struct {
 	expiredGen uint64
 	hasExpired bool
 	consumed   bool
-	waiter     chan error
-	doneCh     chan struct{}
-	doneClosed bool
-	callback   func()
+	waiter      chan error
+	asyncWaiter func(error)
+	doneCh      chan struct{}
+	doneClosed  bool
+	callback    func()
 }
 
 // ID returns the wheel-unique identifier of this timer.
@@ -176,8 +177,57 @@ func (t *Timer) Cancel() bool {
 		default:
 		}
 	}
+	asyncCB := t.asyncWaiter
+	t.asyncWaiter = nil
 	w.mu.Unlock()
+	if asyncCB != nil {
+		asyncCB(ErrTimerCanceled)
+	}
 	return wasActive
+}
+
+// WaitAsync registers a non-blocking single-waiter callback on t without spawning a goroutine.
+// If t has already expired, it marks t consumed and returns (nil, true, nil) so the caller can
+// settle immediately. Otherwise it installs onDone and returns a release(cancelActive) function
+// that detaches the waiter (and cancels an active timer when cancelActive is true).
+func (t *Timer) WaitAsync(onDone func(error)) (release func(cancelActive bool), alreadyExpired bool, err error) {
+	w := t.wheel
+	w.mu.Lock()
+	if t.waiter != nil || t.asyncWaiter != nil {
+		w.mu.Unlock()
+		return nil, false, ErrTimerAlreadyWaited
+	}
+	if t.closed {
+		w.mu.Unlock()
+		return nil, false, ErrWheelClosed
+	}
+	if t.canceled {
+		w.mu.Unlock()
+		return nil, false, ErrTimerCanceled
+	}
+	if t.consumed {
+		w.mu.Unlock()
+		return nil, false, ErrTimerConsumed
+	}
+	if t.hasExpired {
+		t.consumed = true
+		w.mu.Unlock()
+		return nil, true, nil
+	}
+	t.asyncWaiter = onDone
+	w.mu.Unlock()
+
+	return func(cancelActive bool) {
+		w.mu.Lock()
+		t.asyncWaiter = nil
+		if cancelActive && t.active {
+			w.removeLocked(t)
+			t.active = false
+			t.canceled = true
+			t.closeDoneLocked()
+		}
+		w.mu.Unlock()
+	}, false, nil
 }
 
 // Wait blocks until the timer expires, is canceled, its wheel closes, or ctx is canceled.
@@ -185,7 +235,7 @@ func (t *Timer) Cancel() bool {
 func (t *Timer) Wait(ctx context.Context) error {
 	w := t.wheel
 	w.mu.Lock()
-	if t.waiter != nil {
+	if t.waiter != nil || t.asyncWaiter != nil {
 		w.mu.Unlock()
 		return ErrTimerAlreadyWaited
 	}
@@ -249,12 +299,18 @@ func (t *Timer) expireLocked(generation uint64, callbacks *[]func()) {
 		default:
 		}
 	}
+	if t.asyncWaiter != nil {
+		cb := t.asyncWaiter
+		t.asyncWaiter = nil
+		t.consumed = true
+		*callbacks = append(*callbacks, func() { cb(nil) })
+	}
 	if t.callback != nil {
 		*callbacks = append(*callbacks, t.callback)
 	}
 }
 
-func (t *Timer) closeLocked() {
+func (t *Timer) closeLocked(callbacks *[]func()) {
 	t.active = false
 	t.closed = true
 	t.closeDoneLocked()
@@ -263,6 +319,11 @@ func (t *Timer) closeLocked() {
 		case t.waiter <- ErrWheelClosed:
 		default:
 		}
+	}
+	if t.asyncWaiter != nil {
+		cb := t.asyncWaiter
+		t.asyncWaiter = nil
+		*callbacks = append(*callbacks, func() { cb(ErrWheelClosed) })
 	}
 }
 
@@ -443,10 +504,14 @@ func (w *Wheel) Close() error {
 			clear(w.levels[l][s])
 		}
 	}
+	var closeCallbacks []func()
 	for _, e := range entries {
-		e.timer.closeLocked()
+		e.timer.closeLocked(&closeCallbacks)
 	}
 	w.mu.Unlock()
+	for _, cb := range closeCallbacks {
+		cb()
+	}
 
 	if started {
 		<-doneCh

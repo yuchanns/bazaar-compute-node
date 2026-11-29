@@ -2,13 +2,15 @@
 # {{.ManagedMarker}}
 set -eu
 
-directory=$BCN_HOME
+directory=${BCN_DATA_DIR:-${BCN_HOME:-}}
+bcn_home=${BCN_HOME:-}
 executable=$BCN_EXECUTABLE
 env_file=${BCN_ENV_FILE:-}
 log_dir=${BCN_LOG_DIR:-$directory/logs}
 max_bytes=${BCN_LOG_MAX_BYTES:-20971520}
 retention_days=${BCN_LOG_RETENTION_DAYS:-7}
 unset BCN_ENV_FILE
+unset BCN_DATA_DIR
 
 if [ -n "$env_file" ] && [ -f "$env_file" ]; then
     set -a
@@ -51,5 +53,21 @@ stderr_log="$log_dir/service.err.log"
 rotate_log "$stdout_log"
 rotate_log "$stderr_log"
 
-export BCN_HOME="$directory"
-exec "$executable" run --home "$directory" "$@" >>"$stdout_log" 2>>"$stderr_log"
+runtime_dir="$directory/runtime"
+running_path="$runtime_dir/bcn.running"
+mkdir -p "$runtime_dir"
+tmp_path="$running_path.$$.tmp"
+if cp -f "$executable" "$tmp_path" && chmod 0755 "$tmp_path" && mv -f "$tmp_path" "$running_path"; then
+    :
+else
+    rm -f "$tmp_path"
+    exit 1
+fi
+
+if [ -n "$bcn_home" ]; then
+    export BCN_HOME="$bcn_home"
+else
+    unset BCN_HOME
+fi
+export BCN_BINARY_PATH="$executable"
+exec "$running_path" run --home "$directory" "$@" >>"$stdout_log" 2>>"$stderr_log"

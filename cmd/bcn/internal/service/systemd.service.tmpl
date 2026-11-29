@@ -6,8 +6,10 @@ After=network-online.target
 [Service]
 Type=simple
 WorkingDirectory={{.HomeDirRaw}}
-Environment={{.HomeEnv}}
-ExecStart=:{{.BinaryPath}} run --home {{.HomeDir}}{{if .EnvFile}} --env-file {{.EnvFile}}{{end}}{{if .Config}} --config {{.Config}}{{end}}
+{{if .HomeEnv}}Environment={{.HomeEnv}}
+{{end}}Environment={{.BinaryEnv}}
+ExecStartPre=:/bin/sh -c 'mkdir -p "$(dirname "$2")" && tmp="$2.$$.tmp" && if cp -f "$1" "$tmp" && chmod 0755 "$tmp" && mv -f "$tmp" "$2"; then exit 0; else rm -f "$tmp"; exit 1; fi' _ {{.BinaryPath}} {{.RunningPath}}
+ExecStart=:{{.RunningPath}} run --home {{.HomeDir}}{{if .EnvFile}} --env-file {{.EnvFile}}{{end}}{{if .Config}} --config {{.Config}}{{end}}
 Restart=always
 RestartSec=1
 KillSignal=SIGTERM

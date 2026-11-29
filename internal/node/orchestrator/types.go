@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"sync/atomic"
@@ -85,22 +86,24 @@ type Orchestrator struct {
 	attStore      *host.DiskAttachmentStore
 	kvStore       *storage.PluginKVStore
 
-	mu          sync.RWMutex
-	cfg         config.Config
-	agents      map[string]*agentRuntime
-	bridges     map[string]*bridgeSlot
-	ready       bool
-	startedAtMs int64
-	ctx         context.Context
-	cancel      context.CancelFunc
-	ipcCancel   context.CancelFunc
+	mu           sync.RWMutex
+	cfg          config.Config
+	agents       map[string]*agentRuntime
+	failedAgents map[string]failedAgentState
+	bridges      map[string]*bridgeSlot
+	ready        bool
+	startedAtMs  int64
+	ctx          context.Context
+	cancel       context.CancelFunc
+	ipcCancel    context.CancelFunc
 
 	noticeMu sync.RWMutex
 	notices  map[string]string
 
-	saveMu   sync.Mutex
-	applyMu  sync.Mutex
-	reloadMu sync.Mutex
+	saveMu    sync.Mutex
+	applyMu   sync.Mutex
+	reloadMu  sync.Mutex
+	reloadGen atomic.Uint64
 
 	settleMu sync.Mutex
 	settling map[string]*agentSettleTask
@@ -119,6 +122,38 @@ type Orchestrator struct {
 type agentSettleTask struct {
 	cancel context.CancelFunc
 	done   chan struct{}
+}
+
+type failedAgentState struct {
+	cfg        config.AgentConfig
+	reason     string
+	failedAtMs int64
+}
+
+type pendingReloadBatch struct {
+	gen       uint64
+	targetCfg config.Config
+	remaining atomic.Int64
+	mu        sync.Mutex
+	errs      []error
+}
+
+func (b *pendingReloadBatch) recordErr(err error) {
+	if b == nil || err == nil {
+		return
+	}
+	b.mu.Lock()
+	b.errs = append(b.errs, err)
+	b.mu.Unlock()
+}
+
+func (b *pendingReloadBatch) err() error {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return errors.Join(b.errs...)
 }
 
 type bridgeSlot struct {
@@ -211,6 +246,7 @@ type agentRuntime struct {
 	cfg             config.AgentConfig
 	lifecycleState  string
 	lifecycleReason string
+	failedOnce      sync.Once
 	channels        map[string]*channelSlot
 	failedChannels  map[string]string
 	harnesses       []*harnessSlot

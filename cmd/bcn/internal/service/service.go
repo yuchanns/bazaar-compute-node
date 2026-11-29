@@ -136,6 +136,32 @@ func RenderLaunchdWrapper() (string, error) {
 	})
 }
 
+// bcnHomeEnvDir returns the parent directory to export as BCN_HOME when homeDir ends
+// with ".bcn" (0.3 parity B1: BCN_HOME is the parent directory whose ".bcn" child holds
+// node state). For custom non-".bcn" home paths, returns "" so BCN_HOME is omitted rather
+// than causing subprocesses to resolve "<homeDir>/.bcn".
+func bcnHomeEnvDir(homeDir string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(homeDir), `\/`)
+	if trimmed == "" {
+		return ""
+	}
+	sepIdx := strings.LastIndexAny(trimmed, `\/`)
+	if sepIdx < 0 {
+		return ""
+	}
+	if trimmed[sepIdx+1:] != ".bcn" {
+		return ""
+	}
+	parent := trimmed[:sepIdx]
+	if parent == "" {
+		return trimmed[:sepIdx+1]
+	}
+	if len(parent) == 2 && parent[1] == ':' {
+		return parent + string(trimmed[sepIdx])
+	}
+	return parent
+}
+
 // RenderLaunchdPlist renders a macOS launchd user-agent plist via launchd.plist.tmpl.
 func RenderLaunchdPlist(spec Spec, wrapperPath string) (string, error) {
 	if strings.TrimSpace(spec.BinaryPath) == "" {
@@ -165,6 +191,7 @@ func RenderLaunchdPlist(spec Spec, wrapperPath string) (string, error) {
 		"WrapperPath":      xmlEscape(wrapperPath),
 		"BinaryPath":       xmlEscape(spec.BinaryPath),
 		"HomeDir":          xmlEscape(spec.HomeDir),
+		"HomeEnvDir":       xmlEscape(bcnHomeEnvDir(spec.HomeDir)),
 		"LogDir":           xmlEscape(logDir),
 		"LogMaxBytes":      strconv.FormatInt(logMaxBytes, 10),
 		"LogRetentionDays": strconv.Itoa(logRetentionDays),
@@ -184,12 +211,19 @@ func RenderSystemdUnit(spec Spec) (string, error) {
 	if strings.TrimSpace(spec.HomeDir) == "" {
 		return "", errors.New("service: HomeDir is required")
 	}
+	runningPath := filepath.Join(spec.HomeDir, "runtime", "bcn.running")
+	homeEnv := ""
+	if parent := bcnHomeEnvDir(spec.HomeDir); parent != "" {
+		homeEnv = systemdQuote("BCN_HOME="+parent, true)
+	}
 	data := map[string]string{
 		"ManagedMarker": ManagedMarker,
 		"BinaryPath":    systemdQuote(spec.BinaryPath, true),
+		"RunningPath":   systemdQuote(runningPath, true),
 		"HomeDir":       systemdQuote(spec.HomeDir, true),
 		"HomeDirRaw":    systemdQuote(spec.HomeDir, false),
-		"HomeEnv":       systemdQuote("BCN_HOME="+spec.HomeDir, true),
+		"HomeEnv":       homeEnv,
+		"BinaryEnv":     systemdQuote("BCN_BINARY_PATH="+spec.BinaryPath, true),
 		"EnvFile":       "",
 		"Config":        "",
 	}
@@ -232,6 +266,7 @@ func RenderWindowsWrapper(spec Spec) ([]byte, error) {
 		"ManagedMarker":      ManagedMarker,
 		"BinaryPathPS":       psLiteral(spec.BinaryPath),
 		"HomeDirPS":          psLiteral(spec.HomeDir),
+		"HomeEnvDirPS":       psLiteral(bcnHomeEnvDir(spec.HomeDir)),
 		"ArgumentsPS":        psLiteral(windowsCmdLine(args)),
 		"EnvFilePS":          psLiteral(spec.EnvFile),
 		"LogPathPS":          psLiteral(logPath),
@@ -1929,6 +1964,8 @@ func ParseWindowsTaskActive(output string) (active bool, known bool) {
 }
 
 var (
+	plistDataDirRe   = regexp.MustCompile(`(?s)<key>BCN_DATA_DIR</key>\s*<string>([^<]+)</string>`)
+	plistWorkDirRe   = regexp.MustCompile(`(?s)<key>WorkingDirectory</key>\s*<string>([^<]+)</string>`)
 	plistHomeRe      = regexp.MustCompile(`(?s)<key>BCN_HOME</key>\s*<string>([^<]+)</string>`)
 	systemdHomeRe    = regexp.MustCompile(`(?m)^WorkingDirectory=(.+)$`)
 	windowsXMLHomeRe = regexp.MustCompile(`(?s)<WorkingDirectory>([^<]+)</WorkingDirectory>`)
@@ -1936,11 +1973,17 @@ var (
 	psLegacyHomeRe   = regexp.MustCompile(`(?im)^\$env:BCN_HOME\s*=\s*'((?:[^']|'')*)'`)
 )
 
-// ParseRegisteredHomeDir extracts the recorded BCN_HOME path from a managed service config file.
+// ParseRegisteredHomeDir extracts the recorded data directory path from a managed service config file.
 func ParseRegisteredHomeDir(goos, content string) string {
 	decoded := decodeServiceText([]byte(content))
 	switch goos {
 	case "darwin":
+		if m := plistDataDirRe.FindStringSubmatch(decoded); len(m) == 2 {
+			return xmlUnescape(strings.TrimSpace(m[1]))
+		}
+		if m := plistWorkDirRe.FindStringSubmatch(decoded); len(m) == 2 {
+			return xmlUnescape(strings.TrimSpace(m[1]))
+		}
 		if m := plistHomeRe.FindStringSubmatch(decoded); len(m) == 2 {
 			return xmlUnescape(strings.TrimSpace(m[1]))
 		}

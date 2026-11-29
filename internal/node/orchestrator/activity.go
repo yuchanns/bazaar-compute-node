@@ -756,12 +756,20 @@ func (o *Orchestrator) SnapshotActivity(ctx context.Context, includeQuota bool) 
 
 	o.mu.RLock()
 	agents := make([]*agentRuntime, 0, len(o.agents))
-	for _, ar := range o.agents {
+	runningIDs := make(map[string]struct{}, len(o.agents))
+	for id, ar := range o.agents {
 		agents = append(agents, ar)
+		runningIDs[id] = struct{}{}
+	}
+	failedAgents := make([]failedAgentState, 0, len(o.failedAgents))
+	for id, fa := range o.failedAgents {
+		if _, active := runningIDs[id]; !active {
+			failedAgents = append(failedAgents, fa)
+		}
 	}
 	o.mu.RUnlock()
 
-	out := make([]AgentActivity, 0, len(agents))
+	out := make([]AgentActivity, 0, len(agents)+len(failedAgents))
 	for _, ar := range agents {
 		actorSnap := o.snapshotAgentActors(ctx, ar.id)
 		turns := actorSnap.turns
@@ -891,6 +899,63 @@ func (o *Orchestrator) SnapshotActivity(ctx context.Context, includeQuota bool) 
 		}
 		if startedAt > 0 {
 			act.StartedAtMs = new(startedAt)
+		}
+		if ev, ok := lastEvCopy[cfg.ID]; ok {
+			act.Event = ev.name
+			act.EventAtMs = new(ev.atMs)
+		}
+		out = append(out, act)
+	}
+	for _, fa := range failedAgents {
+		cfg := fa.cfg
+		channels := make([]ChannelStatus, 0, len(cfg.Channels))
+		for _, ccfg := range cfg.Channels {
+			if !ccfg.IsEnabled() {
+				continue
+			}
+			link := linksCopy[channelLinkKey{agentID: cfg.ID, channelID: ccfg.ID}]
+			errText := link.lastError
+			if errText == "" {
+				errText = fa.reason
+			}
+			cs := ChannelStatus{
+				ID:       ccfg.ID,
+				PluginID: ccfg.PluginID,
+				State:    "failed",
+				Identity: link.identity,
+				Failures: link.failures,
+				Error:    errText,
+			}
+			if link.connectedAtMs > 0 {
+				cs.ConnectedAtMs = new(link.connectedAtMs)
+			}
+			if link.receivedAtMs > 0 {
+				cs.ReceivedAtMs = new(link.receivedAtMs)
+			}
+			channels = append(channels, cs)
+		}
+		runtimes := make([]RuntimeStatus, 0, len(cfg.Harnesses))
+		for _, hcfg := range cfg.Harnesses {
+			if !hcfg.IsEnabled() {
+				continue
+			}
+			runtimes = append(runtimes, RuntimeStatus{
+				ID:       hcfg.ID,
+				PluginID: hcfg.PluginID,
+				State:    "failed",
+				Error:    fa.reason,
+			})
+		}
+		act := AgentActivity{
+			ID:       cfg.ID,
+			Name:     cfg.Name,
+			Mode:     cfg.Mode,
+			State:    "failed",
+			Reason:   fa.reason,
+			Usage:    usageMap[cfg.ID],
+			SaidAtMs: nowMs,
+			Channels: channels,
+			Runtimes: runtimes,
 		}
 		if ev, ok := lastEvCopy[cfg.ID]; ok {
 			act.Event = ev.name

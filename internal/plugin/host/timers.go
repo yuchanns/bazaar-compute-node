@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"sync"
+	"sync/atomic"
 
 	"github.com/yuchanns/moelua"
 
@@ -33,11 +34,6 @@ type TimerManager struct {
 type luaTimerHandle struct {
 	mgr *TimerManager
 	tm  *timerwheel.Timer
-
-	waitMu     sync.Mutex
-	waitActive bool
-	waitCtx    context.Context
-	waitDone   chan struct{}
 }
 
 // NewTimerManager constructs a TimerManager bound to loop and shared wheel.
@@ -142,55 +138,7 @@ func (m *TimerManager) registerMetatable(s *moelua.State) error {
 		if err != nil {
 			return 0, err
 		}
-		callCtx := h.mgr.loop.CurrentCallContext()
-		if callCtx == nil {
-			callCtx = h.mgr.base
-		}
-		if callCtx.Err() != nil {
-			return 0, callCtx.Err()
-		}
-		h.waitMu.Lock()
-		for h.waitActive {
-			if h.waitCtx != nil && h.waitCtx.Err() != nil {
-				done := h.waitDone
-				h.waitMu.Unlock()
-				<-done
-				h.waitMu.Lock()
-				continue
-			}
-			h.waitMu.Unlock()
-			return 0, timerwheel.ErrTimerAlreadyWaited
-		}
-		doneCh := make(chan struct{})
-		h.waitActive = true
-		h.waitCtx = callCtx
-		h.waitDone = doneCh
-		h.waitMu.Unlock()
-
-		opID, resolve := h.mgr.loop.NewAsyncOp()
-		go func() {
-			waitCtx, cancelWait := context.WithCancel(callCtx)
-			stopBase := context.AfterFunc(h.mgr.base, cancelWait)
-			waitErr := h.tm.Wait(waitCtx)
-			stopBase()
-			cancelWait()
-
-			h.waitMu.Lock()
-			h.waitActive = false
-			h.waitCtx = nil
-			close(doneCh)
-			h.waitMu.Unlock()
-
-			if !errors.Is(waitErr, timerwheel.ErrTimerAlreadyWaited) {
-				h.mgr.untrack(h.tm.ID())
-			}
-			if waitErr != nil {
-				luatask.ResolveErr(resolve, waitErr)
-				return
-			}
-			luatask.ResolveNil(resolve)
-		}()
-		return opID, nil
+		return h.mgr.startTimerWaitAsync(h.tm, false)
 	}); err != nil {
 		return err
 	}
@@ -352,37 +300,99 @@ func (m *TimerManager) luaCreate(s *moelua.State, args []moelua.Value) (moelua.V
 	return ud, nil
 }
 
-func (m *TimerManager) luaSleepStart(_ *moelua.State, args []moelua.Value) (int64, error) {
-	delayMs, err := parseLuaDelayMs(luatask.Arg(args, 0), m.wheel.MaxDelayMs())
-	if err != nil {
-		return 0, fmt.Errorf("host.timers.sleep: %w", err)
-	}
+// startTimerWaitAsync registers a lock-free, goroutine-free async waiter on tm bound to
+// the active actor-loop call context and instance base context (F80 / B5).
+func (m *TimerManager) startTimerWaitAsync(tm *timerwheel.Timer, alwaysUntrack bool) (int64, error) {
 	callCtx := m.loop.CurrentCallContext()
 	if callCtx == nil {
 		callCtx = m.base
 	}
-	if callCtx.Err() != nil {
-		return 0, callCtx.Err()
+	if err := callCtx.Err(); err != nil {
+		if alwaysUntrack {
+			tm.Cancel()
+			m.untrack(tm.ID())
+		}
+		return 0, err
 	}
-	tm, err := m.trackNewTimer(delayMs)
-	if err != nil {
-		return 0, fmt.Errorf("host.timers.sleep: %w", err)
+	if err := m.base.Err(); err != nil {
+		if alwaysUntrack {
+			tm.Cancel()
+			m.untrack(tm.ID())
+		}
+		return 0, err
 	}
+
 	opID, resolve := m.loop.NewAsyncOp()
-	go func() {
-		waitCtx, cancelWait := context.WithCancel(callCtx)
-		stopBase := context.AfterFunc(m.base, cancelWait)
-		waitErr := tm.Wait(waitCtx)
-		stopBase()
-		cancelWait()
-		m.untrack(tm.ID())
+	var settled atomic.Bool
+	var stopCall atomic.Pointer[func() bool]
+	var stopBase atomic.Pointer[func() bool]
+
+	cleanupWatches := func() {
+		if p := stopCall.Swap(nil); p != nil {
+			(*p)()
+		}
+		if p := stopBase.Swap(nil); p != nil {
+			(*p)()
+		}
+	}
+	settle := func(waitErr error) {
+		if !settled.CompareAndSwap(false, true) {
+			return
+		}
+		cleanupWatches()
+		if alwaysUntrack || !errors.Is(waitErr, timerwheel.ErrTimerAlreadyWaited) {
+			m.untrack(tm.ID())
+		}
 		if waitErr != nil {
 			luatask.ResolveErr(resolve, waitErr)
 			return
 		}
 		luatask.ResolveNil(resolve)
-	}()
+	}
+
+	release, expiredNow, err := tm.WaitAsync(func(waitErr error) {
+		settle(waitErr)
+	})
+	if err != nil {
+		if alwaysUntrack {
+			tm.Cancel()
+			m.untrack(tm.ID())
+		}
+		return 0, err
+	}
+	if expiredNow {
+		settle(nil)
+		return opID, nil
+	}
+
+	sc := context.AfterFunc(callCtx, func() {
+		release(true)
+		settle(callCtx.Err())
+	})
+	stopCall.Store(&sc)
+	if m.base != callCtx {
+		sb := context.AfterFunc(m.base, func() {
+			release(true)
+			settle(m.base.Err())
+		})
+		stopBase.Store(&sb)
+	}
+	if settled.Load() {
+		cleanupWatches()
+	}
 	return opID, nil
+}
+
+func (m *TimerManager) luaSleepStart(_ *moelua.State, args []moelua.Value) (int64, error) {
+	delayMs, err := parseLuaDelayMs(luatask.Arg(args, 0), m.wheel.MaxDelayMs())
+	if err != nil {
+		return 0, fmt.Errorf("host.timers.sleep: %w", err)
+	}
+	tm, err := m.trackNewTimer(delayMs)
+	if err != nil {
+		return 0, fmt.Errorf("host.timers.sleep: %w", err)
+	}
+	return m.startTimerWaitAsync(tm, true)
 }
 
 func (m *TimerManager) trackNewTimer(delayMs int64) (*timerwheel.Timer, error) {

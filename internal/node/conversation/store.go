@@ -738,6 +738,24 @@ func (s *Store) GetAttachment(ctx context.Context, attID string) (Attachment, bo
 	if err != nil {
 		return Attachment{}, false, err
 	}
+	// Hydrate optional lazy remoteRef metadata from the owning message so re-reads
+	// during concurrent/deferred materialization never drop RemoteRef (0.3 F17 parity).
+	if a.MessageID != "" {
+		var metaJSON string
+		if merr := queryRowSQL(ctx, db, db.Reader(),
+			`SELECT metadata_json FROM messages WHERE id = ?`,
+			a.MessageID,
+		).Scan(&metaJSON); merr == nil && strings.TrimSpace(metaJSON) != "" {
+			var meta map[string]any
+			if decErr := json.Unmarshal([]byte(metaJSON), &meta); decErr == nil {
+				if rawRefs, ok := meta["attachment_remote_refs"].(map[string]any); ok {
+					if refMap, ok := rawRefs[a.ID].(map[string]any); ok && len(refMap) > 0 {
+						a.RemoteRef = refMap
+					}
+				}
+			}
+		}
+	}
 	return a, true, nil
 }
 

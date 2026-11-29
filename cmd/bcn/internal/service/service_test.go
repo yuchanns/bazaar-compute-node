@@ -71,7 +71,10 @@ func TestServiceTemplatesAndEnvFile(t *testing.T) {
 	if strings.Contains(wrapper, "\r") ||
 		!strings.HasPrefix(wrapper, "#!/bin/sh\n") ||
 		!strings.Contains(wrapper, `. "$env_file"`) ||
-		!strings.Contains(wrapper, `exec "$executable" run --home "$directory" "$@"`) ||
+		!strings.Contains(wrapper, `running_path="$runtime_dir/bcn.running"`) ||
+		!strings.Contains(wrapper, `export BCN_BINARY_PATH="$executable"`) ||
+		!strings.Contains(wrapper, `exec "$running_path" run --home "$directory" "$@"`) ||
+		strings.Contains(wrapper, `export BCN_HOME="$directory"`) ||
 		strings.Contains(wrapper, "supervise") ||
 		!service.IsManagedContent([]byte(wrapper)) {
 		t.Fatalf("unexpected launchd wrapper:\n%q", wrapper)
@@ -87,7 +90,12 @@ func TestServiceTemplatesAndEnvFile(t *testing.T) {
 		"<string>" + service.LaunchdLabel + "</string>",
 		"<string>" + service.ManagedMarker + "</string>",
 		"<string>" + wrapperPath + "</string>",
+		"<key>BCN_DATA_DIR</key>",
+		"<string>/home/alice/.bcn</string>",
+		"<key>BCN_HOME</key>",
+		"<string>/home/alice</string>",
 		"<key>BCN_EXECUTABLE</key>",
+		"<key>BCN_BINARY_PATH</key>",
 		"<string>/usr/local/bin/bcn</string>",
 		"<key>BCN_LOG_DIR</key>",
 		"<string>/home/alice/.bcn/logs</string>",
@@ -108,6 +116,9 @@ func TestServiceTemplatesAndEnvFile(t *testing.T) {
 			t.Fatalf("expected %q in launchd plist:\n%s", want, plist)
 		}
 	}
+	if strings.Contains(plist, "<key>BCN_HOME</key>\n    <string>/home/alice/.bcn</string>") {
+		t.Fatalf("launchd plist must export parent dir as BCN_HOME, not .bcn subdir:\n%s", plist)
+	}
 	if strings.Contains(plist, "supervise") || !service.IsManagedContent([]byte(plist)) {
 		t.Fatalf("unexpected launchd plist:\n%s", plist)
 	}
@@ -115,7 +126,7 @@ func TestServiceTemplatesAndEnvFile(t *testing.T) {
 		t.Fatalf("ParseRegisteredHomeDir(darwin) = %q, want %q", got, spec.HomeDir)
 	}
 
-	// 2. Linux systemd --user unit (direct `bcn run` with `--env-file` so `export FOO="bar"` remains supported, no `supervise`).
+	// 2. Linux systemd --user unit (copies to runtime/bcn.running, exports parent BCN_HOME & BCN_BINARY_PATH).
 	unit, err := service.RenderSystemdUnit(spec)
 	if err != nil {
 		t.Fatal(err)
@@ -123,8 +134,11 @@ func TestServiceTemplatesAndEnvFile(t *testing.T) {
 	for _, want := range []string{
 		"Description=Bazaar Compute Node",
 		"WorkingDirectory=/home/alice/.bcn",
-		`Environment="BCN_HOME=/home/alice/.bcn"`,
-		`ExecStart=:"/usr/local/bin/bcn" run --home "/home/alice/.bcn" --env-file "/home/alice/.config/bcn/runtime.env" --config "/home/alice/.bcn/config.04.toml"`,
+		`Environment="BCN_HOME=/home/alice"`,
+		`Environment="BCN_BINARY_PATH=/usr/local/bin/bcn"`,
+		`ExecStartPre=:/bin/sh -c`,
+		`"/usr/local/bin/bcn" "/home/alice/.bcn/runtime/bcn.running"`,
+		`ExecStart=:"/home/alice/.bcn/runtime/bcn.running" run --home "/home/alice/.bcn" --env-file "/home/alice/.config/bcn/runtime.env" --config "/home/alice/.bcn/config.04.toml"`,
 		"Restart=always",
 		"RestartSec=1",
 		"KillSignal=SIGTERM",
@@ -135,6 +149,9 @@ func TestServiceTemplatesAndEnvFile(t *testing.T) {
 		if !strings.Contains(unit, want) {
 			t.Fatalf("expected %q in systemd unit:\n%s", want, unit)
 		}
+	}
+	if strings.Contains(unit, `BCN_HOME=/home/alice/.bcn`) {
+		t.Fatalf("systemd unit must export parent dir as BCN_HOME, not .bcn subdir:\n%s", unit)
 	}
 	if strings.Contains(unit, "supervise") || strings.Contains(unit, "EnvironmentFile=") || !service.IsManagedContent([]byte(unit)) {
 		t.Fatalf("unexpected systemd unit:\n%s", unit)
@@ -179,6 +196,7 @@ func TestServiceTemplatesAndEnvFile(t *testing.T) {
 		"# " + service.ManagedMarker,
 		`$executable = 'C:\Users\O''Neil & 有马加奈\bin\bcn.exe'`,
 		`$homeDir = 'C:\Users\O''Neil & 有马加奈\.bcn'`,
+		`$bcnHomeEnv = 'C:\Users\O''Neil & 有马加奈'`,
 		`$arguments = 'run --home "C:\Users\O''Neil & 有马加奈\.bcn" --config "C:\Users\O''Neil & 有马加奈\configs\my config.toml"'`,
 		`$logPath = 'C:\Users\O''Neil & 有马加奈\.bcn\logs\service.log'`,
 		`$logMaxBytes = [int64]10485760`,
@@ -186,6 +204,7 @@ func TestServiceTemplatesAndEnvFile(t *testing.T) {
 		"public static class BcnNoWindowProcess",
 		"RotatingLogWriter",
 		"bcn.running.exe",
+		"$env:BCN_HOME = $bcnHomeEnv",
 		"$env:BCN_BINARY_PATH = $executable",
 		"Reset-BcnEnvironment $baseEnv",
 		"Import-BcnEnvironment $environmentScript",
@@ -359,7 +378,8 @@ func TestLaunchdWrapperExecutesBinaryAndProtectsHomeAndExecutable(t *testing.T) 
 	cfgPath := filepath.Join(home, "custom.toml")
 	cmd := exec.Command(wrapperPath, "--config", cfgPath)
 	cmd.Env = append(os.Environ(),
-		"BCN_HOME="+home,
+		"BCN_DATA_DIR="+home,
+		"BCN_HOME="+dir,
 		"BCN_EXECUTABLE="+binPath,
 		"BCN_ENV_FILE="+envPath,
 		"BCN_LOG_DIR="+logDir,
@@ -371,6 +391,9 @@ func TestLaunchdWrapperExecutesBinaryAndProtectsHomeAndExecutable(t *testing.T) 
 		t.Fatalf("launchd wrapper failed: %v\n%s", err, string(out))
 	}
 
+	if _, err := os.Stat(filepath.Join(home, "runtime", "bcn.running")); err != nil {
+		t.Fatalf("expected runtime copy bcn.running under %s: %v", home, err)
+	}
 	if _, err := os.Stat(expiredArchive); !os.IsNotExist(err) {
 		t.Fatalf("expected expired archive %s to be pruned, stat err=%v", expiredArchive, err)
 	}
@@ -385,7 +408,7 @@ func TestLaunchdWrapperExecutesBinaryAndProtectsHomeAndExecutable(t *testing.T) 
 	if err != nil {
 		t.Fatalf("read rotated fresh service.out.log: %v", err)
 	}
-	want := "args=run --home " + home + " --config " + cfgPath + "|home=" + home + "|envfile=unset|derived=alpha-expanded"
+	want := "args=run --home " + home + " --config " + cfgPath + "|home=" + dir + "|envfile=unset|derived=alpha-expanded"
 	if got := strings.TrimSpace(string(freshOut)); got != want {
 		t.Fatalf("launchd wrapper stdout log:\n got: %q\nwant: %q", got, want)
 	}

@@ -6,10 +6,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 )
 
@@ -69,4 +71,15 @@ func cleanupLocal(_ string, endpoint string) {
 	if endpoint != "" {
 		_ = os.Remove(endpoint)
 	}
+}
+
+func probeNodeOwnershipLock(_ string) (held bool, known bool) {
+	return false, false
+}
+
+func isDefiniteOfflineDialErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return os.IsNotExist(err) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED)
 }

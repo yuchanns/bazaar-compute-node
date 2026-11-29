@@ -17,9 +17,15 @@
   </array>
   <key>EnvironmentVariables</key>
   <dict>
-    <key>BCN_HOME</key>
+    <key>BCN_DATA_DIR</key>
     <string>{{.HomeDir}}</string>
+{{- if .HomeEnvDir}}
+    <key>BCN_HOME</key>
+    <string>{{.HomeEnvDir}}</string>
+{{- end}}
     <key>BCN_EXECUTABLE</key>
+    <string>{{.BinaryPath}}</string>
+    <key>BCN_BINARY_PATH</key>
     <string>{{.BinaryPath}}</string>
     <key>BCN_LOG_DIR</key>
     <string>{{.LogDir}}</string>

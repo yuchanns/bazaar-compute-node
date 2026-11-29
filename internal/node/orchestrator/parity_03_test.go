@@ -914,8 +914,23 @@ func TestSandboxHotReloadDrainDuplicateBotIdentityAndAttachmentSanitize03Parity(
 		homeDir = opts.HomeDir
 	})
 
-	// 1. Duplicate bot identity across ch-1 & ch-2 must emit channel.error!
-	waitUntil(t, 4*time.Second, func() bool { return hasAuditEvent(t, orch, "channel.error") }, "duplicate bot identity channel.error")
+	// 1. Duplicate bot identity across ch-1 & ch-2 MUST fail the entire agent (0.3 parity F05 / B2)!
+	waitUntil(t, 4*time.Second, func() bool { return hasAuditEvent(t, orch, "channel.error") && hasAuditEvent(t, orch, "agent.failed") }, "duplicate bot identity fails agent")
+	if acts := orch.SnapshotActivity(t.Context(), false); len(acts) != 1 || acts[0].State != "failed" {
+		t.Fatalf("expected failed agent state after duplicate bot identity, got %+v", acts)
+	}
+
+	// Recover the agent cleanly by removing the duplicate channel ch-2 before testing attachments & sandbox reload.
+	cleanCfg := cfg
+	cleanCfg.Agents = []config.AgentConfig{cfg.Agents[0]}
+	cleanCfg.Agents[0].Channels = []config.PluginConfig{cfg.Agents[0].Channels[0]}
+	if err := orch.ApplyConfig(t.Context(), cleanCfg); err != nil {
+		t.Fatalf("ApplyConfig(recover single channel) failed: %v", err)
+	}
+	waitUntil(t, 4*time.Second, func() bool {
+		acts := orch.SnapshotActivity(t.Context(), false)
+		return len(acts) == 1 && acts[0].State == "running"
+	}, "recovered single-channel agent running")
 
 	// 2. Test attachment filename sanitization with malicious/huge CJK + Windows reserved name!
 	attStore, err := host.NewDiskAttachmentStore(filepath.Join(homeDir, "attachments"))
@@ -985,13 +1000,14 @@ func TestSandboxHotReloadDrainDuplicateBotIdentityAndAttachmentSanitize03Parity(
 	nextCfg.Agents[0].Sandbox = config.SandboxDangerFullAccess
 	nextCfg.Agents[0].Channels = []config.PluginConfig{cfg.Agents[0].Channels[0]}
 
+	beforeReloadDisc := chSrv1.disconnectCount()
 	if err := orch.ApplyConfig(t.Context(), nextCfg); err != nil {
 		t.Fatalf("ApplyConfig(Sandbox) failed: %v", err)
 	}
 
 	time.Sleep(150 * time.Millisecond)
-	if chSrv1.disconnectCount() != 0 {
-		t.Fatalf("expected live agent channel to stay connected while active turn drains, got %d disconnects", chSrv1.disconnectCount())
+	if chSrv1.disconnectCount() != beforeReloadDisc {
+		t.Fatalf("expected live agent channel to stay connected while active turn drains, got %d disconnects (before=%d)", chSrv1.disconnectCount(), beforeReloadDisc)
 	}
 
 	// Outbound bcc message send WITH workspace attachment must STILL succeed during Sandbox drain,

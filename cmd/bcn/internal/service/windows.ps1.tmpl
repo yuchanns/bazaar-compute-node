@@ -3,6 +3,7 @@ $ErrorActionPreference = 'Stop'
 
 $executable = {{.BinaryPathPS}}
 $homeDir = {{.HomeDirPS}}
+$bcnHomeEnv = {{.HomeEnvDirPS}}
 $runtimeDir = Join-Path $homeDir 'runtime'
 $runningPath = Join-Path $runtimeDir 'bcn.running.exe'
 $arguments = {{.ArgumentsPS}}
@@ -307,7 +308,11 @@ while ($true) {
     try {
         Reset-BcnEnvironment $baseEnv
         Import-BcnEnvironment $environmentScript
-        $env:BCN_HOME = $homeDir
+        if ($bcnHomeEnv) {
+            $env:BCN_HOME = $bcnHomeEnv
+        } else {
+            Remove-Item Env:BCN_HOME -ErrorAction SilentlyContinue
+        }
         $env:BCN_BINARY_PATH = $executable
 
         $tmpPath = Join-Path $runtimeDir ('.bcn.running.' + [Guid]::NewGuid().ToString('N') + '.tmp')

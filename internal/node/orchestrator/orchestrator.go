@@ -81,9 +81,10 @@ func New(opts Options) (*Orchestrator, error) {
 		convStore:  conversation.NewStore(opts.DBSource),
 		events:     events,
 		activity:   NewActivityTracker(),
-		kvStore:    storage.NewPluginKVStore(opts.DBSource),
-		agents:     make(map[string]*agentRuntime),
-		bridges:    make(map[string]*bridgeSlot),
+		kvStore:      storage.NewPluginKVStore(opts.DBSource),
+		agents:       make(map[string]*agentRuntime),
+		failedAgents: make(map[string]failedAgentState),
+		bridges:      make(map[string]*bridgeSlot),
 		notices:    make(map[string]string),
 		settling:   make(map[string]*agentSettleTask),
 		shutdownCh: make(chan struct{}),
@@ -273,7 +274,7 @@ func (o *Orchestrator) Start(ctx context.Context) error {
 	}
 	// Initial node startup isolates per-agent/channel/harness/bridge plugin failures so one broken
 	// plugin degrades cleanly instead of aborting the whole node (0.3 test_isolation.py:41 parity).
-	if err := o.applyConfig(runCtx, initialCfg, true); err != nil {
+	if _, err := o.applyConfigWithResult(runCtx, initialCfg, true); err != nil {
 		o.Stop(context.Background())
 		return fmt.Errorf("orchestrator: apply initial config: %w", err)
 	}
@@ -491,7 +492,9 @@ func (o *Orchestrator) Stop(ctx context.Context) error {
 		}
 	}
 	if o.ownSpaceNet && o.spaceNet != nil {
-		_ = o.spaceNet.Close()
+		if err := o.spaceNet.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close spacenet: %w", err))
+		}
 	}
 	if o.ownWheel && o.wheel != nil {
 		o.wheel.Close()
@@ -504,7 +507,62 @@ func (o *Orchestrator) Stop(ctx context.Context) error {
 // harnesses wait for active turns, queues, and background jobs without artificial cutoffs
 // (0.3 parity F02/F03/F04/F08/F14/F16), and any newer ApplyConfig cancels superseded waits.
 func (o *Orchestrator) ApplyConfig(ctx context.Context, nextCfg config.Config) error {
-	return o.applyConfig(ctx, nextCfg, false)
+	_, err := o.applyConfigWithResult(ctx, nextCfg, false)
+	return err
+}
+
+func (o *Orchestrator) recordFailedAgent(ac config.AgentConfig, reason string) {
+	o.mu.Lock()
+	if o.failedAgents == nil {
+		o.failedAgents = make(map[string]failedAgentState)
+	}
+	o.failedAgents[ac.ID] = failedAgentState{
+		cfg:        ac,
+		reason:     reason,
+		failedAtMs: o.now().UnixMilli(),
+	}
+	o.mu.Unlock()
+}
+
+func (o *Orchestrator) clearFailedAgent(agentID string) {
+	o.mu.Lock()
+	delete(o.failedAgents, agentID)
+	o.mu.Unlock()
+}
+
+func (o *Orchestrator) finalizeReloadBatch(batch *pendingReloadBatch) error {
+	if batch == nil {
+		return nil
+	}
+	if o.reloadGen.Load() != batch.gen {
+		return nil
+	}
+	batchErr := batch.err()
+	if batchErr != nil {
+		o.mu.Lock()
+		if o.reloadGen.Load() == batch.gen {
+			o.cfg.Revision = batch.targetCfg.Revision
+		}
+		o.mu.Unlock()
+		_, _ = o.events.Publish(context.Background(), "config.apply.failed", "", "", "", map[string]any{
+			"revision": batch.targetCfg.Revision,
+			"error":    batchErr.Error(),
+		})
+		return batchErr
+	}
+	o.mu.Lock()
+	if o.reloadGen.Load() != batch.gen {
+		o.mu.Unlock()
+		return nil
+	}
+	o.cfg = batch.targetCfg
+	o.mu.Unlock()
+	_, _ = o.events.Publish(context.Background(), "config.applied", "", "", "", map[string]any{
+		"revision": batch.targetCfg.Revision,
+		"agents":   len(batch.targetCfg.Agents),
+		"bridges":  len(batch.targetCfg.Bridges),
+	})
+	return nil
 }
 
 func (o *Orchestrator) cancelAllSettling() {
@@ -523,9 +581,12 @@ func (o *Orchestrator) cancelAllSettling() {
 	}
 }
 
-func (o *Orchestrator) startAgentSettle(agentID string, runCtx context.Context, fn func(settleCtx context.Context)) {
+func (o *Orchestrator) startAgentSettle(agentID string, runCtx context.Context, batch *pendingReloadBatch, fn func(settleCtx context.Context) error) {
 	if runCtx == nil {
 		runCtx = context.Background()
+	}
+	if batch != nil {
+		batch.remaining.Add(1)
 	}
 	sctx, cancel := context.WithCancel(runCtx)
 	st := &agentSettleTask{
@@ -540,6 +601,7 @@ func (o *Orchestrator) startAgentSettle(agentID string, runCtx context.Context, 
 	o.settleMu.Unlock()
 
 	go func() {
+		var fnErr error
 		defer func() {
 			cancel()
 			o.settleMu.Lock()
@@ -547,9 +609,17 @@ func (o *Orchestrator) startAgentSettle(agentID string, runCtx context.Context, 
 				delete(o.settling, agentID)
 			}
 			o.settleMu.Unlock()
+			if batch != nil {
+				if fnErr != nil && sctx.Err() == nil {
+					batch.recordErr(fnErr)
+				}
+				if batch.remaining.Add(-1) == 0 && sctx.Err() == nil {
+					_ = o.finalizeReloadBatch(batch)
+				}
+			}
 			close(st.done)
 		}()
-		fn(sctx)
+		fnErr = fn(sctx)
 	}()
 }
 
@@ -569,20 +639,27 @@ func (o *Orchestrator) drainAgentCommands(ctx context.Context, agentID string) {
 	}
 }
 
-func (o *Orchestrator) applyConfig(ctx context.Context, nextCfg config.Config, isolateFaults bool) error {
+func (o *Orchestrator) applyConfigWithResult(ctx context.Context, nextCfg config.Config, isolateFaults bool) (bool, error) {
 	migrated, err := config.Migrate(nextCfg)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := migrated.Validate(); err != nil {
-		return err
+		return false, err
 	}
 
 	o.applyMu.Lock()
 	defer o.applyMu.Unlock()
 
-	// 0.3 parity (registry.py:117-120, F08): cancel superseded pending settles before
-	// acquiring reloadMu so withdrawn changes never execute after a newer ApplyConfig.
+	// 0.3 parity (registry.py:117-120, F08): invalidate prior batch and cancel superseded
+	// pending settles before acquiring reloadMu so withdrawn changes never execute or commit
+	// after a newer ApplyConfig.
+	batch := &pendingReloadBatch{
+		gen:       o.reloadGen.Add(1),
+		targetCfg: migrated,
+	}
+	batch.remaining.Store(1) // sentinel for applyConfigWithResult itself
+	hasDeferred := false
 	o.cancelAllSettling()
 
 	o.reloadMu.Lock()
@@ -602,38 +679,47 @@ func (o *Orchestrator) applyConfig(ctx context.Context, nextCfg config.Config, i
 	}
 
 	var toRemoveAgents []*agentRuntime
-	o.mu.RLock()
+	o.mu.Lock()
 	for id, ar := range o.agents {
 		if _, keep := desiredAgents[id]; !keep {
 			toRemoveAgents = append(toRemoveAgents, ar)
 		}
 	}
-	o.mu.RUnlock()
+	for id := range o.failedAgents {
+		if _, keep := desiredAgents[id]; !keep {
+			delete(o.failedAgents, id)
+		}
+	}
+	o.mu.Unlock()
 
 	var removeErrs []error
 	for _, ar := range toRemoveAgents {
 		if o.isAgentBusy(ctx, ar.id) {
 			// Busy agent retires asynchronously without a 30s hot-reload cutoff (F02/F08/F16).
+			hasDeferred = true
 			remAR := ar
-			o.startAgentSettle(remAR.id, runCtx, func(sctx context.Context) {
+			o.startAgentSettle(remAR.id, runCtx, batch, func(sctx context.Context) error {
 				if !o.waitAgentIdle(sctx, remAR) {
-					return
+					return nil
 				}
 				o.reloadMu.Lock()
 				defer o.reloadMu.Unlock()
 				if sctx.Err() != nil {
-					return
+					return nil
 				}
 				o.drainAgentCommands(sctx, remAR.id)
 				o.mu.Lock()
 				if o.agents[remAR.id] == remAR {
 					delete(o.agents, remAR.id)
 				}
+				delete(o.failedAgents, remAR.id)
 				o.mu.Unlock()
-				if err := o.stopAgentRuntime(sctx, remAR); err != nil {
+				err := o.stopAgentRuntime(sctx, remAR)
+				if err != nil {
 					o.logger.Error("deferred agent retire failed", slog.String("agent_id", remAR.id), slog.String("error", err.Error()))
 				}
 				o.quotaWatcher.InvalidateAgent(remAR.id)
+				return err
 			})
 			continue
 		}
@@ -643,6 +729,7 @@ func (o *Orchestrator) applyConfig(ctx context.Context, nextCfg config.Config, i
 		if o.agents[ar.id] == ar {
 			delete(o.agents, ar.id)
 		}
+		delete(o.failedAgents, ar.id)
 		o.mu.Unlock()
 		if err := o.stopAgentRuntime(ctx, ar); err != nil {
 			removeErrs = append(removeErrs, fmt.Errorf("stop agent %q: %w", ar.id, err))
@@ -650,7 +737,8 @@ func (o *Orchestrator) applyConfig(ctx context.Context, nextCfg config.Config, i
 		o.quotaWatcher.InvalidateAgent(ar.id)
 	}
 	if err := errors.Join(removeErrs...); err != nil {
-		return fmt.Errorf("orchestrator: remove agents: %w", err)
+		o.reloadGen.Add(1)
+		return false, fmt.Errorf("orchestrator: remove agents: %w", err)
 	}
 
 	for _, ac := range migrated.Agents {
@@ -673,19 +761,21 @@ func (o *Orchestrator) applyConfig(ctx context.Context, nextCfg config.Config, i
 			}
 			if restartRequired {
 				if o.isAgentBusy(ctx, ar.id) {
-					// 0.3 parity (F02/F03/F08/F14): settle restart asynchronously without a 30s timeout.
+					// 0.3 parity (F02/F03/F08/F14/B3): settle restart asynchronously without a 30s timeout.
 					// Like 0.3 registry.py:274-281, channels stay running while waiting so a withdrawn
-					// restart leaves the live agent undisturbed.
+					// restart leaves the live agent undisturbed. If the deferred restart fails, retain
+					// an explicit failed agent entry instead of silently losing the agent.
+					hasDeferred = true
 					oldAR := ar
 					desiredAC := ac
-					o.startAgentSettle(oldAR.id, runCtx, func(sctx context.Context) {
+					o.startAgentSettle(oldAR.id, runCtx, batch, func(sctx context.Context) error {
 						if !o.waitAgentIdle(sctx, oldAR) {
-							return
+							return nil
 						}
 						o.reloadMu.Lock()
 						defer o.reloadMu.Unlock()
 						if sctx.Err() != nil {
-							return
+							return nil
 						}
 						o.drainAgentCommands(sctx, oldAR.id)
 						o.mu.Lock()
@@ -693,8 +783,9 @@ func (o *Orchestrator) applyConfig(ctx context.Context, nextCfg config.Config, i
 							delete(o.agents, oldAR.id)
 						}
 						o.mu.Unlock()
-						if err := o.stopAgentRuntime(sctx, oldAR); err != nil {
-							o.logger.Error("deferred agent restart stop failed", slog.String("agent_id", oldAR.id), slog.String("error", err.Error()))
+						stopErr := o.stopAgentRuntime(sctx, oldAR)
+						if stopErr != nil {
+							o.logger.Error("deferred agent restart stop failed", slog.String("agent_id", oldAR.id), slog.String("error", stopErr.Error()))
 						}
 						if o.bccDispatcher != nil {
 							o.bccDispatcher.StartAcceptingAgent(desiredAC.ID)
@@ -705,16 +796,23 @@ func (o *Orchestrator) applyConfig(ctx context.Context, nextCfg config.Config, i
 						newAR, err := o.startAgentRuntime(runCtx, desiredAC, isolateFaults)
 						if err != nil {
 							o.logger.Error("deferred agent restart start failed", slog.String("agent_id", desiredAC.ID), slog.String("error", err.Error()))
-							return
+							o.recordFailedAgent(desiredAC, err.Error())
+							_, _ = o.events.Publish(context.Background(), "agent.failed", desiredAC.ID, "", "", map[string]any{
+								"agentName": desiredAC.Name,
+								"error":     err.Error(),
+							})
+							return errors.Join(stopErr, fmt.Errorf("restart agent %q: %w", desiredAC.Name, err))
 						}
 						o.mu.Lock()
 						o.agents[desiredAC.ID] = newAR
+						delete(o.failedAgents, desiredAC.ID)
 						ready := o.ready
 						o.mu.Unlock()
 						newAR.published.Store(true)
 						if ready {
 							o.recoverUnreadForAgent(runCtx, newAR)
 						}
+						return stopErr
 					})
 					continue
 				}
@@ -723,7 +821,8 @@ func (o *Orchestrator) applyConfig(ctx context.Context, nextCfg config.Config, i
 				delete(o.agents, ac.ID)
 				o.mu.Unlock()
 				if err := o.stopAgentRuntime(ctx, ar); err != nil {
-					return fmt.Errorf("orchestrator: stop agent %q for restart: %w", ac.Name, err)
+					o.reloadGen.Add(1)
+					return false, fmt.Errorf("orchestrator: stop agent %q for restart: %w", ac.Name, err)
 				}
 				if o.bccDispatcher != nil {
 					o.bccDispatcher.StartAcceptingAgent(ac.ID)
@@ -750,16 +849,23 @@ func (o *Orchestrator) applyConfig(ctx context.Context, nextCfg config.Config, i
 						slog.String("agent_name", ac.Name),
 						slog.String("error", err.Error()),
 					)
+					o.recordFailedAgent(ac, err.Error())
 					_, _ = o.events.Publish(runCtx, "agent.start.failed", ac.ID, "", "", map[string]any{
+						"agentName": ac.Name,
+						"error":     err.Error(),
+					})
+					_, _ = o.events.Publish(runCtx, "agent.failed", ac.ID, "", "", map[string]any{
 						"agentName": ac.Name,
 						"error":     err.Error(),
 					})
 					continue
 				}
-				return fmt.Errorf("orchestrator: start agent %q: %w", ac.Name, err)
+				o.reloadGen.Add(1)
+				return false, fmt.Errorf("orchestrator: start agent %q: %w", ac.Name, err)
 			}
 			o.mu.Lock()
 			o.agents[ac.ID] = newAR
+			delete(o.failedAgents, ac.ID)
 			ready := o.ready
 			o.mu.Unlock()
 			newAR.published.Store(true)
@@ -767,7 +873,11 @@ func (o *Orchestrator) applyConfig(ctx context.Context, nextCfg config.Config, i
 				o.recoverUnreadForAgent(runCtx, newAR)
 			}
 		} else {
-			if err := o.reconcileAgentRuntime(runCtx, ar, ac, isolateFaults); err != nil {
+			deferred, err := o.reconcileAgentRuntime(runCtx, ar, ac, isolateFaults, batch)
+			if deferred {
+				hasDeferred = true
+			}
+			if err != nil {
 				if isolateFaults && ctx.Err() == nil && runCtx.Err() == nil {
 					o.logger.Error("agent reconcile failed during boot; isolating fault",
 						slog.String("source", "orchestrator"),
@@ -775,16 +885,45 @@ func (o *Orchestrator) applyConfig(ctx context.Context, nextCfg config.Config, i
 						slog.String("agent_name", ac.Name),
 						slog.String("error", err.Error()),
 					)
+					o.mu.Lock()
+					if o.agents[ac.ID] == ar {
+						delete(o.agents, ac.ID)
+					}
+					o.mu.Unlock()
+					_ = o.stopAgentRuntime(context.Background(), ar)
+					o.recordFailedAgent(ac, err.Error())
+					_, _ = o.events.Publish(runCtx, "agent.failed", ac.ID, "", "", map[string]any{
+						"agentName": ac.Name,
+						"error":     err.Error(),
+					})
 					continue
 				}
-				return fmt.Errorf("orchestrator: reconcile agent %q: %w", ac.Name, err)
+				o.reloadGen.Add(1)
+				return false, fmt.Errorf("orchestrator: reconcile agent %q: %w", ac.Name, err)
 			}
 		}
 	}
 
 	// 2. Reconcile bridges.
 	if err := o.reconcileBridges(runCtx, migrated.Bridges); err != nil {
-		return err
+		o.reloadGen.Add(1)
+		return false, err
+	}
+
+	if hasDeferred {
+		// 0.3 parity (F08 / F79 / B3): do NOT prematurely commit o.cfg or publish
+		// "config.applied" while busy agents/channels/harnesses are still settling.
+		// Preserve revision monotonicity for subsequent optimistic-concurrency saves.
+		o.mu.Lock()
+		o.cfg.Revision = migrated.Revision
+		o.mu.Unlock()
+		if batch.remaining.Add(-1) == 0 {
+			if err := o.finalizeReloadBatch(batch); err != nil {
+				return false, err
+			}
+			return false, nil
+		}
+		return true, nil
 	}
 
 	// Commit o.cfg only after reconciliation succeeds so a failed hot-reload never leaves
@@ -798,7 +937,7 @@ func (o *Orchestrator) applyConfig(ctx context.Context, nextCfg config.Config, i
 		"agents":   len(migrated.Agents),
 		"bridges":  len(migrated.Bridges),
 	})
-	return nil
+	return false, nil
 }
 
 func (o *Orchestrator) startAgentRuntime(ctx context.Context, ac config.AgentConfig, isolateFaults bool) (*agentRuntime, error) {
@@ -837,7 +976,7 @@ func (o *Orchestrator) startAgentRuntime(ctx context.Context, ac config.AgentCon
 		}
 		return nil, fmt.Errorf("reconcile workspace attachments: %w", err)
 	}
-	if err := o.reconcileAgentRuntime(arCtx, ar, ac, isolateFaults); err != nil {
+	if _, err := o.reconcileAgentRuntime(arCtx, ar, ac, isolateFaults, nil); err != nil {
 		if stopErr := o.stopAgentRuntime(context.Background(), ar); stopErr != nil {
 			return nil, errors.Join(err, fmt.Errorf("cleanup after start failure: %w", stopErr))
 		}
@@ -879,7 +1018,7 @@ func (o *Orchestrator) stopHarnessSlot(ar *agentRuntime, old *harnessSlot) error
 	return nil
 }
 
-func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRuntime, ac config.AgentConfig, isolateFaults bool) error {
+func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRuntime, ac config.AgentConfig, isolateFaults bool, batch *pendingReloadBatch) (bool, error) {
 	// 1. Reconcile harnesses first so inbound channel messages always have a harness available.
 	ar.mu.Lock()
 	existingHarnesses := make(map[string]*harnessSlot, len(ar.harnesses))
@@ -942,7 +1081,7 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 					}
 				}
 			}
-			return errors.Join(append([]error{fmt.Errorf("harness %q (%s): %w", hcfg.ID, hcfg.PluginID, err)}, rbErrs...)...)
+			return false, errors.Join(append([]error{fmt.Errorf("harness %q (%s): %w", hcfg.ID, hcfg.PluginID, err)}, rbErrs...)...)
 		}
 		slot := &harnessSlot{
 			cfg:      hcfg,
@@ -1081,7 +1220,7 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 
 	newStarted, err := startChannels(brandNewConfigs)
 	if err != nil {
-		return err
+		return false, err
 	}
 	stagedChannels = append(stagedChannels, newStarted...)
 
@@ -1111,7 +1250,7 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 			}
 			replStarted, err := startChannels(replacementConfigs)
 			if err != nil {
-				return err
+				return false, err
 			}
 			stagedChannels = append(stagedChannels, replStarted...)
 		}
@@ -1183,14 +1322,30 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 		_ = o.disconnectChannelSlot(ctx, ar, dn.slot)
 		dupErrs = append(dupErrs, errors.New(dupErr))
 	}
-	if len(dupErrs) > 0 && !isolateFaults {
-		return errors.Join(dupErrs...)
+	if len(dupErrs) > 0 {
+		// 0.3 parity (F05 / B2): duplicate channel identity ALWAYS fails the agent both
+		// during boot and during live hot-reload (never silently degraded).
+		return false, errors.Join(dupErrs...)
 	}
 
 	// Launch cancellable per-agent settling task when any retiring harness or channel was busy (F02/F03/F04/F08).
+	deferred := false
 	if len(busyRetiringHarnesses) > 0 || len(deferredRetiringChans) > 0 {
-		o.startAgentSettle(ar.id, ar.ctx, func(sctx context.Context) {
-			var wg sync.WaitGroup
+		deferred = true
+		o.startAgentSettle(ar.id, ar.ctx, batch, func(sctx context.Context) error {
+			var (
+				wg        sync.WaitGroup
+				errMu     sync.Mutex
+				settleErr []error
+			)
+			addErr := func(err error) {
+				if err == nil {
+					return
+				}
+				errMu.Lock()
+				settleErr = append(settleErr, err)
+				errMu.Unlock()
+			}
 			for _, oldH := range busyRetiringHarnesses {
 				wg.Go(func() {
 					if !o.waitHarnessIdle(sctx, ar, oldH) {
@@ -1203,6 +1358,7 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 					}
 					if err := o.stopHarnessSlot(ar, oldH); err != nil {
 						o.logger.Error("deferred harness teardown failed", slog.String("agent_id", ar.id), slog.String("harness_id", oldH.cfg.ID), slog.String("error", err.Error()))
+						addErr(fmt.Errorf("stop harness %q: %w", oldH.cfg.ID, err))
 					}
 				})
 			}
@@ -1222,6 +1378,7 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 					for _, oldC := range deferredRetiringChans {
 						if err := o.disconnectChannelSlot(sctx, ar, oldC); err != nil {
 							o.logger.Error("deferred channel disconnect failed", slog.String("agent_id", ar.id), slog.String("channel_id", oldC.cfg.ID), slog.String("error", err.Error()))
+							addErr(fmt.Errorf("disconnect channel %q: %w", oldC.cfg.ID, err))
 						}
 					}
 					startedAny := false
@@ -1235,6 +1392,7 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 							ar.mu.Lock()
 							ar.failedChannels[ccfg.ID] = err.Error()
 							ar.mu.Unlock()
+							addErr(fmt.Errorf("start replacement channel %q: %w", ccfg.ID, err))
 							continue
 						}
 						ar.mu.Lock()
@@ -1254,6 +1412,7 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 				})
 			}
 			wg.Wait()
+			return errors.Join(settleErr...)
 		})
 	}
 
@@ -1265,7 +1424,7 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 			o.recoverUnreadForAgent(ctx, ar)
 		}
 	}
-	return errors.Join(teardownErrs...)
+	return deferred, errors.Join(teardownErrs...)
 }
 
 // waitHarnessIdle waits without any fixed 30s cutoff until slot has no active turns,
@@ -1369,11 +1528,17 @@ func (o *Orchestrator) stopAgentRuntime(ctx context.Context, ar *agentRuntime) e
 		return nil
 	}
 	ar.mu.Lock()
-	ar.lifecycleState = "stopping"
+	if ar.lifecycleState != "failed" {
+		ar.lifecycleState = "stopping"
+	}
 	ar.mu.Unlock()
 	o.cancelPendingApprovalsForChannel(ar.id, "", 0, "channel_stopped")
-	ar.cancel()
-	o.stopAgentActors(ctx, ar.id)
+	if ar.cancel != nil {
+		ar.cancel()
+	}
+	if o.kernel != nil {
+		o.stopAgentActors(ctx, ar.id)
+	}
 	ar.wg.Wait()
 	// 0.3 parity (F11): wait for async 600s session teardowns before stopping harness VMs.
 	ar.teardownWg.Wait()
@@ -1403,7 +1568,9 @@ func (o *Orchestrator) stopAgentRuntime(ctx context.Context, ar *agentRuntime) e
 	}
 	for _, hs := range harns {
 		o.quotaWatcher.InvalidateAdapter(ar.id, hs.cfg.ID, hs.adapter)
-		o.kernel.unregisterSlot(hs)
+		if o.kernel != nil {
+			o.kernel.unregisterSlot(hs)
+		}
 		if hs != nil && hs.adapter != nil {
 			if err := hs.adapter.Stop(); err != nil {
 				errs = append(errs, fmt.Errorf("stop harness %q: %w", hs.cfg.ID, err))
@@ -1692,6 +1859,7 @@ func (o *Orchestrator) reconcileBridges(ctx context.Context, desired []config.Pl
 	o.mu.Unlock()
 
 	kept := make(map[string]bool)
+	var stopErrs []error
 	for _, bcfg := range desired {
 		if !bcfg.IsEnabled() {
 			continue
@@ -1701,7 +1869,9 @@ func (o *Orchestrator) reconcileBridges(ctx context.Context, desired []config.Pl
 			continue
 		}
 		if cur, ok := existing[bcfg.ID]; ok && cur.adapter != nil {
-			_ = cur.adapter.Stop(ctx)
+			if err := cur.adapter.Stop(ctx); err != nil {
+				stopErrs = append(stopErrs, fmt.Errorf("stop replaced bridge %q: %w", bcfg.ID, err))
+			}
 		}
 		slot, err := o.startBridgePlugin(ctx, bcfg)
 		if err != nil {
@@ -1730,7 +1900,6 @@ func (o *Orchestrator) reconcileBridges(ctx context.Context, desired []config.Pl
 	}
 	o.mu.Unlock()
 
-	var stopErrs []error
 	for _, bs := range toStop {
 		if bs != nil && bs.adapter != nil {
 			if err := bs.adapter.Stop(ctx); err != nil {
@@ -1814,6 +1983,140 @@ func (o *Orchestrator) buildCollectionStoreFromArchive(arc *plugin.Archive) host
 	return storage.NewPluginCollectionStore(o.dbSrc, schemas)
 }
 
+// filterInboundRouteMeta extracts ONLY tenant/database routing keys from an inbound channel
+// event's Meta map, stripping per-message and channel-provider metadata (such as lark_event_id,
+// provider_reply_to_message_id, review, sender_kind) so channel events never fragment actor IDs
+// or leak message metadata into DB routing keys.
+func filterInboundRouteMeta(meta map[string]any) map[string]string {
+	if len(meta) == 0 {
+		return nil
+	}
+	var out map[string]string
+	for k, v := range meta {
+		s, ok := v.(string)
+		if !ok || strings.TrimSpace(k) == "" {
+			continue
+		}
+		if isNonRoutingInboundMetaKey(k) {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]string)
+		}
+		out[k] = s
+	}
+	return out
+}
+
+func isNonRoutingInboundMetaKey(k string) bool {
+	low := strings.ToLower(strings.TrimSpace(k))
+	switch low {
+	case "review",
+		"sender_kind",
+		"quoted_backfill",
+		"historical",
+		"activation_reason",
+		"rich_message",
+		"attachment_remote_refs",
+		"content_parse_failed",
+		"reply_fetch_failed",
+		"event_id",
+		"event_type",
+		"message_id",
+		"msg_id",
+		"root_id",
+		"parent_id",
+		"chat_id",
+		"chat_type",
+		"thread_id",
+		"reply_to_id",
+		"reply_to_message_id",
+		"edit_of_id",
+		"edit_version":
+		return true
+	}
+	for _, prefix := range []string{"lark_", "telegram_", "wecom_", "provider_", "channel_"} {
+		if strings.HasPrefix(low, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func (o *Orchestrator) failAgentRuntimeOnDuplicateIdentity(ctx context.Context, ar *agentRuntime, slot *channelSlot, duplicateWith, identityID, dupErr string) {
+	ar.failedOnce.Do(func() {
+		ar.mu.Lock()
+		ar.lifecycleState = "failed"
+		ar.lifecycleReason = dupErr
+		if ar.failedChannels == nil {
+			ar.failedChannels = make(map[string]string)
+		}
+		ar.failedChannels[slot.cfg.ID] = dupErr
+		for _, ch := range ar.channels {
+			if ch != nil {
+				ch.stopping.Store(true)
+			}
+		}
+		for _, h := range ar.harnesses {
+			if h != nil {
+				h.stopping.Store(true)
+			}
+		}
+		cfg := ar.cfg
+		ar.mu.Unlock()
+
+		o.mu.Lock()
+		if o.agents[ar.id] == ar {
+			delete(o.agents, ar.id)
+		}
+		if o.failedAgents == nil {
+			o.failedAgents = make(map[string]failedAgentState)
+		}
+		o.failedAgents[ar.id] = failedAgentState{
+			cfg:        cfg,
+			reason:     dupErr,
+			failedAtMs: o.now().UnixMilli(),
+		}
+		o.mu.Unlock()
+
+		o.logger.Warn("duplicate channel bot identity detected for agent; failing agent runtime",
+			slog.String("source", "orchestrator"),
+			slog.String("agent_id", ar.id),
+			slog.String("channel_id", slot.cfg.ID),
+			slog.String("duplicate_channel_id", duplicateWith),
+			slog.String("plugin_id", slot.cfg.PluginID),
+			slog.String("identity_id", identityID),
+		)
+		o.activity.ObserveChannelFailed(ar.id, slot.cfg.ID, "channel.duplicate_identity", dupErr, false)
+		_, _ = o.events.Publish(context.Background(), "channel.error", ar.id, "", slot.cfg.PluginID, map[string]any{
+			"channelId":          slot.cfg.ID,
+			"duplicateChannelId": duplicateWith,
+			"identityId":         identityID,
+			"error":              dupErr,
+		})
+		_, _ = o.events.Publish(context.Background(), "agent.failed", ar.id, "", slot.cfg.PluginID, map[string]any{
+			"agentName":          cfg.Name,
+			"channelId":          slot.cfg.ID,
+			"duplicateChannelId": duplicateWith,
+			"identityId":         identityID,
+			"error":              dupErr,
+		})
+		if ar.cancel != nil {
+			ar.cancel()
+		}
+		go func() {
+			if err := o.stopAgentRuntime(context.Background(), ar); err != nil {
+				o.logger.Error("teardown after duplicate channel identity failure returned error",
+					slog.String("source", "orchestrator"),
+					slog.String("agent_id", ar.id),
+					slog.String("error", err.Error()),
+				)
+			}
+			o.quotaWatcher.InvalidateAgent(ar.id)
+		}()
+	})
+}
+
 func (o *Orchestrator) handleChannelEvent(ar *agentRuntime, slot *channelSlot, ev channel.InboundEvent) {
 	if slot == nil || slot.stopping.Load() {
 		return
@@ -1824,7 +2127,7 @@ func (o *Orchestrator) handleChannelEvent(ar *agentRuntime, slot *channelSlot, e
 	if (slot.draining.Load() || o.stopping.Load()) && ev.Type != "interaction_response" {
 		return
 	}
-	routeMeta := storage.RouteMetaFromAnyMap(ev.Meta)
+	routeMeta := filterInboundRouteMeta(ev.Meta)
 	ctx := storage.WithRouteMeta(ar.ctx, routeMeta)
 	switch ev.Type {
 	case "connected":
@@ -1847,38 +2150,12 @@ func (o *Orchestrator) handleChannelEvent(ar *agentRuntime, slot *channelSlot, e
 		}
 		ar.mu.Unlock()
 		if duplicateWith != "" {
-			dupErr := fmt.Sprintf("duplicate bot identity %q already connected on channel %q", strings.TrimSpace(ev.Identity.ID), duplicateWith)
-			// 0.3 parity (F05): immediately stop and remove the duplicate channel so it never enters receive handling.
-			ar.mu.Lock()
-			slot.stopping.Store(true)
-			if ar.channels[slot.cfg.ID] == slot {
-				delete(ar.channels, slot.cfg.ID)
-			}
-			if ar.failedChannels == nil {
-				ar.failedChannels = make(map[string]string)
-			}
-			ar.failedChannels[slot.cfg.ID] = dupErr
-			ar.mu.Unlock()
-			o.logger.Warn("duplicate channel bot identity detected for agent; stopping duplicate channel",
-				slog.String("source", "orchestrator"),
-				slog.String("agent_id", ar.id),
-				slog.String("channel_id", slot.cfg.ID),
-				slog.String("duplicate_channel_id", duplicateWith),
-				slog.String("plugin_id", slot.cfg.PluginID),
-				slog.String("identity_id", strings.TrimSpace(ev.Identity.ID)),
-			)
-			o.activity.ObserveChannelFailed(ar.id, slot.cfg.ID, "channel.duplicate_identity", dupErr, false)
-			_, _ = o.events.Publish(ctx, "channel.error", ar.id, "", slot.cfg.PluginID, map[string]any{
-				"channelId":          slot.cfg.ID,
-				"duplicateChannelId": duplicateWith,
-				"identityId":         strings.TrimSpace(ev.Identity.ID),
-				"error":              dupErr,
-			})
-			if slot.adapter != nil {
-				go func() {
-					_ = o.disconnectChannelSlot(context.Background(), ar, slot)
-				}()
-			}
+			identityID := strings.TrimSpace(ev.Identity.ID)
+			dupErr := fmt.Sprintf("duplicate bot identity %q already connected on channel %q", identityID, duplicateWith)
+			// 0.3 parity (F05 / B2 / contrib/agent/__init__.py:203-225): duplicate channel identity
+			// fails the ENTIRE owning agent, stops all of its channels & harnesses, and records an
+			// explicit failed state instead of continuing on a single channel.
+			o.failAgentRuntimeOnDuplicateIdentity(ctx, ar, slot, duplicateWith, identityID, dupErr)
 			return
 		}
 		o.activity.ObserveChannelConnected(ar.id, slot.cfg.ID, ev.Identity)
@@ -2123,6 +2400,7 @@ func (o *Orchestrator) materializeAttachments(ctx context.Context, ar *agentRunt
 }
 
 func (o *Orchestrator) materializeSingleAttachment(ctx context.Context, ar *agentRuntime, msg *conversation.Message, att *conversation.Attachment) {
+	origRemoteRef := att.RemoteRef
 	attKey := att.ID
 	if attKey == "" {
 		attKey = att.AttachmentID
@@ -2138,6 +2416,9 @@ func (o *Orchestrator) materializeSingleAttachment(ctx context.Context, ar *agen
 				return
 			}
 			if cur, ok, gerr := o.convStore.GetAttachment(ctx, attKey); gerr == nil && ok {
+				if len(cur.RemoteRef) == 0 && len(origRemoteRef) > 0 {
+					cur.RemoteRef = origRemoteRef
+				}
 				*att = cur
 				if cur.Status == "ready" && cur.LocalPath != "" {
 					return
@@ -2158,6 +2439,9 @@ func (o *Orchestrator) materializeSingleAttachment(ctx context.Context, ar *agen
 	// Recheck durable state after acquiring the per-attachment slot in case another worker
 	// already materialized and deleted the opaque source before we entered.
 	if cur, ok, gerr := o.convStore.GetAttachment(ctx, attKey); gerr == nil && ok {
+		if len(cur.RemoteRef) == 0 && len(origRemoteRef) > 0 {
+			cur.RemoteRef = origRemoteRef
+		}
 		*att = cur
 		if cur.Status == "ready" && cur.LocalPath != "" {
 			return
@@ -2964,6 +3248,11 @@ func (o *Orchestrator) HandleControl(ctx context.Context, method string, params 
 		ready := o.ready
 		startedAt := o.startedAtMs
 		agentCount := len(o.agents)
+		for id := range o.failedAgents {
+			if _, ok := o.agents[id]; !ok {
+				agentCount++
+			}
+		}
 		o.mu.RUnlock()
 		bridges := o.SnapshotBridges()
 		metrics := collectHostMetrics()
@@ -2976,6 +3265,7 @@ func (o *Orchestrator) HandleControl(ctx context.Context, method string, params 
 			"runId":       o.events.RunID(),
 			"pid":         os.Getpid(),
 			"homeDir":     o.opts.HomeDir,
+			"envBcnHome":  os.Getenv("BCN_HOME"),
 			"configPath":  configPath,
 			"endpoint":    o.IPCEndpoint(),
 			"ready":       ready,
@@ -3106,10 +3396,15 @@ func (o *Orchestrator) HandleControl(ctx context.Context, method string, params 
 		if err != nil {
 			return nil, err
 		}
-		if err := o.ApplyConfig(ctx, loaded); err != nil {
+		pending, err := o.applyConfigWithResult(ctx, loaded, false)
+		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"revision": loaded.Revision}, nil
+		return map[string]any{
+			"revision":       loaded.Revision,
+			"applied":        !pending,
+			"pendingRestart": pending,
+		}, nil
 
 	case "events.since":
 		var afterSeq int64
@@ -3216,7 +3511,8 @@ func (o *Orchestrator) handleConfigSave(ctx context.Context, params map[string]a
 	if err != nil {
 		return nil, err
 	}
-	if err := o.ApplyConfig(ctx, saved); err != nil {
+	pending, err := o.applyConfigWithResult(ctx, saved, false)
+	if err != nil {
 		o.mu.Lock()
 		o.cfg.Revision = saved.Revision
 		o.mu.Unlock()
@@ -3242,8 +3538,8 @@ func (o *Orchestrator) handleConfigSave(ctx context.Context, params map[string]a
 		"config":         masked,
 		"revision":       saved.Revision,
 		"configSaved":    true,
-		"applied":        true,
-		"pendingRestart": false,
+		"applied":        !pending,
+		"pendingRestart": pending,
 	}, nil
 }
 

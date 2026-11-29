@@ -689,13 +689,44 @@ func CallAdmin(ctx context.Context, homeDir, controlMethod string, params map[st
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if held, known := probeNodeOwnershipLock(homeDir); known && !held {
+		// Ownership lock exists on disk (e.g. Windows runtime/bcn.ipc.lock) but no live node
+		// holds it -> stale admin-ipc.json left behind after forced termination. Clean up and
+		// report offline without waiting for connect retries (B6).
+		RemoveAdminEndpoint(homeDir)
+		cleanupLocal(homeDir, info.Endpoint)
+		return false, nil
+	}
 	err = Call(ctx, info.Endpoint, info.Token, "control.call", map[string]any{
 		"method": controlMethod,
 		"params": params,
 	}, resultOut)
 	if err != nil {
-		if _, ok := errors.AsType[*DialError](err); ok && !errors.Is(ctx.Err(), context.Canceled) {
-			// Socket/pipe/port unreachable before any request reached the node -> treat as offline.
+		if dialErr, ok := errors.AsType[*DialError](err); ok {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return true, ctx.Err()
+			}
+			if held, known := probeNodeOwnershipLock(homeDir); known {
+				if !held {
+					RemoveAdminEndpoint(homeDir)
+					cleanupLocal(homeDir, info.Endpoint)
+					return false, nil
+				}
+				// Live node still owns bcn.ipc.lock; do not mask a deadline timeout as offline.
+				if ctx.Err() != nil {
+					return true, ctx.Err()
+				}
+				if isDefiniteOfflineDialErr(dialErr.Err) {
+					return false, nil
+				}
+				return true, err
+			}
+			if isDefiniteOfflineDialErr(dialErr.Err) {
+				return false, nil
+			}
+			if ctx.Err() != nil {
+				return true, ctx.Err()
+			}
 			return false, nil
 		}
 		return true, err
