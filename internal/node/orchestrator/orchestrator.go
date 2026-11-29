@@ -836,6 +836,7 @@ func (o *Orchestrator) startHarnessPlugin(ctx context.Context, ar *agentRuntime,
 	// stopAgentRuntime explicitly terminates the instance via adapter.Stop().
 	inst, err := plugin.StartLoaded(ctx, loaded, plugin.InstanceConfig{
 		InstanceID:       instID,
+		HostVersion:      o.hostVersion(),
 		LifecycleContext: context.WithoutCancel(ctx),
 		WorkspaceDir:     ar.workspaceDir,
 		Secrets:          plugin.ExtractWriteOnlySecretsFromArchive(loaded.Archive, o.opts.AccessChecker, cfg.PluginID, instID, cfg.Options),
@@ -875,6 +876,7 @@ func (o *Orchestrator) startChannelPlugin(ctx context.Context, ar *agentRuntime,
 	// VM lifetime from ar.ctx so Disconnect() can invoke Lua disconnect() before teardown.
 	inst, err := plugin.StartLoaded(ctx, loaded, plugin.InstanceConfig{
 		InstanceID:       instID,
+		HostVersion:      o.hostVersion(),
 		LifecycleContext: context.WithoutCancel(ctx),
 		Secrets:          plugin.ExtractWriteOnlySecretsFromArchive(loaded.Archive, o.opts.AccessChecker, cfg.PluginID, instID, cfg.Options),
 		AttachmentStore:  o.attStore,
@@ -1009,6 +1011,7 @@ func (o *Orchestrator) startBridgePlugin(ctx context.Context, cfg config.PluginC
 	// VM lifetime from o.ctx so bridge.Adapter.Stop() can invoke Lua stop() before teardown.
 	inst, err := plugin.StartLoaded(ctx, loaded, plugin.InstanceConfig{
 		InstanceID:       instID,
+		HostVersion:      o.hostVersion(),
 		LifecycleContext: context.WithoutCancel(ctx),
 		Secrets:          plugin.ExtractWriteOnlySecretsFromArchive(loaded.Archive, o.opts.AccessChecker, cfg.PluginID, instID, cfg.Options),
 		KVStore:          o.kvStore,

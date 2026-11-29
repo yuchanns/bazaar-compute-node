@@ -50,12 +50,13 @@ func (s *diskPluginSource) LoadPlugin(ctx context.Context, id string) (*bcn.Plug
 		maps.Copy(execOverrides, lp.ExecOverrides)
 	}
 	return &bcn.PluginSpec{
-		ID:            m.ID,
-		Name:          m.Name,
-		Description:   m.Description,
-		Kind:          bcn.PluginKind(m.Kind),
-		Version:       m.Version,
-		Main:          m.Main,
+		ID:             m.ID,
+		Name:           m.Name,
+		Description:    m.Description,
+		Kind:           bcn.PluginKind(m.Kind),
+		Version:        m.Version,
+		MinHostVersion: m.MinHostVersion,
+		Main:           m.Main,
 		Capabilities:  slices.Clone(m.Capabilities),
 		Files:         files,
 		WriteOnly:     m.WriteOnlyFields(),

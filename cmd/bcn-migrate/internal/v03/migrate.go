@@ -42,10 +42,9 @@ type Options struct {
 	ToDir            string
 	SourceDBPath     string            // optional explicit source sqlite3 path (defaults to sqlite.name from config.toml or <FromDir>/bcn.sqlite3)
 	EnvFile          string            // optional 0.3 .env / runtime.env file; when non-empty, expands *_env credentials into 0.4 config.toml (otherwise *_env options are preserved)
-	TargetDB         *storage.Target   // optional explicit 0.4 DB target (defaults to sqlite <ToDir>/node.sqlite3)
+	TargetDBPath     string            // optional explicit destination sqlite3 path (defaults to <ToDir>/node.sqlite3)
 	TargetConfigPath string            // optional explicit destination config.toml path (e.g. from bootstrap.toml)
 	BootstrapPath    string            // optional explicit destination bootstrap.toml path (defaults to <ToDir>/bootstrap.toml)
-	TargetConfig     *config.Config    // optional pre-loaded destination config (e.g. from a plugin config-source during --db-only)
 	AgentID          string            // optional owning agent ID for v0.2 databases when multiple agents are configured
 	DryRun           bool              // inspect source and report counts without writing destination
 	DBOnly           bool              // migrate database only; do not write config.toml
@@ -226,19 +225,13 @@ func migrateDatabase(
 	report *Report,
 	reviewReplies map[string]string,
 ) error {
-	var target storage.Target
-	if opts.TargetDB != nil {
-		target = *opts.TargetDB
-	} else {
-		var err error
-		target, err = SQLiteTarget(filepath.Join(toDir, "node.sqlite3"))
-		if err != nil {
-			return err
-		}
+	dstDSN := strings.TrimSpace(opts.TargetDBPath)
+	if dstDSN == "" {
+		dstDSN = filepath.Join(toDir, "node.sqlite3")
 	}
 	// Refuse any SQLite destination that aliases the migration source (including symlink aliases)
 	// BEFORE opening read-write or running migrations, preserving guaranteed 0.3 rollback safety.
-	if err := ensureDistinctSQLiteTarget(srcDBPath, target); err != nil {
+	if err := ensureDistinctSQLiteTarget(srcDBPath, dstDSN); err != nil {
 		return err
 	}
 
@@ -330,7 +323,7 @@ func migrateDatabase(
 		return nil
 	}
 
-	dst, err := storage.Open(ctx, target)
+	dst, err := OpenSQLite(ctx, dstDSN)
 	if err != nil {
 		return fmt.Errorf("migrate-v03: open destination db: %w", err)
 	}
@@ -677,12 +670,8 @@ func safePathSegment(s string) string {
 	return out
 }
 
-func ensureDistinctSQLiteTarget(srcDBPath string, target storage.Target) error {
-	driver := strings.ToLower(strings.TrimSpace(target.DriverName))
-	if driver != "" && driver != "sqlite" && driver != "sqlite3" {
-		return nil
-	}
-	dsn := strings.TrimSpace(target.DSN)
+func ensureDistinctSQLiteTarget(srcDBPath, dsn string) error {
+	dsn = strings.TrimSpace(dsn)
 	if dsn == "" || dsn == ":memory:" || strings.HasPrefix(dsn, "file::memory:") {
 		return nil
 	}
@@ -2407,14 +2396,10 @@ func buildMigrationMeta(toDir, srcCfgPath string, opts Options, resolver *plugin
 			})
 		}
 	}
-	if opts.TargetConfig != nil {
-		appendDestConfig(*opts.TargetConfig)
-	} else {
-		dstPath, _ := resolveDestConfigPath(toDir, srcCfgPath, opts.TargetConfigPath)
-		if _, statErr := os.Stat(dstPath); statErr == nil {
-			if dstCfg, err := (&config.FileStore{Path: dstPath}).Load(); err == nil {
-				appendDestConfig(dstCfg)
-			}
+	dstPath, _ := resolveDestConfigPath(toDir, srcCfgPath, opts.TargetConfigPath)
+	if _, statErr := os.Stat(dstPath); statErr == nil {
+		if dstCfg, err := (&config.FileStore{Path: dstPath}).Load(); err == nil {
+			appendDestConfig(dstCfg)
 		}
 	}
 

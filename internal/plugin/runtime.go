@@ -44,6 +44,7 @@ type Stats = luatask.Stats
 // InstanceConfig configures a resident SpaceNet-hosted moelua plugin actor.
 type InstanceConfig struct {
 	InstanceID       string
+	HostVersion      string
 	LifecycleContext context.Context
 	MemoryLimit      int64
 	WorkspaceDir    string
@@ -151,6 +152,15 @@ func StartLoaded(ctx context.Context, loaded *LoadedPlugin, cfg InstanceConfig) 
 	arc := loaded.Archive
 	if !arc.Manifest.Kind.UsesCode() {
 		return nil, ErrThemeNotRunnable
+	}
+	if hostVer := strings.TrimSpace(cfg.HostVersion); hostVer != "" && strings.TrimSpace(arc.Manifest.MinHostVersion) != "" {
+		cmp, err := CompareSemver(hostVer, arc.Manifest.MinHostVersion)
+		if err != nil {
+			return nil, fmt.Errorf("plugin: compare host version: %w", err)
+		}
+		if cmp < 0 {
+			return nil, fmt.Errorf("plugin: %q requires host >= %s (current host is %s)", arc.Manifest.ID, arc.Manifest.MinHostVersion, hostVer)
+		}
 	}
 
 	checker := cfg.AccessChecker

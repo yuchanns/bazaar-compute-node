@@ -870,6 +870,50 @@ func TestSDKMemoryExecOverridesStartupCancellationAndSecretMaskFailClosed(t *tes
 	if _, err := secNode.HandleControl(ctx, "config.get", nil); err == nil {
 		t.Fatal("expected config.get to fail closed when PluginSource metadata lookup fails")
 	}
+
+	// 4. FSPluginSource plugin with min_host_version newer than WithHostVersion is rejected at startup.
+	futureFS := fstest.MapFS{
+		"plugin.toml": {Data: []byte(`
+id = "future-bridge"
+name = "Future Bridge"
+kind = "bridge"
+version = "0.4.0"
+api_version = 1
+min_host_version = "9.9.0"
+main = "index.lua"
+[permissions]
+`)},
+		"index.lua": {Data: []byte("local M = {}; function M.start() return {} end; function M.stop() return {} end; return M")},
+	}
+	futureSrc, err := bcn.FSPluginSource(futureFS)
+	if err != nil {
+		t.Fatalf("FSPluginSource(futureFS): %v", err)
+	}
+	home3 := t.TempDir()
+	stDB3, err := sqlitetest.Open(ctx, filepath.Join(home3, "ver.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	futureCfg := bcn.DefaultConfig()
+	futureCfg.Bridges = []bcn.PluginConfig{{ID: "b-future", PluginID: "future-bridge"}}
+	futureNode, err := bcn.New(
+		bcn.WithHomeDir(home3),
+		bcn.WithHostVersion("0.4.0"),
+		bcn.WithConfigSource(bcn.StaticConfigSource(futureCfg)),
+		bcn.WithDBSource(bcn.NewDB(stDB3.SQL, bcn.NewSQLiteDialect())),
+		bcn.WithPluginSource(futureSrc),
+	)
+	if err != nil {
+		t.Fatalf("bcn.New(futureNode): %v", err)
+	}
+	defer func() { _ = futureNode.Close() }()
+	if err := futureNode.Start(ctx); err != nil {
+		t.Fatalf("futureNode.Start: %v", err)
+	}
+	brs := futureNode.Bridges()
+	if len(brs) != 1 || brs[0].State != "error" || !strings.Contains(brs[0].Error, "requires host >= 9.9.0") {
+		t.Fatalf("expected incompatible min_host_version bridge to fail startup, got %+v", brs)
+	}
 }
 
 type dynamicFailSource struct {

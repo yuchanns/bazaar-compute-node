@@ -13,7 +13,6 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/cmd/bcn-migrate/internal/v03"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/bootstrap"
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
-	"github.com/yuchanns/bazaar-compute-node/internal/storage"
 	"github.com/yuchanns/bazaar-compute-node/internal/upgrade"
 )
 
@@ -99,16 +98,6 @@ func NewRootCmd(in io.Reader, out, errOut io.Writer) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			targetConfigPath := boot.ConfigSource.Path
-
-			var targetDB *storage.Target
-			if !dryRun {
-				resolved, err := v03.SQLiteTarget(boot.DBResolver.DSN)
-				if err != nil {
-					return err
-				}
-				targetDB = &resolved
-			}
 
 			installed := loadInstalledPlugins(toDir)
 
@@ -117,8 +106,8 @@ func NewRootCmd(in io.Reader, out, errOut io.Writer) *cobra.Command {
 				ToDir:            toDir,
 				SourceDBPath:     sourceDB,
 				EnvFile:          envFile,
-				TargetDB:         targetDB,
-				TargetConfigPath: targetConfigPath,
+				TargetDBPath:     boot.DBResolver.DSN,
+				TargetConfigPath: boot.ConfigSource.Path,
 				BootstrapPath:    bootstrapPath,
 				AgentID:          agentID,
 				DryRun:           dryRun,

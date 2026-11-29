@@ -18,17 +18,18 @@ var ErrPluginNotFound = plugin.ErrNotInstalled
 // PluginSpec describes a Lua plugin bundle resolved by a PluginSource (from memory, fs.FS,
 // remote config/registry, or disk) without requiring plugin.toml or receipts.json on disk.
 type PluginSpec struct {
-	ID            string
-	Name          string
-	Description   string
-	Kind          PluginKind
-	Version       string
-	Main          string
-	Capabilities  []string
-	Files         map[string][]byte
-	WriteOnly     []string
-	Collections   map[string]map[string]string
-	ExecOverrides map[string]string
+	ID             string
+	Name           string
+	Description    string
+	Kind           PluginKind
+	Version        string
+	MinHostVersion string
+	Main           string
+	Capabilities   []string
+	Files          map[string][]byte
+	WriteOnly      []string
+	Collections    map[string]map[string]string
+	ExecOverrides  map[string]string
 }
 
 // PluginSummary is a lightweight metadata entry returned by PluginSource.ListPlugins.
@@ -224,17 +225,18 @@ func toInternalPluginSpec(s PluginSpec) plugin.PluginSpec {
 		maps.Copy(execOverrides, s.ExecOverrides)
 	}
 	return plugin.PluginSpec{
-		ID:            s.ID,
-		Name:          s.Name,
-		Description:   s.Description,
-		Kind:          plugin.Kind(s.Kind),
-		Version:       s.Version,
-		Main:          s.Main,
-		Capabilities:  slices.Clone(s.Capabilities),
-		Files:         files,
-		WriteOnly:     slices.Clone(s.WriteOnly),
-		Collections:   cols,
-		ExecOverrides: execOverrides,
+		ID:             s.ID,
+		Name:           s.Name,
+		Description:    s.Description,
+		Kind:           plugin.Kind(s.Kind),
+		Version:        s.Version,
+		MinHostVersion: s.MinHostVersion,
+		Main:           s.Main,
+		Capabilities:   slices.Clone(s.Capabilities),
+		Files:          files,
+		WriteOnly:      slices.Clone(s.WriteOnly),
+		Collections:    cols,
+		ExecOverrides:  execOverrides,
 	}
 }
 
@@ -262,16 +264,17 @@ func fromInternalLoadedPlugin(lp *plugin.LoadedPlugin) *PluginSpec {
 		maps.Copy(execOverrides, lp.ExecOverrides)
 	}
 	return &PluginSpec{
-		ID:            m.ID,
-		Name:          m.Name,
-		Description:   m.Description,
-		Kind:          PluginKind(m.Kind),
-		Version:       m.Version,
-		Main:          m.Main,
-		Capabilities:  slices.Clone(m.Capabilities),
-		Files:         files,
-		WriteOnly:     m.WriteOnlyFields(),
-		Collections:   cols,
-		ExecOverrides: execOverrides,
+		ID:             m.ID,
+		Name:           m.Name,
+		Description:    m.Description,
+		Kind:           PluginKind(m.Kind),
+		Version:        m.Version,
+		MinHostVersion: m.MinHostVersion,
+		Main:           m.Main,
+		Capabilities:   slices.Clone(m.Capabilities),
+		Files:          files,
+		WriteOnly:      m.WriteOnlyFields(),
+		Collections:    cols,
+		ExecOverrides:  execOverrides,
 	}
 }

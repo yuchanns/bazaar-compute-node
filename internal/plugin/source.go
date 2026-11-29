@@ -40,17 +40,18 @@ type UpdateChecker interface {
 
 // PluginSpec defines a plugin purely in memory (no plugin.toml or filesystem required).
 type PluginSpec struct {
-	ID            string
-	Name          string
-	Description   string
-	Kind          Kind
-	Version       string
-	Main          string
-	Capabilities  []string
-	Files         map[string][]byte
-	WriteOnly     []string
-	Collections   map[string]map[string]string
-	ExecOverrides map[string]string
+	ID             string
+	Name           string
+	Description    string
+	Kind           Kind
+	Version        string
+	MinHostVersion string
+	Main           string
+	Capabilities   []string
+	Files          map[string][]byte
+	WriteOnly      []string
+	Collections    map[string]map[string]string
+	ExecOverrides  map[string]string
 }
 
 // MemorySource is an in-memory Source constructed from Go PluginSpec definitions
@@ -149,13 +150,14 @@ func (m *MemorySource) Add(spec PluginSpec) error {
 	}
 
 	manifest := &Manifest{
-		ID:           id,
-		Name:         name,
-		Description:  strings.TrimSpace(spec.Description),
-		Kind:         spec.Kind,
-		Version:      version,
-		APIVersion:   APIVersion,
-		Main:         mainPath,
+		ID:             id,
+		Name:           name,
+		Description:    strings.TrimSpace(spec.Description),
+		Kind:           spec.Kind,
+		Version:        version,
+		APIVersion:     APIVersion,
+		MinHostVersion: strings.TrimSpace(spec.MinHostVersion),
+		Main:           mainPath,
 		Capabilities: slices.Clone(spec.Capabilities),
 		ConfigSchema: schema,
 		Collections:  cols,
