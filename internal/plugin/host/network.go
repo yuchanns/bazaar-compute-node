@@ -163,6 +163,7 @@ func RegisterHTTPModule(loop *luatask.Loop, ctx context.Context, guard *NetworkG
 
 			opID, resolve := loop.NewAsyncOp()
 			go func() {
+				TouchOperationActivity(callCtx)
 				reqCtx, cancel := context.WithTimeout(callCtx, timeout)
 				defer cancel()
 
@@ -207,6 +208,7 @@ func RegisterHTTPModule(loop *luatask.Loop, ctx context.Context, guard *NetworkG
 						hdrs[strings.ToLower(k)] = strings.Join(vals, ", ")
 					}
 				}
+				TouchOperationActivity(callCtx)
 				luatask.ResolveValue(resolve, func(s *moelua.State) (moelua.Value, error) {
 					return luatask.FromGo(s, map[string]any{
 						"status":  resp.StatusCode,
@@ -495,6 +497,7 @@ func (m *WebSocketManager) registerMetatable(s *moelua.State) error {
 		callCtx := c.mgr.loop.CurrentCallContext()
 		opID, resolve := c.mgr.loop.NewAsyncOp()
 		go func() {
+			TouchOperationActivity(callCtx)
 			wctx, cancel := context.WithTimeout(c.ctx, 30*time.Second)
 			defer cancel()
 			stopCall := context.AfterFunc(callCtx, cancel)
@@ -503,6 +506,7 @@ func (m *WebSocketManager) registerMetatable(s *moelua.State) error {
 				luatask.ResolveErr(resolve, err)
 				return
 			}
+			TouchOperationActivity(callCtx)
 			luatask.ResolveNil(resolve)
 		}()
 		return opID, nil

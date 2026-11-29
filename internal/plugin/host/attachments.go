@@ -682,6 +682,7 @@ func (b *AttachmentBridge) luaUploadStart(s *moelua.State, args []moelua.Value) 
 			luatask.ResolveErr(resolve, err)
 			return
 		}
+		TouchOperationActivity(callCtx)
 		rc, meta, err := b.store.Open(reqSpec.AttachmentID)
 		if err != nil {
 			luatask.ResolveErr(resolve, err)
@@ -784,6 +785,7 @@ func (b *AttachmentBridge) luaUploadStart(s *moelua.State, args []moelua.Value) 
 				hdrs[strings.ToLower(k)] = strings.Join(vals, ", ")
 			}
 		}
+		TouchOperationActivity(callCtx)
 		luatask.ResolveValue(resolve, func(s *moelua.State) (moelua.Value, error) {
 			return luatask.FromGo(s, map[string]any{
 				"status":  resp.StatusCode,
@@ -848,6 +850,7 @@ func (b *AttachmentBridge) luaReadChunkStart(s *moelua.State, args []moelua.Valu
 			luatask.ResolveErr(resolve, err)
 			return
 		}
+		TouchOperationActivity(callCtx)
 		rc, meta, err := b.store.Open(id)
 		if err != nil {
 			luatask.ResolveErr(resolve, err)
@@ -917,6 +920,7 @@ func (b *AttachmentBridge) luaHashStart(s *moelua.State, args []moelua.Value) (i
 			luatask.ResolveErr(resolve, err)
 			return
 		}
+		TouchOperationActivity(callCtx)
 		if alg == "sha256" {
 			if meta, statErr := b.store.Stat(id); statErr == nil && meta.SHA256 != "" {
 				digest := meta.SHA256

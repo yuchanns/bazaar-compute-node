@@ -88,6 +88,7 @@ type SendRequest struct {
 	AttachmentPaths []string            `json:"attachmentPaths,omitempty"`
 	AttemptID       string                    `json:"attemptId,omitempty"`
 	TimeoutMs       int64                     `json:"timeoutMs,omitempty"`
+	ResumeFromIndex int                       `json:"resumeFromIndex,omitempty"`
 	Meta            map[string]any            `json:"meta,omitempty"`
 	OnDelivery      func(DeliveredPart) error `json:"-"`
 }
@@ -100,6 +101,7 @@ type SendResult struct {
 	Error            string   `json:"error,omitempty"`
 	Retryable        *bool    `json:"retryable,omitempty"`
 	RetryAfterMs     int64    `json:"retryAfterMs,omitempty"`
+	NextPartIndex    int      `json:"nextPartIndex,omitempty"`
 }
 
 // SendOutcomeError represents a non-terminal or ambiguous channel send outcome
@@ -117,9 +119,11 @@ func (e *SendOutcomeError) Error() string { return e.Message }
 // SendFailedError represents a failed channel send attempt with explicit retry metadata
 // for core ChannelRetryPolicy (0.3 sending.py parity).
 type SendFailedError struct {
-	Message      string
-	Retryable    bool
-	RetryAfterMs int64
+	Message       string
+	Retryable     bool
+	RetryAfterMs  int64
+	NextPartIndex int
+	PartialIDs    []string
 }
 
 func (e *SendFailedError) Error() string { return e.Message }
@@ -359,6 +363,19 @@ func (a *Adapter) Send(ctx context.Context, req SendRequest) (SendResult, error)
 		msg := strings.TrimSpace(res.Error)
 		if msg == "" {
 			msg = fmt.Sprintf("channel %s reported partial delivery", a.InstanceID)
+		}
+		// When a plugin explicitly signals a retryable not_sent failure on a later
+		// operation with NextPartIndex > 0, expose SendFailedError so SendWithRetry can
+		// independently retry ONLY that operation (passing ResumeFromIndex) without ever
+		// replaying already-delivered parts (0.3 sending.py per-operation retry parity).
+		if res.NextPartIndex > 0 && ((res.Retryable != nil && *res.Retryable) || res.RetryAfterMs > 0) {
+			return res, &SendFailedError{
+				Message:       msg,
+				Retryable:     true,
+				RetryAfterMs:  res.RetryAfterMs,
+				NextPartIndex: res.NextPartIndex,
+				PartialIDs:    slices.Clone(res.IDs),
+			}
 		}
 		return res, &SendOutcomeError{
 			Code:       "SEND_PARTIAL",

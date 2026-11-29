@@ -108,6 +108,9 @@ func TestIndependentPR212POSIXQuotedLiteralBackslashesAndWhitespace(t *testing.T
 		{"backslash_n", `AUDIT_VALUE="alpha\nbeta"`, `alpha\nbeta`},
 		{"quoted_trailing_space_comment", `AUDIT_VALUE='alpha ' # comment`, "alpha "},
 		{"escaped_trailing_space", `AUDIT_VALUE=alpha\ `, "alpha "},
+		{"escaped_space_before_hash", `AUDIT_VALUE=alpha\ #suffix`, "alpha #suffix"},
+		{"escaped_space_then_unquoted_space_comment", `AUDIT_VALUE=alpha\  # comment`, "alpha "},
+		{"quoted_space_adjacent_hash", `AUDIT_VALUE='alpha '#suffix`, "alpha #suffix"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "audit.env")

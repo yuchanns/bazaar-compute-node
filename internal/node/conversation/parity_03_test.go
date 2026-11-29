@@ -612,3 +612,133 @@ return M
 		t.Fatalf("two 150ms operations should each fit a 250ms attempt budget; accepted=%d status=%q err=%v", accepted.Load(), result.Status, err)
 	}
 }
+
+// Independent audit verification test from @gobugobot (R02a / I02):
+// Upload (no OnDelivery receipt) + send message each get their own AttemptTimeout budget.
+func TestIndependentPR212UploadAndMessageHaveIndependentBudgets(t *testing.T) {
+	var accepted atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		select {
+		case <-time.After(150 * time.Millisecond):
+		case <-r.Context().Done():
+			return
+		}
+		accepted.Add(1)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	ad := startRealLuaChannel(t, fmt.Sprintf(`
+local http = require("bazaar.http")
+local M = {}
+function M.connect() end
+function M.disconnect() end
+function M.send(req, onDelivery)
+  local baseUrl = %q
+  http.request({method = "POST", url = baseUrl .. "/upload", body = "ordinary attachment bytes"})
+  http.request({method = "POST", url = baseUrl .. "/send", body = req.body})
+  onDelivery({index = 1, providerMsgId = "message-1", status = "sent", body = req.body})
+  return {status = "sent", ids = {"message-1"}}
+end
+return M
+`, srv.URL))
+
+	result, err := channel.SendWithRetry(t.Context(), nil, channel.RetryPolicy{
+		AttemptTimeout: 250 * time.Millisecond,
+		MaxAttempts:    1,
+	}, channel.SendRequest{
+		Target:     "dm:local",
+		Body:       "upload then message",
+		OnDelivery: func(channel.DeliveredPart) error { return nil },
+	}, ad.Send)
+	if err != nil || result.Status != "sent" || accepted.Load() != 2 {
+		t.Fatalf("150ms upload and 150ms message should each fit a 250ms budget; accepted=%d status=%q err=%v", accepted.Load(), result.Status, err)
+	}
+}
+
+// Independent audit verification test from @gobugobot (R02a / I02 per-operation retry):
+// Part 1 is sent exactly once (never replayed); part 2 hits a retryable not_sent failure (429)
+// and recovers independently via ResumeFromIndex/NextPartIndex.
+func TestIndependentPR212Part1NotReplayedPart2IndependentRetry(t *testing.T) {
+	var part1Hits, part2Hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		switch r.URL.Path {
+		case "/part1":
+			part1Hits.Add(1)
+			_, _ = w.Write([]byte("m1"))
+		case "/part2":
+			n := part2Hits.Add(1)
+			if n == 1 {
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte("rate limited"))
+				return
+			}
+			_, _ = w.Write([]byte("m2"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	ad := startRealLuaChannel(t, fmt.Sprintf(`
+local http = require("bazaar.http")
+local M = {}
+function M.connect() end
+function M.disconnect() end
+function M.send(req, onDelivery)
+  local baseUrl = %q
+  local resumeFrom = tonumber(req.resumeFromIndex) or 0
+  local ids = {}
+  if resumeFrom < 1 then
+    local r1 = http.request({method = "POST", url = baseUrl .. "/part1", body = "part-1"})
+    if r1.status ~= 200 then
+      return {status = "failed", retryable = true, error = "part1 failed"}
+    end
+    onDelivery({index = 1, providerMsgId = "m1", status = "sent", body = "part-1"})
+    ids[#ids + 1] = "m1"
+  end
+  if resumeFrom < 2 then
+    local r2 = http.request({method = "POST", url = baseUrl .. "/part2", body = "part-2"})
+    if r2.status == 429 then
+      return {status = "partial", ids = ids, retryable = true, retryAfterMs = 15, nextPartIndex = 1, error = "part2 rate limited"}
+    end
+    if r2.status ~= 200 then
+      return {status = "partial", ids = ids, error = "part2 rejected"}
+    end
+    onDelivery({index = 2, providerMsgId = "m2", status = "sent", body = "part-2"})
+    ids[#ids + 1] = "m2"
+  end
+  return {status = "sent", ids = ids}
+end
+return M
+`, srv.URL))
+
+	var delivered []string
+	result, err := channel.SendWithRetry(t.Context(), nil, channel.RetryPolicy{
+		AttemptTimeout: 2 * time.Second,
+		MaxAttempts:    3,
+		InitialBackoff: 10 * time.Millisecond,
+		MaxBackoff:     50 * time.Millisecond,
+	}, channel.SendRequest{
+		Target: "dm:local",
+		Body:   "two parts",
+		OnDelivery: func(part channel.DeliveredPart) error {
+			delivered = append(delivered, part.ProviderMsgID)
+			return nil
+		},
+	}, ad.Send)
+	if err != nil || result.Status != "sent" {
+		t.Fatalf("expected part 2 to recover independently without replaying part 1; status=%q err=%v ids=%v", result.Status, err, result.IDs)
+	}
+	if part1Hits.Load() != 1 {
+		t.Fatalf("part 1 must be sent exactly once (never replayed), got %d", part1Hits.Load())
+	}
+	if part2Hits.Load() != 2 {
+		t.Fatalf("expected part 2 to run twice (429 then 200), got %d", part2Hits.Load())
+	}
+	if len(result.IDs) != 2 || result.IDs[0] != "m1" || result.IDs[1] != "m2" {
+		t.Fatalf("expected combined delivered IDs [m1 m2], got %v (callbacks=%v)", result.IDs, delivered)
+	}
+}

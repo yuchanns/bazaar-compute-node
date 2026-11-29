@@ -420,6 +420,10 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 		convID        string
 		channelID     string
 		displayTarget string
+		body          string
+		replyToID     string
+		attachments   []AttachmentSpec
+		providerIDs   []string
 		state         string
 		reached       bool
 		outcome       *SendOutcome
@@ -504,7 +508,17 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 		pErr := partPersistErr
 		partMu.Unlock()
 		if pErr != nil {
-			results[idx] = deliveryItemResult{convID: p.conv.ID, channelID: p.conv.ChannelID, displayTarget: p.displayTarget, fatalErr: pErr}
+			results[idx] = deliveryItemResult{
+				convID:        p.conv.ID,
+				channelID:     p.conv.ChannelID,
+				displayTarget: p.displayTarget,
+				body:          p.draft.Body,
+				replyToID:     p.draft.ReplyToID,
+				attachments:   slices.Clone(p.draft.Attachments),
+				providerIDs:   allIDs,
+				state:         DeliveryFailed,
+				fatalErr:      pErr,
+			}
 			return
 		}
 		if len(allIDs) == 0 {
@@ -535,7 +549,17 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 			unlockMeta()
 			cancelCommit()
 			if uerr != nil {
-				results[idx] = deliveryItemResult{convID: p.conv.ID, channelID: p.conv.ChannelID, displayTarget: p.displayTarget, fatalErr: uerr}
+				results[idx] = deliveryItemResult{
+					convID:        p.conv.ID,
+					channelID:     p.conv.ChannelID,
+					displayTarget: p.displayTarget,
+					body:          p.draft.Body,
+					replyToID:     p.draft.ReplyToID,
+					attachments:   slices.Clone(p.draft.Attachments),
+					providerIDs:   allIDs,
+					state:         DeliveryFailed,
+					fatalErr:      uerr,
+				}
 				return
 			}
 			persisted = first
@@ -548,7 +572,17 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 			unlockCommit()
 			cancelCommit()
 			if perr != nil {
-				results[idx] = deliveryItemResult{convID: p.conv.ID, channelID: p.conv.ChannelID, displayTarget: p.displayTarget, fatalErr: perr}
+				results[idx] = deliveryItemResult{
+					convID:        p.conv.ID,
+					channelID:     p.conv.ChannelID,
+					displayTarget: p.displayTarget,
+					body:          p.draft.Body,
+					replyToID:     p.draft.ReplyToID,
+					attachments:   slices.Clone(p.draft.Attachments),
+					providerIDs:   allIDs,
+					state:         DeliveryFailed,
+					fatalErr:      perr,
+				}
 				return
 			}
 			persisted = msg
@@ -567,6 +601,10 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 			convID:        p.conv.ID,
 			channelID:     p.conv.ChannelID,
 			displayTarget: p.displayTarget,
+			body:          p.draft.Body,
+			replyToID:     p.draft.ReplyToID,
+			attachments:   slices.Clone(p.draft.Attachments),
+			providerIDs:   allIDs,
 			state:         state,
 			reached:       didReach,
 			outcome:       out,
@@ -587,21 +625,41 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 	}
 
 	var (
-		firstOutcome *SendOutcome
-		reached      []string
-		firstFailure *CommandError
-		deliveries   = make([]TargetDeliveryOutcome, 0, len(results))
-		allConfirmed = len(prepared) > 0
+		firstOutcome  *SendOutcome
+		reached       []string
+		firstFailure  *CommandError
+		firstFatalErr error
+		deliveries    = make([]TargetDeliveryOutcome, 0, len(results))
+		allConfirmed  = len(prepared) > 0
 	)
 	for _, r := range results {
 		if r.fatalErr != nil {
-			return nil, r.fatalErr
+			allConfirmed = false
+			if firstFatalErr == nil {
+				firstFatalErr = r.fatalErr
+			}
+			deliveries = append(deliveries, TargetDeliveryOutcome{
+				ConversationID: r.convID,
+				ChannelID:      r.channelID,
+				Target:         r.displayTarget,
+				Status:         DeliveryFailed,
+				ProviderIDs:    r.providerIDs,
+				Body:           r.body,
+				ReplyToID:      r.replyToID,
+				Attachments:    r.attachments,
+				ErrorCode:      "STORAGE_ERROR",
+				ErrorMessage:   r.fatalErr.Error(),
+			})
+			continue
 		}
 		td := TargetDeliveryOutcome{
 			ConversationID: r.convID,
 			ChannelID:      r.channelID,
 			Target:         r.displayTarget,
 			Status:         r.state,
+			Body:           r.body,
+			ReplyToID:      r.replyToID,
+			Attachments:    r.attachments,
 		}
 		if r.outcome != nil {
 			td.MessageID = r.outcome.MessageID
@@ -625,8 +683,18 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 			firstOutcome = r.outcome
 		}
 	}
-	if allConfirmed && firstFailure == nil {
+	if allConfirmed && firstFailure == nil && firstFatalErr == nil {
 		s.deleteDraft(routeKey, in.AgentID, draftKey)
+	}
+
+	if firstFatalErr != nil {
+		// Retain all per-target delivery outcomes (including any other broadcast target
+		// that succeeded and persisted) so callers and audit logs never lose delivered results.
+		return nil, &CommandError{
+			Code:       "STORAGE_ERROR",
+			Message:    firstFatalErr.Error(),
+			Deliveries: deliveries,
+		}
 	}
 
 	if firstFailure != nil {
@@ -928,6 +996,9 @@ func (s *Store) tryOpenDM(ctx context.Context, in SendInput, attSpecs []Attachme
 			Status:         state,
 			MessageID:      first.ID,
 			ProviderIDs:    allIDs,
+			Body:           in.Body,
+			ReplyToID:      in.ReplyToID,
+			Attachments:    slices.Clone(attSpecs),
 		}
 		if cmdErr != nil {
 			td.ErrorCode = cmdErr.Code

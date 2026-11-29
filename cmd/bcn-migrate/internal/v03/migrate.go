@@ -2714,6 +2714,7 @@ func parseEnvValue(raw string) string {
 	)
 	st := stUnquoted
 	lastKeepLen := 0
+	atWordBoundary := true
 	n := len(raw)
 	for i := 0; i < n; i++ {
 		ch := raw[i]
@@ -2722,8 +2723,10 @@ func parseEnvValue(raw string) string {
 			switch ch {
 			case '\'':
 				st = stSingle
+				atWordBoundary = false
 			case '"':
 				st = stDouble
+				atWordBoundary = false
 			case '\\':
 				if i+1 < n {
 					i++
@@ -2733,17 +2736,21 @@ func parseEnvValue(raw string) string {
 					b.WriteByte('\\')
 					lastKeepLen = b.Len()
 				}
+				atWordBoundary = false
 			case '#':
-				if i == 0 || raw[i-1] == ' ' || raw[i-1] == '\t' {
+				if atWordBoundary {
 					return b.String()[:lastKeepLen]
 				}
 				b.WriteByte(ch)
 				lastKeepLen = b.Len()
+				atWordBoundary = false
 			case ' ', '\t':
 				b.WriteByte(ch)
+				atWordBoundary = true
 			default:
 				b.WriteByte(ch)
 				lastKeepLen = b.Len()
+				atWordBoundary = false
 			}
 		case stSingle:
 			if ch == '\'' {
@@ -2752,6 +2759,7 @@ func parseEnvValue(raw string) string {
 				b.WriteByte(ch)
 				lastKeepLen = b.Len()
 			}
+			atWordBoundary = false
 		case stDouble:
 			switch ch {
 			case '"':
@@ -2774,6 +2782,7 @@ func parseEnvValue(raw string) string {
 				b.WriteByte(ch)
 				lastKeepLen = b.Len()
 			}
+			atWordBoundary = false
 		}
 	}
 	res := b.String()

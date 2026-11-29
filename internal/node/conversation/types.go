@@ -47,11 +47,14 @@ type TargetDeliveryOutcome struct {
 	ConversationID string   `json:"conversationId,omitempty"`
 	ChannelID      string   `json:"channelId,omitempty"`
 	Target         string   `json:"target"`
-	Status         string   `json:"status"`
-	MessageID      string   `json:"messageId,omitempty"`
-	ProviderIDs    []string `json:"providerIds,omitempty"`
-	ErrorCode      string   `json:"errorCode,omitempty"`
-	ErrorMessage   string   `json:"errorMessage,omitempty"`
+	Status         string           `json:"status"`
+	MessageID      string           `json:"messageId,omitempty"`
+	ProviderIDs    []string         `json:"providerIds,omitempty"`
+	Body           string           `json:"body,omitempty"`
+	ReplyToID      string           `json:"replyToId,omitempty"`
+	Attachments    []AttachmentSpec `json:"attachments,omitempty"`
+	ErrorCode      string           `json:"errorCode,omitempty"`
+	ErrorMessage   string           `json:"errorMessage,omitempty"`
 }
 
 // CommandError mirrors 0.3 CommandDispatchError with stable error code, draft flag, and recovery hint.

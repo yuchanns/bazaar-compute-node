@@ -136,3 +136,58 @@ sandbox_mode = "full-access"
 		}
 	}
 }
+
+// Independent audit verification test from @gobugobot (R05a / I20):
+// Escaped space before '#' in POSIX .env must NOT start an inline comment.
+func TestMigratePOSIXEscapedSpaceBeforeHashAndLiterals(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct{ name, line, want string }{
+		{"literal_n", `TOK="alpha\nbeta"`, `alpha\nbeta`},
+		{"quoted_space", `TOK='alpha ' # comment`, "alpha "},
+		{"escaped_space", `TOK=alpha\ `, "alpha "},
+		{"escaped_space_before_hash", `TOK=alpha\ #suffix`, "alpha #suffix"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srcDir := t.TempDir()
+			dstDir := t.TempDir()
+			envFile := filepath.Join(t.TempDir(), "audit.env")
+			if err := os.WriteFile(envFile, []byte(tc.line+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			legacyCfg := `
+version = "5"
+
+[[agents]]
+id = "ag"
+name = "Ag"
+mode = "session"
+
+  [[agents.channels]]
+  id = "tg"
+  kind = "telegram"
+  token_env = "TOK"
+
+  [[agents.harnesses]]
+  id = "agy"
+  kind = "antigravity"
+`
+			if err := os.WriteFile(filepath.Join(srcDir, "config.toml"), []byte(legacyCfg), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := v03.Run(ctx, v03.Options{FromDir: srcDir, ToDir: dstDir, EnvFile: envFile}); err != nil {
+				t.Fatalf("v03.Run: %v", err)
+			}
+			cfg, err := config.NewFileStore(dstDir).Load()
+			if err != nil {
+				t.Fatalf("load migrated config: %v", err)
+			}
+			if len(cfg.Agents) != 1 || len(cfg.Agents[0].Channels) != 1 {
+				t.Fatalf("unexpected migrated config: %+v", cfg)
+			}
+			got := cfg.Agents[0].Channels[0].Options["token"]
+			if got != tc.want {
+				t.Fatalf("migrated POSIX env token got %q want %q", got, tc.want)
+			}
+		})
+	}
+}

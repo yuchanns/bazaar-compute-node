@@ -5,9 +5,12 @@ import (
 	"crypto/rand"
 	"errors"
 	"math/big"
+	"slices"
+	"sync"
 	"time"
 	"uuid"
 
+	"github.com/yuchanns/bazaar-compute-node/internal/plugin/host"
 	"github.com/yuchanns/bazaar-compute-node/internal/timerwheel"
 )
 
@@ -69,10 +72,27 @@ func SendWithRetry(
 
 	backoff := min(policy.InitialBackoff, policy.MaxBackoff)
 	var (
-		lastRes SendResult
-		lastErr error
+		lastRes         SendResult
+		lastErr         error
+		allDeliveredIDs []string
+		seenIDs         = make(map[string]struct{})
+		currentPartIdx  = req.ResumeFromIndex
+		opAttempt       = 0
 	)
-	for attempt := 1; attempt <= policy.MaxAttempts; attempt++ {
+	recordIDs := func(ids []string) {
+		for _, id := range ids {
+			if id == "" {
+				continue
+			}
+			if _, ok := seenIDs[id]; !ok {
+				seenIDs[id] = struct{}{}
+				allDeliveredIDs = append(allDeliveredIDs, id)
+			}
+		}
+	}
+
+	for {
+		opAttempt++
 		if ctx.Err() != nil {
 			if lastErr != nil {
 				return lastRes, lastErr
@@ -82,15 +102,31 @@ func SendWithRetry(
 
 		sawPart := false
 		attemptCtx, cancelAttempt := context.WithCancelCause(ctx)
+		var timerMu sync.Mutex
+		timerStopped := false
 		opTimer := time.AfterFunc(policy.AttemptTimeout, func() {
 			cancelAttempt(context.DeadlineExceeded)
 		})
+		resetBudget := func() {
+			timerMu.Lock()
+			if !timerStopped {
+				opTimer.Reset(policy.AttemptTimeout)
+			}
+			timerMu.Unlock()
+		}
+		attemptCtx = host.WithOperationActivity(attemptCtx, resetBudget)
+
 		attemptReq := req
+		attemptReq.ResumeFromIndex = currentPartIdx
 		if origCB := req.OnDelivery; origCB != nil {
 			attemptReq.OnDelivery = func(part DeliveredPart) error {
 				if partReachedPeer(part) {
 					sawPart = true
 				}
+				if part.ProviderMsgID != "" {
+					recordIDs([]string{part.ProviderMsgID})
+				}
+				recordIDs(part.ProviderMsgIDs)
 				cbErr := origCB(part)
 				if cbErr != nil {
 					cancelAttempt(cbErr)
@@ -98,28 +134,68 @@ func SendWithRetry(
 				}
 				// 0.3 parity (sending.py:127-140): each sequential operation/part receives its own
 				// AttemptTimeout budget; once part i completes and persists, reset the timer for part i+1.
-				opTimer.Reset(policy.AttemptTimeout)
+				resetBudget()
 				return nil
 			}
 		}
 
 		res, err := sendFn(attemptCtx, attemptReq)
+		timerMu.Lock()
+		timerStopped = true
 		opTimer.Stop()
+		timerMu.Unlock()
 		cancelAttempt(nil)
 		if err != nil && errors.Is(err, context.Canceled) && errors.Is(context.Cause(attemptCtx), context.DeadlineExceeded) {
 			err = context.DeadlineExceeded
+		}
+		recordIDs(res.IDs)
+		if len(allDeliveredIDs) > 0 {
+			res.IDs = slices.Clone(allDeliveredIDs)
 		}
 		lastRes, lastErr = res, err
 		if err == nil {
 			return res, nil
 		}
-		// Never retry once any visible part already reached the peer (0.3 sending.py).
-		if sawPart {
+
+		retryable, retryAfter, nextPartIdx := classifyRetryableSendError(ctx, err)
+		// Per-operation resume (0.3 sending.py:117-187): if a later operation explicitly
+		// reports a retryable not_sent failure with NextPartIndex > 0, independently retry
+		// ONLY from NextPartIndex without replaying already-delivered parts.
+		if retryable && nextPartIdx > 0 && nextPartIdx >= currentPartIdx {
+			if nextPartIdx > currentPartIdx {
+				currentPartIdx = nextPartIdx
+				opAttempt = 1
+				backoff = min(policy.InitialBackoff, policy.MaxBackoff)
+			}
+			if opAttempt >= policy.MaxAttempts {
+				return SendResult{
+					Status: "partial",
+					IDs:    slices.Clone(allDeliveredIDs),
+					Error:  err.Error(),
+				}, &SendOutcomeError{
+					Code:       "SEND_PARTIAL",
+					Status:     "partial",
+					Message:    err.Error(),
+					NextAction: "Delivery was partial. Do not blindly retry the complete send command; inspect delivered parts before sending only missing items.",
+					IDs:        slices.Clone(allDeliveredIDs),
+				}
+			}
+			delay := max(retryAfter, jitterUpTo(backoff))
+			if delay > 0 {
+				if sleepErr := sleepRetry(ctx, wheel, delay); sleepErr != nil {
+					return lastRes, lastErr
+				}
+			}
+			backoff = min(policy.MaxBackoff, backoff*2)
+			continue
+		}
+
+		// Never replay a complete send once any visible part already reached the peer.
+		if sawPart || len(allDeliveredIDs) > 0 {
 			return res, err
 		}
 
-		retryable, retryAfter := classifyRetryableSendError(ctx, err)
-		if !retryable || attempt == policy.MaxAttempts {
+		if !retryable || opAttempt >= policy.MaxAttempts {
 			return res, err
 		}
 
@@ -131,7 +207,6 @@ func SendWithRetry(
 		}
 		backoff = min(policy.MaxBackoff, backoff*2)
 	}
-	return lastRes, lastErr
 }
 
 func partReachedPeer(part DeliveredPart) bool {
@@ -146,24 +221,24 @@ func partReachedPeer(part DeliveredPart) bool {
 	}
 }
 
-func classifyRetryableSendError(parentCtx context.Context, err error) (bool, time.Duration) {
+func classifyRetryableSendError(parentCtx context.Context, err error) (bool, time.Duration, int) {
 	if err == nil || parentCtx.Err() != nil {
-		return false, 0
+		return false, 0, 0
 	}
 	// Never retry partial or unknown delivery outcomes (0.3 sending.py:139-160).
 	if _, ok := errors.AsType[*SendOutcomeError](err); ok {
-		return false, 0
+		return false, 0, 0
 	}
 	// Only retry failures explicitly confirmed retryable (not_sent before reaching the peer,
 	// or an idempotent upstream operation). Unclassified transport/timeout errors on
 	// non-idempotent sends are uncertain and MUST NOT be retried blindly.
 	if failedErr, ok := errors.AsType[*SendFailedError](err); ok {
 		if !failedErr.Retryable {
-			return false, 0
+			return false, 0, 0
 		}
-		return true, time.Duration(max(int64(0), failedErr.RetryAfterMs)) * time.Millisecond
+		return true, time.Duration(max(int64(0), failedErr.RetryAfterMs)) * time.Millisecond, failedErr.NextPartIndex
 	}
-	return false, 0
+	return false, 0, 0
 }
 
 func jitterUpTo(maxDelay time.Duration) time.Duration {

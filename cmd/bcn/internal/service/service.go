@@ -520,6 +520,7 @@ func parsePOSIXEnvValue(raw string) string {
 	)
 	state := stateUnquoted
 	lastKeepLen := 0
+	atWordBoundary := true
 	n := len(raw)
 	for i := 0; i < n; i++ {
 		ch := raw[i]
@@ -528,8 +529,10 @@ func parsePOSIXEnvValue(raw string) string {
 			switch ch {
 			case '\'':
 				state = stateSingle
+				atWordBoundary = false
 			case '"':
 				state = stateDouble
+				atWordBoundary = false
 			case '\\':
 				if i+1 < n {
 					i++
@@ -539,18 +542,23 @@ func parsePOSIXEnvValue(raw string) string {
 					b.WriteByte('\\')
 					lastKeepLen = b.Len()
 				}
+				atWordBoundary = false
 			case '#':
-				// Unquoted '#' starts a comment only at start of value or preceded by whitespace.
-				if i == 0 || raw[i-1] == ' ' || raw[i-1] == '\t' {
+				// Unquoted '#' starts a comment only at a POSIX shell word boundary
+				// (start of value or preceded by unquoted, unescaped whitespace).
+				if atWordBoundary {
 					return b.String()[:lastKeepLen]
 				}
 				b.WriteByte(ch)
 				lastKeepLen = b.Len()
+				atWordBoundary = false
 			case ' ', '\t':
 				b.WriteByte(ch)
+				atWordBoundary = true
 			default:
 				b.WriteByte(ch)
 				lastKeepLen = b.Len()
+				atWordBoundary = false
 			}
 		case stateSingle:
 			if ch == '\'' {
@@ -559,6 +567,7 @@ func parsePOSIXEnvValue(raw string) string {
 				b.WriteByte(ch)
 				lastKeepLen = b.Len()
 			}
+			atWordBoundary = false
 		case stateDouble:
 			switch ch {
 			case '"':
@@ -581,6 +590,7 @@ func parsePOSIXEnvValue(raw string) string {
 				b.WriteByte(ch)
 				lastKeepLen = b.Len()
 			}
+			atWordBoundary = false
 		}
 	}
 	res := b.String()

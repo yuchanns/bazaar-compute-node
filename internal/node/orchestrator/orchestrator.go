@@ -1887,6 +1887,14 @@ func (o *Orchestrator) handleIPCMessageSend(ctx context.Context, claims ipc.Sess
 		if actorScope == "" {
 			actorScope = claims.ActorID
 		}
+		auditBody := d.Body
+		if auditBody == "" && !p.SendDraft {
+			auditBody = p.Body
+		}
+		auditReplyTo := d.ReplyToID
+		if auditReplyTo == "" && !p.SendDraft {
+			auditReplyTo = p.ReplyToID
+		}
 		payload := map[string]any{
 			"conversationId": d.ConversationID,
 			"channelId":      d.ChannelID,
@@ -1894,10 +1902,23 @@ func (o *Orchestrator) handleIPCMessageSend(ctx context.Context, claims ipc.Sess
 			"deliveryState":  deliveryState,
 			"messageId":      d.MessageID,
 			"providerIds":    d.ProviderIDs,
-			"replyToId":      p.ReplyToID,
-			"body":           p.Body,
+			"replyToId":      auditReplyTo,
+			"body":           auditBody,
 		}
-		if len(p.AttachmentPaths) > 0 {
+		if len(d.Attachments) > 0 {
+			attMeta := make([]map[string]any, 0, len(d.Attachments))
+			for _, a := range d.Attachments {
+				attMeta = append(attMeta, map[string]any{
+					"filename":     a.Filename,
+					"contentType":  a.ContentType,
+					"sizeBytes":    a.SizeBytes,
+					"relativePath": a.RelativePath,
+					"sha256":       a.SHA256,
+				})
+			}
+			payload["attachments"] = attMeta
+			payload["attachmentCount"] = len(d.Attachments)
+		} else if len(p.AttachmentPaths) > 0 {
 			payload["attachmentCount"] = len(p.AttachmentPaths)
 		}
 		if d.ErrorCode != "" {

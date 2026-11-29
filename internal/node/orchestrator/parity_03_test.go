@@ -23,6 +23,7 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin/host"
 	"github.com/yuchanns/bazaar-compute-node/internal/sqlitetest"
+	"github.com/yuchanns/bazaar-compute-node/internal/storage"
 )
 
 func hasAuditEvent(t *testing.T, orch *orchestrator.Orchestrator, eventType string) bool {
@@ -1139,5 +1140,159 @@ func TestWakeupSucceedsWhenFirstConfiguredHarnessIsDisabled03Parity(t *testing.T
 	waitUntil(t, 4*time.Second, func() bool { return len(harnEnabled.turnList()) == 1 }, "enabled harness h-1 executed wakeup")
 	if len(harnDisabled.turnList()) != 0 {
 		t.Fatalf("disabled harness h-0 must not run turns, got %d", len(harnDisabled.turnList()))
+	}
+}
+
+// Independent audit verification test from @gobugobot (R04a / I03):
+// When one broadcast target fails SQLite outbound persistence, the other target's
+// delivered result and correlated channel.outbound.sent / tool.bcc.message.send.sent
+// audit events MUST still be preserved and published.
+func TestIndependentPR212BroadcastPersistenceFailureRetainsOtherTargetAudit(t *testing.T) {
+	c1, c2 := newFakeChannelServer(t), newFakeChannelServer(t)
+	h := newFakeHarnessServer(t)
+	var mu sync.Mutex
+	var token, endpoint string
+	h.nextAction = func(turn map[string]any) map[string]any {
+		env, _ := turn["env"].(map[string]any)
+		mu.Lock()
+		token, _ = env["BCN_SESSION_TOKEN"].(string)
+		endpoint, _ = env["BCN_IPC_ENDPOINT"].(string)
+		mu.Unlock()
+		return map[string]any{"outcome": "completed"}
+	}
+	cfg := config.Config{Version: config.CurrentVersion, Agents: []config.AgentConfig{{
+		ID: "audit-pfail", Name: "Audit", Mode: config.ModeDangerousIndividual, Sandbox: config.SandboxWorkspaceWrite,
+		Channels: []config.PluginConfig{
+			{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": c1.srv.URL, "botId": "bot-1"}},
+			{ID: "ch-2", PluginID: "chan-fake", Options: map[string]any{"baseUrl": c2.srv.URL, "botId": "bot-2"}},
+		},
+		Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": h.srv.URL}}},
+	}}}
+	var auditDB *storage.DB
+	orch, _ := newTestOrchestrator(t, cfg, func(opts *orchestrator.Options) {
+		var err error
+		auditDB, err = opts.DBSource.DB(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	for i := 1; i <= 2; i++ {
+		_, err := orch.ConversationStore().RecordInbound(t.Context(), "audit-pfail", fmt.Sprintf("ch-%d", i), fmt.Sprintf("bot-%d", i), channel.InboundEvent{
+			ConversationKey: "dm:alice", Kind: conversation.KindDM, ProviderMsgID: "seed",
+			SenderID: "alice", SenderHandle: "alice", SenderType: conversation.SenderHuman, Body: "seed",
+		}, conversation.ReviewApproved)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	c1.push(map[string]any{
+		"type": "message", "target": "dm:alice", "conversationKey": "dm:alice", "kind": "dm",
+		"providerMsgId": "wake", "senderId": "alice", "senderHandle": "alice", "senderType": "human",
+		"body": "start", "mentionsAgent": true,
+	})
+	waitUntil(t, 4*time.Second, func() bool { mu.Lock(); defer mu.Unlock(); return token != "" && endpoint != "" }, "IPC session")
+	mu.Lock()
+	client := &bcc.Client{Endpoint: endpoint, Token: token}
+	mu.Unlock()
+	if _, err := orch.ConversationStore().CheckMessages(t.Context(), "audit-pfail", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := auditDB.SQL.ExecContext(t.Context(), `CREATE TRIGGER reject_one_outbound BEFORE INSERT ON messages WHEN NEW.is_outbound=1 AND NEW.conversation_id IN (SELECT id FROM conversations WHERE channel_id='ch-1') BEGIN SELECT RAISE(ABORT,'audit one-target persistence unavailable'); END;`); err != nil {
+		t.Fatal(err)
+	}
+	var res bcc.MessageSendResult
+	if err := client.Call(t.Context(), bcc.MethodMessageSend, bcc.MessageSendParams{Target: "dm:@alice", Body: "broadcast evidence"}, &res); err == nil {
+		t.Fatal("expected one-target persistence error")
+	}
+	if len(c1.sentList()) != 1 || len(c2.sentList()) != 1 {
+		t.Fatalf("expected two actual deliveries; got %d and %d", len(c1.sentList()), len(c2.sentList()))
+	}
+	events, err := orch.EventBus().Since(t.Context(), 0, 500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := map[string]int{}
+	for _, ev := range events {
+		counts[ev.Type]++
+	}
+	for _, kind := range []string{"channel.outbound.sent", "tool.bcc.message.send.sent", "channel.outbound.failed", "tool.bcc.message.send.failed"} {
+		if counts[kind] < 1 {
+			t.Errorf("expected %s count >= 1 (retaining both successful and failed broadcast targets), got %d", kind, counts[kind])
+		}
+	}
+}
+
+// Independent audit verification test from @gobugobot (R04b / I03):
+// Sending a saved draft via --send-draft MUST populate the actual delivered body
+// in channel.outbound.sent audit events.
+func TestIndependentPR212DraftAuditUsesDeliveredBody(t *testing.T) {
+	c1, c2 := newFakeChannelServer(t), newFakeChannelServer(t)
+	h := newFakeHarnessServer(t)
+	var mu sync.Mutex
+	var token, endpoint string
+	h.nextAction = func(turn map[string]any) map[string]any {
+		env, _ := turn["env"].(map[string]any)
+		mu.Lock()
+		token, _ = env["BCN_SESSION_TOKEN"].(string)
+		endpoint, _ = env["BCN_IPC_ENDPOINT"].(string)
+		mu.Unlock()
+		return map[string]any{"outcome": "completed"}
+	}
+	cfg := config.Config{Version: config.CurrentVersion, Agents: []config.AgentConfig{{
+		ID: "audit-draft", Name: "Audit", Mode: config.ModeDangerousIndividual, Sandbox: config.SandboxWorkspaceWrite,
+		Channels: []config.PluginConfig{
+			{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": c1.srv.URL, "botId": "bot-1"}},
+			{ID: "ch-2", PluginID: "chan-fake", Options: map[string]any{"baseUrl": c2.srv.URL, "botId": "bot-2"}},
+		},
+		Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": h.srv.URL}}},
+	}}}
+	orch, _ := newTestOrchestrator(t, cfg, nil)
+	for i := 1; i <= 2; i++ {
+		_, err := orch.ConversationStore().RecordInbound(t.Context(), "audit-draft", fmt.Sprintf("ch-%d", i), fmt.Sprintf("bot-%d", i), channel.InboundEvent{
+			ConversationKey: "dm:alice", Kind: conversation.KindDM, ProviderMsgID: "seed",
+			SenderID: "alice", SenderHandle: "alice", SenderType: conversation.SenderHuman, Body: "seed",
+		}, conversation.ReviewApproved)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	c1.push(map[string]any{
+		"type": "message", "target": "dm:alice", "conversationKey": "dm:alice", "kind": "dm",
+		"providerMsgId": "wake", "senderId": "alice", "senderHandle": "alice", "senderType": "human",
+		"body": "start", "mentionsAgent": true,
+	})
+	waitUntil(t, 4*time.Second, func() bool { mu.Lock(); defer mu.Unlock(); return token != "" && endpoint != "" }, "IPC session")
+	mu.Lock()
+	client := &bcc.Client{Endpoint: endpoint, Token: token}
+	mu.Unlock()
+	var hold bcc.MessageSendResult
+	if err := client.Call(t.Context(), bcc.MethodMessageSend, bcc.MessageSendParams{Target: "dm:@alice", Body: "broadcast evidence"}, &hold); err != nil {
+		t.Fatal(err)
+	}
+	if hold.Outcome.Status != "freshness_hold" {
+		t.Fatalf("want saved draft, got %+v", hold.Outcome)
+	}
+	if _, err := orch.ConversationStore().CheckMessages(t.Context(), "audit-draft", ""); err != nil {
+		t.Fatal(err)
+	}
+	var res bcc.MessageSendResult
+	if err := client.Call(t.Context(), bcc.MethodMessageSend, bcc.MessageSendParams{Target: "dm:@alice", SendDraft: true}, &res); err != nil {
+		t.Fatal(err)
+	}
+	events, err := orch.EventBus().Since(t.Context(), 0, 500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := map[string]int{}
+	for _, ev := range events {
+		counts[ev.Type]++
+		if ev.Type == "channel.outbound.sent" && ev.Payload["body"] != "broadcast evidence" {
+			t.Errorf("saved draft delivered, but audit body = %#v; want broadcast evidence", ev.Payload["body"])
+		}
+	}
+	for _, kind := range []string{"channel.outbound.sent", "tool.bcc.message.send.sent"} {
+		if counts[kind] != 2 {
+			t.Errorf("two targets reached, but %s count=%d; want 2", kind, counts[kind])
+		}
 	}
 }

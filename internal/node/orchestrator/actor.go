@@ -978,6 +978,28 @@ func (ar *agentRuntime) handleApprovalRequest(actorID string, slot *harnessSlot,
 		TimeoutMs:      timeout.Milliseconds(),
 		Meta:           storage.RouteMetaToAnyMap(primary.routeMeta),
 	}); err != nil {
+		// If the channel stopped or the approval was already decided/cancelled while
+		// PromptInteraction was in flight (e.g. hot-reload/disconnect closed the plugin
+		// instance before PromptInteraction returned), honor that terminal reason.
+		select {
+		case d := <-pa.decisionCh:
+			if d.reason == "provider_cancelled" {
+				return
+			}
+			if !d.approved && d.reason == "session_closed" {
+				respond("deny", "Session closed before approval was decided.")
+				return
+			}
+			if !d.approved && d.reason != "" {
+				respond("deny", d.reason)
+				return
+			}
+		default:
+		}
+		if chSlot.stopping.Load() {
+			respond("deny", "channel_stopped")
+			return
+		}
 		if scopeCtx.Err() != nil {
 			cctx, cancel := context.WithTimeout(storage.WithRouteMeta(context.Background(), primary.routeMeta), 5*time.Second)
 			_ = chAdapter.CancelInteraction(cctx, promptID, "turn_ended")
