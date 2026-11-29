@@ -8,7 +8,7 @@ require (
 	github.com/charmbracelet/colorprofile v0.4.3
 	github.com/phuslu/log v1.0.138
 	github.com/spf13/cobra v1.10.2
-	github.com/yuchanns/bazaar-compute-node v0.4.0-rc.2.0.20261129113723-0eccf4722c99
+	github.com/yuchanns/bazaar-compute-node v0.4.0-rc.2.0.20261129153155-7548c5eac776
 	golang.org/x/term v0.48.0
 )
 

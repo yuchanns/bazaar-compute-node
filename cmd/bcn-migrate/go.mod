@@ -5,7 +5,7 @@ go 1.27.0
 require (
 	github.com/BurntSushi/toml v1.6.0
 	github.com/spf13/cobra v1.10.2
-	github.com/yuchanns/bazaar-compute-node v0.4.0-rc.1
+	github.com/yuchanns/bazaar-compute-node v0.4.0-rc.2.0.20261129153155-7548c5eac776
 	golang.org/x/sys v0.50.0
 	modernc.org/sqlite v1.63.0
 )
