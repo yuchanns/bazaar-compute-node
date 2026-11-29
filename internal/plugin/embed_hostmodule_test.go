@@ -1,11 +1,14 @@
 package plugin_test
 
 import (
+	"archive/zip"
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -459,4 +462,42 @@ func TestPackageStoreAccessEnvRefreshesReceiptBeforeRestart(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("expected AccessEnv allowed immediately after upgrade grants env permission, got %v", err)
 	}
+}
+
+func buildTestPluginZipWithPerms(t *testing.T, id, version, minHost, permsTOML string) string {
+	t.Helper()
+	zipPath := filepath.Join(t.TempDir(), id+"-"+version+".zip")
+	f, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	permsSection := ""
+	if permsTOML != "" {
+		permsSection = "\n[permissions]\n" + permsTOML + "\n"
+	}
+	manifest := "id = \"" + id + "\"\n" +
+		"name = \"Plugin " + id + "\"\n" +
+		"kind = \"bridge\"\n" +
+		"version = \"" + version + "\"\n" +
+		"api_version = 1\n" +
+		"min_host_version = \"" + minHost + "\"\n" +
+		"main = \"index.lua\"\n" + permsSection
+	w1, err := zw.Create("plugin.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = w1.Write([]byte(manifest))
+	w2, err := zw.Create("index.lua")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = w2.Write([]byte("return { start = function() end, stop = function() end }\n"))
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return zipPath
 }
