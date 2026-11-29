@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -258,7 +259,7 @@ func (a *Adapter) Connect(ctx context.Context, onEvent func(InboundEvent)) error
 
 	_, err := a.inst.CallWithCallback(ctx, "connect", func(raw any) {
 		var ev InboundEvent
-		if decodeAny(raw, &ev) == nil && ev.Type != "" {
+		if decodeAny(normalizeLuaEmptyArrayFields(raw, "attachments"), &ev) == nil && ev.Type != "" {
 			if ev.Error != "" {
 				ev.Error = a.inst.Redact(ev.Error)
 			}
@@ -294,7 +295,7 @@ func (a *Adapter) Send(ctx context.Context, req SendRequest) (SendResult, error)
 		defer cancelCall()
 		raw, err = a.inst.CallWithCallbackE(callCtx, "send", func(rawPart any) error {
 			var part DeliveredPart
-			if decodeAny(rawPart, &part) != nil {
+			if decodeAny(normalizeLuaEmptyArrayFields(rawPart, "providerMsgIds", "attachmentPaths"), &part) != nil {
 				return nil
 			}
 			if part.Error != "" {
@@ -332,9 +333,18 @@ func (a *Adapter) Send(ctx context.Context, req SendRequest) (SendResult, error)
 			NextAction: "Delivery outcome is unknown. Do not blindly retry the complete send command; confirm whether the message arrived before retrying.",
 		}
 	}
-	var res SendResult
-	if err := decodeAny(raw, &res); err != nil {
+	if raw == nil {
 		return SendResult{Status: "sent"}, nil
+	}
+	var res SendResult
+	if err := decodeAny(normalizeLuaEmptyArrayFields(raw, "ids"), &res); err != nil {
+		msg := a.inst.Redact(fmt.Sprintf("channel %s returned invalid send result: %v", a.InstanceID, err))
+		return SendResult{Status: "unknown", Error: msg}, &SendOutcomeError{
+			Code:       "SEND_UNKNOWN",
+			Status:     "unknown",
+			Message:    msg,
+			NextAction: "Delivery outcome is unknown. Do not blindly retry the complete send command; confirm whether the message arrived before retrying.",
+		}
 	}
 	if res.Error != "" {
 		res.Error = a.inst.Redact(res.Error)
@@ -521,6 +531,31 @@ func (a *Adapter) HandleWebhook(ctx context.Context, req host.WebhookRequest) (h
 		}
 	}
 	return res, nil
+}
+
+// normalizeLuaEmptyArrayFields converts empty Lua tables (decoded as empty Go maps
+// map[string]any{}) on known slice fields into empty []any{} slices so json.Unmarshal
+// never rejects unmarked Lua empty tables such as `local ids = {}`.
+func normalizeLuaEmptyArrayFields(raw any, fields ...string) any {
+	m, ok := raw.(map[string]any)
+	if !ok || len(m) == 0 {
+		return raw
+	}
+	var cloned map[string]any
+	for _, f := range fields {
+		if v, exists := m[f]; exists {
+			if sub, isMap := v.(map[string]any); isMap && len(sub) == 0 {
+				if cloned == nil {
+					cloned = maps.Clone(m)
+				}
+				cloned[f] = []any{}
+			}
+		}
+	}
+	if cloned != nil {
+		return cloned
+	}
+	return raw
 }
 
 func decodeAny(in any, dst any) error {

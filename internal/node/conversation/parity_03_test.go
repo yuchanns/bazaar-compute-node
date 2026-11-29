@@ -795,3 +795,102 @@ return M
 		t.Fatalf("explicit retryable=false MUST NOT be overridden by retryAfterMs; part2 hits=%d want 1", part2Hits.Load())
 	}
 }
+
+// Independent audit verification test from @gobugobot (R02c / I02):
+// 1) 3-part send where part 2 returns 429 twice with unmarked Lua `local ids = {}` and
+//    part 3 returns 429 twice must hit HTTP endpoints [1, 3, 3] and deliver [p0, p1, p2].
+// 2) An undecodable non-nil send() return must NEVER be coerced to Status="sent", err=nil.
+func TestIndependentPR212ResumeEmptyLuaTableIDsAndInvalidReturn(t *testing.T) {
+	var hits [3]atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		switch r.URL.Path {
+		case "/p0":
+			hits[0].Add(1)
+			_, _ = w.Write([]byte("p0"))
+		case "/p1":
+			if hits[1].Add(1) <= 2 {
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			_, _ = w.Write([]byte("p1"))
+		case "/p2":
+			if hits[2].Add(1) <= 2 {
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			_, _ = w.Write([]byte("p2"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	ad := startRealLuaChannel(t, fmt.Sprintf(`
+local http = require("bazaar.http")
+local M = {}
+function M.connect() end
+function M.disconnect() end
+function M.send(req, onDelivery)
+  local baseUrl = %q
+  local resumeFrom = tonumber(req.resumeFromIndex) or 0
+  local ids = {}
+  for idx = 0, 2 do
+    if idx >= resumeFrom then
+      local r = http.request({method = "POST", url = baseUrl .. "/p" .. tostring(idx), body = "part-" .. tostring(idx)})
+      if r.status == 429 then
+        if idx == 0 then
+          return {status = "failed", retryable = true, retryAfterMs = 5, error = "p0 429"}
+        end
+        return {status = "partial", ids = ids, retryable = true, retryAfterMs = 5, nextPartIndex = idx, error = "p" .. tostring(idx) .. " 429"}
+      end
+      local pid = "p" .. tostring(idx)
+      onDelivery({index = idx, providerMsgId = pid, status = "sent", body = "part-" .. tostring(idx)})
+      ids[#ids + 1] = pid
+    end
+  end
+  return {status = "sent", ids = ids}
+end
+return M
+`, srv.URL))
+
+	var delivered []string
+	res, err := channel.SendWithRetry(t.Context(), nil, channel.RetryPolicy{
+		AttemptTimeout: 2 * time.Second,
+		MaxAttempts:    3,
+		InitialBackoff: 5 * time.Millisecond,
+		MaxBackoff:     20 * time.Millisecond,
+	}, channel.SendRequest{
+		Target: "dm:local",
+		Body:   "three parts",
+		OnDelivery: func(part channel.DeliveredPart) error {
+			delivered = append(delivered, part.ProviderMsgID)
+			return nil
+		},
+	}, ad.Send)
+	if err != nil || res.Status != "sent" {
+		t.Fatalf("expected 3-part resume with empty Lua ids={} to succeed; status=%q err=%v ids=%v hits=[%d,%d,%d]",
+			res.Status, err, res.IDs, hits[0].Load(), hits[1].Load(), hits[2].Load())
+	}
+	if hits[0].Load() != 1 || hits[1].Load() != 3 || hits[2].Load() != 3 {
+		t.Fatalf("expected HTTP hit counts [1,3,3], got [%d,%d,%d]", hits[0].Load(), hits[1].Load(), hits[2].Load())
+	}
+	if len(res.IDs) != 3 || res.IDs[0] != "p0" || res.IDs[1] != "p1" || res.IDs[2] != "p2" {
+		t.Fatalf("expected combined IDs [p0 p1 p2], got %v (callbacks=%v)", res.IDs, delivered)
+	}
+
+	// Undecodable non-nil send() return must NOT be silently coerced to sent/nil.
+	badAd := startRealLuaChannel(t, `
+local M = {}
+function M.connect() end
+function M.disconnect() end
+function M.send()
+  return {status = "partial", ids = {bad = 1}}
+end
+return M
+`)
+	badRes, badErr := badAd.Send(t.Context(), channel.SendRequest{Target: "dm:local", Body: "x"})
+	if badErr == nil || badRes.Status != "unknown" {
+		t.Fatalf("undecodable send result must return status=unknown + error, got status=%q err=%v", badRes.Status, badErr)
+	}
+}
