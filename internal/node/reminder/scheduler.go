@@ -24,7 +24,7 @@ const (
 type WakeFunc func(ctx context.Context, agentID, convID string, msg conversation.Message)
 
 // RouteEnumerator lists active multi-tenant route metadata maps for background reminder scans.
-type RouteEnumerator func(ctx context.Context) ([]map[string]any, error)
+type RouteEnumerator func(ctx context.Context) ([]map[string]string, error)
 
 // Scheduler materializes due durable reminders using one global frontier timer on timerwheel.Wheel
 // (mirroring 0.3 ReminderScheduler).

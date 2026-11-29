@@ -503,11 +503,20 @@ func (s *PackageStore) AccessChecker() host.AccessChecker {
 			return nil
 
 		case host.AccessEnv:
-			cp, err := resolvePolicy(req)
+			rec, ok, err := s.Get(req.PluginID)
 			if err != nil {
 				return err
 			}
-			if !cp.allowEnv {
+			if !ok {
+				return fmt.Errorf("%w: %s", ErrNotInstalled, req.PluginID)
+			}
+			if !rec.Enabled {
+				return fmt.Errorf("%w: %s", ErrPluginDisabled, req.PluginID)
+			}
+			if rec.Status != StatusApproved {
+				return fmt.Errorf("%w: %s (status=%s)", ErrNotApproved, req.PluginID, rec.Status)
+			}
+			if !rec.ApprovedPermissions.Env {
 				return fmt.Errorf("plugin %q: env permission is not approved", req.PluginID)
 			}
 			return nil

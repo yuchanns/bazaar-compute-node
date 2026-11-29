@@ -266,13 +266,13 @@ local function step_task(co, ...)
 	end
 	local ctx_id = ctx_ids[co] or 0
 	if ctx_id ~= 0 and go_set_active_call ~= nil then
-		go_set_active_call(ctx_id)
+		go_set_active_call(ctx_id, call_ids[co] == nil)
 	end
 	running_thread = co
 	local ok, tag, a1 = raw_resume(co, ...)
 	running_thread = nil
 	if ctx_id ~= 0 and go_set_active_call ~= nil then
-		go_set_active_call(0)
+		go_set_active_call(0, false)
 	end
 
 	if not ok then

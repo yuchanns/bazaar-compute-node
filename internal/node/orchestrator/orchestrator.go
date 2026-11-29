@@ -950,7 +950,7 @@ func (o *Orchestrator) handleChannelEvent(ar *agentRuntime, slot *channelSlot, e
 	if slot.draining.Load() && ev.Type != "interaction_response" {
 		return
 	}
-	routeMeta := storage.CloneMeta(ev.Meta)
+	routeMeta := storage.RouteMetaFromAnyMap(ev.Meta)
 	ctx := storage.WithRouteMeta(ar.ctx, routeMeta)
 	switch ev.Type {
 	case "connected":
@@ -1148,7 +1148,7 @@ func (o *Orchestrator) sendReviewReplyWithRetry(ctx context.Context, ar *agentRu
 			Target:    target,
 			Body:      body,
 			ReplyToID: replyToID,
-			Meta:      storage.RouteMetaFromContext(ctx),
+			Meta:      storage.RouteMetaToAnyMap(storage.RouteMetaFromContext(ctx)),
 		})
 		cancel()
 		if err == nil {
@@ -1461,7 +1461,7 @@ func (t *orchestratorTransport) Send(ctx context.Context, channelID string, req 
 	}
 	if len(req.Meta) == 0 {
 		if meta := storage.RouteMetaFromContext(ctx); len(meta) > 0 {
-			req.Meta = meta
+			req.Meta = storage.RouteMetaToAnyMap(meta)
 		}
 	}
 	// Stream any workspace attachments through DiskAttachmentStore so Lua channel plugins upload via opaque attachmentIds!

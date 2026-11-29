@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/BurntSushi/toml"
 
@@ -107,6 +109,36 @@ func toBCNConfig(c config.Config) bcn.Config {
 	return out
 }
 
+func cloneCLIOptions(in map[string]any) map[string]any {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		switch x := v.(type) {
+		case map[string]any:
+			out[k] = cloneCLIOptions(x)
+		case map[string]string:
+			out[k] = maps.Clone(x)
+		case []any:
+			cp := make([]any, len(x))
+			for i, item := range x {
+				if m, ok := item.(map[string]any); ok {
+					cp[i] = cloneCLIOptions(m)
+				} else {
+					cp[i] = item
+				}
+			}
+			out[k] = cp
+		case []string:
+			out[k] = slices.Clone(x)
+		default:
+			out[k] = v
+		}
+	}
+	return out
+}
+
 func fromBCNPlugins(in []bcn.PluginConfig) []config.PluginConfig {
 	if len(in) == 0 {
 		return nil
@@ -122,7 +154,7 @@ func fromBCNPlugins(in []bcn.PluginConfig) []config.PluginConfig {
 			ID:       p.ID,
 			PluginID: p.PluginID,
 			Enabled:  enabled,
-			Options:  p.Options,
+			Options:  cloneCLIOptions(p.Options),
 		}
 	}
 	return out
@@ -143,7 +175,7 @@ func toBCNPlugins(in []config.PluginConfig) []bcn.PluginConfig {
 			ID:       p.ID,
 			PluginID: p.PluginID,
 			Enabled:  enabled,
-			Options:  p.Options,
+			Options:  cloneCLIOptions(p.Options),
 		}
 	}
 	return out

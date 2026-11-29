@@ -761,6 +761,7 @@ func TestDispatchWithContextPropagatesToParallelAndForkedTasks(t *testing.T) {
 	}
 
 	bgDoneCh := make(chan string, 1)
+	bgStartedCh := make(chan struct{})
 	bgReleaseCh := make(chan struct{})
 	cancelChildStarted := make(chan struct{})
 	cancelChildDone := make(chan error, 1)
@@ -805,23 +806,37 @@ func TestDispatchWithContextPropagatesToParallelAndForkedTasks(t *testing.T) {
 			return
 		}
 		if err := l.SetSimpleAsyncMethod(tbl, "awaitReleaseAndRead", "ctxpar.awaitReleaseAndRead", func(_ *moelua.State, _ []moelua.Value) (int64, error) {
+			cctx := l.CurrentCallContext()
+			tenant, _ := cctx.Value(ctxKey{}).(string)
 			opID, resolve := l.NewAsyncOp()
 			go func() {
-				<-bgReleaseCh
-				ResolveNil(resolve)
+				close(bgStartedCh)
+				select {
+				case <-cctx.Done():
+					ResolveErr(resolve, cctx.Err())
+				case <-bgReleaseCh:
+					if err := cctx.Err(); err != nil {
+						ResolveErr(resolve, err)
+						return
+					}
+					ResolveValue(resolve, func(st *moelua.State) (moelua.Value, error) {
+						return st.TryString(tenant)
+					})
+				}
 			}()
 			return opID, nil
 		}); err != nil {
 			setupDone <- err
 			return
 		}
-		reportBgFn, err := s.TryNewFunc1("ctxpar.reportBg", func(_ *moelua.State, _ []moelua.Value) (moelua.Value, error) {
+		reportBgFn, err := s.TryNewFunc1("ctxpar.reportBg", func(cs *moelua.State, args []moelua.Value) (moelua.Value, error) {
+			inFlightTenant, _ := ArgString(cs, args, 0)
 			cctx := l.CurrentCallContext()
-			tenant, _ := cctx.Value(ctxKey{}).(string)
+			afterTenant, _ := cctx.Value(ctxKey{}).(string)
 			if err := cctx.Err(); err != nil {
 				bgDoneCh <- "ERR:" + err.Error()
 			} else {
-				bgDoneCh <- tenant
+				bgDoneCh <- inFlightTenant + "|" + afterTenant
 			}
 			return moelua.Nil(), nil
 		})
@@ -947,26 +962,38 @@ func TestDispatchWithContextPropagatesToParallelAndForkedTasks(t *testing.T) {
 		t.Fatalf("expected pooled coroutines to drop prior tenant context, got %#v", unrouted)
 	}
 
-	// 3. Fire-and-forget task.fork outliving a normally completed parent keeps request values
-	// even after caller cancels reqCtx, and releases the context map entry when done.
+	// 3. Fire-and-forget task.fork whose context-aware async op ALREADY STARTED before
+	// the parent yields back and completes normally must NOT have its in-flight context
+	// canceled when the parent returns or the caller cancels reqCtx.
 	bgParentCtx, bgParentCancel := context.WithCancel(context.WithValue(t.Context(), ctxKey{}, "tenant-bg"))
 	bgAck, err := dispatch(bgParentCtx, `
 		local task = require("bazaar.task")
 		task.fork(function()
-			ctxpar.awaitReleaseAndRead()
-			ctxpar.reportBg()
+			local ok, res = pcall(ctxpar.awaitReleaseAndRead)
+			if not ok then
+				ctxpar.reportBg("INFLIGHT_ERR:" .. tostring(res))
+				return
+			end
+			ctxpar.reportBg(res)
 		end)
+		-- Yield so the child coroutine starts awaitReleaseAndRead() BEFORE parent returns.
+		task.yield()
 		return "accepted"
 	`)
 	if err != nil || bgAck != "accepted" {
 		t.Fatalf("bg fork parent failed: val=%#v err=%v", bgAck, err)
 	}
+	select {
+	case <-bgStartedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for forked child async op to start")
+	}
 	bgParentCancel()
 	close(bgReleaseCh)
 	select {
 	case gotBg := <-bgDoneCh:
-		if gotBg != "tenant-bg" {
-			t.Fatalf("expected outliving forked task to preserve tenant-bg without premature cancel, got %q", gotBg)
+		if gotBg != "tenant-bg|tenant-bg" {
+			t.Fatalf("expected already-in-flight forked op to survive parent completion & preserve tenant-bg, got %q", gotBg)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for outliving forked task")

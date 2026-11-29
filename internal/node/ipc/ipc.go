@@ -53,7 +53,7 @@ type SessionClaims struct {
 	WorkspaceDir   string
 	Mode           string
 	IsAdmin        bool
-	RouteMeta      map[string]any
+	RouteMeta      map[string]string
 }
 
 // Handler executes an authenticated IPC method.

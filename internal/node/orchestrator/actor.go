@@ -800,7 +800,7 @@ func (ar *agentRuntime) handleApprovalRequest(actorID string, slot *harnessSlot,
 		Body:           body,
 		Actions:        actions,
 		TimeoutMs:      timeout.Milliseconds(),
-		Meta:           storage.CloneMeta(primary.routeMeta),
+		Meta:           storage.RouteMetaToAnyMap(primary.routeMeta),
 	}); err != nil {
 		if ta.ctx.Err() != nil {
 			cctx, cancel := context.WithTimeout(storage.WithRouteMeta(context.Background(), primary.routeMeta), 5*time.Second)
@@ -874,7 +874,7 @@ func (ar *agentRuntime) setTypingBestEffort(item wakeupItem, active bool) {
 	}
 	tctx, cancel := context.WithTimeout(storage.WithRouteMeta(context.Background(), item.routeMeta), 5*time.Second)
 	defer cancel()
-	meta := storage.CloneMeta(item.routeMeta)
+	meta := storage.RouteMetaToAnyMap(item.routeMeta)
 	if item.anchor.ProviderMsgID != "" {
 		if meta == nil {
 			meta = map[string]any{}
@@ -907,7 +907,7 @@ func (ar *agentRuntime) reportTurnError(actorID string, participants []wakeupIte
 			Target:    it.conversation.DeliveryTarget(),
 			Body:      body,
 			ReplyToID: it.anchor.ProviderMsgID,
-			Meta:      storage.CloneMeta(it.routeMeta),
+			Meta:      storage.RouteMetaToAnyMap(it.routeMeta),
 		})
 		cancel()
 		evName := "harness.error_feedback.sent"

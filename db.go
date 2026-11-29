@@ -25,18 +25,18 @@ const (
 // BCN treats ErrRouteRequired gracefully on idle background scans.
 var ErrRouteRequired = storage.ErrRouteRequired
 
-// WithRouteMeta attaches a defensive deep copy of meta to ctx for multi-tenant DBSource routing.
-func WithRouteMeta(ctx context.Context, meta map[string]any) context.Context {
+// WithRouteMeta attaches a defensive copy of meta to ctx for multi-tenant DBSource routing.
+func WithRouteMeta(ctx context.Context, meta map[string]string) context.Context {
 	return storage.WithRouteMeta(ctx, meta)
 }
 
-// RouteMetaFromContext returns a defensive deep copy of the routing metadata stored in ctx, or nil if absent.
-func RouteMetaFromContext(ctx context.Context) map[string]any {
+// RouteMetaFromContext returns a defensive copy of the routing metadata stored in ctx, or nil if absent.
+func RouteMetaFromContext(ctx context.Context) map[string]string {
 	return storage.RouteMetaFromContext(ctx)
 }
 
 // RouteKeyFromMeta derives a canonical deterministic routing key from meta (empty when meta is empty).
-func RouteKeyFromMeta(meta map[string]any) string {
+func RouteKeyFromMeta(meta map[string]string) string {
 	return storage.RouteKeyFromMeta(meta)
 }
 

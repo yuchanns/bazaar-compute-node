@@ -100,22 +100,22 @@ type kernelState struct {
 	slots       sync.Map // uint64 -> *harnessSlot
 	timers      sync.Map // uint64 -> *kernelTimer
 	attempts    sync.Map // uint64 -> *turnAttempt
-	actorRoutes sync.Map // actorSessionKey -> map[string]any
+	actorRoutes sync.Map // actorSessionKey -> map[string]string
 
 	activeMu       sync.RWMutex
 	activeAttempts map[actorSessionKey]*turnAttempt
 }
 
-func (k *kernelState) setActorRoute(agentID, actorID string, meta map[string]any) {
+func (k *kernelState) setActorRoute(agentID, actorID string, meta map[string]string) {
 	if len(meta) == 0 {
 		return
 	}
 	k.actorRoutes.Store(actorSessionKey{agentID: agentID, actorID: actorID}, storage.CloneMeta(meta))
 }
 
-func (k *kernelState) actorRoute(agentID, actorID string) map[string]any {
+func (k *kernelState) actorRoute(agentID, actorID string) map[string]string {
 	if raw, ok := k.actorRoutes.Load(actorSessionKey{agentID: agentID, actorID: actorID}); ok {
-		if m, ok := raw.(map[string]any); ok {
+		if m, ok := raw.(map[string]string); ok {
 			return storage.CloneMeta(m)
 		}
 	}

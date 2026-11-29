@@ -41,7 +41,7 @@ type Options struct {
 	PluginSource    plugin.Source
 	AccessChecker   host.AccessChecker
 	DBSource        storage.DBSource
-	RouteEnumerator func(ctx context.Context) ([]map[string]any, error)
+	RouteEnumerator func(ctx context.Context) ([]map[string]string, error)
 	ConfigSource    config.ConfigSource
 	HostModules     map[string]plugin.HostModule
 	Wheel           *timerwheel.Wheel
@@ -148,7 +148,7 @@ type wakeupItem struct {
 	channelID    string
 	channelSlot  *channelSlot
 	wakeID       string
-	routeMeta    map[string]any
+	routeMeta    map[string]string
 	routeKey     string
 }
 

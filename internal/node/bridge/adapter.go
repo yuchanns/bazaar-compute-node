@@ -12,7 +12,6 @@ import (
 	"uuid"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
-	"github.com/yuchanns/bazaar-compute-node/internal/storage"
 )
 
 const defaultEventHistoryCap = 2048
@@ -122,10 +121,39 @@ func (b *EventBus) logEvent(ctx context.Context, ev AuditEvent) {
 // RunID returns the current node process run identifier.
 func (b *EventBus) RunID() string { return b.runID }
 
+func clonePayloadMap(in map[string]any) map[string]any {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		out[k] = clonePayloadValue(v)
+	}
+	return out
+}
+
+func clonePayloadValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		return clonePayloadMap(x)
+	case []any:
+		if x == nil {
+			return []any(nil)
+		}
+		cp := make([]any, len(x))
+		for i, item := range x {
+			cp[i] = clonePayloadValue(item)
+		}
+		return cp
+	default:
+		return v
+	}
+}
+
 // Publish records ev in the in-memory ring buffer, logs it, and fans it out without blocking on slow consumers.
 func (b *EventBus) Publish(ctx context.Context, eventType, agentID, actorID, pluginID string, payload map[string]any) (AuditEvent, error) {
 	nowMs := time.Now().UTC().UnixMilli()
-	clonedPayload := storage.CloneMeta(payload)
+	clonedPayload := clonePayloadMap(payload)
 
 	b.mu.Lock()
 	b.seq++
@@ -180,7 +208,7 @@ func (b *EventBus) Since(_ context.Context, afterSeq int64, limit int) ([]AuditE
 		if ev.Seq <= afterSeq {
 			continue
 		}
-		ev.Payload = storage.CloneMeta(ev.Payload)
+		ev.Payload = clonePayloadMap(ev.Payload)
 		out = append(out, ev)
 		if len(out) >= limit {
 			break

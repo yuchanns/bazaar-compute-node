@@ -67,7 +67,7 @@ func newMultiTenantSQLiteSource(t *testing.T, tenants ...string) *multiTenantSQL
 
 func (s *multiTenantSQLiteSource) DB(ctx context.Context) (*bcn.DB, error) {
 	meta := bcn.RouteMetaFromContext(ctx)
-	tenant, _ := meta["tenant"].(string)
+	tenant := meta["tenant"]
 	if tenant == "" {
 		return nil, bcn.ErrRouteRequired
 	}
@@ -284,8 +284,8 @@ return M
 		bcn.WithLogger(logger),
 		bcn.WithConfigSource(bcn.StaticConfigSource(cfg)),
 		bcn.WithDBSource(dbSrc),
-		bcn.WithRouteEnumerator(func(context.Context) ([]map[string]any, error) {
-			return []map[string]any{{"tenant": "alpha"}, {"tenant": "beta"}}, nil
+		bcn.WithRouteEnumerator(func(context.Context) ([]map[string]string, error) {
+			return []map[string]string{{"tenant": "alpha"}, {"tenant": "beta"}}, nil
 		}),
 		bcn.WithPluginSource(pluginSrc),
 		bcn.WithHostModule("app.bus", bcn.HostModule{
@@ -295,7 +295,7 @@ return M
 					meta, _ := req["meta"].(map[string]any)
 					tenant, _ := meta["tenant"].(string)
 					ctxMeta := bcn.RouteMetaFromContext(callCtx)
-					if ctxTenant, _ := ctxMeta["tenant"].(string); ctxTenant != tenant {
+					if ctxTenant := ctxMeta["tenant"]; ctxTenant != tenant {
 						return nil, fmt.Errorf("app.bus.deliver lost routed context: got tenant=%q want=%q", ctxTenant, tenant)
 					}
 					outMu.Lock()
@@ -403,7 +403,7 @@ return M
 
 	// Approve both tenant conversations via HandleControl with tenant-scoped RouteMeta.
 	for _, tenant := range []string{"alpha", "beta"} {
-		tCtx := bcn.WithRouteMeta(ctx, map[string]any{"tenant": tenant})
+		tCtx := bcn.WithRouteMeta(ctx, map[string]string{"tenant": tenant})
 		var convID string
 		waitUntil(t, 5*time.Second, "pending conversation for "+tenant, func() bool {
 			res, err := node.HandleControl(tCtx, "reviews.list", map[string]any{"status": "pending"})
@@ -935,6 +935,90 @@ main = "index.lua"
 	brs := futureNode.Bridges()
 	if len(brs) != 1 || brs[0].State != "error" || !strings.Contains(brs[0].Error, "requires host >= 9.9.0") {
 		t.Fatalf("expected incompatible min_host_version bridge to fail startup, got %+v", brs)
+	}
+}
+
+func TestSDKApplyConfigRestartsAfterInPlaceOptionsMutation(t *testing.T) {
+	ctx := t.Context()
+	home := t.TempDir()
+	stDB, err := sqlitetest.Open(ctx, filepath.Join(home, "clone.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var seen []string
+
+	pluginSrc, err := bcn.MemoryPluginSource(bcn.PluginSpec{
+		ID:      "opt-bridge",
+		Name:    "Options Bridge",
+		Kind:    bcn.KindBridge,
+		Version: "0.4.0",
+		Files: map[string][]byte{
+			"index.lua": []byte(`
+local rec = require("test.rec")
+local M = {}
+function M.start(_ctx, opts)
+	local nested = opts.nested or {}
+	rec.record(tostring(opts.greeting) .. ":" .. tostring(nested.tag))
+	return {}
+end
+function M.stop() return {} end
+return M
+`),
+		},
+	})
+	if err != nil {
+		t.Fatalf("MemoryPluginSource: %v", err)
+	}
+
+	optsMap := map[string]any{
+		"greeting": "v1",
+		"nested":   map[string]any{"tag": "a"},
+	}
+	cfg := bcn.DefaultConfig()
+	cfg.Bridges = []bcn.PluginConfig{{
+		ID:       "b-opt",
+		PluginID: "opt-bridge",
+		Options:  optsMap,
+	}}
+
+	node, err := bcn.New(
+		bcn.WithHomeDir(home),
+		bcn.WithConfigSource(bcn.StaticConfigSource(cfg)),
+		bcn.WithDBSource(bcn.NewDB(stDB.SQL, sqlitetest.NewDialect())),
+		bcn.WithPluginSource(pluginSrc),
+		bcn.WithHostModule("test.rec", bcn.HostModule{
+			Sync: map[string]bcn.HostSyncFunc{
+				"record": func(_ context.Context, _ bcn.PluginInfo, args []any) (any, error) {
+					mu.Lock()
+					seen = append(seen, fmt.Sprint(args[0]))
+					mu.Unlock()
+					return true, nil
+				},
+			},
+		}),
+	)
+	if err != nil {
+		t.Fatalf("bcn.New: %v", err)
+	}
+	defer func() { _ = node.Close() }()
+	if err := node.Start(ctx); err != nil {
+		t.Fatalf("node.Start: %v", err)
+	}
+
+	// Mutate the EXACT same Options map (and nested map) in-place before calling ApplyConfig.
+	optsMap["greeting"] = "v2"
+	optsMap["nested"].(map[string]any)["tag"] = "b"
+	if err := node.ApplyConfig(ctx, cfg); err != nil {
+		t.Fatalf("node.ApplyConfig: %v", err)
+	}
+
+	mu.Lock()
+	got := append([]string(nil), seen...)
+	mu.Unlock()
+	if len(got) != 2 || got[0] != "v1:a" || got[1] != "v2:b" {
+		t.Fatalf("expected ApplyConfig to detect in-place mutated Options and restart bridge, got %v", got)
 	}
 }
 

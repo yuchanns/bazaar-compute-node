@@ -26,7 +26,7 @@ type nodeOptions struct {
 	configSource    ConfigSource
 	dbSource        DBSource
 	pluginSource    PluginSource
-	routeEnumerator func(ctx context.Context) ([]map[string]any, error)
+	routeEnumerator func(ctx context.Context) ([]map[string]string, error)
 	hostModules     map[string]HostModule
 	spaceNet        *spacenet.Node
 	spaceNetOptions []spacenet.Option
@@ -81,7 +81,7 @@ func WithPluginSource(src PluginSource) Option {
 
 // WithRouteEnumerator configures an optional multi-tenant route enumerator for background
 // unread recovery and reminder scheduling across tenant databases.
-func WithRouteEnumerator(fn func(ctx context.Context) ([]map[string]any, error)) Option {
+func WithRouteEnumerator(fn func(ctx context.Context) ([]map[string]string, error)) Option {
 	return func(o *nodeOptions) error {
 		o.routeEnumerator = fn
 		return nil

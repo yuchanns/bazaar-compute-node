@@ -132,6 +132,64 @@ func (c inheritedCallContext) Value(key any) any {
 	return c.loopCtx.Value(key)
 }
 
+type callContextState struct {
+	mu          sync.Mutex
+	reqCtx      context.Context
+	loopCtx     context.Context
+	rootCtx     context.Context
+	canceled    bool
+	detached    bool
+	childCtx    context.Context
+	childCancel context.CancelFunc
+}
+
+func (st *callContextState) childContext() context.Context {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.childCtx == nil {
+		cctx, cancel := context.WithCancel(inheritedCallContext{
+			loopCtx: st.loopCtx,
+			valCtx:  st.reqCtx,
+		})
+		if st.canceled {
+			cancel()
+		}
+		st.childCtx = cctx
+		st.childCancel = cancel
+	}
+	return st.childCtx
+}
+
+func (st *callContextState) cancelChild() {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.detached {
+		return
+	}
+	st.canceled = true
+	if st.childCancel != nil {
+		st.childCancel()
+	}
+}
+
+func (st *callContextState) detach() {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if !st.canceled {
+		st.detached = true
+	}
+}
+
+func (st *callContextState) release() {
+	st.mu.Lock()
+	cancel := st.childCancel
+	st.childCancel = nil
+	st.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 // Loop owns a single *moelua.State hosted on a SpaceNet Actor on the shared worker
 // pool and delegates cooperative coroutine scheduling to the embedded scheduler.lua runtime.
 type Loop struct {
@@ -159,14 +217,14 @@ type Loop struct {
 	taskNamespace moelua.Value
 
 	// Scheduler-owner-only state (never accessed concurrently).
-	nextOpID     int64
-	nextCallID   int64
-	activeCallID int64
-	calls        map[int64]func(val any, err error)
-	callCtxs     map[int64]context.Context
-	callReqCtxs  map[int64]context.Context
-	callCleanups map[int64]func()
-	drainPending bool
+	nextOpID      int64
+	nextCallID    int64
+	activeCallID  int64
+	activeIsChild bool
+	calls         map[int64]func(val any, err error)
+	callCtxs      map[int64]*callContextState
+	callCleanups  map[int64]func()
+	drainPending  bool
 
 	// Lock-free cross-goroutine lifecycle and mailbox counters.
 	lifecycle    atomic.Uint32 // loopInit -> loopStarted -> loopTerminating -> loopClosed
@@ -224,8 +282,7 @@ func New(actor *spnrt.Actor, state *moelua.State, opts Options) (*Loop, error) {
 		onWake:       opts.OnWake,
 		onClose:      opts.OnClose,
 		calls:        make(map[int64]func(any, error)),
-		callCtxs:     make(map[int64]context.Context),
-		callReqCtxs:  make(map[int64]context.Context),
+		callCtxs:     make(map[int64]*callContextState),
 		callCleanups: make(map[int64]func()),
 		doneCh:       make(chan struct{}),
 	}
@@ -250,20 +307,24 @@ func New(actor *spnrt.Actor, state *moelua.State, opts Options) (*Loop, error) {
 		}
 		callOK := Arg(args, 1).IsTrue()
 		keepCtx := Arg(args, 2).IsTrue()
-		reqCtx := l.callReqCtxs[cid]
+		st := l.callCtxs[cid]
 		delete(l.calls, cid)
-		delete(l.callReqCtxs, cid)
+		if keepCtx && callOK && st != nil && st.reqCtx != nil && st.reqCtx.Err() == nil {
+			// Detach surviving child tasks before stopping stopWatch/canceling rootCtx so
+			// already-in-flight child ops keep running with request values intact.
+			st.detach()
+		}
 		if cleanup, cok := l.callCleanups[cid]; cok {
 			delete(l.callCleanups, cid)
 			cleanup()
 		}
 		if !keepCtx {
 			delete(l.callCtxs, cid)
-		} else if callOK && reqCtx != nil && reqCtx.Err() == nil {
-			l.callCtxs[cid] = inheritedCallContext{
-				loopCtx: l.ctx,
-				valCtx:  reqCtx,
+			if st != nil {
+				st.release()
 			}
+		} else if !callOK && st != nil {
+			st.cancelChild()
 		}
 
 		if !callOK {
@@ -306,8 +367,10 @@ func New(actor *spnrt.Actor, state *moelua.State, opts Options) (*Loop, error) {
 	goSetActiveCall, err := state.TryNewFunc1("luatask.set_active_call", func(_ *moelua.State, args []moelua.Value) (moelua.Value, error) {
 		if v := Arg(args, 0); v.IsInt() {
 			l.activeCallID = v.Int()
+			l.activeIsChild = Arg(args, 1).IsTrue()
 		} else {
 			l.activeCallID = 0
+			l.activeIsChild = false
 		}
 		return moelua.Nil(), nil
 	})
@@ -321,8 +384,12 @@ func New(actor *spnrt.Actor, state *moelua.State, opts Options) (*Loop, error) {
 		if v := Arg(args, 0); v.IsInt() {
 			cid := v.Int()
 			if _, active := l.calls[cid]; !active {
-				delete(l.callCtxs, cid)
-				delete(l.callReqCtxs, cid)
+				if st, ok := l.callCtxs[cid]; ok {
+					delete(l.callCtxs, cid)
+					if st != nil {
+						st.release()
+					}
+				}
 			}
 		}
 		return moelua.Nil(), nil
@@ -457,16 +524,18 @@ func (l *Loop) cleanupWithState(s *moelua.State, closeState bool) {
 		}
 		for cid, cb := range l.calls {
 			delete(l.calls, cid)
-			delete(l.callCtxs, cid)
-			delete(l.callReqCtxs, cid)
 			if cleanup, cok := l.callCleanups[cid]; cok {
 				delete(l.callCleanups, cid)
 				cleanup()
 			}
 			cb(nil, ErrLoopClosed)
 		}
+		for _, st := range l.callCtxs {
+			if st != nil {
+				st.release()
+			}
+		}
 		clear(l.callCtxs)
-		clear(l.callReqCtxs)
 
 		if l.onClose != nil && s != nil {
 			l.onClose(s)
@@ -675,12 +744,18 @@ func (l *Loop) resumeOp(s *moelua.State, opID int64, build func(*moelua.State) (
 }
 
 // CurrentCallContext returns the cancellation context of the currently executing
-// dispatched Go->Lua call, or the loop's base context when running background tasks.
+// dispatched Go->Lua call (or child-scoped inherited context for forked tasks),
+// or the loop's base context when running background tasks.
 // Must be called on the scheduler goroutine.
 func (l *Loop) CurrentCallContext() context.Context {
 	if l.activeCallID > 0 {
-		if ctx, ok := l.callCtxs[l.activeCallID]; ok && ctx != nil {
-			return ctx
+		if st, ok := l.callCtxs[l.activeCallID]; ok && st != nil {
+			if l.activeIsChild {
+				return st.childContext()
+			}
+			if st.rootCtx != nil {
+				return st.rootCtx
+			}
 		}
 	}
 	return l.ctx
@@ -720,11 +795,16 @@ func (l *Loop) DispatchWithContext(ctx context.Context, fn moelua.Value, args []
 	}
 
 	callCtx, callCancel := context.WithCancel(ctx)
-	l.callCtxs[cid] = callCtx
-	l.callReqCtxs[cid] = ctx
+	st := &callContextState{
+		reqCtx:  ctx,
+		loopCtx: l.ctx,
+		rootCtx: callCtx,
+	}
+	l.callCtxs[cid] = st
 	stopLoopWatch := context.AfterFunc(l.ctx, callCancel)
 	stopWatch := context.AfterFunc(ctx, func() {
 		callCancel()
+		st.cancelChild()
 		errText := "context canceled"
 		if err := ctx.Err(); err != nil {
 			errText = err.Error()
@@ -749,7 +829,7 @@ func (l *Loop) DispatchWithContext(ctx context.Context, fn moelua.Value, args []
 		if _, ok := l.calls[cid]; ok {
 			delete(l.calls, cid)
 			delete(l.callCtxs, cid)
-			delete(l.callReqCtxs, cid)
+			st.release()
 			if cleanup, cok := l.callCleanups[cid]; cok {
 				delete(l.callCleanups, cid)
 				cleanup()

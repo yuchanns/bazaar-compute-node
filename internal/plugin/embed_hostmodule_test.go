@@ -399,3 +399,64 @@ main = "index.lua"
 		}
 	}
 }
+
+func TestPackageStoreAccessEnvRefreshesReceiptBeforeRestart(t *testing.T) {
+	ctx := t.Context()
+	home := t.TempDir()
+	store := plugin.NewPackageStore(home, plugin.HostNode, "0.4.0")
+	approveAll := func(plugin.ApprovalPrompt) (bool, error) { return true, nil }
+
+	installVersion := func(ver string, env bool) {
+		t.Helper()
+		zipPath := buildTestPluginZipWithPerms(t, "env-refresh-plugin", ver, "0.4.0", fmt.Sprintf("env = %v", env))
+		if _, err := store.Install(ctx, plugin.InstallOptions{
+			ArchivePath: zipPath,
+			Source:      "local",
+			Approver:    approveAll,
+		}); err != nil {
+			t.Fatalf("Install(%s, env=%v): %v", ver, env, err)
+		}
+	}
+
+	installVersion("0.4.0", true)
+	checker := store.AccessChecker()
+
+	// Populate the per-instance policy cache via AccessStartup while env=true.
+	if err := checker(host.AccessRequest{
+		PluginID:   "env-refresh-plugin",
+		InstanceID: "bridge-1",
+		Action:     host.AccessStartup,
+	}); err != nil {
+		t.Fatalf("initial AccessStartup: %v", err)
+	}
+	if err := checker(host.AccessRequest{
+		PluginID:   "env-refresh-plugin",
+		InstanceID: "bridge-1",
+		Action:     host.AccessEnv,
+		Target:     "API_TOKEN",
+	}); err != nil {
+		t.Fatalf("expected AccessEnv allowed while env=true, got %v", err)
+	}
+
+	// Upgrade to v0.4.1 with env=false: AccessEnv MUST reject immediately BEFORE AccessStartup runs.
+	installVersion("0.4.1", false)
+	if err := checker(host.AccessRequest{
+		PluginID:   "env-refresh-plugin",
+		InstanceID: "bridge-1",
+		Action:     host.AccessEnv,
+		Target:     "API_TOKEN",
+	}); err == nil {
+		t.Fatal("expected AccessEnv to reject immediately after upgrade revokes env permission")
+	}
+
+	// Upgrade to v0.4.2 with env=true: AccessEnv MUST allow immediately BEFORE AccessStartup runs.
+	installVersion("0.4.2", true)
+	if err := checker(host.AccessRequest{
+		PluginID:   "env-refresh-plugin",
+		InstanceID: "bridge-1",
+		Action:     host.AccessEnv,
+		Target:     "API_TOKEN",
+	}); err != nil {
+		t.Fatalf("expected AccessEnv allowed immediately after upgrade grants env permission, got %v", err)
+	}
+}

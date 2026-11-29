@@ -1,8 +1,11 @@
 package bcn
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"maps"
+	"slices"
 	"sync"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/node/config"
@@ -86,7 +89,7 @@ type ConfigSource interface {
 // StaticConfigSource returns a read-only ConfigSource serving an in-memory Config snapshot.
 // Save returns an error; live updates can still be pushed programmatically via Node.ApplyConfig.
 func StaticConfigSource(cfg Config) ConfigSource {
-	return &staticConfigSource{cfg: cfg}
+	return &staticConfigSource{cfg: cloneConfig(cfg)}
 }
 
 // NewFileConfigSource returns a ConfigSource backed by a local TOML file (such as ~/.bcn/config.toml)
@@ -131,7 +134,7 @@ type staticConfigSource struct {
 func (s *staticConfigSource) Load(context.Context) (Config, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.cfg, nil
+	return cloneConfig(s.cfg), nil
 }
 
 func (*staticConfigSource) Save(context.Context, Config, int64) (Config, error) {
@@ -217,6 +220,45 @@ func fromInternalConfig(c config.Config) Config {
 	return out
 }
 
+func cloneOptionsMap(in map[string]any) map[string]any {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		out[k] = cloneOptionValue(v)
+	}
+	return out
+}
+
+func cloneOptionValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		return cloneOptionsMap(x)
+	case map[string]string:
+		return maps.Clone(x)
+	case []any:
+		if x == nil {
+			return []any(nil)
+		}
+		cp := make([]any, len(x))
+		for i, item := range x {
+			cp[i] = cloneOptionValue(item)
+		}
+		return cp
+	case []string:
+		return slices.Clone(x)
+	case []byte:
+		return bytes.Clone(x)
+	default:
+		return v
+	}
+}
+
+func cloneConfig(c Config) Config {
+	return fromInternalConfig(toInternalConfig(c))
+}
+
 func toInternalPlugins(in []PluginConfig) []config.PluginConfig {
 	if len(in) == 0 {
 		return nil
@@ -232,7 +274,7 @@ func toInternalPlugins(in []PluginConfig) []config.PluginConfig {
 			ID:       p.ID,
 			PluginID: p.PluginID,
 			Enabled:  enabled,
-			Options:  p.Options,
+			Options:  cloneOptionsMap(p.Options),
 		}
 	}
 	return out
@@ -253,7 +295,7 @@ func fromInternalPlugins(in []config.PluginConfig) []PluginConfig {
 			ID:       p.ID,
 			PluginID: p.PluginID,
 			Enabled:  enabled,
-			Options:  p.Options,
+			Options:  cloneOptionsMap(p.Options),
 		}
 	}
 	return out

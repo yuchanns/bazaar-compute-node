@@ -60,55 +60,29 @@ func TestRouteMetaAndDBScopeContext(t *testing.T) {
 		t.Fatalf("expected empty db scope on base ctx, got %q", got)
 	}
 
-	origTypedMap := map[string]string{"tenant": "acme", "shard": "s1"}
-	origTypedSlice := []map[string]any{{"k": "v1"}}
-	origInts := []int{1, 2, 3}
-	origBytes := []byte("abc")
-	orig := map[string]any{
-		"tenant":      "acme",
-		"nested":      map[string]any{"region": "us"},
-		"typedMap":    origTypedMap,
-		"typedSlice":  origTypedSlice,
-		"ints":        origInts,
-		"bytes":       origBytes,
+	orig := map[string]string{
+		"tenant": "acme",
+		"shard":  "s1",
 	}
 	ctx := storage.WithDBScope(storage.WithRouteMeta(base, orig), storage.DBScopeConversation)
-	// Mutating caller maps/slices after WithRouteMeta must not affect context snapshot.
+	// Mutating caller map after WithRouteMeta must not affect context snapshot.
 	orig["tenant"] = "mutated"
-	orig["nested"].(map[string]any)["region"] = "eu"
-	origTypedMap["tenant"] = "mutated-typed"
-	origTypedSlice[0]["k"] = "mutated-slice"
-	origInts[0] = 999
-	origBytes[0] = 'Z'
 
 	got := storage.RouteMetaFromContext(ctx)
-	if got["tenant"] != "acme" || got["nested"].(map[string]any)["region"] != "us" {
+	if got["tenant"] != "acme" || got["shard"] != "s1" {
 		t.Fatalf("route meta was not defensively cloned: %#v", got)
 	}
-	if got["typedMap"].(map[string]string)["tenant"] != "acme" {
-		t.Fatalf("typed map was aliased: %#v", got["typedMap"])
-	}
-	if got["typedSlice"].([]map[string]any)[0]["k"] != "v1" {
-		t.Fatalf("typed slice was aliased: %#v", got["typedSlice"])
-	}
-	if got["ints"].([]int)[0] != 1 {
-		t.Fatalf("[]int was aliased: %#v", got["ints"])
-	}
-	if string(got["bytes"].([]byte)) != "abc" {
-		t.Fatalf("[]byte was aliased: %#v", got["bytes"])
-	}
 	// Mutating returned snapshot must also not corrupt the stored context value.
-	got["typedMap"].(map[string]string)["tenant"] = "tampered"
-	got["typedSlice"].([]map[string]any)[0]["k"] = "tampered"
+	got["tenant"] = "tampered"
 	got2 := storage.RouteMetaFromContext(ctx)
-	if got2["typedMap"].(map[string]string)["tenant"] != "acme" || got2["typedSlice"].([]map[string]any)[0]["k"] != "v1" {
+	if got2["tenant"] != "acme" || got2["shard"] != "s1" {
 		t.Fatalf("mutating RouteMetaFromContext leaked back into context: %#v", got2)
 	}
 	if scope := storage.DBScopeFromContext(ctx); scope != storage.DBScopeConversation {
 		t.Fatalf("got scope %q, want %q", scope, storage.DBScopeConversation)
 	}
-	key1 := storage.RouteKeyFromMeta(map[string]any{"b": 2, "a": 1})
-	key2 := storage.RouteKeyFromMeta(map[string]any{"a": 1, "b": 2})
+	key1 := storage.RouteKeyFromMeta(map[string]string{"b": "2", "a": "1"})
+	key2 := storage.RouteKeyFromMeta(map[string]string{"a": "1", "b": "2"})
 	if key1 == "" || key1 != key2 {
 		t.Fatalf("expected deterministic canonical RouteKeyFromMeta, got %q vs %q", key1, key2)
 	}
