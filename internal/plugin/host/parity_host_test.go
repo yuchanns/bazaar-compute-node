@@ -1,14 +1,18 @@
 package host_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/md5"
+	"crypto/sha1"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -765,5 +769,122 @@ attachments = true
 	}
 	if res["dec32"] != "hello-32" {
 		t.Fatalf("expected 32-byte padded AES-CBC round-trip hello-32, got %v", res["dec32"])
+	}
+}
+
+func TestWSConnectPreservesRFC6455HeaderCasing(t *testing.T) {
+	ctx := t.Context()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	var rawHeaderMu sync.Mutex
+	var rawHeaders string
+	errCh := make(chan error, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			errCh <- err
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		br := bufio.NewReader(conn)
+		var hdrBuf strings.Builder
+		var wsKey string
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil {
+				errCh <- err
+				return
+			}
+			hdrBuf.WriteString(line)
+			if line == "\r\n" {
+				break
+			}
+			if val, ok := strings.CutPrefix(line, "Sec-WebSocket-Key:"); ok {
+				wsKey = strings.TrimSpace(val)
+			}
+		}
+		rawHeaderMu.Lock()
+		rawHeaders = hdrBuf.String()
+		rawHeaderMu.Unlock()
+
+		if wsKey == "" {
+			_, _ = conn.Write([]byte("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"))
+			errCh <- nil
+			return
+		}
+		sum := sha1.Sum([]byte(wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+		accept := base64.StdEncoding.EncodeToString(sum[:])
+		resp := "HTTP/1.1 101 Switching Protocols\r\n" +
+			"Upgrade: websocket\r\n" +
+			"Connection: Upgrade\r\n" +
+			"Sec-WebSocket-Accept: " + accept + "\r\n\r\n"
+		_, _ = conn.Write([]byte(resp))
+		// Keep socket open briefly until the client closes it.
+		_, _ = io.Copy(io.Discard, br)
+		errCh <- nil
+	}()
+
+	inst := startInlinePlugin(
+		t,
+		`
+id = "ws-rfc6455-case"
+name = "WSRFC6455Case"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+network = ["example.com"]
+`,
+		`
+			local ws = require("bazaar.ws")
+			local M = {}
+			function M.dial(u)
+				local c = ws.connect(u, { protocols = { "chat" } })
+				c:close(1000, "done")
+				return true
+			end
+			function M.connect() end
+			function M.send() return { status = "sent" } end
+			function M.disconnect() end
+			return M
+		`,
+		plugin.PermissionOverrides{
+			Network:      []string{"127.0.0.1"},
+			PrivateHosts: []string{"127.0.0.1"},
+		},
+		plugin.InstanceConfig{InstanceID: "ws-rfc6455-case-1"},
+	)
+
+	res, err := inst.Call(ctx, "dial", "ws://"+ln.Addr().String()+"/")
+	if err != nil {
+		t.Fatalf("ws.connect failed: %v", err)
+	}
+	if res != true {
+		t.Fatalf("expected true, got %v", res)
+	}
+	if srvErr := <-errCh; srvErr != nil {
+		t.Fatalf("mock raw ws server error: %v", srvErr)
+	}
+
+	rawHeaderMu.Lock()
+	got := rawHeaders
+	rawHeaderMu.Unlock()
+	for _, want := range []string{"Sec-WebSocket-Key:", "Sec-WebSocket-Version:", "Sec-WebSocket-Protocol:"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("wire handshake missing exact RFC 6455 header %q:\n%s", want, got)
+		}
+	}
+	for _, bad := range []string{"Sec-Websocket-Key:", "Sec-Websocket-Version:", "Sec-Websocket-Protocol:"} {
+		if strings.Contains(got, bad) {
+			t.Fatalf("wire handshake still contained canonicalized header %q:\n%s", bad, got)
+		}
 	}
 }
