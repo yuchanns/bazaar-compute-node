@@ -147,17 +147,17 @@ func lookupPluginHost(node *spacenet.Node) (*spaceNetPluginHost, error) {
 }
 
 type pluginLaunchSpec struct {
-	arc         *Archive
-	mod         *CompiledModule
-	approved    Permissions
-	overrides   PermissionOverrides
-	cfg         InstanceConfig
-	hostModules map[string]HostModule
-	pluginInfo  PluginInfo
-	memLimit    int64
-	instID      string
-	instCtx     context.Context
-	cancel      context.CancelFunc
+	arc           *Archive
+	mod           *CompiledModule
+	checker       host.AccessChecker
+	execOverrides map[string]string
+	cfg           InstanceConfig
+	hostModules   map[string]HostModule
+	pluginInfo    PluginInfo
+	memLimit      int64
+	instID        string
+	instCtx       context.Context
+	cancel        context.CancelFunc
 
 	// Populated synchronously by pluginActorService.Init on success.
 	inst *Instance
@@ -286,7 +286,41 @@ func (s *pluginActorService) Init(actor *spnrt.Actor, launchToken string) error 
 	}
 	inst.loop = loop
 
-	policy := buildHostPolicy(spec.arc.Manifest, spec.instID, spec.approved, spec.overrides, spec.cfg.WorkspaceDir)
+	checker := spec.checker
+	if checker == nil {
+		checker = host.AllowAllAccessChecker
+	}
+	allowModule := func(modName string) bool {
+		return checker(host.AccessRequest{
+			PluginID:   spec.arc.Manifest.ID,
+			PluginKind: string(spec.arc.Manifest.Kind),
+			InstanceID: spec.instID,
+			Action:     host.AccessModule,
+			Target:     modName,
+			Workspace:  spec.cfg.WorkspaceDir,
+		}) == nil
+	}
+
+	var cols map[string]map[string]string
+	if len(spec.arc.Manifest.Collections) > 0 {
+		cols = make(map[string]map[string]string, len(spec.arc.Manifest.Collections))
+		for colName, cs := range spec.arc.Manifest.Collections {
+			idx := make(map[string]string, len(cs.Indexes))
+			for k, v := range cs.Indexes {
+				idx[k] = v
+			}
+			cols[colName] = idx
+		}
+	}
+	policy := host.Policy{
+		PluginID:      spec.arc.Manifest.ID,
+		InstanceID:    spec.instID,
+		Kind:          string(spec.arc.Manifest.Kind),
+		Checker:       checker,
+		ExecOverrides: spec.execOverrides,
+		WorkspaceDir:  spec.cfg.WorkspaceDir,
+		Collections:   cols,
+	}
 	netGuard := host.NewNetworkGuard(policy)
 	inst.netGuard = netGuard
 
@@ -314,10 +348,12 @@ func (s *pluginActorService) Init(actor *spnrt.Actor, launchToken string) error 
 		return err
 	}
 
-	if netGuard.Enabled() {
+	if allowModule("bazaar.http") {
 		if err := host.RegisterHTTPModule(loop, spec.instCtx, netGuard); err != nil {
 			return err
 		}
+	}
+	if allowModule("bazaar.ws") {
 		inst.wsMgr = host.NewWebSocketManager(loop, spec.instCtx, netGuard)
 		inst.wsMgr.SetTimerWheel(inst.timerMgr.Wheel())
 		if err := inst.wsMgr.RegisterModule(); err != nil {
@@ -325,30 +361,28 @@ func (s *pluginActorService) Init(actor *spnrt.Actor, launchToken string) error 
 		}
 	}
 
-	if policy.AllowAttachments && spec.cfg.AttachmentStore != nil {
+	if allowModule("bazaar.attachments") && spec.cfg.AttachmentStore != nil {
 		attBridge := host.NewAttachmentBridge(loop, spec.instCtx, netGuard, spec.cfg.AttachmentStore, 0)
 		if err := attBridge.RegisterModule(); err != nil {
 			return err
 		}
 	}
 
-	if spec.arc.Manifest.Kind == KindHarness {
-		if len(policy.AllowedExec) > 0 {
-			inst.procMgr = host.NewProcessManager(loop, spec.instCtx, policy)
-			inst.procMgr.SetTimerWheel(inst.timerMgr.Wheel())
-			if err := inst.procMgr.RegisterModule(); err != nil {
-				return err
-			}
+	if allowModule("bazaar.process") {
+		inst.procMgr = host.NewProcessManager(loop, spec.instCtx, policy)
+		inst.procMgr.SetTimerWheel(inst.timerMgr.Wheel())
+		if err := inst.procMgr.RegisterModule(); err != nil {
+			return err
 		}
-		if policy.WorkspaceDir != "" || len(policy.AllowedFSRead) > 0 {
-			pathGuard, err := host.NewPathGuard(policy.WorkspaceDir, policy.AllowedFSRead)
-			if err != nil {
-				return err
-			}
-			fsBridge := host.NewFSBridge(loop, spec.instCtx, pathGuard)
-			if err := fsBridge.RegisterFSModule(); err != nil {
-				return err
-			}
+	}
+	if allowModule("bazaar.fs") {
+		pathGuard, err := host.NewPathGuardWithChecker(policy.WorkspaceDir, policy.PluginID, policy.Kind, policy.InstanceID, checker)
+		if err != nil {
+			return err
+		}
+		fsBridge := host.NewFSBridge(loop, spec.instCtx, pathGuard)
+		if err := fsBridge.RegisterFSModule(); err != nil {
+			return err
 		}
 	}
 
@@ -370,8 +404,8 @@ func (s *pluginActorService) Init(actor *spnrt.Actor, launchToken string) error 
 		}
 	}
 
-	if len(policy.AllowedHostAPI) > 0 {
-		if err := host.RegisterHostAPIModule(loop, spec.instCtx, policy.AllowedHostAPI, spec.cfg.HostAPIHandler); err != nil {
+	if allowModule("bazaar.api") && spec.cfg.HostAPIHandler != nil {
+		if err := host.RegisterHostAPIModuleWithChecker(loop, spec.instCtx, policy.PluginID, policy.Kind, policy.InstanceID, checker, spec.cfg.HostAPIHandler); err != nil {
 			return err
 		}
 	}

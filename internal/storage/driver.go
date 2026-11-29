@@ -23,7 +23,6 @@ type Target struct {
 	MaxIdleConns    int
 	ConnMaxLifetime time.Duration
 	CacheKey        string
-	SkipMigrate     bool
 }
 
 // Resolver resolves a contextual request into a concrete database Target.
@@ -78,7 +77,7 @@ func (d *DB) DB(context.Context) (*DB, error) {
 }
 
 // Open opens a single database pool using the caller-registered database/sql driver,
-// verifies connectivity, and runs Dialect.Migrate unless target.SkipMigrate is true.
+// verifies connectivity, and runs Dialect.Migrate (wrap Dialect with NoMigrate to skip DDL).
 func Open(ctx context.Context, target Target) (*DB, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -116,11 +115,9 @@ func Open(ctx context.Context, target Target) (*DB, error) {
 		Dialect: target.Dialect,
 		Key:     target.CacheKey,
 	}
-	if !target.SkipMigrate {
-		if err := db.Migrate(ctx); err != nil {
-			_ = raw.Close()
-			return nil, fmt.Errorf("storage: migrate %s: %w", target.DriverName, err)
-		}
+	if err := db.Migrate(ctx); err != nil {
+		_ = raw.Close()
+		return nil, fmt.Errorf("storage: migrate %s: %w", target.DriverName, err)
 	}
 	return db, nil
 }

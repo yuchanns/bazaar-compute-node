@@ -47,37 +47,18 @@ type HostSyncFunc func(ctx context.Context, info PluginInfo, args []any) (any, e
 type HostAsyncFunc func(ctx context.Context, info PluginInfo, args []any) (any, error)
 
 // HostModule defines a custom Go-backed Lua module exposed via require("<name>") inside
-// authorized sandboxed Lua plugin VMs.
+// sandboxed Lua plugin VMs. Access control, if desired, is governed uniformly through
+// host.AccessChecker (Action: AccessModule) rather than per-module allowlist fields.
 type HostModule struct {
-	// AllowedPlugins restricts access to the listed plugin IDs.
-	// When empty and Allow is nil, all plugins may require this module.
-	AllowedPlugins []string
-	// Allow optionally decides dynamically whether info may require this module.
-	// When both AllowedPlugins and Allow are set, both checks must pass.
-	Allow func(info PluginInfo) bool
 	// Sync registers non-blocking Go functions exposed as fields on the module table.
 	Sync map[string]HostSyncFunc
 	// Async registers coroutine-suspending Go functions exposed as fields on the module table.
 	Async map[string]HostAsyncFunc
 }
 
-// Permits reports whether info is authorized to require this HostModule.
-func (m HostModule) Permits(info PluginInfo) bool {
-	if len(m.AllowedPlugins) > 0 && !slices.Contains(m.AllowedPlugins, info.ID) {
-		return false
-	}
-	if m.Allow != nil && !m.Allow(info) {
-		return false
-	}
-	return true
-}
-
-// Clone returns a shallow copy of m with cloned maps and slices.
+// Clone returns a shallow copy of m with cloned maps.
 func (m HostModule) Clone() HostModule {
-	out := HostModule{
-		AllowedPlugins: slices.Clone(m.AllowedPlugins),
-		Allow:          m.Allow,
-	}
+	var out HostModule
 	if len(m.Sync) > 0 {
 		out.Sync = make(map[string]HostSyncFunc, len(m.Sync))
 		maps.Copy(out.Sync, m.Sync)
@@ -131,44 +112,6 @@ func ValidateHostModule(name string, mod HostModule) error {
 		}
 	}
 	return nil
-}
-
-// AuthorizedHostModules validates every entry in modules and returns only the subset permitted for info.
-func AuthorizedHostModules(modules map[string]HostModule, info PluginInfo) (map[string]HostModule, map[string]struct{}, error) {
-	if len(modules) == 0 {
-		return nil, nil, nil
-	}
-	permitted := make(map[string]HostModule)
-	names := make(map[string]struct{})
-	for name, mod := range modules {
-		if err := ValidateHostModule(name, mod); err != nil {
-			return nil, nil, err
-		}
-		if mod.Permits(info) {
-			permitted[name] = mod
-			names[name] = struct{}{}
-		}
-	}
-	return permitted, names, nil
-}
-
-// CandidateHostModuleNames validates every entry in modules and returns the module names
-// statically permitted for pluginID (checking AllowedPlugins without evaluating instance-specific
-// Allow callbacks, which are enforced against the real InstanceID in startArchiveInstance).
-func CandidateHostModuleNames(modules map[string]HostModule, pluginID string) (map[string]struct{}, error) {
-	if len(modules) == 0 {
-		return nil, nil
-	}
-	names := make(map[string]struct{}, len(modules))
-	for name, mod := range modules {
-		if err := ValidateHostModule(name, mod); err != nil {
-			return nil, err
-		}
-		if len(mod.AllowedPlugins) == 0 || slices.Contains(mod.AllowedPlugins, pluginID) {
-			names[name] = struct{}{}
-		}
-	}
-	return names, nil
 }
 
 func registerHostModule(loop *luatask.Loop, state *moelua.State, info PluginInfo, modName string, mod HostModule) error {

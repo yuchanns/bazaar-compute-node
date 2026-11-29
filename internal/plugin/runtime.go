@@ -52,6 +52,7 @@ type InstanceConfig struct {
 	CollectionStore host.CollectionStore
 	HostAPIHandler  host.HostAPIHandler
 	HostModules     map[string]HostModule
+	AccessChecker   host.AccessChecker
 	LogSink         host.LogSink
 	TimerWheel      *timerwheel.Wheel
 	SpaceNet        *spacenet.Node
@@ -109,65 +110,40 @@ func (i *Instance) closeResources() {
 	})
 }
 
-// StartInstance compiles, verifies, wires policy-gated host.* primitives, loads the Lua module,
-// and starts the resident coroutine event loop for an approved plugin receipt (or registered embedded FS plugin).
+// StartInstance starts a disk-installed plugin from store enforcing store's manifest + receipts AccessChecker
+// unless cfg.AccessChecker overrides it.
 func StartInstance(ctx context.Context, store *PackageStore, id string, cfg InstanceConfig) (*Instance, error) {
 	if store == nil {
 		return nil, errors.New("plugin: nil PackageStore")
 	}
-	if arc, rec, ok := store.EmbeddedArchive(id); ok {
-		if !rec.Enabled {
-			return nil, fmt.Errorf("%w: %s", ErrPluginDisabled, id)
-		}
-		if !arc.Manifest.Kind.UsesCode() {
-			return nil, ErrThemeNotRunnable
-		}
-		return startArchiveInstance(ctx, arc, rec.ApprovedPermissions, rec.Overrides, cfg)
+	if cfg.AccessChecker == nil {
+		cfg.AccessChecker = store.AccessChecker()
 	}
+	return StartFromSource(ctx, store, id, cfg)
+}
 
-	rec, ok, err := store.Get(id)
+// StartFromSource resolves id from src, validates startup and module access through cfg.AccessChecker
+// (defaulting to host.AllowAllAccessChecker when nil), compiles and verifies the Lua module, and starts
+// the resident SpaceNet plugin actor.
+func StartFromSource(ctx context.Context, src Source, id string, cfg InstanceConfig) (*Instance, error) {
+	if src == nil {
+		return nil, errors.New("plugin: nil plugin Source")
+	}
+	loaded, err := src.LoadPlugin(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	if !ok {
-		return nil, fmt.Errorf("%w: %s", ErrNotInstalled, id)
-	}
-	if !rec.Enabled {
-		return nil, fmt.Errorf("%w: %s", ErrPluginDisabled, id)
-	}
-	if rec.Status != StatusApproved {
-		return nil, fmt.Errorf("%w: %s (status=%s)", ErrNotApproved, id, rec.Status)
-	}
-
-	arc, err := InspectArchiveFile(store.PackagePath(id), store.HostKind, store.HostVersion, store.Limits)
-	if err != nil {
-		return nil, fmt.Errorf("plugin: verify installed archive %q: %w", id, err)
-	}
-	if rec.SHA256 != "" && !strings.EqualFold(arc.SHA256, strings.TrimSpace(rec.SHA256)) {
-		return nil, fmt.Errorf("plugin: verify installed archive %q: %w: got %s, want %s", id, ErrDigestMismatch, arc.SHA256, rec.SHA256)
-	}
-	if diff := AddedPermissions(rec.ApprovedPermissions, arc.Manifest.Permissions); !diff.IsEmpty() {
-		return nil, fmt.Errorf("%w: %s has unapproved permissions", ErrNotApproved, id)
-	}
-	if !arc.Manifest.Kind.UsesCode() {
-		return nil, ErrThemeNotRunnable
-	}
-
-	return startArchiveInstance(ctx, arc, rec.ApprovedPermissions, rec.Overrides, cfg)
-}
-
-func startArchiveInstance(
-	ctx context.Context,
-	arc *Archive,
-	approved Permissions,
-	overrides PermissionOverrides,
-	cfg InstanceConfig,
-) (*Instance, error) {
-	if arc == nil || arc.Manifest == nil {
+	if loaded == nil || loaded.Archive == nil || loaded.Archive.Manifest == nil {
 		return nil, errors.New("plugin: nil archive or manifest")
 	}
+	arc := loaded.Archive
 	if !arc.Manifest.Kind.UsesCode() {
 		return nil, ErrThemeNotRunnable
+	}
+
+	checker := cfg.AccessChecker
+	if checker == nil {
+		checker = host.AllowAllAccessChecker
 	}
 
 	instID := cfg.InstanceID
@@ -179,9 +155,39 @@ func startArchiveInstance(
 		Kind:       arc.Manifest.Kind,
 		InstanceID: instID,
 	}
-	permittedMods, allowedModNames, err := AuthorizedHostModules(cfg.HostModules, info)
-	if err != nil {
+
+	if err := checker(host.AccessRequest{
+		PluginID:   info.ID,
+		PluginKind: string(info.Kind),
+		InstanceID: info.InstanceID,
+		Action:     host.AccessStartup,
+		Target:     info.ID,
+		Workspace:  cfg.WorkspaceDir,
+	}); err != nil {
 		return nil, err
+	}
+
+	var permittedMods map[string]HostModule
+	var allowedModNames map[string]struct{}
+	if len(cfg.HostModules) > 0 {
+		permittedMods = make(map[string]HostModule, len(cfg.HostModules))
+		allowedModNames = make(map[string]struct{}, len(cfg.HostModules))
+		for name, mod := range cfg.HostModules {
+			if err := ValidateHostModule(name, mod); err != nil {
+				return nil, err
+			}
+			if err := checker(host.AccessRequest{
+				PluginID:   info.ID,
+				PluginKind: string(info.Kind),
+				InstanceID: info.InstanceID,
+				Action:     host.AccessModule,
+				Target:     name,
+				Workspace:  cfg.WorkspaceDir,
+			}); err == nil {
+				permittedMods[name] = mod
+				allowedModNames[name] = struct{}{}
+			}
+		}
 	}
 
 	mod, err := CompileAndVerifyArchiveWithModules(ctx, arc, allowedModNames)
@@ -212,19 +218,25 @@ func startArchiveInstance(
 	}
 	instCtx, cancel := context.WithCancel(parent)
 
+	var execOverrides map[string]string
+	if len(loaded.ExecOverrides) > 0 {
+		execOverrides = make(map[string]string, len(loaded.ExecOverrides))
+		maps.Copy(execOverrides, loaded.ExecOverrides)
+	}
+
 	launchToken := snHost.nextToken()
 	spec := &pluginLaunchSpec{
-		arc:         arc,
-		mod:         mod,
-		approved:    approved,
-		overrides:   overrides,
-		cfg:         cfg,
-		hostModules: permittedMods,
-		pluginInfo:  info,
-		memLimit:    memLimit,
-		instID:      instID,
-		instCtx:     instCtx,
-		cancel:      cancel,
+		arc:           arc,
+		mod:           mod,
+		checker:       checker,
+		execOverrides: execOverrides,
+		cfg:           cfg,
+		hostModules:   permittedMods,
+		pluginInfo:    info,
+		memLimit:      memLimit,
+		instID:        instID,
+		instCtx:       instCtx,
+		cancel:        cancel,
 	}
 	snHost.pending.Store(launchToken, spec)
 

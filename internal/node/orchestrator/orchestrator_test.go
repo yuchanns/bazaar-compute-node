@@ -536,7 +536,8 @@ func newTestOrchestrator(t *testing.T, cfg config.Config, mutateOpts func(*orche
 	opts := orchestrator.Options{
 		HomeDir:              home,
 		HostVersion:          "0.4.0",
-		Store:                store,
+		PluginSource:         store,
+		AccessChecker:        store.AccessChecker(),
 		DBSource:             db,
 		SteerDebounce:        80 * time.Millisecond,
 		ApprovalTimeout:      2 * time.Second,
@@ -1372,7 +1373,8 @@ write_only = true
 	orch, err := orchestrator.New(orchestrator.Options{
 		HomeDir:              home,
 		HostVersion:          "0.4.0",
-		Store:                store,
+		PluginSource:         store,
+		AccessChecker:        store.AccessChecker(),
 		DBSource:             db,
 		QuotaPollInterval:    -1,
 		VersionCheckInterval: -1,
@@ -1791,7 +1793,8 @@ func TestStartupUnreadRecoveryMaterializesPendingAttachments(t *testing.T) {
 	orch, err := orchestrator.New(orchestrator.Options{
 		HomeDir:              home,
 		HostVersion:          "0.4.0",
-		Store:                store,
+		PluginSource:         store,
+		AccessChecker:        store.AccessChecker(),
 		DBSource:             db,
 		QuotaPollInterval:    -1,
 		VersionCheckInterval: -1,
@@ -2466,7 +2469,8 @@ return M
 	orch, err := orchestrator.New(orchestrator.Options{
 		HomeDir:              home,
 		HostVersion:          "0.4.0",
-		Store:                store,
+		PluginSource:         store,
+		AccessChecker:        store.AccessChecker(),
 		DBSource:             db,
 		Logger:               logger,
 		QuotaPollInterval:    -1,

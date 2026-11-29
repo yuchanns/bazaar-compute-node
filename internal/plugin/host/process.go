@@ -32,11 +32,15 @@ const (
 	hardMaxProcessExecOutputBytes = 16 << 20 // 16 MiB
 )
 
-// ProcessManager enforces argv-only approved subprocess execution and cross-platform process-tree teardown.
+// ProcessManager enforces argv-only subprocess execution and cross-platform process-tree teardown.
 type ProcessManager struct {
 	loop          *luatask.Loop
 	base          context.Context
 	wheel         atomic.Pointer[timerwheel.Wheel]
+	pluginID      string
+	pluginKind    string
+	instanceID    string
+	checker       AccessChecker
 	allowedExec   []string
 	execOverrides map[string]string
 	workspaceDir  string
@@ -360,6 +364,10 @@ func NewProcessManager(loop *luatask.Loop, ctx context.Context, policy Policy) *
 	return &ProcessManager{
 		loop:          loop,
 		base:          ctx,
+		pluginID:      policy.PluginID,
+		pluginKind:    policy.Kind,
+		instanceID:    policy.InstanceID,
+		checker:       policy.Checker,
 		allowedExec:   slices.Clone(policy.AllowedExec),
 		execOverrides: overrides,
 		workspaceDir:  policy.WorkspaceDir,
@@ -751,6 +759,33 @@ func (m *ProcessManager) resolveCommand(command string) (string, error) {
 	}
 	if strings.ContainsRune(cmd, '\x00') {
 		return "", errors.New("host.process.spawn: invalid command")
+	}
+
+	if m.checker != nil {
+		if err := m.checker(AccessRequest{
+			PluginID:   m.pluginID,
+			PluginKind: m.pluginKind,
+			InstanceID: m.instanceID,
+			Action:     AccessExec,
+			Target:     cmd,
+			Workspace:  m.workspaceDir,
+		}); err != nil {
+			return "", err
+		}
+		if override, ok := m.execOverrides[cmd]; ok && strings.TrimSpace(override) != "" {
+			return override, nil
+		}
+		cleanCmd := filepath.Clean(cmd)
+		for _, override := range m.execOverrides {
+			if strings.TrimSpace(override) != "" && filepath.Clean(override) == cleanCmd {
+				return override, nil
+			}
+		}
+		resolved, err := exec.LookPath(cmd)
+		if err != nil {
+			return "", fmt.Errorf("host.process.spawn: command %q not found in PATH: %w", cmd, err)
+		}
+		return resolved, nil
 	}
 
 	if slices.Contains(m.allowedExec, cmd) {

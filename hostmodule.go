@@ -2,12 +2,12 @@ package bcn
 
 import (
 	"context"
-	"slices"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
+	"github.com/yuchanns/bazaar-compute-node/internal/plugin/host"
 )
 
-// PluginKind classifies a Lua plugin's domain contract and sandbox permission boundaries.
+// PluginKind classifies a Lua plugin's domain contract.
 type PluginKind string
 
 const (
@@ -20,11 +20,59 @@ const (
 	KindRelay     PluginKind = PluginKind(plugin.KindRelay)
 )
 
-// PluginInfo identifies the sandboxed Lua plugin instance invoking a HostModule function.
+// PluginInfo identifies the sandboxed Lua plugin instance performing an action or invoking a HostModule.
 type PluginInfo struct {
 	ID         string
 	Kind       PluginKind
 	InstanceID string
+}
+
+// AccessAction identifies the category of plugin action evaluated by an AccessChecker.
+type AccessAction string
+
+const (
+	AccessStartup     AccessAction = AccessAction(host.AccessStartup)
+	AccessModule      AccessAction = AccessAction(host.AccessModule)
+	AccessNetworkHost AccessAction = AccessAction(host.AccessNetworkHost)
+	AccessPrivateIP   AccessAction = AccessAction(host.AccessPrivateIP)
+	AccessExec        AccessAction = AccessAction(host.AccessExec)
+	AccessFSRead      AccessAction = AccessAction(host.AccessFSRead)
+	AccessHostAPI     AccessAction = AccessAction(host.AccessHostAPI)
+	AccessWebhook     AccessAction = AccessAction(host.AccessWebhook)
+	AccessEnv         AccessAction = AccessAction(host.AccessEnv)
+)
+
+// AccessRequest describes one plugin startup, module import, or runtime resource access.
+type AccessRequest struct {
+	Plugin    PluginInfo
+	Action    AccessAction
+	Target    string
+	Host      string
+	Workspace string
+}
+
+// AccessChecker decides whether a plugin action is permitted.
+// Returning nil permits the action; returning a non-nil error rejects it.
+// When omitted from bcn.New, all plugin actions are permitted by default.
+type AccessChecker func(req AccessRequest) error
+
+func toInternalAccessChecker(fn AccessChecker) host.AccessChecker {
+	if fn == nil {
+		return nil
+	}
+	return func(req host.AccessRequest) error {
+		return fn(AccessRequest{
+			Plugin: PluginInfo{
+				ID:         req.PluginID,
+				Kind:       PluginKind(req.PluginKind),
+				InstanceID: req.InstanceID,
+			},
+			Action:    AccessAction(req.Action),
+			Target:    req.Target,
+			Host:      req.Host,
+			Workspace: req.Workspace,
+		})
+	}
 }
 
 // HostSyncFunc executes synchronously on the plugin actor's Lua worker.
@@ -37,14 +85,10 @@ type HostSyncFunc func(ctx context.Context, info PluginInfo, args []any) (any, e
 type HostAsyncFunc func(ctx context.Context, info PluginInfo, args []any) (any, error)
 
 // HostModule defines a custom Go-backed Lua module exposed via require("<name>") inside
-// authorized sandboxed Lua plugin VMs (registered via WithHostModule).
+// sandboxed Lua plugin VMs (registered via WithHostModule).
+// Access control, if needed, is configured uniformly via WithAccessChecker (AccessModule)
+// or checked directly inside the Go callbacks using info.
 type HostModule struct {
-	// AllowedPlugins restricts require("<name>") access to the listed plugin IDs.
-	// When empty and Allow is nil, all plugins may require this module.
-	AllowedPlugins []string
-	// Allow optionally decides dynamically whether info may require this module.
-	// When both AllowedPlugins and Allow are set, both checks must pass.
-	Allow func(info PluginInfo) bool
 	// Sync registers non-blocking Go functions exposed as fields on the module table.
 	Sync map[string]HostSyncFunc
 	// Async registers coroutine-suspending Go functions exposed as fields on the module table.
@@ -52,19 +96,7 @@ type HostModule struct {
 }
 
 func toInternalHostModule(m HostModule) plugin.HostModule {
-	out := plugin.HostModule{
-		AllowedPlugins: slices.Clone(m.AllowedPlugins),
-	}
-	if m.Allow != nil {
-		allowFn := m.Allow
-		out.Allow = func(info plugin.PluginInfo) bool {
-			return allowFn(PluginInfo{
-				ID:         info.ID,
-				Kind:       PluginKind(info.Kind),
-				InstanceID: info.InstanceID,
-			})
-		}
-	}
+	var out plugin.HostModule
 	if len(m.Sync) > 0 {
 		out.Sync = make(map[string]plugin.HostSyncFunc, len(m.Sync))
 		for k, fn := range m.Sync {

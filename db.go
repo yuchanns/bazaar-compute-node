@@ -251,11 +251,10 @@ type DBTarget struct {
 	MaxIdleConns    int
 	ConnMaxLifetime time.Duration
 	CacheKey        string
-	SkipMigrate     bool
 }
 
 // OpenDB opens a database connection using a caller-registered database/sql driver, verifies
-// connectivity, and runs target.Dialect.Migrate unless target.SkipMigrate is true.
+// connectivity, and runs target.Dialect.Migrate (wrap Dialect with NoMigrate to skip DDL).
 func OpenDB(ctx context.Context, target DBTarget) (*DB, error) {
 	st, err := storage.Open(ctx, toInternalTarget(target))
 	if err != nil {
@@ -339,7 +338,6 @@ func toInternalTarget(t DBTarget) storage.Target {
 		MaxIdleConns:    t.MaxIdleConns,
 		ConnMaxLifetime: t.ConnMaxLifetime,
 		CacheKey:        t.CacheKey,
-		SkipMigrate:     t.SkipMigrate,
 	}
 }
 

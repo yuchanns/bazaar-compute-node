@@ -67,7 +67,6 @@ func openBCNSQLite(ctx context.Context, dsn string) (*bcn.DB, error) {
 		MaxOpenConns: 1,
 		MaxIdleConns: 1,
 		CacheKey:     "sqlite:" + dsn,
-		SkipMigrate:  true, // Node.Start runs Dialect.Migrate once during startup.
 	})
 }
 

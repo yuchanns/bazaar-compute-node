@@ -8,12 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -133,24 +132,16 @@ type ReconcileIssue struct {
 	Reason   string
 }
 
-type embeddedPlugin struct {
-	archive *Archive
-	receipt Receipt
-}
-
-// PackageStore manages ~/.bcn/plugins/ receipts, staging, atomic package replacement, rollbacks,
-// and optional compile-time embedded plugins registered via RegisterFS.
+// PackageStore manages on-disk ~/.bcn/plugins/ receipts, staging, atomic package replacement,
+// and rollbacks for the standalone bcn CLI.
 type PackageStore struct {
 	Root        string
 	HostKind    HostKind
 	HostVersion string
 	Limits      ArchiveLimits
-
-	embedMu  sync.RWMutex
-	embedded map[string]*embeddedPlugin
 }
 
-// NewPackageStore creates a store rooted at <home>/plugins.
+// NewPackageStore creates a disk-backed package store rooted at <home>/plugins.
 func NewPackageStore(homeDir string, hostKind HostKind, hostVersion string) *PackageStore {
 	return &PackageStore{
 		Root:        filepath.Join(homeDir, "plugins"),
@@ -160,73 +151,44 @@ func NewPackageStore(homeDir string, hostKind HostKind, hostVersion string) *Pac
 	}
 }
 
-// RegisterFS discovers, validates, statically compiles, and registers compile-time embedded
-// plugins from fsys in memory without touching disk. Embedded plugins are pre-trusted by the
-// Go host application (StatusApproved, Enabled=true, Source="embedded") while still running
-// full manifest validation, static Lua verification, secret redaction, and the Lua VM sandbox.
-func (s *PackageStore) RegisterFS(ctx context.Context, fsys fs.FS, hostModules map[string]HostModule) ([]Receipt, error) {
-	archives, err := InspectPluginsFS(fsys, s.HostKind, s.HostVersion, s.Limits)
+// LoadPlugin implements Source by loading the installed zip package and any local exec overrides.
+func (s *PackageStore) LoadPlugin(_ context.Context, id string) (*LoadedPlugin, error) {
+	if s == nil {
+		return nil, errors.New("plugin: nil PackageStore")
+	}
+	rec, ok, err := s.Get(id)
 	if err != nil {
 		return nil, err
 	}
-	staged := make([]*embeddedPlugin, 0, len(archives))
-	for _, arc := range archives {
-		m := arc.Manifest
-		if m.Kind.UsesCode() {
-			allowedNames, authErr := CandidateHostModuleNames(hostModules, m.ID)
-			if authErr != nil {
-				return nil, authErr
-			}
-			if _, err := CompileAndVerifyArchiveWithModules(ctx, arc, allowedNames); err != nil {
-				return nil, err
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", ErrNotInstalled, id)
+	}
+	pkgPath := s.PackagePath(id)
+	if _, statErr := os.Stat(pkgPath); errors.Is(statErr, os.ErrNotExist) {
+		if pendingPath := s.PendingPackagePath(id); pendingPath != "" {
+			if _, pErr := os.Stat(pendingPath); pErr == nil {
+				pkgPath = pendingPath
 			}
 		}
-		now := time.Now().UTC()
-		rec := Receipt{
-			ID:                  m.ID,
-			Name:                m.Name,
-			Description:         m.Description,
-			Kind:                m.Kind,
-			Version:             m.Version,
-			SHA256:              arc.SHA256,
-			Source:              "embedded",
-			Enabled:             true,
-			Status:              StatusApproved,
-			ApprovedPermissions: m.Permissions.Normalize(),
-			ApprovedHash:        m.Permissions.ApprovalHash(),
-			ApprovedAt:          &now,
-			WriteOnlyFields:     m.WriteOnlyFields(),
-		}
-		staged = append(staged, &embeddedPlugin{archive: arc, receipt: rec})
 	}
-
-	s.embedMu.Lock()
-	defer s.embedMu.Unlock()
-	if s.embedded == nil {
-		s.embedded = make(map[string]*embeddedPlugin, len(staged))
+	arc, err := InspectArchiveFile(pkgPath, s.HostKind, s.HostVersion, s.Limits)
+	if err != nil {
+		return nil, fmt.Errorf("plugin: load installed archive %q: %w", id, err)
 	}
-	for _, ep := range staged {
-		if _, dup := s.embedded[ep.receipt.ID]; dup {
-			return nil, fmt.Errorf("plugin: embedded plugin %q is already registered", ep.receipt.ID)
-		}
+	var execOverrides map[string]string
+	if len(rec.Overrides.ExecOverrides) > 0 {
+		execOverrides = make(map[string]string, len(rec.Overrides.ExecOverrides))
+		maps.Copy(execOverrides, rec.Overrides.ExecOverrides)
 	}
-	out := make([]Receipt, 0, len(staged))
-	for _, ep := range staged {
-		s.embedded[ep.receipt.ID] = ep
-		out = append(out, ep.receipt)
-	}
-	return out, nil
+	return &LoadedPlugin{
+		Archive:       arc,
+		ExecOverrides: execOverrides,
+	}, nil
 }
 
-// EmbeddedArchive returns the registered in-memory archive and receipt for id, if present.
-func (s *PackageStore) EmbeddedArchive(id string) (*Archive, Receipt, bool) {
-	s.embedMu.RLock()
-	ep, ok := s.embedded[id]
-	s.embedMu.RUnlock()
-	if !ok || ep == nil {
-		return nil, Receipt{}, false
-	}
-	return ep.archive, ep.receipt, true
+// ListPlugins implements Source by returning all installed disk plugin receipts.
+func (s *PackageStore) ListPlugins(_ context.Context) ([]Receipt, error) {
+	return s.List()
 }
 
 func (s *PackageStore) ReceiptsPath() string { return filepath.Join(s.Root, "receipts.json") }
@@ -266,26 +228,14 @@ func (s *PackageStore) InspectArchive(ctx context.Context, archivePath, expected
 	}, nil
 }
 
-// List returns all installed and embedded plugin receipts sorted by ID.
+// List returns all installed disk plugin receipts sorted by ID.
 func (s *PackageStore) List() ([]Receipt, error) {
 	rf, err := s.loadReceipts()
 	if err != nil {
 		return nil, err
 	}
-	merged := make(map[string]Receipt, len(rf.Receipts))
-	for id, r := range rf.Receipts {
-		merged[id] = r
-	}
-	s.embedMu.RLock()
-	for id, ep := range s.embedded {
-		if ep != nil {
-			merged[id] = ep.receipt
-		}
-	}
-	s.embedMu.RUnlock()
-
-	out := make([]Receipt, 0, len(merged))
-	for _, r := range merged {
+	out := make([]Receipt, 0, len(rf.Receipts))
+	for _, r := range rf.Receipts {
 		out = append(out, r)
 	}
 	slices.SortFunc(out, func(a, b Receipt) int {
@@ -294,11 +244,8 @@ func (s *PackageStore) List() ([]Receipt, error) {
 	return out, nil
 }
 
-// Get returns the receipt for id (checking registered embedded plugins first, then disk).
+// Get returns the installed disk receipt for id.
 func (s *PackageStore) Get(id string) (Receipt, bool, error) {
-	if _, rec, ok := s.EmbeddedArchive(id); ok {
-		return rec, true, nil
-	}
 	rf, err := s.loadReceipts()
 	if err != nil {
 		return Receipt{}, false, err

@@ -3,6 +3,9 @@ package plugin_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -10,12 +13,11 @@ import (
 	"time"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
+	"github.com/yuchanns/bazaar-compute-node/internal/plugin/host"
 )
 
-func TestEmbedFSAndHostModuleSyncAsyncAndAccessControl(t *testing.T) {
+func TestPluginSourceMemoryFSAndHostModuleSyncAsync(t *testing.T) {
 	ctx := t.Context()
-	home := t.TempDir()
-	store := plugin.NewPackageStore(home, plugin.HostNode, "0.4.0")
 
 	ch := make(chan string, 1)
 	var syncHits atomic.Int32
@@ -23,7 +25,6 @@ func TestEmbedFSAndHostModuleSyncAsyncAndAccessControl(t *testing.T) {
 
 	mods := map[string]plugin.HostModule{
 		"app.bus": {
-			AllowedPlugins: []string{"emb-channel"},
 			Sync: map[string]plugin.HostSyncFunc{
 				"ping": func(_ context.Context, info plugin.PluginInfo, args []any) (any, error) {
 					syncHits.Add(1)
@@ -82,49 +83,72 @@ function M.checkFail()
 end
 return M
 `)},
-		"plugins/emb-other/plugin.toml": {Data: []byte(`
-id = "emb-other"
-name = "Other Bridge"
-kind = "bridge"
-version = "0.4.0"
-api_version = 1
-min_host_version = "0.4.0"
-main = "index.lua"
-[permissions]
-`)},
-		"plugins/emb-other/index.lua": {Data: []byte(`
+	}
+
+	fsSrc, err := plugin.NewFSSource(fsys, plugin.HostNode, "0.4.0", plugin.DefaultArchiveLimits())
+	if err != nil {
+		t.Fatalf("NewFSSource: %v", err)
+	}
+
+	// Pure in-memory plugin with zero plugin.toml and zero [permissions] boilerplate:
+	// default AllowAllAccessChecker lets it call bazaar.http directly against localhost!
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok-from-localhost"))
+	}))
+	defer srv.Close()
+
+	memSrc, err := plugin.NewMemorySource(plugin.PluginSpec{
+		ID:   "mem-bridge",
+		Kind: plugin.KindBridge,
+		Files: map[string][]byte{
+			"index.lua": []byte(fmt.Sprintf(`
+local http = require("bazaar.http")
 local M = {}
 function M.start()
-	return {}
+	local resp = http.request({ method = "GET", url = %q })
+	return resp.body
 end
-function M.stop()
-	return {}
-end
+function M.stop() return {} end
 return M
-`)},
-	}
-
-	receipts, err := store.RegisterFS(ctx, fsys, mods)
+`, srv.URL)),
+		},
+	})
 	if err != nil {
-		t.Fatalf("RegisterFS: %v", err)
-	}
-	if len(receipts) != 2 {
-		t.Fatalf("expected 2 embedded receipts, got %d", len(receipts))
+		t.Fatalf("NewMemorySource: %v", err)
 	}
 
-	// Verify embedded plugin appears in Get/List with Source="embedded" and zero disk receipts.
-	gotRec, ok, err := store.Get("emb-channel")
-	if err != nil || !ok || gotRec.Source != "embedded" || gotRec.Status != plugin.StatusApproved || !gotRec.Enabled {
-		t.Fatalf("unexpected embedded receipt: rec=%+v ok=%v err=%v", gotRec, ok, err)
+	combined := plugin.CombineSources(fsSrc, memSrc)
+	list, err := combined.ListPlugins(ctx)
+	if err != nil {
+		t.Fatalf("ListPlugins: %v", err)
+	}
+	if len(list) != 2 {
+		t.Fatalf("expected 2 plugins in combined source, got %d", len(list))
 	}
 
-	// Start the authorized embedded channel plugin and exercise Sync + Async host module calls.
-	inst, err := plugin.StartInstance(ctx, store, "emb-channel", plugin.InstanceConfig{
+	// Start the in-memory bridge with default AllowAllAccessChecker (no [permissions] or private_hosts needed).
+	memInst, err := plugin.StartFromSource(ctx, combined, "mem-bridge", plugin.InstanceConfig{
+		InstanceID: "inst-mem-1",
+	})
+	if err != nil {
+		t.Fatalf("StartFromSource(mem-bridge): %v", err)
+	}
+	defer memInst.Stop()
+	body, err := memInst.Call(ctx, "start")
+	if err != nil {
+		t.Fatalf("mem-bridge start: %v", err)
+	}
+	if body != "ok-from-localhost" {
+		t.Fatalf("expected ok-from-localhost, got %#v", body)
+	}
+
+	// Start the fs.FS channel plugin and exercise Sync + Async host module calls.
+	inst, err := plugin.StartFromSource(ctx, combined, "emb-channel", plugin.InstanceConfig{
 		InstanceID:  "inst-emb-1",
 		HostModules: mods,
 	})
 	if err != nil {
-		t.Fatalf("StartInstance: %v", err)
+		t.Fatalf("StartFromSource(emb-channel): %v", err)
 	}
 	defer inst.Stop()
 
@@ -178,31 +202,7 @@ return M
 		t.Fatalf("expected pcall error containing 'boom from host', got %#v", failRes)
 	}
 
-	// Unauthorized plugin trying to require("app.bus") must be rejected statically during RegisterFS!
-	unauthFS := fstest.MapFS{
-		"plugin.toml": {Data: []byte(`
-id = "unauth-plugin"
-name = "Unauthorized"
-kind = "bridge"
-version = "0.4.0"
-api_version = 1
-min_host_version = "0.4.0"
-main = "index.lua"
-[permissions]
-`)},
-		"index.lua": {Data: []byte(`
-local bus = require("app.bus")
-local M = {}
-function M.start() return bus.ping() end
-function M.stop() end
-return M
-`)},
-	}
-	if _, err := store.RegisterFS(ctx, unauthFS, mods); err == nil {
-		t.Fatal("expected unauthorized plugin requiring app.bus to fail static verification")
-	}
-
-	// Reserved bazaar.* host module names must be rejected.
+	// Reserved bazaar.* and stdlib host module names must be rejected.
 	if err := plugin.ValidateHostModuleName("bazaar.custom"); err == nil {
 		t.Fatal("expected bazaar.custom host module name to be rejected")
 	}
@@ -214,36 +214,51 @@ return M
 	}
 }
 
-func TestEmbeddedPluginInstanceSpecificHostModuleAllowDeferredUntilStart(t *testing.T) {
+func TestAccessCheckerInstanceScopedModuleAndNetworkPolicy(t *testing.T) {
 	ctx := t.Context()
-	home := t.TempDir()
-	store := plugin.NewPackageStore(home, plugin.HostNode, "0.4.0")
 
-	fsys := fstest.MapFS{
-		"plugin.toml": {Data: []byte(`
-id = "scoped-bridge"
-name = "Scoped Bridge"
-kind = "bridge"
-version = "0.4.0"
-api_version = 1
-min_host_version = "0.4.0"
-main = "index.lua"
-[permissions]
-`)},
-		"index.lua": {Data: []byte(`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	src, err := plugin.NewMemorySource(
+		plugin.PluginSpec{
+			ID:   "scoped-bridge",
+			Kind: plugin.KindBridge,
+			Files: map[string][]byte{
+				"index.lua": []byte(`
 local scoped = require("app.scoped")
 local M = {}
 function M.start() return scoped.id() end
 function M.stop() return {} end
 return M
-`)},
+`),
+			},
+		},
+		plugin.PluginSpec{
+			ID:   "net-bridge",
+			Kind: plugin.KindBridge,
+			Files: map[string][]byte{
+				"index.lua": []byte(fmt.Sprintf(`
+local http = require("bazaar.http")
+local M = {}
+function M.start()
+	local ok, err = pcall(function() return http.request({ method = "GET", url = %q }) end)
+	return { ok = ok, err = tostring(err) }
+end
+function M.stop() return {} end
+return M
+`, srv.URL)),
+			},
+		},
+	)
+	if err != nil {
+		t.Fatalf("NewMemorySource: %v", err)
 	}
 
 	mods := map[string]plugin.HostModule{
 		"app.scoped": {
-			Allow: func(info plugin.PluginInfo) bool {
-				return info.InstanceID == "bridge-allowed"
-			},
 			Sync: map[string]plugin.HostSyncFunc{
 				"id": func(_ context.Context, info plugin.PluginInfo, _ []any) (any, error) {
 					return info.InstanceID, nil
@@ -252,18 +267,24 @@ return M
 		},
 	}
 
-	// Registration must NOT fail even though Allow rejects placeholder InstanceID == plugin ID.
-	if _, err := store.RegisterFS(ctx, fsys, mods); err != nil {
-		t.Fatalf("RegisterFS failed with instance-specific Allow: %v", err)
+	checker := func(req host.AccessRequest) error {
+		if req.Action == host.AccessModule && req.Target == "app.scoped" && req.InstanceID != "bridge-allowed" {
+			return fmt.Errorf("instance %q denied app.scoped", req.InstanceID)
+		}
+		if req.Action == host.AccessNetworkHost {
+			return errors.New("network denied by custom checker")
+		}
+		return nil
 	}
 
-	// Startup with an authorized InstanceID succeeds.
-	inst, err := plugin.StartInstance(ctx, store, "scoped-bridge", plugin.InstanceConfig{
-		InstanceID:  "bridge-allowed",
-		HostModules: mods,
+	// Authorized instance succeeds.
+	inst, err := plugin.StartFromSource(ctx, src, "scoped-bridge", plugin.InstanceConfig{
+		InstanceID:    "bridge-allowed",
+		HostModules:   mods,
+		AccessChecker: checker,
 	})
 	if err != nil {
-		t.Fatalf("StartInstance for authorized instance failed: %v", err)
+		t.Fatalf("StartFromSource for authorized instance failed: %v", err)
 	}
 	defer inst.Stop()
 	got, err := inst.Call(ctx, "start")
@@ -274,13 +295,32 @@ return M
 		t.Fatalf("expected bridge-allowed, got %#v", got)
 	}
 
-	// Startup with an unauthorized InstanceID is still rejected.
-	if deniedInst, err := plugin.StartInstance(ctx, store, "scoped-bridge", plugin.InstanceConfig{
-		InstanceID:  "bridge-denied",
-		HostModules: mods,
+	// Unauthorized instance is rejected by AccessChecker at startup.
+	if deniedInst, err := plugin.StartFromSource(ctx, src, "scoped-bridge", plugin.InstanceConfig{
+		InstanceID:    "bridge-denied",
+		HostModules:   mods,
+		AccessChecker: checker,
 	}); err == nil {
 		deniedInst.Stop()
-		t.Fatal("expected unauthorized InstanceID to be rejected at startup")
+		t.Fatal("expected unauthorized InstanceID to be rejected by AccessChecker")
+	}
+
+	// Custom AccessChecker blocks runtime HTTP host access.
+	netInst, err := plugin.StartFromSource(ctx, src, "net-bridge", plugin.InstanceConfig{
+		InstanceID:    "net-1",
+		AccessChecker: checker,
+	})
+	if err != nil {
+		t.Fatalf("StartFromSource(net-bridge): %v", err)
+	}
+	defer netInst.Stop()
+	res, err := netInst.Call(ctx, "start")
+	if err != nil {
+		t.Fatalf("net-bridge start: %v", err)
+	}
+	rm, _ := res.(map[string]any)
+	if rm["ok"] != false || !strings.Contains(fmt.Sprint(rm["err"]), "network denied by custom checker") {
+		t.Fatalf("expected custom AccessChecker to block HTTP request, got %#v", res)
 	}
 }
 

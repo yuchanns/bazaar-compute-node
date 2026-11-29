@@ -1371,8 +1371,20 @@ func RegisterCollectionsModule(
 // HostAPIHandler handles authorized bazaar.api.call(method, params) invocations from bridge/extension plugins.
 type HostAPIHandler func(ctx context.Context, method string, params map[string]any) (any, error)
 
-// RegisterHostAPIModule registers the lazy "bazaar.api" module into package.preload.
+// RegisterHostAPIModule registers the lazy "bazaar.api" module into package.preload
+// with static scope allowlist enforcement.
 func RegisterHostAPIModule(loop *luatask.Loop, ctx context.Context, grantedScopes []string, handler HostAPIHandler) error {
+	return RegisterHostAPIModuleWithChecker(loop, ctx, "", "", "", func(req AccessRequest) error {
+		if !ScopeAllowed(grantedScopes, req.Target) {
+			return fmt.Errorf("bazaar.api.call: scope %q is not approved", req.Target)
+		}
+		return nil
+	}, handler)
+}
+
+// RegisterHostAPIModuleWithChecker registers the lazy "bazaar.api" module into package.preload
+// enforcing method authorization through checker (nil permits all methods).
+func RegisterHostAPIModuleWithChecker(loop *luatask.Loop, ctx context.Context, pluginID, pluginKind, instanceID string, checker AccessChecker, handler HostAPIHandler) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1392,8 +1404,16 @@ func RegisterHostAPIModule(loop *luatask.Loop, ctx context.Context, grantedScope
 			if err != nil || method == "" {
 				return 0, errors.New("bazaar.api.call: method is required")
 			}
-			if !ScopeAllowed(grantedScopes, method) {
-				return 0, fmt.Errorf("bazaar.api.call: scope %q is not approved", method)
+			if checker != nil {
+				if err := checker(AccessRequest{
+					PluginID:   pluginID,
+					PluginKind: pluginKind,
+					InstanceID: instanceID,
+					Action:     AccessHostAPI,
+					Target:     method,
+				}); err != nil {
+					return 0, err
+				}
 			}
 			var params map[string]any
 			if pv := luatask.Arg(args, 1); pv.IsTable() {

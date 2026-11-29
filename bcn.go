@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -27,9 +26,9 @@ type nodeOptions struct {
 	logger               *slog.Logger
 	configSource         ConfigSource
 	dbSource             DBSource
-	autoMigrate          *bool
+	pluginSource         PluginSource
+	accessChecker        AccessChecker
 	routeEnumerator      func(ctx context.Context) ([]map[string]any, error)
-	pluginFS             []fs.FS
 	hostModules          map[string]HostModule
 	webhookAddr          string
 	spaceNet             *spacenet.Node
@@ -80,11 +79,27 @@ func WithDBSource(src DBSource) Option {
 	}
 }
 
-// WithAutoMigrate controls whether Node.Start runs Dialect.Migrate automatically (default true).
-func WithAutoMigrate(enabled bool) Option {
+// WithPluginSource sets the PluginSource resolving plugin bundles by ID and listing available plugins.
+// Built-in implementations include MemoryPluginSource, FSPluginSource, and CombinePluginSources;
+// callers may also provide any custom PluginSource implementation. When omitted, the Node starts
+// with an empty in-memory PluginSource and never reads ~/.bcn/plugins/ from disk.
+func WithPluginSource(src PluginSource) Option {
 	return func(o *nodeOptions) error {
-		v := enabled
-		o.autoMigrate = &v
+		if src == nil {
+			return errors.New("bcn: WithPluginSource requires a non-nil PluginSource")
+		}
+		o.pluginSource = src
+		return nil
+	}
+}
+
+// WithAccessChecker installs a unified permission check function invoked for plugin startup,
+// module preloading (including custom HostModules), network/private IP access, process execution,
+// filesystem reads, HostAPI scopes, webhooks, and environment secret lookups.
+// When omitted, all plugin actions are permitted by default.
+func WithAccessChecker(fn AccessChecker) Option {
+	return func(o *nodeOptions) error {
+		o.accessChecker = fn
 		return nil
 	}
 }
@@ -94,20 +109,6 @@ func WithAutoMigrate(enabled bool) Option {
 func WithRouteEnumerator(fn func(ctx context.Context) ([]map[string]any, error)) Option {
 	return func(o *nodeOptions) error {
 		o.routeEnumerator = fn
-		return nil
-	}
-}
-
-// WithPluginFS registers one or more compile-time embedded Lua plugins (typically from //go:embed)
-// directly in memory without disk installation. May be called multiple times.
-// Embedded plugins still undergo full manifest validation, static verification, secret redaction,
-// and Lua VM sandboxing.
-func WithPluginFS(fsys fs.FS) Option {
-	return func(o *nodeOptions) error {
-		if fsys == nil {
-			return errors.New("bcn: WithPluginFS requires a non-nil fs.FS")
-		}
-		o.pluginFS = append(o.pluginFS, fsys)
 		return nil
 	}
 }
@@ -164,7 +165,8 @@ func WithBCCBinaryPath(path string) Option {
 	}
 }
 
-// WithVersionCheckInterval overrides the host self-update polling interval (negative disables background checks).
+// WithVersionCheckInterval enables periodic host self-update polling when d > 0.
+// Disabled by default (when omitted or <= 0).
 func WithVersionCheckInterval(d time.Duration) Option {
 	return func(o *nodeOptions) error {
 		o.versionCheckInterval = d
@@ -181,7 +183,7 @@ func WithQuotaPollInterval(d time.Duration) Option {
 }
 
 // WithUpgradeRestartFunc registers a host-specific callback invoked when `node.upgrade` is requested.
-// Embedded hosts have standalone self-upgrade disabled by default unless this callback is supplied.
+// When omitted, `node.upgrade` returns UPGRADE_UNSUPPORTED.
 func WithUpgradeRestartFunc(fn func(ctx context.Context, targetVersion string) error) Option {
 	return func(o *nodeOptions) error {
 		o.upgradeRestartFn = fn
@@ -268,15 +270,9 @@ func New(opts ...Option) (*Node, error) {
 	if hostVer == "" {
 		hostVer = "0.4.0-dev"
 	}
-	store := plugin.NewPackageStore(o.homeDir, plugin.HostNode, hostVer)
-	for _, fsys := range o.pluginFS {
-		if _, err := store.RegisterFS(context.Background(), fsys, internalHostMods); err != nil {
-			return nil, fmt.Errorf("bcn: register embedded plugin fs: %w", err)
-		}
-	}
 
 	verInterval := o.versionCheckInterval
-	if verInterval == 0 && o.upgradeRestartFn == nil {
+	if verInterval <= 0 {
 		verInterval = -1
 	}
 	cfgAdapter := &configSourceAdapter{src: o.configSource}
@@ -284,9 +280,9 @@ func New(opts ...Option) (*Node, error) {
 		HomeDir:              o.homeDir,
 		HostVersion:          hostVer,
 		BCCBinaryPath:        o.bccBinaryPath,
-		Store:                store,
+		PluginSource:         toInternalPluginSource(o.pluginSource),
+		AccessChecker:        toInternalAccessChecker(o.accessChecker),
 		DBSource:             &dbSourceAdapter{src: o.dbSource},
-		AutoMigrate:          o.autoMigrate,
 		RouteEnumerator:      o.routeEnumerator,
 		ConfigSource:         cfgAdapter,
 		HostModules:          internalHostMods,
@@ -296,7 +292,6 @@ func New(opts ...Option) (*Node, error) {
 		Logger:               o.logger,
 		VersionCheckInterval: verInterval,
 		QuotaPollInterval:    o.quotaPollInterval,
-		DisableSelfUpgrade:   o.upgradeRestartFn == nil,
 		UpgradeRestartFn:     o.upgradeRestartFn,
 	})
 	if err != nil {

@@ -93,12 +93,16 @@ func newRunCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {
 				return nil
 			}
 
+			diskPlugins := newDiskPluginSource(home, HostVersion)
+
 			node, err := bcn.New(
 				bcn.WithHomeDir(home),
 				bcn.WithHostVersion(HostVersion),
 				bcn.WithLogger(nodeLogger),
 				bcn.WithConfigSource(bcn.NewFileConfigSource(boot.ConfigSource.Path)),
 				bcn.WithDBSource(db),
+				bcn.WithPluginSource(diskPlugins),
+				bcn.WithAccessChecker(diskPlugins.AccessChecker()),
 				bcn.WithWebhookAddr(strings.TrimSpace(webhookAddr)),
 				bcn.WithBCCBinaryPath(realBinPath),
 				bcn.WithVersionCheckInterval(time.Hour),

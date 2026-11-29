@@ -44,9 +44,9 @@ type Options struct {
 	HomeDir         string
 	HostVersion     string
 	BCCBinaryPath   string
-	Store           *plugin.PackageStore
+	PluginSource    plugin.Source
+	AccessChecker   host.AccessChecker
 	DBSource        storage.DBSource
-	AutoMigrate     *bool
 	RouteEnumerator func(ctx context.Context) ([]map[string]any, error)
 	ConfigSource    bootstrap.ConfigSource
 	HostModules     map[string]plugin.HostModule
@@ -67,10 +67,8 @@ type Options struct {
 	OpenRetryBaseDelay   time.Duration
 	VersionCheckFn       func(ctx context.Context) (*upgrade.Result, error)
 	NowFunc              func() time.Time
-	// DisableSelfUpgrade rejects node.upgrade with UPGRADE_UNSUPPORTED unless UpgradeRestartFn is set,
-	// preventing embedded host applications from accidentally overwriting their own binary via upgrade.Apply.
-	DisableSelfUpgrade bool
-	UpgradeRestartFn   func(ctx context.Context, targetVersion string) error
+	// UpgradeRestartFn handles `node.upgrade`. When nil, `node.upgrade` returns UPGRADE_UNSUPPORTED.
+	UpgradeRestartFn func(ctx context.Context, targetVersion string) error
 }
 
 // Orchestrator coordinates all configured agents, channels, harnesses, reminders,

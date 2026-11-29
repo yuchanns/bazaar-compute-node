@@ -115,19 +115,15 @@ func TestSDKMultiTenantEmbeddedChannelAndZeroExecHarness(t *testing.T) {
 	var sessMu sync.Mutex
 	sessionEnv := make(map[string]map[string]string)
 
-	embeddedPlugins := fstest.MapFS{
-		"plugins/app-channel/plugin.toml": {Data: []byte(`
-id = "app-channel"
-name = "In-Process App Channel"
-kind = "channel"
-version = "0.4.0"
-api_version = 1
-min_host_version = "0.4.0"
-main = "index.lua"
-capabilities = ["typing"]
-[permissions]
-`)},
-		"plugins/app-channel/index.lua": {Data: []byte(`
+	pluginSrc, err := bcn.MemoryPluginSource(
+		bcn.PluginSpec{
+			ID:           "app-channel",
+			Name:         "In-Process App Channel",
+			Kind:         bcn.KindChannel,
+			Version:      "0.4.0",
+			Capabilities: []string{"typing"},
+			Files: map[string][]byte{
+				"index.lua": []byte(`
 local task = require("bazaar.task")
 local kv = require("bazaar.kv")
 local bus = require("app.bus")
@@ -167,18 +163,16 @@ function M.disconnect()
 end
 
 return M
-`)},
-		"plugins/app-agent/plugin.toml": {Data: []byte(`
-id = "app-agent"
-name = "Zero-Exec In-Process Agent SDK Harness"
-kind = "harness"
-version = "0.4.0"
-api_version = 1
-min_host_version = "0.4.0"
-main = "index.lua"
-[permissions]
-`)},
-		"plugins/app-agent/index.lua": {Data: []byte(`
+`),
+			},
+		},
+		bcn.PluginSpec{
+			ID:      "app-agent",
+			Name:    "Zero-Exec In-Process Agent SDK Harness",
+			Kind:    bcn.KindHarness,
+			Version: "0.4.0",
+			Files: map[string][]byte{
+				"index.lua": []byte(`
 local task = require("bazaar.task")
 local kv = require("bazaar.kv")
 local agent = require("app.agent")
@@ -221,7 +215,12 @@ function M.closeSession(sid)
 end
 
 return M
-`)},
+`),
+			},
+		},
+	)
+	if err != nil {
+		t.Fatalf("MemoryPluginSource: %v", err)
 	}
 
 	var logBuf bytes.Buffer
@@ -255,9 +254,8 @@ return M
 		bcn.WithRouteEnumerator(func(context.Context) ([]map[string]any, error) {
 			return []map[string]any{{"tenant": "alpha"}, {"tenant": "beta"}}, nil
 		}),
-		bcn.WithPluginFS(embeddedPlugins),
+		bcn.WithPluginSource(pluginSrc),
 		bcn.WithHostModule("app.bus", bcn.HostModule{
-			AllowedPlugins: []string{"app-channel"},
 			Sync: map[string]bcn.HostSyncFunc{
 				"deliver": func(_ context.Context, _ bcn.PluginInfo, args []any) (any, error) {
 					req, _ := args[0].(map[string]any)
@@ -286,7 +284,6 @@ return M
 			},
 		}),
 		bcn.WithHostModule("app.agent", bcn.HostModule{
-			AllowedPlugins: []string{"app-agent"},
 			Sync: map[string]bcn.HostSyncFunc{
 				"register": func(_ context.Context, _ bcn.PluginInfo, args []any) (any, error) {
 					sid, _ := args[0].(string)
@@ -539,7 +536,7 @@ func (d *migrateSpyDialect) Migrate(ctx context.Context, db *sql.DB) error {
 	return d.Dialect.Migrate(ctx, db)
 }
 
-func TestSDKValidationAutoMigrateFalseAndCustomSpaceNet(t *testing.T) {
+func TestSDKValidationNoMigrateAccessCheckerAndCustomSpaceNet(t *testing.T) {
 	ctx := t.Context()
 	home := t.TempDir()
 	stDB, err := sqlitetest.Open(ctx, filepath.Join(home, "sdk.sqlite3"))
@@ -547,7 +544,7 @@ func TestSDKValidationAutoMigrateFalseAndCustomSpaceNet(t *testing.T) {
 		t.Fatal(err)
 	}
 	spy := &migrateSpyDialect{Dialect: bcn.NewSQLiteDialect()}
-	pubDB := bcn.NewDB(stDB.SQL, spy)
+	pubDB := bcn.NewDB(stDB.SQL, bcn.NoMigrate(spy))
 
 	// Missing required options fail fast.
 	if _, err := bcn.New(); err == nil {
@@ -570,7 +567,7 @@ func TestSDKValidationAutoMigrateFalseAndCustomSpaceNet(t *testing.T) {
 		t.Fatal("expected reserved bazaar.* host module name to fail")
 	}
 
-	// Unauthorized embedded plugin rejected at bcn.New time.
+	// FSPluginSource + WithAccessChecker rejects unauthorized module import at plugin start.
 	unauthFS := fstest.MapFS{
 		"plugin.toml": {Data: []byte(`
 id = "bad-bridge"
@@ -590,22 +587,44 @@ function M.stop() end
 return M
 `)},
 	}
-	if _, err := bcn.New(
-		bcn.WithHomeDir(home),
-		bcn.WithConfigSource(bcn.StaticConfigSource(bcn.DefaultConfig())),
-		bcn.WithDBSource(pubDB),
+	fsSrc, err := bcn.FSPluginSource(unauthFS)
+	if err != nil {
+		t.Fatalf("FSPluginSource: %v", err)
+	}
+	bridgeCfg := bcn.DefaultConfig()
+	bridgeCfg.Bridges = []bcn.PluginConfig{{ID: "b1", PluginID: "bad-bridge"}}
+	deniedNode, err := bcn.New(
+		bcn.WithHomeDir(t.TempDir()),
+		bcn.WithConfigSource(bcn.StaticConfigSource(bridgeCfg)),
+		bcn.WithDBSource(bcn.DBSourceFunc(func(context.Context) (*bcn.DB, error) { return pubDB, nil })),
+		bcn.WithPluginSource(fsSrc),
 		bcn.WithHostModule("app.secret", bcn.HostModule{
-			AllowedPlugins: []string{"other-plugin"},
 			Sync: map[string]bcn.HostSyncFunc{
 				"read": func(context.Context, bcn.PluginInfo, []any) (any, error) { return "secret", nil },
 			},
 		}),
-		bcn.WithPluginFS(unauthFS),
-	); err == nil {
-		t.Fatal("expected unauthorized embedded plugin to fail static verification in bcn.New")
+		bcn.WithAccessChecker(func(req bcn.AccessRequest) error {
+			if req.Action == bcn.AccessModule && req.Target == "app.secret" && req.Plugin.ID != "other-plugin" {
+				return errors.New("denied app.secret")
+			}
+			return nil
+		}),
+	)
+	if err != nil {
+		t.Fatalf("bcn.New(deniedNode): %v", err)
+	}
+	if err := deniedNode.Start(ctx); err != nil {
+		t.Fatalf("deniedNode.Start: %v", err)
+	}
+	bridges := deniedNode.Bridges()
+	if len(bridges) != 1 || bridges[0].State != "error" {
+		t.Fatalf("expected unauthorized bridge to enter error state under AccessChecker, got %+v", bridges)
+	}
+	if err := deniedNode.Close(); err != nil {
+		t.Fatalf("deniedNode.Close: %v", err)
 	}
 
-	// Custom SpaceNet + WithAutoMigrate(false).
+	// Custom SpaceNet + NoMigrate(Dialect) + empty default PluginSource (never touches disk).
 	contribs, err := bcn.SpaceNetContribs()
 	if err != nil {
 		t.Fatalf("SpaceNetContribs: %v", err)
@@ -627,9 +646,7 @@ return M
 		bcn.WithHomeDir(home),
 		bcn.WithConfigSource(bcn.StaticConfigSource(bcn.DefaultConfig())),
 		bcn.WithDBSource(pubDB),
-		bcn.WithAutoMigrate(false),
 		bcn.WithSpaceNet(snNode),
-		bcn.WithVersionCheckInterval(-1),
 		bcn.WithQuotaPollInterval(-1),
 	)
 	if err != nil {
@@ -639,14 +656,14 @@ return M
 		t.Fatalf("node.Start: %v", err)
 	}
 	if got := spy.migrates.Load(); got != 0 {
-		t.Fatalf("WithAutoMigrate(false) must skip Dialect.Migrate, got %d calls", got)
+		t.Fatalf("NoMigrate(Dialect) must skip Dialect.Migrate, got %d calls", got)
 	}
 	if node.SpaceNet() != snNode {
 		t.Fatal("expected node.SpaceNet() to return caller-provided SpaceNet node")
 	}
-	// Standalone self-upgrade must be disabled by default for embedded hosts.
-	if _, err := node.HandleControl(ctx, "node.upgrade", map[string]any{"version": "9.9.9"}); err == nil || !strings.Contains(err.Error(), "self-upgrade is disabled") {
-		t.Fatalf("expected node.upgrade to fail as disabled by default for embedded host, got err=%v", err)
+	// Standalone self-upgrade returns UPGRADE_UNSUPPORTED when WithUpgradeRestartFunc is omitted.
+	if _, err := node.HandleControl(ctx, "node.upgrade", map[string]any{"version": "9.9.9"}); err == nil || !strings.Contains(err.Error(), "self-upgrade is not configured") {
+		t.Fatalf("expected node.upgrade to fail as unsupported when WithUpgradeRestartFunc is omitted, got err=%v", err)
 	}
 	if err := node.Close(); err != nil {
 		t.Fatalf("node.Close: %v", err)
