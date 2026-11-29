@@ -188,41 +188,54 @@ func NewRootCmd(in io.Reader, out, errOut io.Writer) *cobra.Command {
 				ChannelMap:       cmap,
 				InstalledPlugins: installed,
 			})
+			if rep != nil {
+				w := cmd.OutOrStdout()
+				mode := "Migration complete"
+				if err != nil {
+					w = cmd.ErrOrStderr()
+					if rep.FailedStage != "" {
+						mode = fmt.Sprintf("Migration failed at %s stage (partial progress)", rep.FailedStage)
+					} else {
+						mode = "Migration failed (partial progress)"
+					}
+				} else if rep.DryRun {
+					mode = "Dry-run migration preview"
+				}
+				if err == nil || rep.DatabaseCommitted || rep.ConfigCommitted || rep.WorkspacesCopied || len(rep.Warnings) > 0 {
+					fmt.Fprintf(w, "%s (source schema: %s)\n", mode, rep.SourceSchema)
+					if err != nil {
+						fmt.Fprintf(w, "  Committed:     database=%v config=%v workspaces=%v\n", rep.DatabaseCommitted, rep.ConfigCommitted, rep.WorkspacesCopied)
+					}
+					if rep.SourceDBPath != "" {
+						fmt.Fprintf(w, "  Source DB:     %s\n", rep.SourceDBPath)
+					}
+					if rep.ConfigPath != "" {
+						fmt.Fprintf(w, "  Config:        %s\n", rep.ConfigPath)
+					}
+					fmt.Fprintf(w, "  Conversations: %s\n", formatImportCounts(rep.ConversationsCreated, rep.ConversationsUpdated, rep.ConversationsSkipped, ""))
+					fmt.Fprintf(w, "  Messages:      %s\n", formatImportCounts(rep.MessagesCreated, rep.MessagesUpdated, rep.MessagesSkipped, fmt.Sprintf("%d legacy handoffs dropped", rep.HandoffsDropped)))
+					fmt.Fprintf(w, "  Attachments:   %s\n", formatImportCounts(rep.AttachmentsCreated, rep.AttachmentsUpdated, rep.AttachmentsSkipped, ""))
+					fmt.Fprintf(w, "  Reminders:     %s\n", formatImportCounts(rep.RemindersCreated, rep.RemindersUpdated, rep.RemindersSkipped, ""))
+					if rep.AttemptsCreated > 0 || rep.AttemptsSkipped > 0 {
+						fmt.Fprintf(w, "  Attempts:      %d imported (%d skipped)\n", rep.AttemptsCreated, rep.AttemptsSkipped)
+					}
+					if rep.SettingsCreated > 0 || rep.SettingsUpdated > 0 || rep.SettingsSkipped > 0 {
+						fmt.Fprintf(w, "  Settings:      %s\n", formatImportCounts(rep.SettingsCreated, rep.SettingsUpdated, rep.SettingsSkipped, ""))
+					}
+					fmt.Fprintf(w, "  Agents:        %d migrated (%d skipped)\n", rep.AgentsMigrated, rep.AgentsSkipped)
+					if rep.BridgesMigrated > 0 || rep.BridgesSkipped > 0 {
+						fmt.Fprintf(w, "  Bridges:       %d migrated (%d skipped)\n", rep.BridgesMigrated, rep.BridgesSkipped)
+					}
+					if rep.WorkspaceFilesCopied > 0 {
+						fmt.Fprintf(w, "  Workspaces:    %d files copied\n", rep.WorkspaceFilesCopied)
+					}
+					for _, warn := range rep.Warnings {
+						fmt.Fprintf(w, "  Warning: %s\n", warn)
+					}
+				}
+			}
 			if err != nil {
 				return err
-			}
-
-			w := cmd.OutOrStdout()
-			mode := "Migration complete"
-			if rep.DryRun {
-				mode = "Dry-run migration preview"
-			}
-			fmt.Fprintf(w, "%s (source schema: %s)\n", mode, rep.SourceSchema)
-			if rep.SourceDBPath != "" {
-				fmt.Fprintf(w, "  Source DB:     %s\n", rep.SourceDBPath)
-			}
-			if rep.ConfigPath != "" {
-				fmt.Fprintf(w, "  Config:        %s\n", rep.ConfigPath)
-			}
-			fmt.Fprintf(w, "  Conversations: %s\n", formatImportCounts(rep.ConversationsCreated, rep.ConversationsUpdated, rep.ConversationsSkipped, ""))
-			fmt.Fprintf(w, "  Messages:      %s\n", formatImportCounts(rep.MessagesCreated, rep.MessagesUpdated, rep.MessagesSkipped, fmt.Sprintf("%d legacy handoffs dropped", rep.HandoffsDropped)))
-			fmt.Fprintf(w, "  Attachments:   %s\n", formatImportCounts(rep.AttachmentsCreated, rep.AttachmentsUpdated, rep.AttachmentsSkipped, ""))
-			fmt.Fprintf(w, "  Reminders:     %s\n", formatImportCounts(rep.RemindersCreated, rep.RemindersUpdated, rep.RemindersSkipped, ""))
-			if rep.AttemptsCreated > 0 || rep.AttemptsSkipped > 0 {
-				fmt.Fprintf(w, "  Attempts:      %d imported (%d skipped)\n", rep.AttemptsCreated, rep.AttemptsSkipped)
-			}
-			if rep.SettingsCreated > 0 || rep.SettingsUpdated > 0 || rep.SettingsSkipped > 0 {
-				fmt.Fprintf(w, "  Settings:      %s\n", formatImportCounts(rep.SettingsCreated, rep.SettingsUpdated, rep.SettingsSkipped, ""))
-			}
-			fmt.Fprintf(w, "  Agents:        %d migrated (%d skipped)\n", rep.AgentsMigrated, rep.AgentsSkipped)
-			if rep.BridgesMigrated > 0 || rep.BridgesSkipped > 0 {
-				fmt.Fprintf(w, "  Bridges:       %d migrated (%d skipped)\n", rep.BridgesMigrated, rep.BridgesSkipped)
-			}
-			if rep.WorkspaceFilesCopied > 0 {
-				fmt.Fprintf(w, "  Workspaces:    %d files copied\n", rep.WorkspaceFilesCopied)
-			}
-			for _, warn := range rep.Warnings {
-				fmt.Fprintf(w, "  Warning: %s\n", warn)
 			}
 			return nil
 		},

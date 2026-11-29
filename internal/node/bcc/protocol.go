@@ -38,14 +38,16 @@ type MessageSendResult struct {
 }
 
 type MessageSearchParams struct {
-	Query    string `json:"query,omitempty"`
-	Target   string `json:"target,omitempty"`
-	Sender   string `json:"sender,omitempty"`
-	AfterMs  *int64 `json:"afterMs,omitempty"`
-	BeforeMs *int64 `json:"beforeMs,omitempty"`
-	Sort     string `json:"sort,omitempty"`
-	Limit    int    `json:"limit,omitempty"`
-	Offset   int    `json:"offset,omitempty"`
+	Query     string `json:"query,omitempty"`
+	Target    string `json:"target,omitempty"`
+	Sender    string `json:"sender,omitempty"`
+	SenderSet bool   `json:"senderSet,omitempty"`
+	AfterMs   *int64 `json:"afterMs,omitempty"`
+	BeforeMs  *int64 `json:"beforeMs,omitempty"`
+	Sort      string `json:"sort,omitempty"`
+	Limit     int    `json:"limit,omitempty"`
+	LimitSet  bool   `json:"limitSet,omitempty"`
+	Offset    int    `json:"offset,omitempty"`
 }
 
 type ThreadUnfollowParams struct {

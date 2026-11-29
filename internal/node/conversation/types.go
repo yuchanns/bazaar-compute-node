@@ -3,6 +3,7 @@ package conversation
 import (
 	"fmt"
 	"strings"
+	"time"
 )
 
 const (
@@ -110,45 +111,73 @@ func (c Conversation) CanonicalTarget() string {
 
 // Message represents a persisted inbound or outbound conversation message.
 type Message struct {
-	ID              string         `json:"id"`
-	ConversationID  string         `json:"conversationId"`
-	AgentID         string         `json:"agentId"`
-	Seq             int64          `json:"seq"`
-	Target          string         `json:"target"`
-	ProviderMsgID   string         `json:"providerMsgId,omitempty"`
-	ProviderMsgIDs  []string       `json:"providerMsgIds,omitempty"`
-	SenderID        string         `json:"senderId,omitempty"`
-	SenderHandle    string         `json:"senderHandle,omitempty"`
-	SenderName      string         `json:"senderName,omitempty"`
-	SenderType      string         `json:"senderType"` // human | agent | system
-	Body            string         `json:"body"`
-	ReplyToID       string         `json:"replyToId,omitempty"`
-	EditOfID        string         `json:"editOfId,omitempty"`
-	EditVersion     int            `json:"editVersion,omitempty"`
-	MentionsAgent   bool           `json:"mentionsAgent,omitempty"`
-	NotifiesRuntime bool           `json:"notifiesRuntime,omitempty"`
-	IsOutbound      bool           `json:"isOutbound,omitempty"`
-	DeliveryState   string         `json:"deliveryState,omitempty"`
-	ErrorMessage    string         `json:"errorMessage,omitempty"`
-	Metadata        map[string]any `json:"metadata,omitempty"`
-	Attachments     []Attachment   `json:"attachments,omitempty"`
-	CreatedAt       int64          `json:"createdAt"`
+	ID                    string         `json:"id"`
+	ConversationID        string         `json:"conversationId"`
+	AgentID               string         `json:"agentId"`
+	Seq                   int64          `json:"seq"`
+	Target                string         `json:"target"`
+	ProviderMsgID         string         `json:"providerMsgId,omitempty"`
+	ProviderMsgIDs        []string       `json:"providerMsgIds,omitempty"`
+	SenderID              string         `json:"senderId,omitempty"`
+	SenderHandle          string         `json:"senderHandle,omitempty"`
+	SenderName            string         `json:"senderName,omitempty"`
+	SenderType            string         `json:"senderType"` // human | agent | system
+	Body                  string         `json:"body"`
+	ReplyToID             string         `json:"replyToId,omitempty"`
+	EditOfID              string         `json:"editOfId,omitempty"`
+	EditVersion           string         `json:"editVersion,omitempty"`
+	MentionsAgent         bool           `json:"mentionsAgent,omitempty"`
+	NotifiesRuntime       bool           `json:"notifiesRuntime,omitempty"`
+	IsOutbound            bool           `json:"isOutbound,omitempty"`
+	DeliveryState         string         `json:"deliveryState,omitempty"`
+	ErrorMessage          string         `json:"errorMessage,omitempty"`
+	ProviderTimeMs        *int64         `json:"providerTimeMs,omitempty"`
+	ReceivedAtMs          *int64         `json:"receivedAtMs,omitempty"`
+	ProviderAttemptedAtMs *int64         `json:"providerAttemptedAtMs,omitempty"`
+	CompletedAtMs         *int64         `json:"completedAtMs,omitempty"`
+	ProviderReceiptRef    string         `json:"providerReceiptRef,omitempty"`
+	ErrorKind             string         `json:"errorKind,omitempty"`
+	Metadata              map[string]any `json:"metadata,omitempty"`
+	Attachments           []Attachment   `json:"attachments,omitempty"`
+	CreatedAt             int64          `json:"createdAt"`
+}
+
+// EffectiveReceivedAtMs returns ReceivedAtMs when recorded, falling back to CreatedAt.
+func (m Message) EffectiveReceivedAtMs() int64 {
+	if m.ReceivedAtMs != nil && *m.ReceivedAtMs > 0 {
+		return *m.ReceivedAtMs
+	}
+	return m.CreatedAt
+}
+
+// EffectiveSearchTimeMs returns COALESCE(provider_time_ms, received_at_ms, created_at).
+func (m Message) EffectiveSearchTimeMs() int64 {
+	if m.ProviderTimeMs != nil && *m.ProviderTimeMs > 0 {
+		return *m.ProviderTimeMs
+	}
+	if m.ReceivedAtMs != nil && *m.ReceivedAtMs > 0 {
+		return *m.ReceivedAtMs
+	}
+	return m.CreatedAt
 }
 
 // Attachment represents persisted inbound or outbound attachment metadata.
 type Attachment struct {
-	ID             string `json:"id"`
-	MessageID      string `json:"messageId"`
-	ConversationID string `json:"conversationId"`
-	AttachmentID   string `json:"attachmentId,omitempty"`
-	Filename       string `json:"filename"`
-	ContentType    string `json:"contentType,omitempty"`
-	SizeBytes      int64  `json:"sizeBytes,omitempty"`
-	SHA256         string `json:"sha256,omitempty"`
-	LocalPath      string `json:"localPath,omitempty"`
-	Status         string `json:"status"` // pending | downloading | ready | failed
-	ErrorReason    string `json:"errorReason,omitempty"`
-	CreatedAt      int64  `json:"createdAt"`
+	ID             string         `json:"id"`
+	MessageID      string         `json:"messageId"`
+	ConversationID string         `json:"conversationId"`
+	AttachmentID   string         `json:"attachmentId,omitempty"`
+	Ordinal        int            `json:"ordinal,omitempty"`
+	Filename       string         `json:"filename"`
+	Kind           string         `json:"kind,omitempty"`
+	ContentType    string         `json:"contentType,omitempty"`
+	SizeBytes      int64          `json:"sizeBytes,omitempty"`
+	SHA256         string         `json:"sha256,omitempty"`
+	LocalPath      string         `json:"localPath,omitempty"`
+	Status         string         `json:"status"` // downloading | ready | failed
+	ErrorReason    string         `json:"errorReason,omitempty"`
+	RemoteRef      map[string]any `json:"remoteRef,omitempty"`
+	CreatedAt      int64          `json:"createdAt"`
 }
 
 // AttachmentSpec describes a validated local outbound attachment inside the agent workspace.
@@ -261,6 +290,7 @@ type SendOutcome struct {
 	ProviderIDs   []string                `json:"providerIds,omitempty"`
 	Deliveries    []TargetDeliveryOutcome `json:"deliveries,omitempty"`
 	FreshnessHold *FreshnessHold          `json:"freshnessHold,omitempty"`
+	HeldTargets   []FreshnessHold         `json:"heldTargets,omitempty"`
 	ErrorCode     string                  `json:"errorCode,omitempty"`
 	ErrorMessage  string                  `json:"errorMessage,omitempty"`
 	NextAction    string                  `json:"nextAction,omitempty"`
@@ -292,12 +322,15 @@ type SearchRequest struct {
 	Query               string
 	RawTarget           string
 	Sender              string
+	SenderSet           bool
 	AfterMs             *int64
 	BeforeMs            *int64
 	Sort                string // time | relevance
 	Limit               int
+	LimitSet            bool
 	Offset              int
 	ReviewStatus        string // defaults to ReviewApproved; "*" searches all review states
+	QueryBudget         time.Duration
 }
 
 // SnippetPart is one text segment inside a search preview (matched or unmatched).
@@ -352,9 +385,10 @@ func DisplayTarget(kind, id, displayName, targetHandle string, handleUnique bool
 }
 
 // isHistoryDeliveryState reports whether an outbound delivery_state is visible in conversation history.
+// 0.3 parity: ONLY sent/queued outbound states are history-visible (never empty string).
 func isHistoryDeliveryState(state string) bool {
 	switch strings.ToLower(strings.TrimSpace(state)) {
-	case "", DeliverySent, DeliveryQueued:
+	case DeliverySent, DeliveryQueued:
 		return true
 	default:
 		return false

@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,14 +26,28 @@ type Identity struct {
 
 // InboundAttachment carries attachment metadata emitted by a channel plugin.
 type InboundAttachment struct {
+	AttachmentID string         `json:"attachmentId,omitempty"`
+	Ordinal      int            `json:"ordinal,omitempty"`
+	Filename     string         `json:"filename"`
+	Kind         string         `json:"kind,omitempty"`
+	ContentType  string         `json:"contentType,omitempty"`
+	SizeBytes    int64          `json:"sizeBytes,omitempty"`
+	SHA256       string         `json:"sha256,omitempty"`
+	LocalPath    string         `json:"localPath,omitempty"`
+	Status       string         `json:"status,omitempty"`
+	ErrorReason  string         `json:"errorReason,omitempty"`
+	RemoteRef    map[string]any `json:"remoteRef,omitempty"`
+}
+
+// OutboundAttachment carries verified local attachment metadata passed to channel send() (0.3 F19 parity).
+type OutboundAttachment struct {
 	AttachmentID string `json:"attachmentId,omitempty"`
+	AbsPath      string `json:"absPath,omitempty"`
+	RelativePath string `json:"relativePath,omitempty"`
 	Filename     string `json:"filename"`
 	ContentType  string `json:"contentType,omitempty"`
-	SizeBytes    int64  `json:"sizeBytes,omitempty"`
-	SHA256       string `json:"sha256,omitempty"`
-	LocalPath    string `json:"localPath,omitempty"`
-	Status       string `json:"status,omitempty"`
-	ErrorReason  string `json:"errorReason,omitempty"`
+	SizeBytes    int64  `json:"sizeBytes"`
+	SHA256       string `json:"sha256"`
 }
 
 // InboundEvent represents an event emitted by a channel plugin's connect() callback.
@@ -53,40 +69,46 @@ type InboundEvent struct {
 	Body                  string              `json:"body,omitempty"`
 	ReplyToID             string              `json:"replyToId,omitempty"`
 	EditOfID              string              `json:"editOfId,omitempty"`
-	EditVersion           int                 `json:"editVersion,omitempty"`
+	EditVersion           string              `json:"editVersion,omitempty"`
 	MentionsAgent         bool                `json:"mentionsAgent,omitempty"`
 	Silent                bool                `json:"silent,omitempty"`
 	TimestampMs           int64               `json:"timestampMs,omitempty"`
+	ReceivedAtMs          int64               `json:"receivedAtMs,omitempty"`
 	Attachments           []InboundAttachment `json:"attachments,omitempty"`
 	PromptID              string              `json:"promptId,omitempty"`
 	ActionID              string              `json:"actionId,omitempty"`
 	ResponderID           string              `json:"responderId,omitempty"`
 	Error                 string              `json:"error,omitempty"`
+	RetryInMs             *int64              `json:"retryInMs,omitempty"`
 	Meta                  map[string]any      `json:"meta,omitempty"`
 }
 
 // DeliveredPart represents a single visible message part emitted immediately by a channel
 // plugin during send() before the next part is transmitted (0.3 ChannelSender on_message parity).
 type DeliveredPart struct {
-	Index            int      `json:"index"`
-	ID               string   `json:"id,omitempty"`
-	Status           string   `json:"status,omitempty"` // sent | queued | unknown | failed
-	ProviderMsgID    string   `json:"providerMsgId,omitempty"`
-	ProviderMsgIDs   []string `json:"providerMsgIds,omitempty"`
-	ProviderThreadID string   `json:"providerThreadId,omitempty"`
-	Body             string   `json:"body,omitempty"`
-	AttachmentPaths  []string `json:"attachmentPaths,omitempty"`
-	Error            string   `json:"error,omitempty"`
+	Index              int            `json:"index"`
+	ID                 string         `json:"id,omitempty"`
+	Status             string         `json:"status,omitempty"` // sent | confirmed | queued | unknown | failed
+	ProviderMsgID      string         `json:"providerMsgId,omitempty"`
+	ProviderMsgIDs     []string       `json:"providerMsgIds,omitempty"`
+	ProviderReceiptRef string         `json:"providerReceiptRef,omitempty"`
+	ProviderThreadID   string         `json:"providerThreadId,omitempty"`
+	Body               string         `json:"body,omitempty"`
+	AttachmentPaths    []string       `json:"attachmentPaths,omitempty"`
+	Error              string         `json:"error,omitempty"`
+	ErrorKind          string         `json:"errorKind,omitempty"`
+	Receipt            map[string]any `json:"receipt,omitempty"`
 }
 
 // SendRequest is passed to a channel plugin's send() export.
 type SendRequest struct {
-	Target          string              `json:"target"`
-	TargetKind      string              `json:"targetKind,omitempty"`
-	Body            string              `json:"body"`
-	ReplyToID       string              `json:"replyToId,omitempty"`
-	AttachmentIDs   []string            `json:"attachmentIds,omitempty"`
-	AttachmentPaths []string            `json:"attachmentPaths,omitempty"`
+	Target          string                    `json:"target"`
+	TargetKind      string                    `json:"targetKind,omitempty"`
+	Body            string                    `json:"body"`
+	ReplyToID       string                    `json:"replyToId,omitempty"`
+	AttachmentIDs   []string                  `json:"attachmentIds,omitempty"`
+	AttachmentPaths []string                  `json:"attachmentPaths,omitempty"`
+	Attachments     []OutboundAttachment      `json:"attachments,omitempty"`
 	AttemptID       string                    `json:"attemptId,omitempty"`
 	TimeoutMs       int64                     `json:"timeoutMs,omitempty"`
 	ResumeFromIndex int                       `json:"resumeFromIndex,omitempty"`
@@ -96,23 +118,31 @@ type SendRequest struct {
 
 // SendResult is returned by a channel plugin's send() export.
 type SendResult struct {
-	Status           string   `json:"status,omitempty"` // sent | queued | partial | unknown | failed
-	IDs              []string `json:"ids,omitempty"`
-	ProviderThreadID string   `json:"providerThreadId,omitempty"`
-	Error            string   `json:"error,omitempty"`
-	Retryable        *bool    `json:"retryable,omitempty"`
-	RetryAfterMs     int64    `json:"retryAfterMs,omitempty"`
-	NextPartIndex    int      `json:"nextPartIndex,omitempty"`
+	Status                string         `json:"status,omitempty"` // sent | confirmed | queued | partial | unknown | failed
+	IDs                   []string       `json:"ids,omitempty"`
+	ProviderReceiptRef    string         `json:"providerReceiptRef,omitempty"`
+	ProviderThreadID      string         `json:"providerThreadId,omitempty"`
+	Error                 string         `json:"error,omitempty"`
+	ErrorKind             string         `json:"errorKind,omitempty"`
+	Receipt               map[string]any `json:"receipt,omitempty"`
+	Retryable             *bool          `json:"retryable,omitempty"`
+	RetryAfterMs          int64          `json:"retryAfterMs,omitempty"`
+	NextPartIndex         int            `json:"nextPartIndex,omitempty"`
+	ProviderAttemptedAtMs int64          `json:"providerAttemptedAtMs,omitempty"`
+	CompletedAtMs         int64          `json:"completedAtMs,omitempty"`
 }
 
 // SendOutcomeError represents a non-terminal or ambiguous channel send outcome
 // (such as partial delivery or unknown confirmation) that callers must not blindly retry.
 type SendOutcomeError struct {
-	Code       string
-	Status     string
-	Message    string
-	NextAction string
-	IDs        []string
+	Code               string
+	Status             string
+	Message            string
+	ErrorKind          string
+	NextAction         string
+	IDs                []string
+	ProviderReceiptRef string
+	Receipt            map[string]any
 }
 
 func (e *SendOutcomeError) Error() string { return e.Message }
@@ -121,10 +151,12 @@ func (e *SendOutcomeError) Error() string { return e.Message }
 // for core ChannelRetryPolicy (0.3 sending.py parity).
 type SendFailedError struct {
 	Message       string
+	ErrorKind     string
 	Retryable     bool
 	RetryAfterMs  int64
 	NextPartIndex int
 	PartialIDs    []string
+	Receipt       map[string]any
 }
 
 func (e *SendFailedError) Error() string { return e.Message }
@@ -259,20 +291,27 @@ func (a *Adapter) Connect(ctx context.Context, onEvent func(InboundEvent)) error
 
 	_, err := a.inst.CallWithCallback(ctx, "connect", func(raw any) {
 		var ev InboundEvent
-		if decodeAny(normalizeLuaEmptyArrayFields(raw, "attachments"), &ev) == nil && ev.Type != "" {
-			if ev.Error != "" {
-				ev.Error = a.inst.Redact(ev.Error)
-			}
-			if ev.TimestampMs == 0 {
-				ev.TimestampMs = time.Now().UTC().UnixMilli()
-			}
-			qMu.Lock()
-			if !closed {
-				queue = append(queue, ev)
-				qCond.Signal()
-			}
-			qMu.Unlock()
+		norm := normalizeLuaInboundEvent(normalizeLuaEmptyArrayFields(raw, "attachments"))
+		if decErr := decodeAny(norm, &ev); decErr != nil {
+			slog.Warn("channel: failed to decode inbound event", "instance_id", a.InstanceID, "plugin_id", a.PluginID, "error", a.inst.Redact(decErr.Error()))
+			return
 		}
+		if ev.Type == "" {
+			slog.Warn("channel: ignoring inbound event without type", "instance_id", a.InstanceID, "plugin_id", a.PluginID)
+			return
+		}
+		if ev.Error != "" {
+			ev.Error = a.inst.Redact(ev.Error)
+		}
+		if ev.ReceivedAtMs <= 0 {
+			ev.ReceivedAtMs = time.Now().UTC().UnixMilli()
+		}
+		qMu.Lock()
+		if !closed {
+			queue = append(queue, ev)
+			qCond.Signal()
+		}
+		qMu.Unlock()
 	}, map[string]any{"instanceId": a.InstanceID}, a.options)
 	if err != nil {
 		cancel()
@@ -284,10 +323,12 @@ func (a *Adapter) Connect(ctx context.Context, onEvent func(InboundEvent)) error
 // Send delivers a message through the channel plugin.
 func (a *Adapter) Send(ctx context.Context, req SendRequest) (SendResult, error) {
 	var (
-		raw        any
-		err        error
-		persistMu  sync.Mutex
-		persistErr error
+		raw             any
+		err             error
+		persistMu       sync.Mutex
+		persistErr      error
+		deliveredParts  int
+		partProviderIDs []string
 	)
 	if req.OnDelivery != nil {
 		cb := req.OnDelivery
@@ -295,11 +336,28 @@ func (a *Adapter) Send(ctx context.Context, req SendRequest) (SendResult, error)
 		defer cancelCall()
 		raw, err = a.inst.CallWithCallbackE(callCtx, "send", func(rawPart any) error {
 			var part DeliveredPart
-			if decodeAny(normalizeLuaEmptyArrayFields(rawPart, "providerMsgIds", "attachmentPaths"), &part) != nil {
-				return nil
+			if decErr := decodeAny(normalizeLuaEmptyArrayFields(rawPart, "providerMsgIds", "attachmentPaths"), &part); decErr != nil {
+				msg := a.inst.Redact(fmt.Sprintf("channel %s emitted invalid delivery part: %v", a.InstanceID, decErr))
+				slog.Warn("channel: invalid delivered part", "instance_id", a.InstanceID, "error", msg)
+				partErr := &SendOutcomeError{
+					Code:       "SEND_UNKNOWN",
+					Status:     "unknown",
+					Message:    msg,
+					NextAction: "Delivery outcome is unknown. Do not blindly retry the complete send command; confirm whether the message arrived before retrying.",
+				}
+				persistMu.Lock()
+				if persistErr == nil {
+					persistErr = partErr
+				}
+				persistMu.Unlock()
+				cancelCall()
+				return partErr
 			}
 			if part.Error != "" {
 				part.Error = a.inst.Redact(part.Error)
+			}
+			if strings.EqualFold(strings.TrimSpace(part.Status), "confirmed") {
+				part.Status = "sent"
 			}
 			if cbErr := cb(part); cbErr != nil {
 				persistMu.Lock()
@@ -310,6 +368,15 @@ func (a *Adapter) Send(ctx context.Context, req SendRequest) (SendResult, error)
 				cancelCall()
 				return cbErr
 			}
+			persistMu.Lock()
+			if partReachedPeer(part) {
+				deliveredParts++
+				if part.ProviderMsgID != "" {
+					partProviderIDs = append(partProviderIDs, part.ProviderMsgID)
+				}
+				partProviderIDs = append(partProviderIDs, part.ProviderMsgIDs...)
+			}
+			persistMu.Unlock()
 			return nil
 		}, structToMap(req))
 	} else {
@@ -320,6 +387,9 @@ func (a *Adapter) Send(ctx context.Context, req SendRequest) (SendResult, error)
 		pErr := persistErr
 		persistMu.Unlock()
 		if pErr != nil {
+			if oe, ok := errors.AsType[*SendOutcomeError](pErr); ok {
+				return SendResult{Status: oe.Status, Error: oe.Message, IDs: oe.IDs}, oe
+			}
 			return SendResult{Status: "failed", Error: pErr.Error()}, pErr
 		}
 		redacted := a.inst.Redact(err.Error())
@@ -333,8 +403,15 @@ func (a *Adapter) Send(ctx context.Context, req SendRequest) (SendResult, error)
 			NextAction: "Delivery outcome is unknown. Do not blindly retry the complete send command; confirm whether the message arrived before retrying.",
 		}
 	}
+	// 0.3 parity (F28 / sending.py:136-141): nil or empty send result MUST fail closed as SEND_UNKNOWN.
 	if raw == nil {
-		return SendResult{Status: "sent"}, nil
+		msg := fmt.Sprintf("channel %s send returned no delivery receipt", a.InstanceID)
+		return SendResult{Status: "unknown", Error: msg}, &SendOutcomeError{
+			Code:       "SEND_UNKNOWN",
+			Status:     "unknown",
+			Message:    msg,
+			NextAction: "Delivery outcome is unknown. Do not blindly retry the complete send command; confirm whether the message arrived before retrying.",
+		}
 	}
 	var res SendResult
 	if err := decodeAny(normalizeLuaEmptyArrayFields(raw, "ids"), &res); err != nil {
@@ -349,11 +426,39 @@ func (a *Adapter) Send(ctx context.Context, req SendRequest) (SendResult, error)
 	if res.Error != "" {
 		res.Error = a.inst.Redact(res.Error)
 	}
-	if res.Status == "" {
-		res.Status = "sent"
+	persistMu.Lock()
+	if len(res.IDs) == 0 && len(partProviderIDs) > 0 {
+		res.IDs = slices.Clone(partProviderIDs)
 	}
-	switch strings.ToLower(strings.TrimSpace(res.Status)) {
+	hasDeliveredParts := deliveredParts > 0
+	persistMu.Unlock()
+
+	status := strings.ToLower(strings.TrimSpace(res.Status))
+	switch status {
+	case "sent", "confirmed", "queued":
+		if status == "confirmed" {
+			res.Status = "sent"
+		} else {
+			res.Status = status
+		}
+		// 0.3 parity (F28 / channel/models.py:135-155): accepted receipts must carry a provider
+		// message ID or provider receipt ref (or have emitted an accepted delivered part).
+		hasReceipt := len(res.IDs) > 0 || strings.TrimSpace(res.ProviderReceiptRef) != "" || hasDeliveredParts
+		if !hasReceipt {
+			msg := fmt.Sprintf("channel %s %s receipt missing provider message id or receipt ref", a.InstanceID, res.Status)
+			res.Status = "unknown"
+			res.Error = msg
+			return res, &SendOutcomeError{
+				Code:       "SEND_UNKNOWN",
+				Status:     "unknown",
+				Message:    msg,
+				NextAction: "Delivery outcome is unknown. Do not blindly retry the complete send command; confirm whether the message arrived before retrying.",
+				Receipt:    res.Receipt,
+			}
+		}
+		return res, nil
 	case "failed", "error":
+		res.Status = "failed"
 		msg := strings.TrimSpace(res.Error)
 		if msg == "" {
 			msg = "channel plugin reported delivery failure"
@@ -366,20 +471,17 @@ func (a *Adapter) Send(ctx context.Context, req SendRequest) (SendResult, error)
 		}
 		return res, &SendFailedError{
 			Message:      fmt.Sprintf("channel %s send failed: %s", a.InstanceID, msg),
+			ErrorKind:    res.ErrorKind,
 			Retryable:    retryable,
 			RetryAfterMs: res.RetryAfterMs,
+			Receipt:      res.Receipt,
 		}
 	case "partial":
+		res.Status = "partial"
 		msg := strings.TrimSpace(res.Error)
 		if msg == "" {
 			msg = fmt.Sprintf("channel %s reported partial delivery", a.InstanceID)
 		}
-		// When a plugin explicitly signals a retryable not_sent failure on a later
-		// operation with NextPartIndex > 0, expose SendFailedError so SendWithRetry can
-		// independently retry ONLY that operation (passing ResumeFromIndex) without ever
-		// replaying already-delivered parts (0.3 sending.py per-operation retry parity).
-		// Match failed/error precedence: explicit retryable=false always refuses retry
-		// even if retryAfterMs is also set.
 		retryable := false
 		if res.Retryable != nil {
 			retryable = *res.Retryable
@@ -389,46 +491,91 @@ func (a *Adapter) Send(ctx context.Context, req SendRequest) (SendResult, error)
 		if res.NextPartIndex > 0 && retryable {
 			return res, &SendFailedError{
 				Message:       msg,
+				ErrorKind:     res.ErrorKind,
 				Retryable:     true,
 				RetryAfterMs:  res.RetryAfterMs,
 				NextPartIndex: res.NextPartIndex,
 				PartialIDs:    slices.Clone(res.IDs),
+				Receipt:       res.Receipt,
 			}
 		}
 		return res, &SendOutcomeError{
-			Code:       "SEND_PARTIAL",
-			Status:     "partial",
-			Message:    msg,
-			NextAction: "Delivery was partial. Do not blindly retry the complete send command; inspect delivered parts before sending only missing items.",
-			IDs:        res.IDs,
+			Code:               "SEND_PARTIAL",
+			Status:             "partial",
+			Message:            msg,
+			ErrorKind:          res.ErrorKind,
+			NextAction:         "Delivery was partial. Do not blindly retry the complete send command; inspect delivered parts before sending only missing items.",
+			IDs:                res.IDs,
+			ProviderReceiptRef: res.ProviderReceiptRef,
+			Receipt:            res.Receipt,
 		}
 	case "unknown":
+		res.Status = "unknown"
 		msg := strings.TrimSpace(res.Error)
 		if msg == "" {
 			msg = fmt.Sprintf("channel %s reported unknown delivery outcome", a.InstanceID)
 		}
 		return res, &SendOutcomeError{
+			Code:               "SEND_UNKNOWN",
+			Status:             "unknown",
+			Message:            msg,
+			ErrorKind:          res.ErrorKind,
+			NextAction:         "Delivery outcome is unknown. Do not blindly retry the complete send command; confirm whether the message arrived before retrying.",
+			IDs:                res.IDs,
+			ProviderReceiptRef: res.ProviderReceiptRef,
+			Receipt:            res.Receipt,
+		}
+	default:
+		msg := fmt.Sprintf("channel %s returned unrecognized delivery status %q", a.InstanceID, res.Status)
+		res.Status = "unknown"
+		res.Error = msg
+		return res, &SendOutcomeError{
 			Code:       "SEND_UNKNOWN",
 			Status:     "unknown",
 			Message:    msg,
+			ErrorKind:  res.ErrorKind,
 			NextAction: "Delivery outcome is unknown. Do not blindly retry the complete send command; confirm whether the message arrived before retrying.",
 			IDs:        res.IDs,
+			Receipt:    res.Receipt,
 		}
 	}
-	return res, nil
 }
 
-// Disconnect cleanly disconnects the channel plugin and stops its moelua instance.
+// DownloadAttachment lazily downloads a deferred inbound attachment through the channel plugin
+// after the conversation is approved (0.3 F17 parity).
+func (a *Adapter) DownloadAttachment(ctx context.Context, att InboundAttachment, target string) (InboundAttachment, error) {
+	if !a.HasCapability("lazy_attachments") && !a.HasCapability("download_attachment") {
+		return InboundAttachment{}, errors.New("channel: lazy_attachments capability not supported")
+	}
+	raw, err := a.inst.Call(ctx, "downloadAttachment", map[string]any{
+		"target":     target,
+		"attachment": structToMap(att),
+	})
+	if err != nil {
+		return InboundAttachment{}, errors.New(a.inst.Redact(err.Error()))
+	}
+	if raw == nil {
+		return InboundAttachment{}, errors.New("channel: downloadAttachment returned nil")
+	}
+	var out InboundAttachment
+	if err := decodeAny(raw, &out); err != nil {
+		return InboundAttachment{}, errors.New(a.inst.Redact(err.Error()))
+	}
+	if out.ErrorReason != "" {
+		out.ErrorReason = a.inst.Redact(out.ErrorReason)
+	}
+	return out, nil
+}
+
+// Disconnect cleanly disconnects the channel plugin and stops its moelua instance,
+// propagating errors from both steps (0.3 F76 parity).
 func (a *Adapter) Disconnect(ctx context.Context) error {
 	if a.evCancel != nil {
 		a.evCancel()
 	}
 	_, err := a.inst.Call(ctx, "disconnect")
 	stopErr := a.inst.Stop()
-	if err != nil {
-		return err
-	}
-	return stopErr
+	return errors.Join(err, stopErr)
 }
 
 // NotifyTurnEvent delivers a turn lifecycle or progress event to the channel plugin
@@ -556,6 +703,47 @@ func normalizeLuaEmptyArrayFields(raw any, fields ...string) any {
 		return cloned
 	}
 	return raw
+}
+
+// normalizeLuaInboundEvent converts numeric editVersion emitted by legacy Lua plugins
+// into opaque string form so InboundEvent.EditVersion preserves arbitrary strings (F85).
+func normalizeLuaInboundEvent(raw any) any {
+	m, ok := raw.(map[string]any)
+	if !ok || len(m) == 0 {
+		return raw
+	}
+	v, exists := m["editVersion"]
+	if !exists || v == nil {
+		return raw
+	}
+	var str string
+	switch x := v.(type) {
+	case string:
+		return raw
+	case int:
+		if x == 0 {
+			str = ""
+		} else {
+			str = strconv.Itoa(x)
+		}
+	case int64:
+		if x == 0 {
+			str = ""
+		} else {
+			str = strconv.FormatInt(x, 10)
+		}
+	case float64:
+		if x == 0 {
+			str = ""
+		} else {
+			str = strconv.FormatInt(int64(x), 10)
+		}
+	default:
+		return raw
+	}
+	cloned := maps.Clone(m)
+	cloned["editVersion"] = str
+	return cloned
 }
 
 func decodeAny(in any, dst any) error {

@@ -15,22 +15,20 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"time"
 	"uuid"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/node/channel"
 	"github.com/yuchanns/bazaar-compute-node/internal/storage"
 )
 
-const deliveryCommitTimeout = 10 * time.Second
-
 // deliveryCommitContext decouples local outbound persistence and draft cleanup from caller/IPC
-// deadline cancellation once the external channel provider has already accepted delivery.
-func deliveryCommitContext(parent context.Context) (context.Context, context.CancelFunc) {
+// cancellation once the external channel provider has already accepted delivery without
+// introducing an artificial fixed timeout (0.3 F29 / service.py:786-832 parity).
+func deliveryCommitContext(parent context.Context) context.Context {
 	if parent == nil {
-		parent = context.Background()
+		return context.Background()
 	}
-	return context.WithTimeout(context.WithoutCancel(parent), deliveryCommitTimeout)
+	return context.WithoutCancel(parent)
 }
 
 // ChannelTransport abstracts channel delivery and dm:@handle resolution so conversation
@@ -139,11 +137,15 @@ func ValidateAttachments(workspaceDir string, paths []string) ([]AttachmentSpec,
 		f.Close()
 
 		name := filepath.Base(resolved)
+		ct := strings.TrimSpace(mime.TypeByExtension(filepath.Ext(name)))
+		if idx := strings.IndexByte(ct, ';'); idx >= 0 {
+			ct = strings.TrimSpace(ct[:idx])
+		}
 		specs = append(specs, AttachmentSpec{
 			AbsPath:      resolved,
 			RelativePath: filepath.ToSlash(finalRel),
 			Filename:     name,
-			ContentType:  mime.TypeByExtension(filepath.Ext(name)),
+			ContentType:  ct,
 			SizeBytes:    st.Size(),
 			SHA256:       hex.EncodeToString(h.Sum(nil)),
 		})
@@ -151,48 +153,48 @@ func ValidateAttachments(workspaceDir string, paths []string) ([]AttachmentSpec,
 	return specs, nil
 }
 
-// revalidateDraftAttachments re-checks every attachment saved in a held draft against the
-// current workspace (path confinement, no symlinks, regular file) and verifies its byte size
-// and SHA-256 still match the originally validated snapshot so --send-draft never sends
-// altered content or records mismatched metadata.
-func revalidateDraftAttachments(workspaceDir string, saved []AttachmentSpec) ([]AttachmentSpec, error) {
-	if len(saved) == 0 {
-		return nil, nil
+func revalidateDraftAttachments(workspaceDir string, saved []AttachmentSpec) error {
+	paths := make([]string, len(saved))
+	for i, s := range saved {
+		paths[i] = s.AbsPath
 	}
-	paths := make([]string, 0, len(saved))
-	for _, spec := range saved {
-		p := spec.AbsPath
-		if p == "" && workspaceDir != "" && spec.RelativePath != "" {
-			p = filepath.Join(workspaceDir, filepath.FromSlash(spec.RelativePath))
-		}
-		paths = append(paths, p)
-	}
-	current, err := ValidateAttachments(workspaceDir, paths)
+	fresh, err := ValidateAttachments(workspaceDir, paths)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if len(current) != len(saved) {
-		return nil, &CommandError{
-			Code:       "INVALID_ATTACHMENTS",
-			Message:    "saved draft attachments changed since the draft was saved",
-			NextAction: "Send a revised message instead of --send-draft.",
+	if len(fresh) != len(saved) {
+		return &CommandError{
+			Code:    "INVALID_ATTACHMENTS",
+			Message: "draft attachment changed before sending; re-send with updated attachments",
 		}
 	}
-	for i, orig := range saved {
-		cur := current[i]
-		if cur.SizeBytes != orig.SizeBytes || cur.SHA256 != orig.SHA256 {
-			label := orig.RelativePath
-			if label == "" {
-				label = orig.Filename
-			}
-			return nil, &CommandError{
-				Code:       "INVALID_ATTACHMENTS",
-				Message:    fmt.Sprintf("saved draft attachment changed since the draft was saved: %s", label),
-				NextAction: "Send a revised message instead of --send-draft.",
+	for i := range saved {
+		if fresh[i].SizeBytes != saved[i].SizeBytes || !strings.EqualFold(fresh[i].SHA256, saved[i].SHA256) {
+			return &CommandError{
+				Code:    "INVALID_ATTACHMENTS",
+				Message: fmt.Sprintf("draft attachment %s changed on disk before sending", saved[i].Filename),
 			}
 		}
 	}
-	return current, nil
+	return nil
+}
+
+func toOutboundAttachments(specs []AttachmentSpec) []channel.OutboundAttachment {
+	if len(specs) == 0 {
+		return nil
+	}
+	out := make([]channel.OutboundAttachment, len(specs))
+	for i, s := range specs {
+		out[i] = channel.OutboundAttachment{
+			AbsPath:      s.AbsPath,
+			RelativePath: s.RelativePath,
+			Filename:     s.Filename,
+			ContentType:  s.ContentType,
+			SizeBytes:    s.SizeBytes,
+			SHA256:       s.SHA256,
+		}
+	}
+	return out
 }
 
 // SendMessage delivers a message through transport with full 0.3 semantics:
@@ -264,16 +266,12 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 		seenBots[botKey] = struct{}{}
 	}
 
-	// Lock hierarchy (strictly acyclic):
-	//   Level 0: send:<convID> (serializes concurrent SendMessage calls on the same conversation)
-	//   Level 1: inbound:<route>:<agent>:<channel>:<key> (in RecordInbound / tryOpenDM)
-	//   Level 2: conv:<convID> (short DB mutations/freshness checks ONLY; NEVER held across network I/O)
-	// Releasing conv:<convID> before transport.Send lets inbound replies quoting an already-confirmed
-	// chunk persist immediately while subsequent chunks are still in flight (0.3 installed_smoke.py:394-451).
-	sendKeys := make([]string, 0, len(targets))
+	// 0.3 parity (F45 / service.py:910-939 + loop.py:192-193,534-535,1611,1620):
+	// hold the shared per-conversation lock (`conv:<id>`, sorted to prevent deadlocks)
+	// across the final freshness check AND the complete outbound delivery so inbound
+	// persistence and review decisions remain serialized with in-flight delivery.
 	convKeys := make([]string, 0, len(targets))
 	for _, c := range targets {
-		sendKeys = append(sendKeys, "send:"+c.ID)
 		convKeys = append(convKeys, "conv:"+c.ID)
 	}
 
@@ -291,20 +289,10 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 	}
 
 	var prepared []preparedSend
-	var hold *FreshnessHold
-
-	unlockSend := s.lockKeys(sendKeys)
-	defer unlockSend()
+	var heldTargets []FreshnessHold
 
 	unlockConv := s.lockKeys(convKeys)
-	convUnlocked := false
-	releaseConv := func() {
-		if !convUnlocked {
-			convUnlocked = true
-			unlockConv()
-		}
-	}
-	defer releaseConv()
+	defer unlockConv()
 
 	// Key in-memory drafts by route + agent + complete resolved target set (0.3 service.py:296)
 	// so a broadcast draft for a multi-bot handle is isolated from any individual conversation's draft slot.
@@ -320,14 +308,12 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 				Message: fmt.Sprintf("no active draft for target: %s", in.RawTarget),
 			}
 		}
-		if len(existing.Attachments) > 0 {
-			revalidated, rerr := revalidateDraftAttachments(in.WorkspaceDir, existing.Attachments)
-			if rerr != nil {
-				return nil, rerr
-			}
-			existing.Attachments = revalidated
-		}
 		sharedDraft = *existing
+		if len(sharedDraft.Attachments) > 0 {
+			if err := revalidateDraftAttachments(in.WorkspaceDir, sharedDraft.Attachments); err != nil {
+				return nil, err
+			}
+		}
 	} else {
 		existing := s.getDraft(routeKey, in.AgentID, draftKey)
 		draftReplaced = existing != nil
@@ -378,11 +364,10 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 			return nil, ferr
 		}
 		if h != nil {
-			// Retain only the first hold to present to the caller; do NOT advance freshness
-			// for other held targets whose context is not returned in this response.
-			if hold == nil {
-				hold = h
-			}
+			// 0.3 parity (F26 / service.py:1094-1111): observe freshness for EVERY held
+			// target in a broadcast so subsequent resends do not re-hold target by target.
+			s.ObserveFreshness(h.ConversationID, h.CurrentInboundSeq)
+			heldTargets = append(heldTargets, *h)
 			continue
 		}
 
@@ -398,23 +383,19 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 			replyToProvID:  replyProv,
 		})
 	}
-	if hold != nil {
-		s.ObserveFreshness(hold.ConversationID, hold.CurrentInboundSeq)
+	if len(heldTargets) > 0 {
+		firstHold := heldTargets[0]
 		if len(targets) > 1 {
-			hold.Target = in.RawTarget
+			firstHold.Target = in.RawTarget
 		}
 		return &SendOutcome{
 			Status:        "freshness_hold",
-			Target:        hold.Target,
-			FreshnessHold: hold,
+			Target:        firstHold.Target,
+			FreshnessHold: &firstHold,
+			HeldTargets:   heldTargets,
 			DraftSaved:    true,
 		}, nil
 	}
-
-	// Release conv:<id> locks BEFORE network transmission (while still holding send:<id>
-	// so concurrent sends to this conversation remain serialized). Inbound replies referencing
-	// already-confirmed chunks can now persist immediately while later chunks are still sending.
-	releaseConv()
 
 	type deliveryItemResult struct {
 		convID        string
@@ -452,6 +433,7 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 			Body:            p.draft.Body,
 			ReplyToID:       p.replyToProvID,
 			AttachmentPaths: attPaths,
+			Attachments:     toOutboundAttachments(p.draft.Attachments),
 			OnDelivery: func(part channel.DeliveredPart) error {
 				partState := normalizePartState(part)
 				pIDs := collectPartProviderIDs(part)
@@ -477,17 +459,20 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 						"id":    part.ID,
 					},
 				}
-				partRes := channel.SendResult{
-					Status:           partState,
-					IDs:              pIDs,
-					ProviderThreadID: part.ProviderThreadID,
-					Error:            part.Error,
+				if len(part.Receipt) > 0 {
+					meta["outbound_part"].(map[string]any)["receipt"] = part.Receipt
 				}
-				commitCtx, cancelCommit := deliveryCommitContext(ctx)
-				unlockPart := s.lockKey("conv:" + p.conv.ID)
+				partRes := channel.SendResult{
+					Status:             partState,
+					IDs:                pIDs,
+					ProviderReceiptRef: part.ProviderReceiptRef,
+					ProviderThreadID:   part.ProviderThreadID,
+					Error:              part.Error,
+					ErrorKind:          part.ErrorKind,
+					Receipt:            part.Receipt,
+				}
+				commitCtx := deliveryCommitContext(ctx)
 				msg, perr := s.persistOutbound(commitCtx, db, p.conv, p.displayTarget, in.AgentName, partDraft, p.replyToLocalID, partState, partRes, in.CreatedAtMs, msgID, meta)
-				unlockPart()
-				cancelCommit()
 				if perr != nil {
 					partPersistErr = perr
 					return perr
@@ -528,26 +513,43 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 		var persisted *Message
 		didReach := len(parts) > 0 || reachedPeer(state, sendRes.IDs, sendRes.ProviderThreadID)
 		if len(parts) > 0 {
-			// 0.3 parity (service.py:817-839): preserve each delivered part's own delivery_state
-			// and attach overall outbound_delivery metadata onto the first part.
+			// 0.3 parity (F33 / service.py:817-839): preserve each delivered part's own delivery_state
+			// and attach full outbound_delivery (state, error_kind, error_message, receipt) onto first part.
 			first := parts[0]
 			updatedMeta := maps.Clone(first.Metadata)
 			if updatedMeta == nil {
 				updatedMeta = make(map[string]any)
 			}
-			updatedMeta["outbound_delivery"] = map[string]any{
+			od := map[string]any{
 				"state":         state,
+				"error_kind":    strings.TrimSpace(sendRes.ErrorKind),
 				"error_message": strings.TrimSpace(sendRes.Error),
 			}
+			if len(sendRes.Receipt) > 0 {
+				od["receipt"] = sendRes.Receipt
+			}
+			updatedMeta["outbound_delivery"] = od
 			first.Metadata = updatedMeta
-			commitCtx, cancelCommit := deliveryCommitContext(ctx)
-			unlockMeta := s.lockKey("conv:" + p.conv.ID)
+			encodedMeta, encErr := encodeJSONMap(updatedMeta)
+			if encErr != nil {
+				results[idx] = deliveryItemResult{
+					convID:        p.conv.ID,
+					channelID:     p.conv.ChannelID,
+					displayTarget: p.displayTarget,
+					body:          p.draft.Body,
+					replyToID:     p.draft.ReplyToID,
+					attachments:   slices.Clone(p.draft.Attachments),
+					providerIDs:   allIDs,
+					state:         DeliveryFailed,
+					fatalErr:      encErr,
+				}
+				return
+			}
+			commitCtx := deliveryCommitContext(ctx)
 			_, uerr := execSQL(commitCtx, db, db.SQL,
-				`UPDATE messages SET metadata_json = ? WHERE id = ?`,
-				encodeJSONMap(updatedMeta), first.ID,
+				`UPDATE messages SET metadata_json = ?, completed_at_ms = ?, error_kind = ?, provider_receipt_ref = ? WHERE id = ?`,
+				encodedMeta, sendRes.CompletedAtMs, strings.TrimSpace(sendRes.ErrorKind), strings.TrimSpace(sendRes.ProviderReceiptRef), first.ID,
 			)
-			unlockMeta()
-			cancelCommit()
 			if uerr != nil {
 				results[idx] = deliveryItemResult{
 					convID:        p.conv.ID,
@@ -566,11 +568,20 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 		} else if didReach {
 			// Single-shot channel (no per-part callbacks): persist only when delivery reached the peer
 			// (0.3 _reached_the_peer parity: messages that never left are not recorded in conversation history).
-			commitCtx, cancelCommit := deliveryCommitContext(ctx)
-			unlockCommit := s.lockKey("conv:" + p.conv.ID)
-			msg, perr := s.persistOutbound(commitCtx, db, p.conv, p.displayTarget, in.AgentName, p.draft, p.replyToLocalID, state, sendRes, in.CreatedAtMs, outboundID, nil)
-			unlockCommit()
-			cancelCommit()
+			var singleMeta map[string]any
+			if len(sendRes.Receipt) > 0 || strings.TrimSpace(sendRes.ErrorKind) != "" {
+				od := map[string]any{
+					"state":         state,
+					"error_kind":    strings.TrimSpace(sendRes.ErrorKind),
+					"error_message": strings.TrimSpace(sendRes.Error),
+				}
+				if len(sendRes.Receipt) > 0 {
+					od["receipt"] = sendRes.Receipt
+				}
+				singleMeta = map[string]any{"outbound_delivery": od}
+			}
+			commitCtx := deliveryCommitContext(ctx)
+			msg, perr := s.persistOutbound(commitCtx, db, p.conv, p.displayTarget, in.AgentName, p.draft, p.replyToLocalID, state, sendRes, in.CreatedAtMs, outboundID, singleMeta)
 			if perr != nil {
 				results[idx] = deliveryItemResult{
 					convID:        p.conv.ID,
@@ -698,7 +709,7 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 	}
 
 	if firstFailure != nil {
-		if len(reached) > 0 && len(targets) > 1 {
+		if len(reached) > 0 && (len(targets) > 1 || firstFailure.Code == "SEND_PARTIAL") {
 			return nil, &CommandError{
 				Code:       firstFailure.Code,
 				Message:    fmt.Sprintf("%s Already reached %s.", firstFailure.Message, strings.Join(reached, ", ")),
@@ -772,7 +783,7 @@ func (s *Store) tryOpenDM(ctx context.Context, in SendInput, attSpecs []Attachme
 		return nil, err
 	}
 	if existing != nil {
-		if existing.ProviderTarget == "" && resolvedTarget != "" {
+		if existing.ReviewStatus == ReviewApproved && existing.ProviderTarget == "" && resolvedTarget != "" {
 			if db, dbErr := s.db(ctx); dbErr == nil {
 				unlockConv := s.lockKey("conv:" + existing.ID)
 				_, _ = execSQL(ctx, db, db.SQL,
@@ -901,6 +912,7 @@ func (s *Store) tryOpenDM(ctx context.Context, in SendInput, attSpecs []Attachme
 		TargetKind:      KindDM,
 		Body:            in.Body,
 		AttachmentPaths: attPaths,
+		Attachments:     toOutboundAttachments(attSpecs),
 		OnDelivery: func(part channel.DeliveredPart) error {
 			partState := normalizePartState(part)
 			pIDs := collectPartProviderIDs(part)
@@ -912,8 +924,7 @@ func (s *Store) tryOpenDM(ctx context.Context, in SendInput, attSpecs []Attachme
 			if dmPersistErr != nil {
 				return dmPersistErr
 			}
-			commitCtx, cancelCommit := deliveryCommitContext(ctx)
-			defer cancelCommit()
+			commitCtx := deliveryCommitContext(ctx)
 			db, dberr := s.db(commitCtx)
 			if dberr != nil {
 				dmPersistErr = dberr
@@ -936,11 +947,17 @@ func (s *Store) tryOpenDM(ctx context.Context, in SendInput, attSpecs []Attachme
 					"id":    part.ID,
 				},
 			}
+			if len(part.Receipt) > 0 {
+				meta["outbound_part"].(map[string]any)["receipt"] = part.Receipt
+			}
 			partRes := channel.SendResult{
-				Status:           partState,
-				IDs:              pIDs,
-				ProviderThreadID: part.ProviderThreadID,
-				Error:            part.Error,
+				Status:             partState,
+				IDs:                pIDs,
+				ProviderReceiptRef: part.ProviderReceiptRef,
+				ProviderThreadID:   part.ProviderThreadID,
+				Error:              part.Error,
+				ErrorKind:          part.ErrorKind,
+				Receipt:            part.Receipt,
 			}
 			msg, perr := openConvAndPersistPart(commitCtx, db, partState, partRes, partDraft, msgID, meta)
 			if perr != nil {
@@ -976,19 +993,32 @@ func (s *Store) tryOpenDM(ctx context.Context, in SendInput, attSpecs []Attachme
 		if updatedMeta == nil {
 			updatedMeta = make(map[string]any)
 		}
-		updatedMeta["outbound_delivery"] = map[string]any{
+		od := map[string]any{
 			"state":         state,
+			"error_kind":    strings.TrimSpace(sendRes.ErrorKind),
 			"error_message": strings.TrimSpace(sendRes.Error),
 		}
-		first.Metadata = updatedMeta
-		commitCtx, cancelCommit := deliveryCommitContext(ctx)
-		if db, dberr := s.db(commitCtx); dberr == nil {
-			_, _ = execSQL(commitCtx, db, db.SQL,
-				`UPDATE messages SET metadata_json = ? WHERE id = ?`,
-				encodeJSONMap(updatedMeta), first.ID,
-			)
+		if len(sendRes.Receipt) > 0 {
+			od["receipt"] = sendRes.Receipt
 		}
-		cancelCommit()
+		updatedMeta["outbound_delivery"] = od
+		first.Metadata = updatedMeta
+		encodedMeta, encErr := encodeJSONMap(updatedMeta)
+		if encErr != nil {
+			return nil, encErr
+		}
+		// 0.3 parity (F27 / service.py:817-832): propagate DB & metadata persistence errors for new DMs too.
+		commitCtx := deliveryCommitContext(ctx)
+		db, dberr := s.db(commitCtx)
+		if dberr != nil {
+			return nil, dberr
+		}
+		if _, uerr := execSQL(commitCtx, db, db.SQL,
+			`UPDATE messages SET metadata_json = ?, completed_at_ms = ?, error_kind = ?, provider_receipt_ref = ? WHERE id = ?`,
+			encodedMeta, sendRes.CompletedAtMs, strings.TrimSpace(sendRes.ErrorKind), strings.TrimSpace(sendRes.ProviderReceiptRef), first.ID,
+		); uerr != nil {
+			return nil, uerr
+		}
 		td := TargetDeliveryOutcome{
 			ConversationID: first.ConversationID,
 			ChannelID:      known.ChannelID,
@@ -1034,10 +1064,8 @@ func (s *Store) tryOpenDM(ctx context.Context, in SendInput, attSpecs []Attachme
 	}
 
 	// Delivery reached the peer without per-part callbacks — persist auto-approved DM conversation
-	// and outbound message atomically under a separately bounded non-canceled context.
-	commitCtx, cancelCommit := deliveryCommitContext(ctx)
-	defer cancelCommit()
-
+	// and outbound message atomically without an artificial commit timeout (F29).
+	commitCtx := deliveryCommitContext(ctx)
 	db, err := s.db(commitCtx)
 	if err != nil {
 		return nil, err
@@ -1048,7 +1076,19 @@ func (s *Store) tryOpenDM(ctx context.Context, in SendInput, attSpecs []Attachme
 		Attachments: attSpecs,
 		UpdatedAt:   s.nowMs(),
 	}
-	msg, err := openConvAndPersistPart(commitCtx, db, state, sendRes, draft, outboundID, nil)
+	var singleMeta map[string]any
+	if len(sendRes.Receipt) > 0 || strings.TrimSpace(sendRes.ErrorKind) != "" {
+		od := map[string]any{
+			"state":         state,
+			"error_kind":    strings.TrimSpace(sendRes.ErrorKind),
+			"error_message": strings.TrimSpace(sendRes.Error),
+		}
+		if len(sendRes.Receipt) > 0 {
+			od["receipt"] = sendRes.Receipt
+		}
+		singleMeta = map[string]any{"outbound_delivery": od}
+	}
+	msg, err := openConvAndPersistPart(commitCtx, db, state, sendRes, draft, outboundID, singleMeta)
 	if err != nil {
 		return nil, err
 	}
@@ -1117,33 +1157,48 @@ func (s *Store) persistOutboundTx(
 	if msgID == "" {
 		msgID = uuid.NewV7().String()
 	}
+	attemptedAt := sendRes.ProviderAttemptedAtMs
+	if attemptedAt <= 0 {
+		attemptedAt = nowMs
+	}
+	completedAt := sendRes.CompletedAtMs
+	if completedAt <= 0 {
+		completedAt = nowMs
+	}
 	msg := Message{
-		ID:              msgID,
-		ConversationID:  conv.ID,
-		AgentID:         conv.AgentID,
-		Seq:             seq,
-		Target:          displayTarget,
-		ProviderMsgID:   provID,
-		ProviderMsgIDs:  slices.Clone(sendRes.IDs),
-		SenderType:      SenderAgent,
-		Body:            draft.Body,
-		ReplyToID:       replyToLocalID,
-		NotifiesRuntime: false,
-		IsOutbound:      true,
-		DeliveryState:   deliveryState,
-		ErrorMessage:    strings.TrimSpace(sendRes.Error),
-		Metadata:        maps.Clone(metadata),
-		CreatedAt:       createdAtMs,
+		ID:                    msgID,
+		ConversationID:        conv.ID,
+		AgentID:               conv.AgentID,
+		Seq:                   seq,
+		Target:                displayTarget,
+		ProviderMsgID:         provID,
+		ProviderMsgIDs:        slices.Clone(sendRes.IDs),
+		SenderName:            strings.TrimSpace(agentName),
+		SenderType:            SenderAgent,
+		Body:                  draft.Body,
+		ReplyToID:             replyToLocalID,
+		NotifiesRuntime:       false,
+		IsOutbound:            true,
+		DeliveryState:         deliveryState,
+		ErrorMessage:          strings.TrimSpace(sendRes.Error),
+		ProviderAttemptedAtMs: &attemptedAt,
+		CompletedAtMs:         &completedAt,
+		ProviderReceiptRef:    strings.TrimSpace(sendRes.ProviderReceiptRef),
+		ErrorKind:             strings.TrimSpace(sendRes.ErrorKind),
+		Metadata:              maps.Clone(metadata),
+		CreatedAt:             createdAtMs,
 	}
 	if err := s.insertMessageTx(ctx, db, tx, msg); err != nil {
 		return nil, err
 	}
-	for _, spec := range draft.Attachments {
+	for idx, spec := range draft.Attachments {
 		att := Attachment{
 			ID:             uuid.NewV7().String(),
 			MessageID:      msg.ID,
 			ConversationID: conv.ID,
+			Ordinal:        idx,
 			Filename:       spec.Filename,
+			Kind:           "file",
 			ContentType:    spec.ContentType,
 			SizeBytes:      spec.SizeBytes,
 			SHA256:         spec.SHA256,
@@ -1265,7 +1320,7 @@ func (s *Store) resolveOutboundReplyQ(ctx context.Context, db *storage.DB, q que
 	row := queryRowSQL(ctx, db, q,
 		`SELECT id, provider_msg_id FROM messages
 		 WHERE conversation_id = ? AND id = ?
-		   AND (is_outbound = 0 OR delivery_state IN ('', 'sent', 'queued'))`,
+		   AND (is_outbound = 0 OR delivery_state IN ('sent', 'queued'))`,
 		convID, replyToID,
 	)
 	var id, provID string
@@ -1354,14 +1409,18 @@ func classifySendOutcome(res channel.SendResult, err error) (string, *CommandErr
 		return state, sendErrorForState(state, msg)
 	}
 	switch state {
-	case "", DeliverySent:
+	case DeliverySent, "confirmed":
 		return DeliverySent, nil
 	case DeliveryQueued:
 		return DeliveryQueued, nil
 	case DeliveryPartial, DeliveryUnknown, DeliveryFailed:
 		return state, sendErrorForState(state, strings.TrimSpace(res.Error))
 	default:
-		return DeliverySent, nil
+		msg := strings.TrimSpace(res.Error)
+		if msg == "" {
+			msg = fmt.Sprintf("unrecognized channel delivery status %q", res.Status)
+		}
+		return DeliveryUnknown, sendErrorForState(DeliveryUnknown, msg)
 	}
 }
 
@@ -1401,20 +1460,26 @@ func reachedPeer(state string, providerIDs []string, providerThreadID string) bo
 	switch state {
 	case DeliverySent, DeliveryQueued, DeliveryPartial:
 		return true
+	case DeliveryFailed:
+		return false
 	default:
 		return len(providerIDs) > 0 || strings.TrimSpace(providerThreadID) != ""
 	}
 }
 
 func normalizePartState(part channel.DeliveredPart) string {
-	st := strings.ToLower(strings.TrimSpace(part.Status))
-	if st != "" {
-		return st
-	}
-	if part.ProviderMsgID != "" || len(part.ProviderMsgIDs) > 0 || strings.TrimSpace(part.ProviderThreadID) != "" {
+	switch strings.ToLower(strings.TrimSpace(part.Status)) {
+	case DeliverySent, "confirmed":
 		return DeliverySent
+	case DeliveryQueued:
+		return DeliveryQueued
+	case DeliveryPartial:
+		return DeliveryPartial
+	case DeliveryFailed, "error":
+		return DeliveryFailed
+	default:
+		return DeliveryUnknown
 	}
-	return DeliveryFailed
 }
 
 func collectPartProviderIDs(part channel.DeliveredPart) []string {

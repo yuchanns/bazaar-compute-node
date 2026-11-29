@@ -106,12 +106,11 @@ func Migrate(cfg Config) (Config, error) {
 		if a.Mode == "" {
 			a.Mode = ModeSession
 		}
-		if a.Sandbox == "" {
-			if a.Mode == ModeDangerousIndividual {
-				a.Sandbox = SandboxDangerFullAccess
-			} else {
-				a.Sandbox = SandboxWorkspaceWrite
-			}
+		if a.Mode == ModeDangerousIndividual {
+			// Match 0.3 models.py:72-79: session sandbox config is ignored in dangerous_individual mode.
+			a.Sandbox = SandboxDangerFullAccess
+		} else if a.Sandbox == "" {
+			a.Sandbox = SandboxWorkspaceWrite
 		}
 		for j := range a.Channels {
 			if a.Channels[j].ID == "" {
@@ -195,17 +194,14 @@ func (c Config) Validate() error {
 		default:
 			return fmt.Errorf("config: agent %q has invalid sandbox %q", a.Name, a.Sandbox)
 		}
-		if a.Mode == ModeDangerousIndividual && a.Sandbox != SandboxDangerFullAccess {
-			return fmt.Errorf("config: agent %q in dangerous_individual mode must use danger-full-access sandbox", a.Name)
-		}
 		if math.IsNaN(a.IdleTimeoutSeconds) || math.IsInf(a.IdleTimeoutSeconds, 0) || a.IdleTimeoutSeconds < 0 {
 			return fmt.Errorf("config: agent %q idle_timeout must be a finite non-negative number", a.Name)
 		}
-		if !hasEnabledPlugin(a.Channels) {
-			return fmt.Errorf("config: agent %q must configure at least one enabled channel", a.Name)
+		if len(a.Channels) == 0 {
+			return fmt.Errorf("config: agent %q needs at least one channel", a.Name)
 		}
-		if !hasEnabledPlugin(a.Harnesses) {
-			return fmt.Errorf("config: agent %q must configure at least one enabled harness", a.Name)
+		if len(a.Harnesses) == 0 {
+			return fmt.Errorf("config: agent %q needs at least one harness", a.Name)
 		}
 		if err := validatePluginList(a.Name+".channels", a.Channels); err != nil {
 			return err
@@ -218,15 +214,6 @@ func (c Config) Validate() error {
 		return err
 	}
 	return nil
-}
-
-func hasEnabledPlugin(items []PluginConfig) bool {
-	for _, item := range items {
-		if item.IsEnabled() {
-			return true
-		}
-	}
-	return false
 }
 
 func validatePluginList(scope string, items []PluginConfig) error {

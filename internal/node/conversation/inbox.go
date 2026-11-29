@@ -84,13 +84,13 @@ func (s *Store) CheckMessages(ctx context.Context, agentID, scopeConvID string) 
 	}
 
 	slices.SortFunc(allMessages, func(a, b Message) int {
-		if c := cmp.Compare(a.CreatedAt, b.CreatedAt); c != 0 {
+		if c := cmp.Compare(a.EffectiveReceivedAtMs(), b.EffectiveReceivedAtMs()); c != 0 {
 			return c
 		}
-		if c := cmp.Compare(a.ConversationID, b.ConversationID); c != 0 {
+		if c := cmp.Compare(a.Seq, b.Seq); c != 0 {
 			return c
 		}
-		return cmp.Compare(a.Seq, b.Seq)
+		return cmp.Compare(a.ID, b.ID)
 	})
 
 	return &CheckResult{
@@ -157,9 +157,10 @@ func (s *Store) checkOneConversationTx(ctx context.Context, db *storage.DB, tx *
 	}
 
 	if latestSeq > freshConv.DeliveredSeq {
+		// 0.3 parity: advancing the consumer cursor does NOT mutate conversations.updated_at.
 		if _, err := execSQL(ctx, db, tx,
-			`UPDATE conversations SET delivered_seq = ?, updated_at = ? WHERE id = ?`,
-			latestSeq, s.nowMs(), freshConv.ID,
+			`UPDATE conversations SET delivered_seq = ? WHERE id = ?`,
+			latestSeq, freshConv.ID,
 		); err != nil {
 			return nil, nil, 0, err
 		}
@@ -174,84 +175,110 @@ func (s *Store) checkOneConversationTx(ctx context.Context, db *storage.DB, tx *
 
 // CheckInbox returns non-destructive pending target summaries for conversations in reach
 // with unread notifying inbound messages (is_outbound = 0 AND notifies_runtime = 1 AND seq > delivered_seq).
+// 0.3 parity (F43, F44): executes inside ONE read-only snapshot transaction; latest-msg is computed
+// from ALL history-visible messages (inbound + sent/queued outbound), sorted by full activity timestamp.
 func (s *Store) CheckInbox(ctx context.Context, agentID, scopeConvID string) ([]PendingTarget, error) {
 	db, err := s.db(ctx)
 	if err != nil {
 		return nil, err
 	}
-	convs, err := s.approvedConvsInReach(ctx, db, agentID, scopeConvID)
+	var out []PendingTarget
+	err = db.Read(ctx, storage.ReadOptions{Snapshot: true}, func(rCtx context.Context, q storage.Querier) error {
+		convs, err := s.approvedConvsInReachQ(rCtx, db, q, agentID, scopeConvID)
+		if err != nil {
+			return err
+		}
+		for _, conv := range convs {
+			rows, err := querySQL(rCtx, db, q,
+				`SELECT id, mentions_agent
+				 FROM messages
+				 WHERE conversation_id = ? AND is_outbound = 0 AND notifies_runtime = 1 AND seq > ?
+				 ORDER BY seq ASC`,
+				conv.ID, conv.DeliveredSeq,
+			)
+			if err != nil {
+				return err
+			}
+			var (
+				count      int
+				firstID    string
+				anyMention bool
+				id         string
+				mentions   int
+			)
+			for rows.Next() {
+				if scanErr := rows.Scan(&id, &mentions); scanErr != nil {
+					rows.Close()
+					return scanErr
+				}
+				count++
+				if count == 1 {
+					firstID = id
+				}
+				if mentions != 0 {
+					anyMention = true
+				}
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return err
+			}
+			rows.Close()
+			if count == 0 {
+				continue
+			}
+
+			// 0.3 parity (F44): latest visible message across ALL readable history (inbound + sent/queued outbound).
+			var (
+				latestID     string
+				latestHandle string
+				latestSID    string
+				latestSName  string
+				latestRecv   sql.NullInt64
+				latestCreate int64
+			)
+			err = queryRowSQL(rCtx, db, q,
+				`SELECT id, sender_handle, sender_id, sender_name, received_at_ms, created_at
+				 FROM messages
+				 WHERE conversation_id = ? AND (is_outbound = 0 OR delivery_state IN ('sent', 'queued'))
+				 ORDER BY seq DESC, id DESC LIMIT 1`,
+				conv.ID,
+			).Scan(&latestID, &latestHandle, &latestSID, &latestSName, &latestRecv, &latestCreate)
+			if err != nil && err != sql.ErrNoRows {
+				return err
+			}
+			latestSender := latestSName
+			if latestHandle != "" {
+				latestSender = latestHandle
+			} else if latestSID != "" {
+				latestSender = latestSID
+			}
+			latestMsgAt := latestCreate
+			if latestRecv.Valid && latestRecv.Int64 > 0 {
+				latestMsgAt = latestRecv.Int64
+			}
+			activityAt := max(latestMsgAt, conv.LastInboundAt, conv.LastOutboundAt, conv.UpdatedAt, conv.CreatedAt)
+
+			displayTarget, err := s.displayTargetQ(rCtx, db, q, conv)
+			if err != nil {
+				return err
+			}
+			out = append(out, PendingTarget{
+				ConversationID: conv.ID,
+				Target:         displayTarget,
+				Kind:           conv.Kind,
+				PendingCount:   count,
+				FirstMsgID:     firstID,
+				LatestMsgID:    latestID,
+				LatestSender:   latestSender,
+				LatestAt:       activityAt,
+				MentionsAgent:  anyMention,
+			})
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
-	}
-
-	var out []PendingTarget
-	for _, conv := range convs {
-		rows, err := querySQL(ctx, db, db.SQL,
-			`SELECT id, sender_handle, sender_id, sender_name, mentions_agent, created_at
-			 FROM messages
-			 WHERE conversation_id = ? AND is_outbound = 0 AND notifies_runtime = 1 AND seq > ?
-			 ORDER BY seq ASC`,
-			conv.ID, conv.DeliveredSeq,
-		)
-		if err != nil {
-			return nil, err
-		}
-		var (
-			count                   int
-			firstID, latestID       string
-			latestSender            string
-			latestAt                int64
-			anyMention              bool
-			id, handle, sid, sname  string
-			mentions                int
-			createdAt               int64
-		)
-		for rows.Next() {
-			if scanErr := rows.Scan(&id, &handle, &sid, &sname, &mentions, &createdAt); scanErr != nil {
-				rows.Close()
-				return nil, scanErr
-			}
-			count++
-			if count == 1 {
-				firstID = id
-			}
-			latestID = id
-			latestAt = createdAt
-			switch {
-			case handle != "":
-				latestSender = handle
-			case sid != "":
-				latestSender = sid
-			default:
-				latestSender = sname
-			}
-			if mentions != 0 {
-				anyMention = true
-			}
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		rows.Close()
-		if count == 0 {
-			continue
-		}
-		displayTarget, err := s.displayTargetQ(ctx, db, db.SQL, conv)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, PendingTarget{
-			ConversationID: conv.ID,
-			Target:         displayTarget,
-			Kind:           conv.Kind,
-			PendingCount:   count,
-			FirstMsgID:     firstID,
-			LatestMsgID:    latestID,
-			LatestSender:   latestSender,
-			LatestAt:       latestAt,
-			MentionsAgent:  anyMention,
-		})
 	}
 
 	slices.SortFunc(out, func(a, b PendingTarget) int {
@@ -263,183 +290,213 @@ func (s *Store) CheckInbox(ctx context.Context, agentID, scopeConvID string) ([]
 	return out, nil
 }
 
-// UnreadSummary returns the count and up to limit latest unread notifying inbound messages.
+const qualifiedMessageSelectCols = `m.id, m.conversation_id, m.agent_id, m.seq, m.target, m.provider_msg_id, m.provider_msg_ids_json,
+	m.sender_id, m.sender_handle, m.sender_name, m.sender_type, m.body, m.reply_to_id, m.edit_of_id, m.edit_version,
+	m.mentions_agent, m.notifies_runtime, m.is_outbound, m.delivery_state, m.error_message, m.metadata_json,
+	m.provider_time_ms, m.received_at_ms, m.provider_attempted_at_ms, m.completed_at_ms, m.provider_receipt_ref, m.error_kind, m.created_at`
+
+// UnreadSummary returns the count and up to limit latest unread notifying inbound messages
+// from a single read-only snapshot transaction (0.3 F37, F43 parity).
 func (s *Store) UnreadSummary(ctx context.Context, agentID, scopeConvID string, limit int) (*UnreadSummary, error) {
 	db, err := s.db(ctx)
 	if err != nil {
 		return nil, err
 	}
-	var (
-		total int
-		args  []any
-	)
-	where := `c.agent_id = ? AND c.review_status = 'approved' AND m.is_outbound = 0 AND m.notifies_runtime = 1 AND m.seq > c.delivered_seq`
-	args = append(args, agentID)
-	if scopeConvID != "" {
-		where += ` AND c.id = ?`
-		args = append(args, scopeConvID)
-	}
-	if err := queryRowSQL(ctx, db, db.SQL,
-		`SELECT COUNT(*) FROM messages m JOIN conversations c ON c.id = m.conversation_id WHERE `+where,
-		args...,
-	).Scan(&total); err != nil {
-		return nil, err
-	}
-	res := &UnreadSummary{Total: total}
-	if limit <= 0 || total == 0 {
-		return res, nil
-	}
-	qArgs := append(slices.Clone(args), limit)
-	rows, err := querySQL(ctx, db, db.SQL,
-		`SELECT m.id, m.conversation_id, m.agent_id, m.seq, m.target, m.provider_msg_id, m.provider_msg_ids_json,
-		        m.sender_id, m.sender_handle, m.sender_name, m.sender_type, m.body, m.reply_to_id, m.edit_of_id, m.edit_version,
-		        m.mentions_agent, m.notifies_runtime, m.is_outbound, m.delivery_state, m.error_message, m.metadata_json, m.created_at
-		 FROM messages m JOIN conversations c ON c.id = m.conversation_id
-		 WHERE `+where+`
-		 ORDER BY m.created_at DESC, m.seq DESC LIMIT ?`,
-		qArgs...,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		m, scanErr := scanMessage(rows)
-		if scanErr != nil {
-			return nil, scanErr
+	var res *UnreadSummary
+	err = db.Read(ctx, storage.ReadOptions{Snapshot: true}, func(rCtx context.Context, q storage.Querier) error {
+		var (
+			total int
+			args  []any
+		)
+		where := `c.agent_id = ? AND c.review_status = 'approved' AND m.is_outbound = 0 AND m.notifies_runtime = 1 AND m.seq > c.delivered_seq`
+		args = append(args, agentID)
+		if scopeConvID != "" {
+			where += ` AND c.id = ?`
+			args = append(args, scopeConvID)
 		}
-		res.Messages = append(res.Messages, m)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	slices.Reverse(res.Messages)
-	if err := s.loadAttachments(ctx, db, db.SQL, res.Messages); err != nil {
+		if err := queryRowSQL(rCtx, db, q,
+			`SELECT COUNT(*) FROM messages m JOIN conversations c ON c.id = m.conversation_id WHERE `+where,
+			args...,
+		).Scan(&total); err != nil {
+			return err
+		}
+		out := &UnreadSummary{Total: total}
+		if limit <= 0 || total == 0 {
+			res = out
+			return nil
+		}
+		qArgs := append(slices.Clone(args), limit)
+		rows, err := querySQL(rCtx, db, q,
+			`SELECT `+qualifiedMessageSelectCols+`
+			 FROM messages m JOIN conversations c ON c.id = m.conversation_id
+			 WHERE `+where+`
+			 ORDER BY m.seq DESC, m.id DESC LIMIT ?`,
+			qArgs...,
+		)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			m, scanErr := scanMessage(rows)
+			if scanErr != nil {
+				rows.Close()
+				return scanErr
+			}
+			out.Messages = append(out.Messages, m)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+		slices.Reverse(out.Messages)
+		if err := s.loadAttachments(rCtx, db, q, out.Messages); err != nil {
+			return err
+		}
+		res = out
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
 	return res, nil
 }
 
-// ListUnreadOwners returns every approved (agent_id, conversation_id) with unread notifying messages
-// for startup wakeup recovery (strictly filtering is_outbound = 0 AND notifies_runtime = 1 AND seq > delivered_seq).
+// ListUnreadOwners returns every (agent_id, conversation_id) with unread notifying messages
+// for startup wakeup recovery (0.3 R1 parity: does NOT filter review_status='approved' because
+// notifies_runtime=1 already enforces review policy for user messages while permitting fired
+// system reminders on any owned conversation; loads attachments on trigger messages).
 func (s *Store) ListUnreadOwners(ctx context.Context, agentID string) ([]UnreadOwner, error) {
 	db, err := s.db(ctx)
 	if err != nil {
 		return nil, err
 	}
-	var (
-		query string
-		args  []any
-	)
-	if agentID != "" {
-		query = `SELECT ` + conversationSelectCols + ` FROM conversations
-		         WHERE agent_id = ? AND review_status = 'approved'
-		           AND EXISTS (
-		             SELECT 1 FROM messages m
-		             WHERE m.conversation_id = conversations.id
-		               AND m.is_outbound = 0 AND m.notifies_runtime = 1
-		               AND m.seq > conversations.delivered_seq
-		           )
-		         ORDER BY agent_id ASC, id ASC`
-		args = append(args, agentID)
-	} else {
-		query = `SELECT ` + conversationSelectCols + ` FROM conversations
-		         WHERE review_status = 'approved'
-		           AND EXISTS (
-		             SELECT 1 FROM messages m
-		             WHERE m.conversation_id = conversations.id
-		               AND m.is_outbound = 0 AND m.notifies_runtime = 1
-		               AND m.seq > conversations.delivered_seq
-		           )
-		         ORDER BY agent_id ASC, id ASC`
-	}
-	rows, err := querySQL(ctx, db, db.SQL, query, args...)
+	var owners []UnreadOwner
+	err = db.Read(ctx, storage.ReadOptions{Snapshot: true}, func(rCtx context.Context, q storage.Querier) error {
+		var (
+			query string
+			args  []any
+		)
+		if agentID != "" {
+			query = `SELECT ` + conversationSelectCols + ` FROM conversations
+			         WHERE agent_id = ?
+			           AND EXISTS (
+			             SELECT 1 FROM messages m
+			             WHERE m.conversation_id = conversations.id
+			               AND m.is_outbound = 0 AND m.notifies_runtime = 1
+			               AND m.seq > conversations.delivered_seq
+			           )
+			         ORDER BY agent_id ASC, id ASC`
+			args = append(args, agentID)
+		} else {
+			query = `SELECT ` + conversationSelectCols + ` FROM conversations
+			         WHERE EXISTS (
+			             SELECT 1 FROM messages m
+			             WHERE m.conversation_id = conversations.id
+			               AND m.is_outbound = 0 AND m.notifies_runtime = 1
+			               AND m.seq > conversations.delivered_seq
+			           )
+			         ORDER BY agent_id ASC, id ASC`
+		}
+		rows, err := querySQL(rCtx, db, q, query, args...)
+		if err != nil {
+			return err
+		}
+		var convs []Conversation
+		for rows.Next() {
+			c, scanErr := scanConversation(rows)
+			if scanErr != nil {
+				rows.Close()
+				return scanErr
+			}
+			convs = append(convs, c)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+
+		for _, c := range convs {
+			row := queryRowSQL(rCtx, db, q,
+				`SELECT `+messageSelectCols+` FROM messages
+				 WHERE conversation_id = ? AND is_outbound = 0 AND notifies_runtime = 1 AND seq > ?
+				 ORDER BY seq DESC, id DESC LIMIT 1`,
+				c.ID, c.DeliveredSeq,
+			)
+			m, scanErr := scanMessage(row)
+			if scanErr != nil {
+				if scanErr == sql.ErrNoRows {
+					continue
+				}
+				return scanErr
+			}
+			proj, derr := s.displayTargetQ(rCtx, db, q, c)
+			if derr != nil {
+				return derr
+			}
+			m.Target = proj
+			if err := s.attachMessagesQ(rCtx, db, q, []Message{m}, func(_ int, atts []Attachment) {
+				m.Attachments = atts
+			}); err != nil {
+				return err
+			}
+			owners = append(owners, UnreadOwner{
+				AgentID:        c.AgentID,
+				ConversationID: c.ID,
+				TriggerMessage: m,
+			})
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
-	}
-	var convs []Conversation
-	for rows.Next() {
-		c, scanErr := scanConversation(rows)
-		if scanErr != nil {
-			rows.Close()
-			return nil, scanErr
-		}
-		convs = append(convs, c)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	rows.Close()
-
-	var owners []UnreadOwner
-	for _, c := range convs {
-		row := queryRowSQL(ctx, db, db.SQL,
-			`SELECT `+messageSelectCols+` FROM messages
-			 WHERE conversation_id = ? AND is_outbound = 0 AND notifies_runtime = 1 AND seq > ?
-			 ORDER BY seq DESC LIMIT 1`,
-			c.ID, c.DeliveredSeq,
-		)
-		m, scanErr := scanMessage(row)
-		if scanErr != nil {
-			if scanErr == sql.ErrNoRows {
-				continue
-			}
-			return nil, scanErr
-		}
-		if proj, derr := s.displayTargetQ(ctx, db, db.SQL, c); derr == nil {
-			m.Target = proj
-		}
-		owners = append(owners, UnreadOwner{
-			AgentID:        c.AgentID,
-			ConversationID: c.ID,
-			TriggerMessage: m,
-		})
 	}
 	return owners, nil
 }
 
 // ListUnreadMessagesWithPendingAttachments returns all unread inbound messages in an approved
-// conversation that still have at least one attachment in 'pending' or 'downloading' status,
+// conversation that still have at least one attachment in 'downloading' status,
 // so startup/recovery paths can materialize interrupted attachment downloads before waking actors.
 func (s *Store) ListUnreadMessagesWithPendingAttachments(ctx context.Context, agentID, convID string) ([]Message, error) {
 	db, err := s.db(ctx)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := querySQL(ctx, db, db.SQL,
-		`SELECT m.id, m.conversation_id, m.agent_id, m.seq, m.target, m.provider_msg_id, m.provider_msg_ids_json,
-		        m.sender_id, m.sender_handle, m.sender_name, m.sender_type, m.body, m.reply_to_id, m.edit_of_id, m.edit_version,
-		        m.mentions_agent, m.notifies_runtime, m.is_outbound, m.delivery_state, m.error_message, m.metadata_json, m.created_at
-		 FROM messages m
-		 JOIN conversations c ON c.id = m.conversation_id
-		 WHERE c.agent_id = ? AND c.id = ? AND c.review_status = 'approved'
-		   AND m.is_outbound = 0 AND m.seq > c.delivered_seq
-		   AND EXISTS (
-		     SELECT 1 FROM message_attachments a
-		     WHERE a.message_id = m.id AND a.status IN ('pending', 'downloading')
-		   )
-		 ORDER BY m.seq ASC`,
-		agentID, convID,
-	)
-	if err != nil {
-		return nil, err
-	}
 	var msgs []Message
-	for rows.Next() {
-		m, scanErr := scanMessage(rows)
-		if scanErr != nil {
-			rows.Close()
-			return nil, scanErr
+	err = db.Read(ctx, storage.ReadOptions{Snapshot: true}, func(rCtx context.Context, q storage.Querier) error {
+		rows, err := querySQL(rCtx, db, q,
+			`SELECT `+qualifiedMessageSelectCols+`
+			 FROM messages m
+			 JOIN conversations c ON c.id = m.conversation_id
+			 WHERE c.agent_id = ? AND c.id = ? AND c.review_status = 'approved'
+			   AND m.is_outbound = 0 AND m.seq > c.delivered_seq
+			   AND EXISTS (
+			     SELECT 1 FROM message_attachments a
+			     WHERE a.message_id = m.id AND a.status = 'downloading'
+			   )
+			 ORDER BY m.seq ASC`,
+			agentID, convID,
+		)
+		if err != nil {
+			return err
 		}
-		msgs = append(msgs, m)
-	}
-	if err := rows.Err(); err != nil {
+		for rows.Next() {
+			m, scanErr := scanMessage(rows)
+			if scanErr != nil {
+				rows.Close()
+				return scanErr
+			}
+			msgs = append(msgs, m)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
 		rows.Close()
-		return nil, err
-	}
-	rows.Close()
-	if err := s.loadAttachments(ctx, db, db.SQL, msgs); err != nil {
+		return s.loadAttachments(rCtx, db, q, msgs)
+	})
+	if err != nil {
 		return nil, err
 	}
 	return msgs, nil
@@ -521,7 +578,7 @@ func (s *Store) ReadHistory(
 		return nil, err
 	}
 
-	const histFilter = `conversation_id = ? AND (is_outbound = 0 OR delivery_state IN ('', 'sent', 'queued'))`
+	const histFilter = `conversation_id = ? AND (is_outbound = 0 OR delivery_state IN ('sent', 'queued'))`
 	var (
 		msgs   []Message
 		offset int
@@ -580,8 +637,10 @@ func (s *Store) ReadHistory(
 		}
 		rows.Close()
 	} else {
+		// 0.3 parity (F36 / operations.py:129-137): without --around, list_messages uses
+		// latest=False (ORDER BY seq ASC LIMIT ?), returning the oldest page.
 		rows, err := querySQL(ctx, db, tx,
-			`SELECT `+messageSelectCols+` FROM messages WHERE `+histFilter+` ORDER BY seq DESC LIMIT ?`,
+			`SELECT `+messageSelectCols+` FROM messages WHERE `+histFilter+` ORDER BY seq ASC LIMIT ?`,
 			conv.ID, limit,
 		)
 		if err != nil {
@@ -601,7 +660,6 @@ func (s *Store) ReadHistory(
 			return nil, err
 		}
 		rows.Close()
-		slices.Reverse(msgs)
 	}
 
 	if err := s.loadAttachments(ctx, db, tx, msgs); err != nil {
@@ -665,6 +723,9 @@ func (s *Store) UnfollowThread(ctx context.Context, agentID, scopeConvID, rawTar
 	if freshConv == nil {
 		return nil, &CommandError{Code: "TARGET_NOT_FOUND", Message: fmt.Sprintf("Thread target is not found: %s", rawTarget)}
 	}
+	if err := requireApproved(*freshConv, rawTarget); err != nil {
+		return nil, err
+	}
 	var inboundCount int
 	if err := queryRowSQL(ctx, db, db.SQL,
 		`SELECT COUNT(*) FROM messages WHERE conversation_id = ? AND is_outbound = 0`,
@@ -717,7 +778,7 @@ func (s *Store) FindKnownSender(ctx context.Context, agentID, token string) (*Kn
 			      FROM messages m JOIN conversations c ON c.id = m.conversation_id
 			      WHERE m.agent_id = ? AND m.is_outbound = 0 AND m.sender_type != 'system'
 			        AND ` + lowerHandle + ` = ?
-			      ORDER BY m.created_at DESC, m.seq DESC LIMIT 1`,
+			      ORDER BY m.seq DESC, m.id DESC LIMIT 1`,
 			args: []any{agentID, strings.ToLower(tok)},
 		},
 		{
@@ -725,13 +786,13 @@ func (s *Store) FindKnownSender(ctx context.Context, agentID, token string) (*Kn
 			      FROM messages m JOIN conversations c ON c.id = m.conversation_id
 			      WHERE m.agent_id = ? AND m.is_outbound = 0 AND m.sender_type != 'system'
 			        AND m.sender_id = ?
-			      ORDER BY m.created_at DESC, m.seq DESC LIMIT 1`,
+			      ORDER BY m.seq DESC, m.id DESC LIMIT 1`,
 			args: []any{agentID, tok},
 		},
 	}
 	for _, q := range queries {
 		var ks KnownSender
-		err := queryRowSQL(ctx, db, db.SQL, q.sql, q.args...).Scan(
+		err := queryRowSQL(ctx, db, db.Reader(), q.sql, q.args...).Scan(
 			&ks.ChannelID, &ks.ChannelIdentity, &ks.SenderID, &ks.SenderHandle, &ks.SenderName, &ks.SenderType,
 		)
 		if err == sql.ErrNoRows {
@@ -749,19 +810,23 @@ func (s *Store) FindKnownSender(ctx context.Context, agentID, token string) (*Kn
 }
 
 func (s *Store) approvedConvsInReach(ctx context.Context, db *storage.DB, agentID, scopeConvID string) ([]Conversation, error) {
+	return s.approvedConvsInReachQ(ctx, db, db.Reader(), agentID, scopeConvID)
+}
+
+func (s *Store) approvedConvsInReachQ(ctx context.Context, db *storage.DB, q readQuerier, agentID, scopeConvID string) ([]Conversation, error) {
 	var (
 		rows *sql.Rows
 		err  error
 	)
 	if scopeConvID != "" {
-		rows, err = querySQL(ctx, db, db.SQL,
+		rows, err = querySQL(ctx, db, q,
 			`SELECT `+conversationSelectCols+` FROM conversations
 			 WHERE agent_id = ? AND id = ? AND review_status = 'approved'
 			 ORDER BY id ASC`,
 			agentID, scopeConvID,
 		)
 	} else {
-		rows, err = querySQL(ctx, db, db.SQL,
+		rows, err = querySQL(ctx, db, q,
 			`SELECT `+conversationSelectCols+` FROM conversations
 			 WHERE agent_id = ? AND review_status = 'approved'
 			 ORDER BY id ASC`,

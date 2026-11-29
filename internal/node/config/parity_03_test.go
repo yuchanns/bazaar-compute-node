@@ -107,8 +107,8 @@ func TestStrict03ConfigValidationAndContentHashConflict(t *testing.T) {
 		}
 	}
 
-	// Explicit dangerous_individual + workspace-write must NOT be silently escalated by Migrate().
-	badSandbox := config.Config{
+	// 0.3 models.py:72-79 parity: session sandbox is ignored/normalized in dangerous_individual mode.
+	diCfg := config.Config{
 		Version: config.CurrentVersion,
 		Agents: []config.AgentConfig{{
 			ID:        "a1",
@@ -119,12 +119,15 @@ func TestStrict03ConfigValidationAndContentHashConflict(t *testing.T) {
 			Harnesses: []config.PluginConfig{{ID: "h1", PluginID: "ha"}},
 		}},
 	}
-	migrated, err := config.Migrate(badSandbox)
+	migrated, err := config.Migrate(diCfg)
 	if err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
-	if err := migrated.Validate(); err == nil {
-		t.Fatal("expected explicit dangerous_individual + workspace-write to fail validation")
+	if migrated.Agents[0].Sandbox != config.SandboxDangerFullAccess {
+		t.Fatalf("expected dangerous_individual sandbox normalized to danger-full-access, got %q", migrated.Agents[0].Sandbox)
+	}
+	if err := migrated.Validate(); err != nil {
+		t.Fatalf("expected normalized dangerous_individual config to validate: %v", err)
 	}
 
 	// Exact case-sensitive name uniqueness & FindAgent ambiguity (F54).

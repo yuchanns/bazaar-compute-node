@@ -86,6 +86,10 @@ type Report struct {
 	BridgesMigrated       int      `json:"bridgesMigrated"`
 	BridgesSkipped        int      `json:"bridgesSkipped"`
 	WorkspaceFilesCopied  int      `json:"workspaceFilesCopied"`
+	DatabaseCommitted     bool     `json:"databaseCommitted"`
+	ConfigCommitted       bool     `json:"configCommitted"`
+	WorkspacesCopied      bool     `json:"workspacesCopied"`
+	FailedStage           string   `json:"failedStage,omitempty"`
 	Warnings              []string `json:"warnings,omitempty"`
 }
 
@@ -157,9 +161,14 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	report.SourceDBPath = srcDBPath
 	if info, statErr := os.Stat(srcDBPath); statErr == nil && !info.IsDir() {
 		if err := migrateDatabase(ctx, fromAbs, srcDBPath, toAbs, opts, meta, report, reviewReplies); err != nil {
+			report.FailedStage = "database"
 			return report, err
 		}
+		if !opts.DryRun {
+			report.DatabaseCommitted = true
+		}
 	} else if opts.SourceDBPath != "" {
+		report.FailedStage = "database"
 		return report, fmt.Errorf("migrate-v03: source database %s: %w", srcDBPath, statErr)
 	} else {
 		report.Warnings = append(report.Warnings, fmt.Sprintf("source database %s not found; skipped DB migration", srcDBPath))
@@ -169,7 +178,11 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	if !opts.DBOnly {
 		if srcCfgExists {
 			if err := writeMigratedConfig(srcCfgPath, toAbs, parsedLegacy, parsedBridges, opts, reviewReplies, report); err != nil {
+				report.FailedStage = "config"
 				return report, err
+			}
+			if !opts.DryRun {
+				report.ConfigCommitted = true
 			}
 		} else {
 			report.Warnings = append(report.Warnings, fmt.Sprintf("source config %s not found; skipped config migration", srcCfgPath))
@@ -185,9 +198,13 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			if info, statErr := os.Stat(srcWS); statErr == nil && info.IsDir() {
 				copied, err := copyWorkspaces(srcWS, dstWS, opts.DryRun)
 				if err != nil {
+					report.FailedStage = "workspaces"
 					return report, fmt.Errorf("migrate-v03: copy workspaces: %w", err)
 				}
 				report.WorkspaceFilesCopied = copied
+				if !opts.DryRun {
+					report.WorkspacesCopied = true
+				}
 			}
 		}
 	}
@@ -261,7 +278,9 @@ func migrateDatabase(
 	}
 
 	// Extract 0.3 settings (including review.reply) and any persisted provider_thread_id bindings.
-	extractSettingsAndThreads(ctx, src, tables, meta, data, reviewReplies)
+	if err := extractSettingsAndThreads(ctx, src, tables, meta, data, reviewReplies); err != nil {
+		return err
+	}
 
 	// For v0.2 schemas (which lack agent_id columns), resolve owning destination agent ID from config/metadata
 	// and fail closed if ownership is ambiguous across multiple configured agents.
@@ -336,7 +355,7 @@ func extractSettingsAndThreads(
 	meta *migrationMeta,
 	data *extractedData,
 	reviewReplies map[string]string,
-) {
+) error {
 	seenIdx := make(map[string]int)
 	addSetting := func(agentID, k, v string, updatedAt int64) {
 		if agentID == "" || k == "" {
@@ -360,33 +379,54 @@ func extractSettingsAndThreads(
 	}
 
 	if tables["settings"] {
-		cols, _ := tableColumns(ctx, src, "settings")
+		cols, err := tableColumns(ctx, src, "settings")
+		if err != nil {
+			return fmt.Errorf("migrate-v03: inspect settings columns: %w", err)
+		}
 		selUpd := "0"
 		if cols["updated_at_ms"] {
 			selUpd = "COALESCE(updated_at_ms, 0)"
 		} else if cols["updated_at"] {
 			selUpd = "COALESCE(updated_at, 0)"
 		}
-		if rows, err := src.QueryContext(ctx, fmt.Sprintf(`SELECT COALESCE(agent_id, ''), COALESCE(key, ''), COALESCE(value, ''), %s FROM settings`, selUpd)); err == nil {
-			for rows.Next() {
-				var agID, k, v string
-				var upd int64
-				if rows.Scan(&agID, &k, &v, &upd) != nil || agID == "" || k == "" {
-					continue
-				}
-				if k == "review.reply" && v != "" {
+		rows, err := src.QueryContext(ctx, fmt.Sprintf(`SELECT COALESCE(agent_id, ''), COALESCE(key, ''), COALESCE(value, ''), %s FROM settings`, selUpd))
+		if err != nil {
+			return fmt.Errorf("migrate-v03: query settings: %w", err)
+		}
+		for rows.Next() {
+			var agID, k, v string
+			var upd int64
+			if err := rows.Scan(&agID, &k, &v, &upd); err != nil {
+				rows.Close()
+				return fmt.Errorf("migrate-v03: scan setting: %w", err)
+			}
+			if agID == "" || k == "" {
+				continue
+			}
+			if k == "review.reply" {
+				// F84: migrate review.reply exclusively into AgentConfig.ReviewReply (single authority)
+				// instead of duplicating into 0.4 DB settings where it would shadow subsequent `bcn agent edit`.
+				if v != "" {
 					reviewReplies[agID] = v
 				}
-				addSetting(agID, k, v, upd)
+				continue
 			}
-			rows.Close()
+			addSetting(agID, k, v, upd)
 		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return fmt.Errorf("migrate-v03: iterate settings: %w", err)
+		}
+		rows.Close()
 	}
 
 	// Preserve runtime_sessions.provider_thread_id (if present in 0.2/0.3 DB) into 0.4 settings
 	// as provider_thread:<actorID>:<harnessID> so resumed harness sessions survive migration.
 	if tables["runtime_sessions"] {
-		cols, _ := tableColumns(ctx, src, "runtime_sessions")
+		cols, err := tableColumns(ctx, src, "runtime_sessions")
+		if err != nil {
+			return fmt.Errorf("migrate-v03: inspect runtime_sessions columns: %w", err)
+		}
 		if cols["provider_thread_id"] && cols["runtime"] {
 			selAgent := "'default'"
 			if cols["agent_id"] {
@@ -408,39 +448,49 @@ func extractSettingsAndThreads(
 				 ORDER BY %s DESC`,
 				selAgent, selSession, selUpd, selUpd,
 			)
-			if rows, err := src.QueryContext(ctx, q); err == nil {
-				for rows.Next() {
-					var agID, sessID, runtimeKind, provThreadID string
-					var upd int64
-					if rows.Scan(&agID, &sessID, &runtimeKind, &provThreadID, &upd) != nil {
-						continue
-					}
-					if provThreadID == "" {
-						continue
-					}
-					actorID := sessID
-					if meta != nil && meta.AgentMode(agID) == config.ModeDangerousIndividual {
-						actorID = agID
-					}
-					if actorID == "" {
-						actorID = agID
-					}
-					harnessID := runtimeKind
-					if meta != nil {
-						harnessID = meta.ResolveHarness(agID, runtimeKind)
-					}
-					if harnessID != "" {
-						addSetting(agID, "provider_thread:"+actorID+":"+harnessID, provThreadID, upd)
-					}
-				}
-				rows.Close()
+			rows, err := src.QueryContext(ctx, q)
+			if err != nil {
+				return fmt.Errorf("migrate-v03: query runtime_sessions: %w", err)
 			}
+			for rows.Next() {
+				var agID, sessID, runtimeKind, provThreadID string
+				var upd int64
+				if err := rows.Scan(&agID, &sessID, &runtimeKind, &provThreadID, &upd); err != nil {
+					rows.Close()
+					return fmt.Errorf("migrate-v03: scan runtime_sessions: %w", err)
+				}
+				if provThreadID == "" {
+					continue
+				}
+				actorID := sessID
+				if meta != nil && meta.AgentMode(agID) == config.ModeDangerousIndividual {
+					actorID = agID
+				}
+				if actorID == "" {
+					actorID = agID
+				}
+				harnessID := runtimeKind
+				if meta != nil {
+					harnessID = meta.ResolveHarness(agID, runtimeKind)
+				}
+				if harnessID != "" {
+					addSetting(agID, "provider_thread:"+actorID+":"+harnessID, provThreadID, upd)
+				}
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return fmt.Errorf("migrate-v03: iterate runtime_sessions: %w", err)
+			}
+			rows.Close()
 		}
 	}
 
 	// Preserve any provider_thread_id stored inside threads.metadata_json.
 	if tables["threads"] {
-		cols, _ := tableColumns(ctx, src, "threads")
+		cols, err := tableColumns(ctx, src, "threads")
+		if err != nil {
+			return fmt.Errorf("migrate-v03: inspect threads columns: %w", err)
+		}
 		if cols["metadata_json"] {
 			selAgent := "'default'"
 			if cols["agent_id"] {
@@ -451,51 +501,62 @@ func extractSettingsAndThreads(
 				selUpd = "COALESCE(updated_at_ms, 0)"
 			}
 			q := fmt.Sprintf(`SELECT id, %s, COALESCE(metadata_json, ''), %s FROM threads WHERE COALESCE(metadata_json, '') != ''`, selAgent, selUpd)
-			if rows, err := src.QueryContext(ctx, q); err == nil {
-				for rows.Next() {
-					var thID, agID, metaJSON string
-					var upd int64
-					if rows.Scan(&thID, &agID, &metaJSON, &upd) != nil || thID == "" || metaJSON == "" {
-						continue
+			rows, err := src.QueryContext(ctx, q)
+			if err != nil {
+				return fmt.Errorf("migrate-v03: query threads metadata: %w", err)
+			}
+			for rows.Next() {
+				var thID, agID, metaJSON string
+				var upd int64
+				if err := rows.Scan(&thID, &agID, &metaJSON, &upd); err != nil {
+					rows.Close()
+					return fmt.Errorf("migrate-v03: scan thread metadata: %w", err)
+				}
+				if thID == "" || metaJSON == "" {
+					continue
+				}
+				var m map[string]any
+				if json.Unmarshal([]byte(metaJSON), &m) != nil {
+					continue
+				}
+				actorID := thID
+				if meta != nil && meta.AgentMode(agID) == config.ModeDangerousIndividual {
+					actorID = agID
+				}
+				if ptid, _ := m["provider_thread_id"].(string); strings.TrimSpace(ptid) != "" {
+					rawRuntime, _ := m["runtime"].(string)
+					harnessID := rawRuntime
+					if meta != nil {
+						harnessID = meta.ResolveHarness(agID, rawRuntime)
 					}
-					var m map[string]any
-					if json.Unmarshal([]byte(metaJSON), &m) != nil {
-						continue
+					if harnessID != "" {
+						addSetting(agID, "provider_thread:"+actorID+":"+harnessID, strings.TrimSpace(ptid), upd)
 					}
-					actorID := thID
-					if meta != nil && meta.AgentMode(agID) == config.ModeDangerousIndividual {
-						actorID = agID
-					}
-					if ptid, _ := m["provider_thread_id"].(string); strings.TrimSpace(ptid) != "" {
-						rawRuntime, _ := m["runtime"].(string)
-						harnessID := rawRuntime
+				}
+				if ptMap, ok := m["provider_threads"].(map[string]any); ok {
+					for _, rawKey := range slices.Sorted(maps.Keys(ptMap)) {
+						ptid, _ := ptMap[rawKey].(string)
+						if strings.TrimSpace(ptid) == "" {
+							continue
+						}
+						harnessID := rawKey
 						if meta != nil {
-							harnessID = meta.ResolveHarness(agID, rawRuntime)
+							harnessID = meta.ResolveHarness(agID, rawKey)
 						}
 						if harnessID != "" {
 							addSetting(agID, "provider_thread:"+actorID+":"+harnessID, strings.TrimSpace(ptid), upd)
 						}
 					}
-					if ptMap, ok := m["provider_threads"].(map[string]any); ok {
-						for _, rawKey := range slices.Sorted(maps.Keys(ptMap)) {
-							ptid, _ := ptMap[rawKey].(string)
-							if strings.TrimSpace(ptid) == "" {
-								continue
-							}
-							harnessID := rawKey
-							if meta != nil {
-								harnessID = meta.ResolveHarness(agID, rawKey)
-							}
-							if harnessID != "" {
-								addSetting(agID, "provider_thread:"+actorID+":"+harnessID, strings.TrimSpace(ptid), upd)
-							}
-						}
-					}
 				}
-				rows.Close()
 			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return fmt.Errorf("migrate-v03: iterate threads metadata: %w", err)
+			}
+			rows.Close()
 		}
 	}
+	return nil
 }
 
 func assignV02Ownership(data *extractedData, meta *migrationMeta, explicitAgentID string) error {
@@ -733,28 +794,34 @@ type convRow struct {
 }
 
 type msgRow struct {
-	id                 string
-	conversationID     string
-	agentID            string
-	seq                int64
-	target             string
-	providerMsgID      string
-	providerMsgIDsJSON string
-	senderID           string
-	senderHandle       string
-	senderName         string
-	senderType         string
-	body               string
-	replyToID          string
-	editOfID           string
-	editVersion        int
-	mentionsAgent      int
-	notifiesRuntime    int
-	isOutbound         int
-	deliveryState      string
-	errorMessage       string
-	metadataJSON       string
-	createdAt          int64
+	id                    string
+	conversationID        string
+	agentID               string
+	seq                   int64
+	target                string
+	providerMsgID         string
+	providerMsgIDsJSON    string
+	senderID              string
+	senderHandle          string
+	senderName            string
+	senderType            string
+	body                  string
+	replyToID             string
+	editOfID              string
+	editVersion           string
+	mentionsAgent         int
+	notifiesRuntime       int
+	isOutbound            int
+	deliveryState         string
+	errorMessage          string
+	metadataJSON          string
+	createdAt             int64
+	providerTimeMs        *int64
+	receivedAtMs          *int64
+	providerAttemptedAtMs *int64
+	completedAtMs         *int64
+	providerReceiptRef    string
+	errorKind             string
 }
 
 type attRow struct {
@@ -762,9 +829,12 @@ type attRow struct {
 	messageID      string
 	conversationID string
 	attachmentID   string
+	ordinal        int
+	kind           string
 	filename       string
 	contentType    string
 	sizeBytes      int64
+	sha256         string
 	localPath      string
 	status         string
 	errorReason    string
@@ -822,22 +892,35 @@ func extractV03(ctx context.Context, src *sql.DB, tables map[string]bool, report
 	// Load consumer_cursors keyed by thread_id (or session_id).
 	cursors := make(map[string]int64)
 	if tables["consumer_cursors"] {
-		cols, _ := tableColumns(ctx, src, "consumer_cursors")
+		cols, err := tableColumns(ctx, src, "consumer_cursors")
+		if err != nil {
+			return nil, fmt.Errorf("migrate-v03: inspect consumer_cursors columns: %w", err)
+		}
 		keyCol := "thread_id"
 		if !cols["thread_id"] && cols["session_id"] {
 			keyCol = "session_id"
 		}
 		if cols[keyCol] && cols["delivered_through_seq"] {
-			if rows, err := src.QueryContext(ctx, fmt.Sprintf(`SELECT %s, COALESCE(delivered_through_seq, 0) FROM consumer_cursors`, keyCol)); err == nil {
-				for rows.Next() {
-					var k string
-					var seq int64
-					if rows.Scan(&k, &seq) == nil && k != "" {
-						cursors[k] = seq
-					}
-				}
-				rows.Close()
+			rows, err := src.QueryContext(ctx, fmt.Sprintf(`SELECT %s, COALESCE(delivered_through_seq, 0) FROM consumer_cursors`, keyCol))
+			if err != nil {
+				return nil, fmt.Errorf("migrate-v03: query consumer_cursors: %w", err)
 			}
+			for rows.Next() {
+				var k string
+				var seq int64
+				if err := rows.Scan(&k, &seq); err != nil {
+					rows.Close()
+					return nil, fmt.Errorf("migrate-v03: scan consumer_cursor: %w", err)
+				}
+				if k != "" {
+					cursors[k] = seq
+				}
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("migrate-v03: iterate consumer_cursors: %w", err)
+			}
+			rows.Close()
 		}
 	}
 
@@ -860,7 +943,10 @@ func extractV03(ctx context.Context, src *sql.DB, tables map[string]bool, report
 	}
 	chSessions := make(map[string]chSess)
 	if tables["channel_sessions"] {
-		cols, _ := tableColumns(ctx, src, "channel_sessions")
+		cols, err := tableColumns(ctx, src, "channel_sessions")
+		if err != nil {
+			return nil, fmt.Errorf("migrate-v03: inspect channel_sessions columns: %w", err)
+		}
 		optStr := func(name, def string) string {
 			if cols[name] {
 				return fmt.Sprintf("COALESCE(%s, %s)", name, def)
@@ -890,28 +976,39 @@ func extractV03(ctx context.Context, src *sql.DB, tables map[string]bool, report
 			optInt("last_inbound_at_ms"),
 			optInt("last_outbound_at_ms"),
 		)
-		if rows, err := src.QueryContext(ctx, q); err == nil {
-			for rows.Next() {
-				var id string
-				var cs chSess
-				if rows.Scan(
-					&id, &cs.channel, &cs.providerKey, &cs.targetKind,
-					&cs.following, &cs.agentID, &cs.displayName,
-					&cs.targetHandle, &cs.targetHandleKey, &cs.channelIdentity,
-					&cs.review, &cs.lastInboundAt, &cs.lastOutboundAt,
-					&cs.createdAtMs, &cs.updatedAtMs,
-				) == nil {
-					chSessions[id] = cs
-				}
-			}
-			rows.Close()
+		rows, err := src.QueryContext(ctx, q)
+		if err != nil {
+			return nil, fmt.Errorf("migrate-v03: query channel_sessions: %w", err)
 		}
+		for rows.Next() {
+			var id string
+			var cs chSess
+			if err := rows.Scan(
+				&id, &cs.channel, &cs.providerKey, &cs.targetKind,
+				&cs.following, &cs.agentID, &cs.displayName,
+				&cs.targetHandle, &cs.targetHandleKey, &cs.channelIdentity,
+				&cs.review, &cs.lastInboundAt, &cs.lastOutboundAt,
+				&cs.createdAtMs, &cs.updatedAtMs,
+			); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("migrate-v03: scan channel_session: %w", err)
+			}
+			chSessions[id] = cs
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("migrate-v03: iterate channel_sessions: %w", err)
+		}
+		rows.Close()
 	}
 
 	// Build conversation map starting from threads table (if present).
 	convsByID := make(map[string]*convRow)
 	if tables["threads"] {
-		cols, _ := tableColumns(ctx, src, "threads")
+		cols, err := tableColumns(ctx, src, "threads")
+		if err != nil {
+			return nil, fmt.Errorf("migrate-v03: inspect threads columns: %w", err)
+		}
 		selAgent := "''"
 		if cols["agent_id"] {
 			selAgent = "COALESCE(agent_id, '')"
@@ -920,55 +1017,65 @@ func extractV03(ctx context.Context, src *sql.DB, tables map[string]bool, report
 			`SELECT id, COALESCE(channel_session_id, ''), %s, COALESCE(created_at_ms, 0), COALESCE(updated_at_ms, 0) FROM threads`,
 			selAgent,
 		)
-		if rows, err := src.QueryContext(ctx, q); err == nil {
-			for rows.Next() {
-				var id, csID, agID string
-				var created, updated int64
-				if rows.Scan(&id, &csID, &agID, &created, &updated) != nil || id == "" {
-					continue
-				}
-				cs := chSessions[csID]
-				if agID == "" {
-					agID = cs.agentID
-				}
-				if agID == "" {
-					agID = "default"
-				}
-				if created == 0 {
-					created = cs.createdAtMs
-				}
-				updated = max(updated, cs.updatedAtMs)
-				if updated == 0 {
-					updated = created
-				}
-				kind := normalizeKind(cs.targetKind, cs.providerKey)
-				target := cs.providerKey
-				if cs.targetHandle != "" && kind == conversation.KindDM {
-					target = "dm:" + cs.targetHandle
-				}
-				convsByID[id] = &convRow{
-					id:              id,
-					agentID:         agID,
-					channelID:       cs.channel,
-					target:          target,
-					conversationKey: cs.providerKey,
-					providerTarget:  cs.providerKey,
-					kind:            kind,
-					displayName:     cs.displayName,
-					targetHandle:    cs.targetHandle,
-					targetHandleKey: cs.targetHandleKey,
-					channelIdentity: cs.channelIdentity,
-					reviewStatus:    normalizeReview(cs.review),
-					following:       cs.following,
-					deliveredSeq:    cursors[id],
-					lastInboundAt:   cs.lastInboundAt,
-					lastOutboundAt:  cs.lastOutboundAt,
-					createdAt:       created,
-					updatedAt:       updated,
-				}
-			}
-			rows.Close()
+		rows, err := src.QueryContext(ctx, q)
+		if err != nil {
+			return nil, fmt.Errorf("migrate-v03: query threads: %w", err)
 		}
+		for rows.Next() {
+			var id, csID, agID string
+			var created, updated int64
+			if err := rows.Scan(&id, &csID, &agID, &created, &updated); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("migrate-v03: scan thread: %w", err)
+			}
+			if id == "" {
+				continue
+			}
+			cs := chSessions[csID]
+			if agID == "" {
+				agID = cs.agentID
+			}
+			if agID == "" {
+				agID = "default"
+			}
+			if created == 0 {
+				created = cs.createdAtMs
+			}
+			updated = max(updated, cs.updatedAtMs)
+			if updated == 0 {
+				updated = created
+			}
+			kind := normalizeKind(cs.targetKind, cs.providerKey)
+			target := cs.providerKey
+			if cs.targetHandle != "" && kind == conversation.KindDM {
+				target = "dm:" + cs.targetHandle
+			}
+			convsByID[id] = &convRow{
+				id:              id,
+				agentID:         agID,
+				channelID:       cs.channel,
+				target:          target,
+				conversationKey: cs.providerKey,
+				providerTarget:  cs.providerKey,
+				kind:            kind,
+				displayName:     cs.displayName,
+				targetHandle:    cs.targetHandle,
+				targetHandleKey: cs.targetHandleKey,
+				channelIdentity: cs.channelIdentity,
+				reviewStatus:    normalizeReview(cs.review),
+				following:       cs.following,
+				deliveredSeq:    cursors[id],
+				lastInboundAt:   cs.lastInboundAt,
+				lastOutboundAt:  cs.lastOutboundAt,
+				createdAt:       created,
+				updatedAt:       updated,
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("migrate-v03: iterate threads: %w", err)
+		}
+		rows.Close()
 	}
 
 	// Extract messages table and backfill/enrich conversation metadata + latest_seq.
@@ -981,6 +1088,12 @@ func extractV03(ctx context.Context, src *sql.DB, tables map[string]bool, report
 			return fmt.Sprintf("COALESCE(%s, %s)", name, def)
 		}
 		return def
+	}
+	optNullInt := func(name string) string {
+		if msgCols[name] {
+			return name
+		}
+		return "NULL"
 	}
 	selNotifies := "-1"
 	if msgCols["notifies_runtime"] {
@@ -995,7 +1108,8 @@ func extractV03(ctx context.Context, src *sql.DB, tables map[string]bool, report
 		        COALESCE(sender, ''), %s, %s, COALESCE(message_type, 'human'),
 		        COALESCE(target, ''), COALESCE(target_kind, 'dm'),
 		        COALESCE(reply_to_message_id, ''), COALESCE(body, ''),
-		        COALESCE(mentions_agent, 0), %s, %s, %s, %s, %s, %s
+		        COALESCE(mentions_agent, 0), %s, %s, %s, %s, %s, %s,
+		        %s, %s, %s, %s, %s, %s, %s
 		 FROM messages ORDER BY seq ASC`,
 		optStr("sender_id", "''"),
 		optStr("sender_display_name", "''"),
@@ -1005,6 +1119,13 @@ func extractV03(ctx context.Context, src *sql.DB, tables map[string]bool, report
 		optStr("edit_version", "''"),
 		optStr("edit_of_message_id", "''"),
 		optStr("metadata_json", "'{}'"),
+		optStr("attachments_json", "'[]'"),
+		optNullInt("provider_time_ms"),
+		optNullInt("received_at_ms"),
+		optNullInt("provider_attempted_at_ms"),
+		optNullInt("completed_at_ms"),
+		optStr("provider_receipt_ref", "''"),
+		optStr("error_kind", "''"),
 	)
 	rows, err := src.QueryContext(ctx, q)
 	if err != nil {
@@ -1015,7 +1136,7 @@ func extractV03(ctx context.Context, src *sql.DB, tables map[string]bool, report
 	msgTargetByID := make(map[string]string)
 	for rows.Next() {
 		var m msgRow
-		var direction, csID, channelName, provThreadID, msgType, targetKind, editVerStr string
+		var direction, csID, channelName, provThreadID, msgType, targetKind, editVerStr, attachmentsJSON string
 		var notifiesRaw int
 		if err := rows.Scan(
 			&m.id, &m.seq, &direction, &m.agentID,
@@ -1027,6 +1148,8 @@ func extractV03(ctx context.Context, src *sql.DB, tables map[string]bool, report
 			&m.replyToID, &m.body,
 			&m.mentionsAgent, &notifiesRaw, &m.deliveryState, &m.errorMessage,
 			&editVerStr, &m.editOfID, &m.metadataJSON,
+			&attachmentsJSON, &m.providerTimeMs, &m.receivedAtMs, &m.providerAttemptedAtMs, &m.completedAtMs,
+			&m.providerReceiptRef, &m.errorKind,
 		); err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("migrate-v03: scan message: %w", err)
@@ -1052,8 +1175,13 @@ func extractV03(ctx context.Context, src *sql.DB, tables map[string]bool, report
 			} else {
 				m.notifiesRuntime = 1
 			}
+		} else if notifiesRaw != 0 {
+			m.notifiesRuntime = 1
 		} else {
-			m.notifiesRuntime = notifiesRaw
+			m.notifiesRuntime = 0
+		}
+		if m.mentionsAgent != 0 {
+			m.mentionsAgent = 1
 		}
 		if strings.TrimSpace(m.metadataJSON) == "" {
 			m.metadataJSON = "{}"
@@ -1064,7 +1192,39 @@ func extractV03(ctx context.Context, src *sql.DB, tables map[string]bool, report
 				m.providerMsgIDsJSON = string(b)
 			}
 		}
-		m.editVersion, _ = strconv.Atoi(strings.TrimSpace(editVerStr))
+		// F85: preserve edit_version as opaque string without integer truncation.
+		m.editVersion = editVerStr
+
+		// F83: import outbound messages.attachments_json metadata into message_attachments.
+		if m.isOutbound == 1 && strings.TrimSpace(attachmentsJSON) != "" && strings.TrimSpace(attachmentsJSON) != "[]" {
+			var outAtts []struct {
+				Name         string `json:"name"`
+				RelativePath string `json:"relative_path"`
+				MediaType    string `json:"media_type"`
+				SizeBytes    int64  `json:"size_bytes"`
+				SHA256       string `json:"sha256"`
+			}
+			if err := json.Unmarshal([]byte(attachmentsJSON), &outAtts); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("migrate-v03: decode outbound attachments_json for message %s: %w", m.id, err)
+			}
+			for ord, item := range outAtts {
+				out.attachments = append(out.attachments, attRow{
+					id:             fmt.Sprintf("outatt:%s:%d", m.id, ord),
+					messageID:      m.id,
+					conversationID: m.conversationID,
+					ordinal:        ord,
+					kind:           "file",
+					filename:       item.Name,
+					contentType:    item.MediaType,
+					sizeBytes:      item.SizeBytes,
+					sha256:         item.SHA256,
+					localPath:      item.RelativePath,
+					status:         "ready",
+					createdAt:      m.createdAt,
+				})
+			}
+		}
 
 		c, exists := convsByID[m.conversationID]
 		if !exists {
@@ -1198,36 +1358,72 @@ func extractV03(ctx context.Context, src *sql.DB, tables map[string]bool, report
 		out.conversations = append(out.conversations, *c)
 	}
 
-	// Extract inbound_attachments.
+	// Extract inbound_attachments preserving original ordinal and kind (F82, F86).
 	if tables["inbound_attachments"] {
-		if attRows, err := src.QueryContext(ctx,
-			`SELECT attachment_id, COALESCE(message_id, ''), COALESCE(name, ''), COALESCE(media_type, ''),
-			        COALESCE(size_bytes, 0), COALESCE(relative_path, ''), COALESCE(state, 'downloaded'), COALESCE(error, '')
-			 FROM inbound_attachments`); err == nil {
-			for attRows.Next() {
-				var a attRow
-				if attRows.Scan(&a.id, &a.messageID, &a.filename, &a.contentType, &a.sizeBytes, &a.localPath, &a.status, &a.errorReason) != nil {
-					continue
-				}
-				if a.id == "" || a.messageID == "" {
-					continue
-				}
-				convID := msgConvByID[a.messageID]
-				if convID == "" {
-					continue
-				}
-				a.conversationID = convID
-				a.attachmentID = a.id
-				a.createdAt = nowMs
-				out.attachments = append(out.attachments, a)
-			}
-			attRows.Close()
+		attCols, err := tableColumns(ctx, src, "inbound_attachments")
+		if err != nil {
+			return nil, fmt.Errorf("migrate-v03: inspect inbound_attachments columns: %w", err)
 		}
+		selOrd := "-1"
+		orderClause := "ORDER BY message_id ASC, attachment_id ASC"
+		if attCols["ordinal"] {
+			selOrd = "COALESCE(ordinal, 0)"
+			orderClause = "ORDER BY message_id ASC, ordinal ASC, attachment_id ASC"
+		}
+		selKind := "'file'"
+		if attCols["kind"] {
+			selKind = "COALESCE(NULLIF(kind, ''), 'file')"
+		}
+		attRows, err := src.QueryContext(ctx, fmt.Sprintf(
+			`SELECT attachment_id, COALESCE(message_id, ''), %s, %s, COALESCE(name, ''), COALESCE(media_type, ''),
+			        COALESCE(size_bytes, 0), COALESCE(relative_path, ''), COALESCE(state, 'downloaded'), COALESCE(error, '')
+			 FROM inbound_attachments %s`,
+			selOrd, selKind, orderClause,
+		))
+		if err != nil {
+			return nil, fmt.Errorf("migrate-v03: query inbound_attachments: %w", err)
+		}
+		nextOrdByMsg := make(map[string]int)
+		for attRows.Next() {
+			var a attRow
+			if err := attRows.Scan(&a.id, &a.messageID, &a.ordinal, &a.kind, &a.filename, &a.contentType, &a.sizeBytes, &a.localPath, &a.status, &a.errorReason); err != nil {
+				attRows.Close()
+				return nil, fmt.Errorf("migrate-v03: scan inbound_attachment: %w", err)
+			}
+			if a.id == "" || a.messageID == "" {
+				continue
+			}
+			convID := msgConvByID[a.messageID]
+			if convID == "" {
+				continue
+			}
+			if a.ordinal < 0 {
+				a.ordinal = nextOrdByMsg[a.messageID]
+				nextOrdByMsg[a.messageID] = a.ordinal + 1
+			}
+			a.conversationID = convID
+			a.attachmentID = a.id
+			a.createdAt = nowMs
+			out.attachments = append(out.attachments, a)
+		}
+		if err := attRows.Err(); err != nil {
+			attRows.Close()
+			return nil, fmt.Errorf("migrate-v03: iterate inbound_attachments: %w", err)
+		}
+		attRows.Close()
 	}
 
-	// Extract reminders and runtime_attempts.
-	out.reminders = extractReminders(ctx, src, tables, convsByID, msgSenderByID, msgTargetByID)
-	out.attempts = extractRuntimeAttempts(ctx, src, tables, convsByID)
+	// Extract reminders and runtime_attempts (propagating DB read errors, F82).
+	reminders, err := extractReminders(ctx, src, tables, convsByID, msgSenderByID, msgTargetByID)
+	if err != nil {
+		return nil, err
+	}
+	out.reminders = reminders
+	attempts, err := extractRuntimeAttempts(ctx, src, tables, convsByID)
+	if err != nil {
+		return nil, err
+	}
+	out.attempts = attempts
 
 	return out, nil
 }
@@ -1239,13 +1435,13 @@ func extractReminders(
 	convsByID map[string]*convRow,
 	msgSenderByID map[string]string,
 	msgTargetByID map[string]string,
-) []remRow {
+) ([]remRow, error) {
 	if !tables["reminders"] {
-		return nil
+		return nil, nil
 	}
 	remCols, err := tableColumns(ctx, src, "reminders")
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("migrate-v03: inspect reminders columns: %w", err)
 	}
 	selAgent := "'default'"
 	if remCols["agent_id"] {
@@ -1300,21 +1496,21 @@ func extractReminders(
 	)
 	remRows, err := src.QueryContext(ctx, rq)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("migrate-v03: query reminders: %w", err)
 	}
 	defer remRows.Close()
 
 	var out []remRow
 	for remRows.Next() {
 		var r remRow
-		if remRows.Scan(
+		if err := remRows.Scan(
 			&r.id, &r.agentID, &r.conversationID, &r.anchorMessageID,
 			&r.title, &r.status, &r.fireAt,
 			&r.repeatRule, &r.tz,
 			&r.revision, &r.lastOccurrenceNo, &r.firedAt, &r.canceledAt,
 			&r.createdAt, &r.updatedAt,
-		) != nil {
-			continue
+		); err != nil {
+			return nil, fmt.Errorf("migrate-v03: scan reminder: %w", err)
 		}
 		if r.id == "" {
 			continue
@@ -1340,16 +1536,19 @@ func extractReminders(
 		}
 		out = append(out, r)
 	}
-	return out
+	if err := remRows.Err(); err != nil {
+		return nil, fmt.Errorf("migrate-v03: iterate reminders: %w", err)
+	}
+	return out, nil
 }
 
-func extractRuntimeAttempts(ctx context.Context, src *sql.DB, tables map[string]bool, convsByID map[string]*convRow) []attemptRow {
+func extractRuntimeAttempts(ctx context.Context, src *sql.DB, tables map[string]bool, convsByID map[string]*convRow) ([]attemptRow, error) {
 	if !tables["runtime_attempts"] {
-		return nil
+		return nil, nil
 	}
 	cols, err := tableColumns(ctx, src, "runtime_attempts")
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("migrate-v03: inspect runtime_attempts columns: %w", err)
 	}
 	selAgent := "'default'"
 	if cols["agent_id"] {
@@ -1367,13 +1566,16 @@ func extractRuntimeAttempts(ctx context.Context, src *sql.DB, tables map[string]
 	)
 	rows, err := src.QueryContext(ctx, q)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("migrate-v03: query runtime_attempts: %w", err)
 	}
 	defer rows.Close()
 	var out []attemptRow
 	for rows.Next() {
 		var a attemptRow
-		if rows.Scan(&a.turnID, &a.agentID, &a.sessionID, &a.clientMessageID, &a.startedAt) != nil || a.turnID == "" {
+		if err := rows.Scan(&a.turnID, &a.agentID, &a.sessionID, &a.clientMessageID, &a.startedAt); err != nil {
+			return nil, fmt.Errorf("migrate-v03: scan runtime_attempt: %w", err)
+		}
+		if a.turnID == "" {
 			continue
 		}
 		if (a.agentID == "" || a.agentID == "default") && convsByID[a.sessionID] != nil {
@@ -1381,7 +1583,10 @@ func extractRuntimeAttempts(ctx context.Context, src *sql.DB, tables map[string]
 		}
 		out = append(out, a)
 	}
-	return out
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("migrate-v03: iterate runtime_attempts: %w", err)
+	}
+	return out, nil
 }
 
 func extractV02(ctx context.Context, src *sql.DB, tables map[string]bool, report *Report) (*extractedData, error) {
@@ -1394,22 +1599,35 @@ func extractV02(ctx context.Context, src *sql.DB, tables map[string]bool, report
 
 	cursors := make(map[string]int64)
 	if tables["consumer_cursors"] {
-		cols, _ := tableColumns(ctx, src, "consumer_cursors")
+		cols, err := tableColumns(ctx, src, "consumer_cursors")
+		if err != nil {
+			return nil, fmt.Errorf("migrate-v03: inspect v0.2 consumer_cursors columns: %w", err)
+		}
 		keyCol := "session_id"
 		if !cols["session_id"] && cols["thread_id"] {
 			keyCol = "thread_id"
 		}
 		if cols[keyCol] && cols["delivered_through_seq"] {
-			if rows, err := src.QueryContext(ctx, fmt.Sprintf(`SELECT %s, COALESCE(delivered_through_seq, 0) FROM consumer_cursors`, keyCol)); err == nil {
-				for rows.Next() {
-					var sid string
-					var seq int64
-					if rows.Scan(&sid, &seq) == nil && sid != "" {
-						cursors[sid] = seq
-					}
-				}
-				rows.Close()
+			rows, err := src.QueryContext(ctx, fmt.Sprintf(`SELECT %s, COALESCE(delivered_through_seq, 0) FROM consumer_cursors`, keyCol))
+			if err != nil {
+				return nil, fmt.Errorf("migrate-v03: query v0.2 consumer_cursors: %w", err)
 			}
+			for rows.Next() {
+				var sid string
+				var seq int64
+				if err := rows.Scan(&sid, &seq); err != nil {
+					rows.Close()
+					return nil, fmt.Errorf("migrate-v03: scan v0.2 consumer_cursor: %w", err)
+				}
+				if sid != "" {
+					cursors[sid] = seq
+				}
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("migrate-v03: iterate v0.2 consumer_cursors: %w", err)
+			}
+			rows.Close()
 		}
 	}
 
@@ -1522,6 +1740,10 @@ func extractV02(ctx context.Context, src *sql.DB, tables map[string]bool, report
 			msgSenderByID[m.id] = firstNonEmpty(m.senderID, m.senderHandle)
 			msgTargetByID[m.id] = m.target
 		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("migrate-v03: iterate v0.2 inbound_messages: %w", err)
+		}
 		rows.Close()
 	}
 
@@ -1531,149 +1753,202 @@ func extractV02(ctx context.Context, src *sql.DB, tables map[string]bool, report
 			        COALESCE(reply_to_message_id, ''), COALESCE(body, ''), COALESCE(provider_message_id, ''),
 			        COALESCE(state, 'sent'), COALESCE(created_at_ms, completed_at_ms, 0)
 			 FROM outbound_messages WHERE COALESCE(state, 'sent') IN ('sent', 'partial') ORDER BY created_at_ms ASC`)
-		if err == nil {
-			for rows.Next() {
-				var m msgRow
-				if rows.Scan(&m.id, &m.conversationID, &m.target, &m.replyToID, &m.body, &m.providerMsgID, &m.deliveryState, &m.createdAt) != nil {
-					continue
-				}
-				m.agentID = "default"
-				m.senderType = "agent"
-				m.senderHandle = "agent"
-				m.isOutbound = 1
-				m.notifiesRuntime = 0
-				m.metadataJSON = "{}"
-				m.providerMsgIDsJSON = "[]"
-				if m.providerMsgID != "" {
-					if b, err := json.Marshal([]string{m.providerMsgID}); err == nil {
-						m.providerMsgIDsJSON = string(b)
-					}
-				}
-				if m.conversationID == "" {
-					m.conversationID = firstNonEmpty(m.target, "conv-default")
-				}
-				rawCreatedAt := m.createdAt
-				if m.createdAt <= 0 {
-					m.createdAt = nowMs
-				}
-				c, ok := convsByID[m.conversationID]
-				if !ok {
-					c = &convRow{
-						id:              m.conversationID,
-						agentID:         "default",
-						target:          m.target,
-						conversationKey: m.target,
-						providerTarget:  m.target,
-						kind:            normalizeKind("", m.target),
-						reviewStatus:    conversation.ReviewApproved,
-						following:       1,
-						lastOutboundAt:  rawCreatedAt,
-						createdAt:       rawCreatedAt,
-						updatedAt:       rawCreatedAt,
-					}
-					convsByID[m.conversationID] = c
-				} else {
-					if rawCreatedAt > 0 && (c.createdAt == 0 || rawCreatedAt < c.createdAt) {
-						c.createdAt = rawCreatedAt
-					}
-					if rawCreatedAt > c.updatedAt {
-						c.updatedAt = rawCreatedAt
-					}
-					if rawCreatedAt > c.lastOutboundAt {
-						c.lastOutboundAt = rawCreatedAt
-					}
-				}
-				orderCounter++
-				entriesByConv[m.conversationID] = append(entriesByConv[m.conversationID], v02Entry{
-					msg:        m,
-					isOutbound: true,
-					order:      orderCounter,
-				})
-				msgConvByID[m.id] = m.conversationID
-				msgTargetByID[m.id] = m.target
-			}
-			rows.Close()
+		if err != nil {
+			return nil, fmt.Errorf("migrate-v03: query v0.2 outbound_messages: %w", err)
 		}
+		for rows.Next() {
+			var m msgRow
+			if err := rows.Scan(&m.id, &m.conversationID, &m.target, &m.replyToID, &m.body, &m.providerMsgID, &m.deliveryState, &m.createdAt); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("migrate-v03: scan v0.2 outbound_message: %w", err)
+			}
+			m.agentID = "default"
+			m.senderType = "agent"
+			m.senderHandle = "agent"
+			m.isOutbound = 1
+			m.notifiesRuntime = 0
+			m.metadataJSON = "{}"
+			m.providerMsgIDsJSON = "[]"
+			if m.providerMsgID != "" {
+				if b, err := json.Marshal([]string{m.providerMsgID}); err == nil {
+					m.providerMsgIDsJSON = string(b)
+				}
+			}
+			if m.conversationID == "" {
+				m.conversationID = firstNonEmpty(m.target, "conv-default")
+			}
+			rawCreatedAt := m.createdAt
+			if m.createdAt <= 0 {
+				m.createdAt = nowMs
+			}
+			c, ok := convsByID[m.conversationID]
+			if !ok {
+				c = &convRow{
+					id:              m.conversationID,
+					agentID:         "default",
+					target:          m.target,
+					conversationKey: m.target,
+					providerTarget:  m.target,
+					kind:            normalizeKind("", m.target),
+					reviewStatus:    conversation.ReviewApproved,
+					following:       1,
+					lastOutboundAt:  rawCreatedAt,
+					createdAt:       rawCreatedAt,
+					updatedAt:       rawCreatedAt,
+				}
+				convsByID[m.conversationID] = c
+			} else {
+				if rawCreatedAt > 0 && (c.createdAt == 0 || rawCreatedAt < c.createdAt) {
+					c.createdAt = rawCreatedAt
+				}
+				if rawCreatedAt > c.updatedAt {
+					c.updatedAt = rawCreatedAt
+				}
+				if rawCreatedAt > c.lastOutboundAt {
+					c.lastOutboundAt = rawCreatedAt
+				}
+			}
+			orderCounter++
+			entriesByConv[m.conversationID] = append(entriesByConv[m.conversationID], v02Entry{
+				msg:        m,
+				isOutbound: true,
+				order:      orderCounter,
+			})
+			msgConvByID[m.id] = m.conversationID
+			msgTargetByID[m.id] = m.target
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("migrate-v03: iterate v0.2 outbound_messages: %w", err)
+		}
+		rows.Close()
 	}
 
-	// Merge inbound and outbound streams per conversation in chronological order before assigning
-	// destination sequences, and translate the v0.2 inbound cursor to the interleaved sequence space.
+	// Merge inbound and outbound streams across all conversations in chronological order so every
+	// message gets a globally unique monotonic seq (F37/F65), translating each v0.2 inbound cursor.
+	type v02GlobalEntry struct {
+		cid   string
+		entry v02Entry
+	}
+	var allEntries []v02GlobalEntry
 	convIDs := slices.Sorted(maps.Keys(convsByID))
 	for _, cid := range convIDs {
+		for _, e := range entriesByConv[cid] {
+			allEntries = append(allEntries, v02GlobalEntry{cid: cid, entry: e})
+		}
+	}
+	slices.SortStableFunc(allEntries, func(a, b v02GlobalEntry) int {
+		if a.entry.msg.createdAt != b.entry.msg.createdAt {
+			if a.entry.msg.createdAt < b.entry.msg.createdAt {
+				return -1
+			}
+			return 1
+		}
+		if a.entry.isOutbound != b.entry.isOutbound {
+			if !a.entry.isOutbound {
+				return -1 // inbound precedes outbound reply at identical millisecond
+			}
+			return 1
+		}
+		if a.cid == b.cid && !a.entry.isOutbound && !b.entry.isOutbound && a.entry.origSeq != b.entry.origSeq {
+			if a.entry.origSeq < b.entry.origSeq {
+				return -1
+			}
+			return 1
+		}
+		return a.entry.order - b.entry.order
+	})
+	translatedDelivered := make(map[string]int64, len(convsByID))
+	seenUnreadInbound := make(map[string]bool, len(convsByID))
+	for idx := range allEntries {
+		newSeq := int64(idx + 1)
+		cid := allEntries[idx].cid
 		c := convsByID[cid]
-		entries := entriesByConv[cid]
-		slices.SortStableFunc(entries, func(a, b v02Entry) int {
-			if a.msg.createdAt != b.msg.createdAt {
-				if a.msg.createdAt < b.msg.createdAt {
-					return -1
-				}
-				return 1
-			}
-			if a.isOutbound != b.isOutbound {
-				if !a.isOutbound {
-					return -1 // inbound precedes outbound reply at identical millisecond
-				}
-				return 1
-			}
-			if !a.isOutbound && !b.isOutbound && a.origSeq != b.origSeq {
-				if a.origSeq < b.origSeq {
-					return -1
-				}
-				return 1
-			}
-			return a.order - b.order
-		})
+		e := allEntries[idx].entry
+		e.msg.seq = newSeq
+		out.messages = append(out.messages, e.msg)
+		c.latestSeq = newSeq
 
 		origDelivered := cursors[cid]
-		var translatedDelivered int64
-		seenUnreadInbound := false
-		for i := range entries {
-			newSeq := int64(i + 1)
-			entries[i].msg.seq = newSeq
-			out.messages = append(out.messages, entries[i].msg)
-			c.latestSeq = newSeq
-
-			if origDelivered > 0 && !seenUnreadInbound {
-				if entries[i].isOutbound {
-					if translatedDelivered > 0 {
-						translatedDelivered = newSeq
-					}
-				} else if entries[i].origSeq <= origDelivered {
-					translatedDelivered = newSeq
-				} else {
-					seenUnreadInbound = true
+		if origDelivered > 0 && !seenUnreadInbound[cid] {
+			if e.isOutbound {
+				if translatedDelivered[cid] > 0 {
+					translatedDelivered[cid] = newSeq
 				}
+			} else if e.origSeq <= origDelivered {
+				translatedDelivered[cid] = newSeq
+			} else {
+				seenUnreadInbound[cid] = true
 			}
 		}
-		c.deliveredSeq = min(translatedDelivered, c.latestSeq)
+	}
+	for _, cid := range convIDs {
+		c := convsByID[cid]
+		c.deliveredSeq = min(translatedDelivered[cid], c.latestSeq)
 		out.conversations = append(out.conversations, *c)
 	}
 
 	if tables["inbound_attachments"] {
-		if attRows, err := src.QueryContext(ctx,
-			`SELECT attachment_id, COALESCE(message_id, ''), COALESCE(name, ''), COALESCE(media_type, ''),
-			        COALESCE(size_bytes, 0), COALESCE(relative_path, ''), COALESCE(state, 'downloaded'), COALESCE(error, '')
-			 FROM inbound_attachments`); err == nil {
-			for attRows.Next() {
-				var a attRow
-				if attRows.Scan(&a.id, &a.messageID, &a.filename, &a.contentType, &a.sizeBytes, &a.localPath, &a.status, &a.errorReason) != nil {
-					continue
-				}
-				convID := msgConvByID[a.messageID]
-				if a.id == "" || convID == "" {
-					continue
-				}
-				a.conversationID = convID
-				a.attachmentID = a.id
-				a.createdAt = nowMs
-				out.attachments = append(out.attachments, a)
-			}
-			attRows.Close()
+		attCols, err := tableColumns(ctx, src, "inbound_attachments")
+		if err != nil {
+			return nil, fmt.Errorf("migrate-v03: inspect v0.2 inbound_attachments columns: %w", err)
 		}
+		selOrd := "-1"
+		orderClause := "ORDER BY message_id ASC, attachment_id ASC"
+		if attCols["ordinal"] {
+			selOrd = "COALESCE(ordinal, 0)"
+			orderClause = "ORDER BY message_id ASC, ordinal ASC, attachment_id ASC"
+		}
+		selKind := "'file'"
+		if attCols["kind"] {
+			selKind = "COALESCE(NULLIF(kind, ''), 'file')"
+		}
+		attRows, err := src.QueryContext(ctx, fmt.Sprintf(
+			`SELECT attachment_id, COALESCE(message_id, ''), %s, %s, COALESCE(name, ''), COALESCE(media_type, ''),
+			        COALESCE(size_bytes, 0), COALESCE(relative_path, ''), COALESCE(state, 'downloaded'), COALESCE(error, '')
+			 FROM inbound_attachments %s`,
+			selOrd, selKind, orderClause,
+		))
+		if err != nil {
+			return nil, fmt.Errorf("migrate-v03: query v0.2 inbound_attachments: %w", err)
+		}
+		nextOrdByMsg := make(map[string]int)
+		for attRows.Next() {
+			var a attRow
+			if err := attRows.Scan(&a.id, &a.messageID, &a.ordinal, &a.kind, &a.filename, &a.contentType, &a.sizeBytes, &a.localPath, &a.status, &a.errorReason); err != nil {
+				attRows.Close()
+				return nil, fmt.Errorf("migrate-v03: scan v0.2 inbound_attachment: %w", err)
+			}
+			convID := msgConvByID[a.messageID]
+			if a.id == "" || convID == "" {
+				continue
+			}
+			if a.ordinal < 0 {
+				a.ordinal = nextOrdByMsg[a.messageID]
+				nextOrdByMsg[a.messageID] = a.ordinal + 1
+			}
+			a.conversationID = convID
+			a.attachmentID = a.id
+			a.createdAt = nowMs
+			out.attachments = append(out.attachments, a)
+		}
+		if err := attRows.Err(); err != nil {
+			attRows.Close()
+			return nil, fmt.Errorf("migrate-v03: iterate v0.2 inbound_attachments: %w", err)
+		}
+		attRows.Close()
 	}
 
-	out.reminders = extractReminders(ctx, src, tables, convsByID, msgSenderByID, msgTargetByID)
-	out.attempts = extractRuntimeAttempts(ctx, src, tables, convsByID)
+	reminders, err := extractReminders(ctx, src, tables, convsByID, msgSenderByID, msgTargetByID)
+	if err != nil {
+		return nil, err
+	}
+	out.reminders = reminders
+	attempts, err := extractRuntimeAttempts(ctx, src, tables, convsByID)
+	if err != nil {
+		return nil, err
+	}
+	out.attempts = attempts
 
 	return out, nil
 }
@@ -1812,8 +2087,10 @@ func writeExtractedData(ctx context.Context, dst *storage.DB, data *extractedDat
 			id, conversation_id, agent_id, seq, target, provider_msg_id, provider_msg_ids_json,
 			sender_id, sender_handle, sender_name, sender_type, body, reply_to_id,
 			edit_of_id, edit_version, mentions_agent, notifies_runtime, is_outbound,
-			delivery_state, error_message, metadata_json, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`))
+			delivery_state, error_message, metadata_json, created_at,
+			provider_time_ms, received_at_ms, provider_attempted_at_ms, completed_at_ms,
+			provider_receipt_ref, error_kind
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`))
 	if err != nil {
 		return err
 	}
@@ -1840,7 +2117,7 @@ func writeExtractedData(ctx context.Context, dst *storage.DB, data *extractedDat
 					nextProvIDs = curProvIDs
 				}
 				nextErr := firstNonEmpty(m.errorMessage, curErrMsg)
-				if _, err := msgUpdStmt.ExecContext(ctx, m.deliveryState, nextProvID, nextProvIDs, nextErr, m.id); err != nil {
+				if _, err := msgUpdStmt.ExecContext(ctx, normalizeDeliveryState(m.deliveryState), nextProvID, nextProvIDs, nextErr, m.id); err != nil {
 					return fmt.Errorf("migrate-v03: update message %s: %w", m.id, err)
 				}
 				report.MessagesUpdated++
@@ -1856,7 +2133,9 @@ func writeExtractedData(ctx context.Context, dst *storage.DB, data *extractedDat
 			m.id, m.conversationID, m.agentID, m.seq, m.target, m.providerMsgID, m.providerMsgIDsJSON,
 			m.senderID, m.senderHandle, m.senderName, m.senderType, m.body, m.replyToID,
 			m.editOfID, m.editVersion, m.mentionsAgent, m.notifiesRuntime, m.isOutbound,
-			m.deliveryState, m.errorMessage, m.metadataJSON, m.createdAt,
+			normalizeDeliveryState(m.deliveryState), m.errorMessage, m.metadataJSON, m.createdAt,
+			m.providerTimeMs, m.receivedAtMs, m.providerAttemptedAtMs, m.completedAtMs,
+			m.providerReceiptRef, m.errorKind,
 		); err != nil {
 			return fmt.Errorf("migrate-v03: insert message %s: %w", m.id, err)
 		}
@@ -1872,9 +2151,9 @@ func writeExtractedData(ctx context.Context, dst *storage.DB, data *extractedDat
 
 	attInsStmt, err := tx.PrepareContext(ctx, dst.Rebind(
 		`INSERT INTO message_attachments (
-			id, message_id, conversation_id, attachment_id, filename, content_type,
+			id, message_id, conversation_id, attachment_id, ordinal, kind, filename, content_type,
 			size_bytes, sha256, local_path, status, error_reason, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?)`))
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`))
 	if err != nil {
 		return err
 	}
@@ -1891,6 +2170,10 @@ func writeExtractedData(ctx context.Context, dst *storage.DB, data *extractedDat
 
 	for _, a := range data.attachments {
 		normStatus := normalizeAttachmentStatus(a.status)
+		kind := strings.TrimSpace(a.kind)
+		if kind == "" {
+			kind = "file"
+		}
 		var curStatus, curLocalPath, curErrReason string
 		var curSize int64
 		qErr := attSelStmt.QueryRowContext(ctx, a.id).Scan(&curStatus, &curLocalPath, &curSize, &curErrReason)
@@ -1912,8 +2195,8 @@ func writeExtractedData(ctx context.Context, dst *storage.DB, data *extractedDat
 			return qErr
 		}
 		if _, err := attInsStmt.ExecContext(ctx,
-			a.id, a.messageID, a.conversationID, a.attachmentID, a.filename, a.contentType,
-			a.sizeBytes, a.localPath, normStatus, a.errorReason, a.createdAt,
+			a.id, a.messageID, a.conversationID, a.attachmentID, a.ordinal, kind, a.filename, a.contentType,
+			a.sizeBytes, a.sha256, a.localPath, normStatus, a.errorReason, a.createdAt,
 		); err != nil {
 			return fmt.Errorf("migrate-v03: insert attachment %s: %w", a.id, err)
 		}
@@ -2109,10 +2392,24 @@ func normalizeAttachmentStatus(status string) string {
 	switch norm {
 	case "downloaded", "ready":
 		return "ready"
-	case "pending", "downloading", "failed", "missing":
-		return norm
+	case "", "pending", "downloading":
+		return "downloading"
+	case "failed", "missing":
+		return "failed"
 	default:
-		return strings.TrimSpace(status)
+		return "failed"
+	}
+}
+
+func normalizeDeliveryState(state string) string {
+	norm := strings.ToLower(strings.TrimSpace(state))
+	switch norm {
+	case "", "queued", "sent", "partial", "failed", "unknown":
+		return norm
+	case "pending":
+		return "queued"
+	default:
+		return "unknown"
 	}
 }
 

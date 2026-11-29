@@ -64,10 +64,19 @@ func (s *Store) RecordInbound(
 	kind := normalizeInboundKind(ev)
 	senderType := normalizeSenderType(ev.SenderType)
 	nowMs := s.nowMs()
-	msgTime := ev.TimestampMs
-	if msgTime <= 0 {
-		msgTime = nowMs
+	receivedAt := ev.ReceivedAtMs
+	if receivedAt <= 0 {
+		receivedAt = nowMs
 	}
+	var providerTimePtr *int64
+	msgTime := receivedAt
+	if ev.TimestampMs > 0 {
+		pt := ev.TimestampMs
+		providerTimePtr = &pt
+		msgTime = pt
+	}
+	editVersion := strings.TrimSpace(ev.EditVersion)
+	providerMsgID := strings.TrimSpace(ev.ProviderMsgID)
 
 	parentKey := strings.TrimSpace(ev.ParentConversationKey)
 	if parentKey == convKey {
@@ -115,7 +124,56 @@ func (s *Store) RecordInbound(
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// 1. Optional parent group auto-creation for topics/threads.
+	// 1. Check existing conversation for silent outbound echo & inbound deduplication
+	// BEFORE creating/mutating any parent or target conversation (0.3 parity).
+	conv, err := s.getConversationByKeyQ(ctx, db, tx, agentID, channelID, convKey)
+	if err != nil {
+		return nil, err
+	}
+	if conv != nil {
+		if ev.Silent && providerMsgID != "" {
+			echo, err := s.findMessageByProviderIDQ(ctx, db, tx, conv.ID, providerMsgID, true)
+			if err != nil {
+				return nil, err
+			}
+			if echo != nil && isHistoryDeliveryState(echo.DeliveryState) {
+				if err := tx.Commit(); err != nil {
+					return nil, err
+				}
+				return &RecordInboundResult{
+					Conversation:        *conv,
+					Message:             *echo,
+					ConversationCreated: false,
+					MessageCreated:      false,
+					NotifiesRuntime:     false,
+					ShouldReviewReply:   false,
+					Deduplicated:        true,
+				}, nil
+			}
+		}
+		if providerMsgID != "" {
+			existing, err := s.findInboundExactQ(ctx, db, tx, conv.ID, providerMsgID, editVersion)
+			if err != nil {
+				return nil, err
+			}
+			if existing != nil {
+				if err := tx.Commit(); err != nil {
+					return nil, err
+				}
+				return &RecordInboundResult{
+					Conversation:        *conv,
+					Message:             *existing,
+					ConversationCreated: false,
+					MessageCreated:      false,
+					NotifiesRuntime:     false,
+					ShouldReviewReply:   false,
+					Deduplicated:        true,
+				}, nil
+			}
+		}
+	}
+
+	// 2. Optional parent group auto-creation for topics/threads.
 	var parentConv *Conversation
 	if parentKey != "" {
 		parentConv, err = s.getConversationByKeyQ(ctx, db, tx, agentID, channelID, parentKey)
@@ -173,11 +231,7 @@ func (s *Store) RecordInbound(
 		}
 	}
 
-	// 2. Find or create target conversation.
-	conv, err := s.getConversationByKeyQ(ctx, db, tx, agentID, channelID, convKey)
-	if err != nil {
-		return nil, err
-	}
+	// 3. Create target conversation if new.
 	convCreated := false
 	targetHandle := ""
 	if kind == KindDM {
@@ -193,6 +247,8 @@ func (s *Store) RecordInbound(
 		parentID := ""
 		if parentConv != nil {
 			parentID = parentConv.ID
+			// 0.3 parity (F47): ONLY newly created child topics inherit initial approval
+			// from an already-approved parent group.
 			if parentConv.ReviewStatus == ReviewApproved {
 				review = ReviewApproved
 			}
@@ -221,7 +277,11 @@ func (s *Store) RecordInbound(
 		}
 		// Recompute display target after insert in case another DM shares target_handle_key.
 		if c.Kind == KindDM && c.TargetHandleKey != "" {
-			if proj, derr := s.displayTargetQ(ctx, db, tx, c); derr == nil && proj != c.Target {
+			proj, derr := s.displayTargetQ(ctx, db, tx, c)
+			if derr != nil {
+				return nil, derr
+			}
+			if proj != c.Target {
 				c.Target = proj
 				if _, err := execSQL(ctx, db, tx, `UPDATE conversations SET target = ? WHERE id = ?`, c.Target, c.ID); err != nil {
 					return nil, err
@@ -232,56 +292,9 @@ func (s *Store) RecordInbound(
 		convCreated = true
 	}
 
-	// 3. Silent outbound echo suppression (0.3 collaboration/service.py:176-185).
-	providerMsgID := strings.TrimSpace(ev.ProviderMsgID)
-	if ev.Silent && providerMsgID != "" {
-		echo, err := s.findMessageByProviderIDQ(ctx, db, tx, conv.ID, providerMsgID, true)
-		if err != nil {
-			return nil, err
-		}
-		if echo != nil && isHistoryDeliveryState(echo.DeliveryState) {
-			if err := tx.Commit(); err != nil {
-				return nil, err
-			}
-			return &RecordInboundResult{
-				Conversation:        *conv,
-				Message:             *echo,
-				ConversationCreated: convCreated,
-				MessageCreated:      false,
-				NotifiesRuntime:     false,
-				ShouldReviewReply:   false,
-				Deduplicated:        true,
-			}, nil
-		}
-	}
-
-	// 4. Inbound deduplication on (conversation_id, provider_msg_id, edit_version).
-	if providerMsgID != "" {
-		existing, err := s.findInboundExactQ(ctx, db, tx, conv.ID, providerMsgID, ev.EditVersion)
-		if err != nil {
-			return nil, err
-		}
-		if existing != nil {
-			if err := tx.Commit(); err != nil {
-				return nil, err
-			}
-			return &RecordInboundResult{
-				Conversation:        *conv,
-				Message:             *existing,
-				ConversationCreated: convCreated,
-				MessageCreated:      false,
-				NotifiesRuntime:     false,
-				ShouldReviewReply:   false,
-				Deduplicated:        true,
-			}, nil
-		}
-	}
-
-	// 5. Update existing conversation state for this genuinely new inbound message.
+	// 4. Update existing conversation state for this genuinely new inbound message.
 	convDirty := false
-	promotedPendingToApproved := false
 	if !convCreated {
-		hadParent := conv.ParentConversationID != ""
 		if rawTarget != "" && conv.ProviderTarget != rawTarget {
 			conv.ProviderTarget = rawTarget
 			convDirty = true
@@ -310,35 +323,23 @@ func (s *Store) RecordInbound(
 			conv.Following = true
 			convDirty = true
 		}
-		// One-time inheritance for an untouched unlinked pending child (e.g. migrated from 0.3)
-		// when first linked to an already-approved parent. Already-linked children that are still
-		// pending (such as explicitly denied children reopened by an earlier message) must NOT be
-		// auto-approved so explicit denials always require re-review.
-		if !hadParent && parentConv != nil && parentConv.ReviewStatus == ReviewApproved && conv.ReviewStatus == ReviewPending {
-			conv.ReviewStatus = ReviewApproved
-			convDirty = true
-			promotedPendingToApproved = true
-		}
-		// 0.3 parity: a denied conversation that writes again re-enters pending review.
-		if conv.ReviewStatus == ReviewDenied && !ev.Silent {
+		// 0.3 parity (F48 / repository/__init__.py:1948-1961): ANY genuinely new inbound
+		// message on a denied conversation reopens it to pending review (regardless of Silent).
+		if conv.ReviewStatus == ReviewDenied {
 			conv.ReviewStatus = ReviewPending
 			convDirty = true
 		}
-		if proj, derr := s.displayTargetQ(ctx, db, tx, *conv); derr == nil && proj != conv.Target {
+		proj, derr := s.displayTargetQ(ctx, db, tx, *conv)
+		if derr != nil {
+			return nil, derr
+		}
+		if proj != conv.Target {
 			conv.Target = proj
 			convDirty = true
 		}
 	}
-	promotedActivated := 0
-	if promotedPendingToApproved {
-		n, err := s.activatePendingInboundTx(ctx, db, tx, *conv)
-		if err != nil {
-			return nil, err
-		}
-		promotedActivated = n
-	}
 
-	// 6. Resolve inbound reply_to_id and edit_of_id to local host message UUIDs.
+	// 5. Resolve inbound reply_to_id and edit_of_id to local host message UUIDs.
 	replyToLocal := ""
 	if rawReply := strings.TrimSpace(ev.ReplyToID); rawReply != "" {
 		replyToLocal, err = s.resolveInboundRefQ(ctx, db, tx, conv.ID, rawReply)
@@ -352,19 +353,24 @@ func (s *Store) RecordInbound(
 		if err != nil {
 			return nil, err
 		}
-	} else if ev.EditVersion > 0 && providerMsgID != "" {
-		if orig, ferr := s.findInboundExactQ(ctx, db, tx, conv.ID, providerMsgID, 0); ferr == nil && orig != nil {
+	} else if editVersion != "" && providerMsgID != "" {
+		// 0.3 parity (F39 / repository/__init__.py:1267-1275): propagate DB lookup error.
+		orig, ferr := s.findInboundExactQ(ctx, db, tx, conv.ID, providerMsgID, "")
+		if ferr != nil {
+			return nil, ferr
+		}
+		if orig != nil {
 			editOfLocal = orig.ID
 		}
 	}
 
-	// 7. Compute notifies_runtime strictly per 0.3 repository/__init__.py:2087-2095.
+	// 6. Compute notifies_runtime strictly per 0.3 repository/__init__.py:2087-2095.
 	notificationRequested := !ev.Silent
 	notifiesRuntime := notificationRequested &&
 		conv.ReviewStatus == ReviewApproved &&
 		(conv.Kind == KindDM || conv.Following || ev.MentionsAgent)
 
-	meta := make(map[string]any, len(ev.Meta)+2)
+	meta := make(map[string]any, len(ev.Meta)+3)
 	for k, v := range ev.Meta {
 		meta[k] = v
 	}
@@ -382,6 +388,65 @@ func (s *Store) RecordInbound(
 	if providerMsgID != "" {
 		provIDs = []string{providerMsgID}
 	}
+
+	var preparedAtts []Attachment
+	if len(ev.Attachments) > 0 {
+		preparedAtts = make([]Attachment, 0, len(ev.Attachments))
+		var remoteRefs map[string]any
+		for idx, a := range ev.Attachments {
+			attStatus := strings.ToLower(strings.TrimSpace(a.Status))
+			if attStatus == "" || attStatus == "pending" {
+				if strings.TrimSpace(a.LocalPath) != "" {
+					attStatus = "ready"
+				} else if strings.TrimSpace(a.ErrorReason) != "" {
+					attStatus = "failed"
+				} else {
+					attStatus = "downloading"
+				}
+			}
+			attID := strings.TrimSpace(a.AttachmentID)
+			rowID := uuid.NewV7().String()
+			ord := a.Ordinal
+			if ord == 0 && idx > 0 {
+				ord = idx
+			}
+			attKind := strings.TrimSpace(a.Kind)
+			if attKind == "" {
+				attKind = "file"
+			}
+			att := Attachment{
+				ID:             rowID,
+				MessageID:      msgID,
+				ConversationID: conv.ID,
+				AttachmentID:   attID,
+				Ordinal:        ord,
+				Filename:       strings.TrimSpace(a.Filename),
+				Kind:           attKind,
+				ContentType:    strings.TrimSpace(a.ContentType),
+				SizeBytes:      a.SizeBytes,
+				SHA256:         strings.TrimSpace(a.SHA256),
+				LocalPath:      strings.TrimSpace(a.LocalPath),
+				Status:         attStatus,
+				ErrorReason:    strings.TrimSpace(a.ErrorReason),
+				RemoteRef:      a.RemoteRef,
+				CreatedAt:      nowMs,
+			}
+			if att.Filename == "" {
+				att.Filename = "attachment.bin"
+			}
+			if len(a.RemoteRef) > 0 {
+				if remoteRefs == nil {
+					remoteRefs = make(map[string]any)
+				}
+				remoteRefs[rowID] = a.RemoteRef
+			}
+			preparedAtts = append(preparedAtts, att)
+		}
+		if len(remoteRefs) > 0 {
+			meta["attachment_remote_refs"] = remoteRefs
+		}
+	}
+
 	msg := Message{
 		ID:              msgID,
 		ConversationID:  conv.ID,
@@ -397,61 +462,30 @@ func (s *Store) RecordInbound(
 		Body:            ev.Body,
 		ReplyToID:       replyToLocal,
 		EditOfID:        editOfLocal,
-		EditVersion:     ev.EditVersion,
+		EditVersion:     editVersion,
 		MentionsAgent:   ev.MentionsAgent,
 		NotifiesRuntime: notifiesRuntime,
 		IsOutbound:      false,
 		DeliveryState:   "",
+		ProviderTimeMs:  providerTimePtr,
+		ReceivedAtMs:    &receivedAt,
 		Metadata:        meta,
+		Attachments:     preparedAtts,
 		CreatedAt:       msgTime,
 	}
 
 	if err := s.insertMessageTx(ctx, db, tx, msg); err != nil {
 		return nil, err
 	}
-
-	if len(ev.Attachments) > 0 {
-		msg.Attachments = make([]Attachment, 0, len(ev.Attachments))
-		for _, a := range ev.Attachments {
-			attStatus := strings.TrimSpace(a.Status)
-			if attStatus == "" {
-				if strings.TrimSpace(a.LocalPath) != "" {
-					attStatus = "ready"
-				} else if strings.TrimSpace(a.ErrorReason) != "" {
-					attStatus = "failed"
-				} else {
-					attStatus = "pending"
-				}
-			}
-			attID := strings.TrimSpace(a.AttachmentID)
-			rowID := uuid.NewV7().String()
-			att := Attachment{
-				ID:             rowID,
-				MessageID:      msg.ID,
-				ConversationID: conv.ID,
-				AttachmentID:   attID,
-				Filename:       strings.TrimSpace(a.Filename),
-				ContentType:    strings.TrimSpace(a.ContentType),
-				SizeBytes:      a.SizeBytes,
-				SHA256:         strings.TrimSpace(a.SHA256),
-				LocalPath:      strings.TrimSpace(a.LocalPath),
-				Status:         attStatus,
-				ErrorReason:    strings.TrimSpace(a.ErrorReason),
-				CreatedAt:      nowMs,
-			}
-			if att.Filename == "" {
-				att.Filename = "attachment.bin"
-			}
-			if err := s.insertAttachmentTx(ctx, db, tx, att); err != nil {
-				return nil, err
-			}
-			msg.Attachments = append(msg.Attachments, att)
+	for _, att := range preparedAtts {
+		if err := s.insertAttachmentTx(ctx, db, tx, att); err != nil {
+			return nil, err
 		}
 	}
 
 	conv.LatestSeq = seq
-	if msgTime > conv.LastInboundAt {
-		conv.LastInboundAt = msgTime
+	if receivedAt > conv.LastInboundAt {
+		conv.LastInboundAt = receivedAt
 	}
 	conv.UpdatedAt = nowMs
 	if convDirty || !convCreated || conv.LatestSeq != 0 {
@@ -470,7 +504,7 @@ func (s *Store) RecordInbound(
 		ConversationCreated: convCreated,
 		MessageCreated:      true,
 		NotifiesRuntime:     notifiesRuntime,
-		ActivatedCount:      promotedActivated,
+		ActivatedCount:      0,
 		ShouldReviewReply:   notificationRequested && conv.ReviewStatus != ReviewApproved,
 		Deduplicated:        false,
 	}, nil
@@ -540,8 +574,9 @@ func (s *Store) RecordSystemMessageWithTx(
 		SenderHandle:    "system",
 		SenderType:      SenderSystem,
 		Body:            body,
-		NotifiesRuntime: conv.ReviewStatus == ReviewApproved,
+		NotifiesRuntime: true, // 0.3 parity (R1): system messages always notify runtime
 		IsOutbound:      false,
+		ReceivedAtMs:    &nowMs,
 		Metadata:        meta,
 		CreatedAt:       nowMs,
 	}
@@ -549,11 +584,11 @@ func (s *Store) RecordSystemMessageWithTx(
 		return nil, err
 	}
 	conv.LatestSeq = seq
-	conv.LastInboundAt = nowMs
 	conv.UpdatedAt = nowMs
+	// 0.3 parity (R16): system messages advance latest_seq/updated_at without mutating last_inbound_at.
 	if _, err := execSQL(ctx, db, tx,
-		`UPDATE conversations SET latest_seq = ?, last_inbound_at = ?, updated_at = ? WHERE id = ?`,
-		conv.LatestSeq, conv.LastInboundAt, conv.UpdatedAt, conv.ID,
+		`UPDATE conversations SET latest_seq = ?, updated_at = ? WHERE id = ?`,
+		conv.LatestSeq, conv.UpdatedAt, conv.ID,
 	); err != nil {
 		return nil, err
 	}
@@ -564,14 +599,10 @@ func (s *Store) RecordSystemMessageWithTx(
 }
 
 // SetReviewStatus updates a conversation's review status (`pending`, `approved`, `denied`/`rejected`).
-// When transitioning into `approved`, activates buffered unread inbound messages whose
+// When transitioning PENDING -> APPROVED, activates buffered unread inbound messages whose
 // metadata["notification_requested"] is true and matches DM/following/@mention rules
-// (mirroring 0.3 CollaborationService.review_contact + activate_pending_inbound).
-// Approving a parent group/channel conversation also cascades `approved` to any existing
-// `pending` child topics/threads (preserving explicitly `denied` children) and activates
-// their buffered unread messages atomically in the same transaction.
-// Returns the updated conversation, whether status changed (on the conversation or any cascaded child),
-// and how many pending messages were activated.
+// (mirroring 0.3 CollaborationService.review_contact + activate_pending_inbound, F47:
+// approving a parent group does NOT cascade to already-existing pending child topics).
 func (s *Store) SetReviewStatus(ctx context.Context, agentID, convID, decision string) (*Conversation, bool, int, error) {
 	norm, err := NormalizeReviewStatus(decision)
 	if err != nil {
@@ -583,81 +614,24 @@ func (s *Store) SetReviewStatus(ctx context.Context, agentID, convID, decision s
 		return nil, false, 0, err
 	}
 
-	var wantLockKeys []string
-	if norm == ReviewApproved {
-		childIDs, cerr := s.listPendingChildIDsQ(ctx, db, db.SQL, agentID, convID)
-		if cerr != nil {
-			return nil, false, 0, cerr
-		}
-		wantLockKeys = make([]string, 0, len(childIDs)+1)
-		wantLockKeys = append(wantLockKeys, "conv:"+convID)
-		for _, cid := range childIDs {
-			wantLockKeys = append(wantLockKeys, "conv:"+cid)
-		}
-	} else {
-		wantLockKeys = []string{"conv:" + convID}
-	}
+	unlock := s.lockKey("conv:" + convID)
+	defer unlock()
 
-	for {
-		slices.Sort(wantLockKeys)
-		wantLockKeys = slices.Compact(wantLockKeys)
-		unlock := s.lockKeys(wantLockKeys)
-
-		conv, changed, activated, missingKeys, err := s.setReviewStatusLocked(ctx, db, agentID, convID, norm, wantLockKeys)
-		unlock()
-		if err != nil {
-			return nil, false, 0, err
-		}
-		if len(missingKeys) > 0 {
-			wantLockKeys = append(wantLockKeys, missingKeys...)
-			continue
-		}
-		return conv, changed, activated, nil
-	}
-}
-
-func (s *Store) setReviewStatusLocked(
-	ctx context.Context,
-	db *storage.DB,
-	agentID, convID, norm string,
-	lockedKeys []string,
-) (*Conversation, bool, int, []string, error) {
 	tx, err := db.SQL.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, false, 0, nil, err
+		return nil, false, 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	conv, err := s.getConversationQ(ctx, db, tx, agentID, convID)
 	if err != nil {
-		return nil, false, 0, nil, err
+		return nil, false, 0, err
 	}
 	if conv == nil {
-		return nil, false, 0, nil, &CommandError{Code: "TARGET_NOT_FOUND", Message: fmt.Sprintf("conversation not found: %s", convID)}
+		return nil, false, 0, &CommandError{Code: "TARGET_NOT_FOUND", Message: fmt.Sprintf("conversation not found: %s", convID)}
 	}
 
 	prev := conv.ReviewStatus
-	transitioningToApproved := prev != ReviewApproved && norm == ReviewApproved
-
-	var pendingChildren []Conversation
-	if transitioningToApproved {
-		pendingChildren, err = s.listPendingChildrenQ(ctx, db, tx, conv.AgentID, conv.ID)
-		if err != nil {
-			return nil, false, 0, nil, err
-		}
-		var missing []string
-		for _, child := range pendingChildren {
-			k := "conv:" + child.ID
-			if !slices.Contains(lockedKeys, k) {
-				missing = append(missing, k)
-			}
-		}
-		if len(missing) > 0 {
-			// Roll back and re-acquire the expanded sorted lock set without holding any locks.
-			return nil, false, 0, missing, nil
-		}
-	}
-
 	changed := prev != norm
 	nowMs := s.nowMs()
 	if nowMs > conv.UpdatedAt {
@@ -668,7 +642,7 @@ func (s *Store) setReviewStatusLocked(
 		`UPDATE conversations SET review_status = ?, updated_at = ? WHERE id = ?`,
 		conv.ReviewStatus, conv.UpdatedAt, conv.ID,
 	); err != nil {
-		return nil, false, 0, nil, err
+		return nil, false, 0, err
 	}
 
 	activated := 0
@@ -677,88 +651,14 @@ func (s *Store) setReviewStatusLocked(
 	if prev == ReviewPending && norm == ReviewApproved {
 		activated, err = s.activatePendingInboundTx(ctx, db, tx, *conv)
 		if err != nil {
-			return nil, false, 0, nil, err
+			return nil, false, 0, err
 		}
-	}
-
-	for _, child := range pendingChildren {
-		childUpdatedAt := child.UpdatedAt
-		if nowMs > childUpdatedAt {
-			childUpdatedAt = nowMs
-		}
-		child.ReviewStatus = ReviewApproved
-		child.UpdatedAt = childUpdatedAt
-		if _, err := execSQL(ctx, db, tx,
-			`UPDATE conversations SET review_status = ?, updated_at = ? WHERE id = ?`,
-			child.ReviewStatus, child.UpdatedAt, child.ID,
-		); err != nil {
-			return nil, false, 0, nil, err
-		}
-		n, err := s.activatePendingInboundTx(ctx, db, tx, child)
-		if err != nil {
-			return nil, false, 0, nil, err
-		}
-		activated += n
-		changed = true
 	}
 
 	if err := tx.Commit(); err != nil {
-		return nil, false, 0, nil, err
+		return nil, false, 0, err
 	}
-	return conv, changed, activated, nil, nil
-}
-
-func (s *Store) listPendingChildIDsQ(ctx context.Context, db *storage.DB, q queryRunner, agentID, parentID string) ([]string, error) {
-	var (
-		rows *sql.Rows
-		err  error
-	)
-	if agentID != "" {
-		rows, err = querySQL(ctx, db, q,
-			`SELECT id FROM conversations WHERE agent_id = ? AND parent_conversation_id = ? AND review_status = ? ORDER BY id ASC`,
-			agentID, parentID, ReviewPending,
-		)
-	} else {
-		rows, err = querySQL(ctx, db, q,
-			`SELECT id FROM conversations WHERE parent_conversation_id = ? AND review_status = ? ORDER BY id ASC`,
-			parentID, ReviewPending,
-		)
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
-}
-
-func (s *Store) listPendingChildrenQ(ctx context.Context, db *storage.DB, q queryRunner, agentID, parentID string) ([]Conversation, error) {
-	rows, err := querySQL(ctx, db, q,
-		`SELECT `+conversationSelectCols+` FROM conversations
-		 WHERE agent_id = ? AND parent_conversation_id = ? AND review_status = ?
-		 ORDER BY id ASC`,
-		agentID, parentID, ReviewPending,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Conversation
-	for rows.Next() {
-		c, scanErr := scanConversation(rows)
-		if scanErr != nil {
-			return nil, scanErr
-		}
-		out = append(out, c)
-	}
-	return out, rows.Err()
+	return conv, changed, activated, nil
 }
 
 func (s *Store) activatePendingInboundTx(ctx context.Context, db *storage.DB, tx *sql.Tx, conv Conversation) (int, error) {
@@ -836,16 +736,28 @@ func (s *Store) updateConversationInboundTx(ctx context.Context, db *storage.DB,
 }
 
 func (s *Store) insertMessageTx(ctx context.Context, db *storage.DB, tx *sql.Tx, m Message) error {
-	_, err := execSQL(ctx, db, tx,
+	provIDsJSON, err := encodeProviderIDs(m.ProviderMsgIDs)
+	if err != nil {
+		return err
+	}
+	metaJSON, err := encodeJSONMap(m.Metadata)
+	if err != nil {
+		return err
+	}
+	_, err = execSQL(ctx, db, tx,
 		`INSERT INTO messages (
 			id, conversation_id, agent_id, seq, target, provider_msg_id, provider_msg_ids_json,
 			sender_id, sender_handle, sender_name, sender_type, body, reply_to_id, edit_of_id, edit_version,
-			mentions_agent, notifies_runtime, is_outbound, delivery_state, error_message, metadata_json, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		m.ID, m.ConversationID, m.AgentID, m.Seq, m.Target, m.ProviderMsgID, encodeProviderIDs(m.ProviderMsgIDs),
+			mentions_agent, notifies_runtime, is_outbound, delivery_state, error_message, metadata_json,
+			provider_time_ms, received_at_ms, provider_attempted_at_ms, completed_at_ms, provider_receipt_ref, error_kind, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		m.ID, m.ConversationID, m.AgentID, m.Seq, m.Target, m.ProviderMsgID, provIDsJSON,
 		m.SenderID, m.SenderHandle, m.SenderName, m.SenderType, m.Body, m.ReplyToID, m.EditOfID, m.EditVersion,
 		boolToInt(m.MentionsAgent), boolToInt(m.NotifiesRuntime), boolToInt(m.IsOutbound),
-		m.DeliveryState, m.ErrorMessage, encodeJSONMap(m.Metadata), m.CreatedAt,
+		m.DeliveryState, m.ErrorMessage, metaJSON,
+		int64PtrToSQL(m.ProviderTimeMs), int64PtrToSQL(m.ReceivedAtMs),
+		int64PtrToSQL(m.ProviderAttemptedAtMs), int64PtrToSQL(m.CompletedAtMs),
+		m.ProviderReceiptRef, m.ErrorKind, m.CreatedAt,
 	)
 	return err
 }
@@ -853,16 +765,16 @@ func (s *Store) insertMessageTx(ctx context.Context, db *storage.DB, tx *sql.Tx,
 func (s *Store) insertAttachmentTx(ctx context.Context, db *storage.DB, tx *sql.Tx, a Attachment) error {
 	_, err := execSQL(ctx, db, tx,
 		`INSERT INTO message_attachments (
-			id, message_id, conversation_id, attachment_id, filename, content_type,
+			id, message_id, conversation_id, attachment_id, ordinal, filename, kind, content_type,
 			size_bytes, sha256, local_path, status, error_reason, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		a.ID, a.MessageID, a.ConversationID, a.AttachmentID, a.Filename, a.ContentType,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		a.ID, a.MessageID, a.ConversationID, a.AttachmentID, a.Ordinal, a.Filename, a.Kind, a.ContentType,
 		a.SizeBytes, a.SHA256, a.LocalPath, a.Status, a.ErrorReason, a.CreatedAt,
 	)
 	return err
 }
 
-func (s *Store) findInboundExactQ(ctx context.Context, db *storage.DB, q queryRunner, convID, providerMsgID string, editVersion int) (*Message, error) {
+func (s *Store) findInboundExactQ(ctx context.Context, db *storage.DB, q readQuerier, convID, providerMsgID, editVersion string) (*Message, error) {
 	row := queryRowSQL(ctx, db, q,
 		`SELECT `+messageSelectCols+` FROM messages
 		 WHERE conversation_id = ? AND is_outbound = 0 AND provider_msg_id = ? AND edit_version = ?
@@ -881,7 +793,7 @@ func (s *Store) findInboundExactQ(ctx context.Context, db *storage.DB, q queryRu
 
 // findMessageByProviderIDQ finds a message in convID matching providerMsgID via either
 // provider_msg_id or any chunk ID stored inside provider_msg_ids_json.
-func (s *Store) findMessageByProviderIDQ(ctx context.Context, db *storage.DB, q queryRunner, convID, providerMsgID string, outbound bool) (*Message, error) {
+func (s *Store) findMessageByProviderIDQ(ctx context.Context, db *storage.DB, q readQuerier, convID, providerMsgID string, outbound bool) (*Message, error) {
 	outFlag := boolToInt(outbound)
 	row := queryRowSQL(ctx, db, q,
 		`SELECT `+messageSelectCols+` FROM messages

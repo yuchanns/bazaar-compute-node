@@ -271,11 +271,9 @@ func NewDiskAttachmentStore(dir string) (*DiskAttachmentStore, error) {
 	return s, nil
 }
 
-// PutStream writes r to disk without loading the stream into memory, enforcing maxBytes.
+// PutStream writes r to disk without loading the stream into memory.
+// When maxBytes > 0, streams exceeding maxBytes are rejected; maxBytes <= 0 is unlimited (0.3 parity, F19).
 func (s *DiskAttachmentStore) PutStream(_ context.Context, filename, contentType string, r io.Reader, maxBytes int64) (AttachmentMeta, error) {
-	if maxBytes <= 0 {
-		maxBytes = DefaultMaxAttachmentBytes
-	}
 	id := randomID("att_")
 	dstPath := filepath.Join(s.Dir, id+".bin")
 	f, err := os.OpenFile(dstPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
@@ -284,7 +282,14 @@ func (s *DiskAttachmentStore) PutStream(_ context.Context, filename, contentType
 	}
 
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(r, maxBytes+1))
+	src := r
+	if maxBytes > 0 {
+		src = io.LimitReader(r, maxBytes+1)
+	}
+	n, err := io.Copy(io.MultiWriter(f, h), src)
+	if err == nil {
+		err = f.Sync()
+	}
 	closeErr := f.Close()
 	if err != nil {
 		_ = os.Remove(dstPath)
@@ -294,7 +299,7 @@ func (s *DiskAttachmentStore) PutStream(_ context.Context, filename, contentType
 		_ = os.Remove(dstPath)
 		return AttachmentMeta{}, closeErr
 	}
-	if n > maxBytes {
+	if maxBytes > 0 && n > maxBytes {
 		_ = os.Remove(dstPath)
 		return AttachmentMeta{}, fmt.Errorf("host.attachments: stream exceeds limit (%d bytes)", maxBytes)
 	}
@@ -446,12 +451,10 @@ type AttachmentBridge struct {
 }
 
 // NewAttachmentBridge creates a streaming AttachmentBridge.
+// maxBytes <= 0 leaves streaming attachment size unlimited (0.3 parity, F19).
 func NewAttachmentBridge(loop *luatask.Loop, ctx context.Context, guard *NetworkGuard, store AttachmentStore, maxBytes int64) *AttachmentBridge {
 	if ctx == nil {
 		ctx = context.Background()
-	}
-	if maxBytes <= 0 {
-		maxBytes = DefaultMaxAttachmentBytes
 	}
 	return &AttachmentBridge{
 		loop:     loop,
@@ -510,7 +513,7 @@ func (b *AttachmentBridge) luaDownloadStart(s *moelua.State, args []moelua.Value
 		return 0, errors.New("host.attachments.download: url is required")
 	}
 	limit := b.maxBytes
-	if reqSpec.MaxBytes > 0 && reqSpec.MaxBytes < limit {
+	if reqSpec.MaxBytes > 0 && (limit <= 0 || reqSpec.MaxBytes < limit) {
 		limit = reqSpec.MaxBytes
 	}
 	timeout := 5 * time.Minute
@@ -607,8 +610,12 @@ func (b *AttachmentBridge) luaDownloadStart(s *moelua.State, args []moelua.Value
 		var bodyReader io.Reader = &idleResetReader{r: resp.Body, timer: idleTimer, timeout: timeout}
 		if reqSpec.Decrypt != nil {
 			padSize := reqSpec.Decrypt.PaddingBlockSize
-			cipherCap := limit + int64(padSize)*2 + aes.BlockSize
-			dec, decErr := newAESCBCDecryptReader(io.LimitReader(bodyReader, cipherCap), reqSpec.Decrypt.Key, reqSpec.Decrypt.IV, padSize)
+			cipherSrc := bodyReader
+			if limit > 0 {
+				cipherCap := limit + int64(padSize)*2 + aes.BlockSize
+				cipherSrc = io.LimitReader(bodyReader, cipherCap)
+			}
+			dec, decErr := newAESCBCDecryptReader(cipherSrc, reqSpec.Decrypt.Key, reqSpec.Decrypt.IV, padSize)
 			if decErr != nil {
 				luatask.ResolveErr(resolve, fmt.Errorf("host.attachments.download: %w", decErr))
 				return

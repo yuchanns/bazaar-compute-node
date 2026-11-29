@@ -38,6 +38,8 @@ type Store struct {
 	locksMu sync.Mutex
 	locks   map[string]*keyLockEntry
 
+	seqMu sync.Mutex
+
 	freshMu   sync.Mutex
 	freshness map[string]int64
 
@@ -164,21 +166,39 @@ type queryRunner interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
+type readQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
 func execSQL(ctx context.Context, db *storage.DB, q queryRunner, query string, args ...any) (sql.Result, error) {
-	return q.ExecContext(ctx, db.Rebind(query), args...)
+	res, err := q.ExecContext(ctx, db.Rebind(query), args...)
+	return res, storage.ClassifyError(err)
 }
 
-func querySQL(ctx context.Context, db *storage.DB, q queryRunner, query string, args ...any) (*sql.Rows, error) {
-	return q.QueryContext(ctx, db.Rebind(query), args...)
+func querySQL(ctx context.Context, db *storage.DB, q readQuerier, query string, args ...any) (*sql.Rows, error) {
+	rows, err := q.QueryContext(ctx, db.Rebind(query), args...)
+	return rows, storage.ClassifyError(err)
 }
 
-func queryRowSQL(ctx context.Context, db *storage.DB, q queryRunner, query string, args ...any) *sql.Row {
+func queryRowSQL(ctx context.Context, db *storage.DB, q readQuerier, query string, args ...any) *sql.Row {
 	return q.QueryRowContext(ctx, db.Rebind(query), args...)
 }
 
 const conversationSelectCols = `id, agent_id, channel_id, target, conversation_key, provider_target, parent_conversation_id,
 	kind, display_name, target_handle, target_handle_key, channel_identity,
 	review_status, following, delivered_seq, latest_seq, last_inbound_at, last_outbound_at, created_at, updated_at`
+
+func decodeRequiredBool(name string, v int) (bool, error) {
+	switch v {
+	case 0:
+		return false, nil
+	case 1:
+		return true, nil
+	default:
+		return false, fmt.Errorf("conversation: invalid boolean column %s=%d", name, v)
+	}
+}
 
 func scanConversation(scanner interface{ Scan(...any) error }) (Conversation, error) {
 	var c Conversation
@@ -192,42 +212,113 @@ func scanConversation(scanner interface{ Scan(...any) error }) (Conversation, er
 	if err != nil {
 		return Conversation{}, err
 	}
-	c.Following = following != 0
+	b, err := decodeRequiredBool("following", following)
+	if err != nil {
+		return Conversation{}, err
+	}
+	c.Following = b
+	switch c.ReviewStatus {
+	case ReviewPending, ReviewApproved, ReviewDenied:
+	default:
+		return Conversation{}, fmt.Errorf("conversation: invalid review_status %q", c.ReviewStatus)
+	}
 	return c, nil
 }
 
 const messageSelectCols = `id, conversation_id, agent_id, seq, target, provider_msg_id, provider_msg_ids_json,
 	sender_id, sender_handle, sender_name, sender_type, body, reply_to_id, edit_of_id, edit_version,
-	mentions_agent, notifies_runtime, is_outbound, delivery_state, error_message, metadata_json, created_at`
+	mentions_agent, notifies_runtime, is_outbound, delivery_state, error_message, metadata_json,
+	provider_time_ms, received_at_ms, provider_attempted_at_ms, completed_at_ms, provider_receipt_ref, error_kind, created_at`
+
+func nullableInt64Ptr(v sql.NullInt64) *int64 {
+	if !v.Valid {
+		return nil
+	}
+	val := v.Int64
+	return &val
+}
+
+func int64PtrToSQL(v *int64) any {
+	if v == nil {
+		return nil
+	}
+	return *v
+}
+
+func decodeMetadataJSON(raw string) (map[string]any, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "{}" {
+		return nil, nil
+	}
+	var decoded any
+	if err := json.Unmarshal([]byte(trimmed), &decoded); err != nil {
+		return nil, fmt.Errorf("conversation: invalid metadata_json: %w", err)
+	}
+	obj, ok := decoded.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("conversation: metadata_json must be a JSON object")
+	}
+	return obj, nil
+}
+
+func decodeProviderIDsJSON(raw string) ([]string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "[]" {
+		return nil, nil
+	}
+	var ids []string
+	if err := json.Unmarshal([]byte(trimmed), &ids); err != nil {
+		return nil, fmt.Errorf("conversation: invalid provider_msg_ids_json: %w", err)
+	}
+	return ids, nil
+}
 
 func scanMessage(scanner interface{ Scan(...any) error }) (Message, error) {
 	var m Message
 	var providerIDsJSON, metadataJSON string
 	var mentions, notifies, outbound int
+	var provTime, recvAt, attemptedAt, completedAt sql.NullInt64
 	err := scanner.Scan(
 		&m.ID, &m.ConversationID, &m.AgentID, &m.Seq, &m.Target, &m.ProviderMsgID, &providerIDsJSON,
 		&m.SenderID, &m.SenderHandle, &m.SenderName, &m.SenderType, &m.Body, &m.ReplyToID, &m.EditOfID, &m.EditVersion,
-		&mentions, &notifies, &outbound, &m.DeliveryState, &m.ErrorMessage, &metadataJSON, &m.CreatedAt,
+		&mentions, &notifies, &outbound, &m.DeliveryState, &m.ErrorMessage, &metadataJSON,
+		&provTime, &recvAt, &attemptedAt, &completedAt, &m.ProviderReceiptRef, &m.ErrorKind, &m.CreatedAt,
 	)
 	if err != nil {
 		return Message{}, err
 	}
-	m.MentionsAgent = mentions != 0
-	m.NotifiesRuntime = notifies != 0
-	m.IsOutbound = outbound != 0
-	if providerIDsJSON != "" && providerIDsJSON != "[]" {
-		_ = json.Unmarshal([]byte(providerIDsJSON), &m.ProviderMsgIDs)
+	var bErr error
+	if m.MentionsAgent, bErr = decodeRequiredBool("mentions_agent", mentions); bErr != nil {
+		return Message{}, bErr
 	}
+	if m.NotifiesRuntime, bErr = decodeRequiredBool("notifies_runtime", notifies); bErr != nil {
+		return Message{}, bErr
+	}
+	if m.IsOutbound, bErr = decodeRequiredBool("is_outbound", outbound); bErr != nil {
+		return Message{}, bErr
+	}
+	m.ProviderTimeMs = nullableInt64Ptr(provTime)
+	m.ReceivedAtMs = nullableInt64Ptr(recvAt)
+	m.ProviderAttemptedAtMs = nullableInt64Ptr(attemptedAt)
+	m.CompletedAtMs = nullableInt64Ptr(completedAt)
+
+	ids, err := decodeProviderIDsJSON(providerIDsJSON)
+	if err != nil {
+		return Message{}, err
+	}
+	m.ProviderMsgIDs = ids
 	if len(m.ProviderMsgIDs) == 0 && m.ProviderMsgID != "" {
 		m.ProviderMsgIDs = []string{m.ProviderMsgID}
 	}
-	if metadataJSON != "" && metadataJSON != "{}" {
-		_ = json.Unmarshal([]byte(metadataJSON), &m.Metadata)
+	meta, err := decodeMetadataJSON(metadataJSON)
+	if err != nil {
+		return Message{}, err
 	}
+	m.Metadata = meta
 	return m, nil
 }
 
-func encodeProviderIDs(ids []string) string {
+func encodeProviderIDs(ids []string) (string, error) {
 	cleaned := make([]string, 0, len(ids))
 	for _, id := range ids {
 		id = strings.TrimSpace(id)
@@ -236,24 +327,24 @@ func encodeProviderIDs(ids []string) string {
 		}
 	}
 	if len(cleaned) == 0 {
-		return "[]"
+		return "[]", nil
 	}
 	b, err := json.Marshal(cleaned)
 	if err != nil {
-		return "[]"
+		return "", fmt.Errorf("conversation: encode provider_msg_ids: %w", err)
 	}
-	return string(b)
+	return string(b), nil
 }
 
-func encodeJSONMap(m map[string]any) string {
+func encodeJSONMap(m map[string]any) (string, error) {
 	if len(m) == 0 {
-		return "{}"
+		return "{}", nil
 	}
 	b, err := json.Marshal(m)
 	if err != nil {
-		return "{}"
+		return "", fmt.Errorf("conversation: encode metadata_json: %w", err)
 	}
-	return string(b)
+	return string(b), nil
 }
 
 func boolToInt(b bool) int {
@@ -272,7 +363,7 @@ func (s *Store) GetConversation(ctx context.Context, agentID, convID string) (*C
 	return s.getConversationQ(ctx, db, db.SQL, agentID, convID)
 }
 
-func (s *Store) getConversationQ(ctx context.Context, db *storage.DB, q queryRunner, agentID, convID string) (*Conversation, error) {
+func (s *Store) getConversationQ(ctx context.Context, db *storage.DB, q readQuerier, agentID, convID string) (*Conversation, error) {
 	var row *sql.Row
 	if agentID != "" {
 		row = queryRowSQL(ctx, db, q,
@@ -304,7 +395,7 @@ func (s *Store) GetConversationByKey(ctx context.Context, agentID, channelID, co
 	return s.getConversationByKeyQ(ctx, db, db.SQL, agentID, channelID, convKey)
 }
 
-func (s *Store) getConversationByKeyQ(ctx context.Context, db *storage.DB, q queryRunner, agentID, channelID, convKey string) (*Conversation, error) {
+func (s *Store) getConversationByKeyQ(ctx context.Context, db *storage.DB, q readQuerier, agentID, channelID, convKey string) (*Conversation, error) {
 	row := queryRowSQL(ctx, db, q,
 		`SELECT `+conversationSelectCols+` FROM conversations WHERE agent_id = ? AND channel_id = ? AND conversation_key = ? LIMIT 1`,
 		agentID, channelID, convKey,
@@ -371,15 +462,9 @@ func (s *Store) DisplayTargetFor(ctx context.Context, c Conversation) (string, e
 	return s.displayTargetQ(ctx, db, db.SQL, c)
 }
 
-func (s *Store) displayTargetQ(ctx context.Context, db *storage.DB, q queryRunner, c Conversation) (string, error) {
+func (s *Store) displayTargetQ(ctx context.Context, db *storage.DB, q readQuerier, c Conversation) (string, error) {
 	if c.Kind != KindDM {
-		if strings.TrimSpace(c.DisplayName) != "" {
-			return "#" + strings.TrimSpace(c.DisplayName) + ":" + c.ID, nil
-		}
-		if strings.TrimSpace(c.Target) != "" {
-			return c.Target, nil
-		}
-		return "group:" + c.ID, nil
+		return DisplayTarget(c.Kind, c.ID, c.DisplayName, "", true), nil
 	}
 	handle := strings.TrimSpace(strings.TrimPrefix(c.TargetHandle, "@"))
 	handleKey := strings.ToLower(handle)
@@ -414,7 +499,7 @@ func (s *Store) ResolveTargets(ctx context.Context, agentID, rawTarget string) (
 	return s.resolveTargetsQ(ctx, db, db.SQL, agentID, rawTarget)
 }
 
-func (s *Store) resolveTargetsQ(ctx context.Context, db *storage.DB, q queryRunner, agentID, rawTarget string) ([]Conversation, error) {
+func (s *Store) resolveTargetsQ(ctx context.Context, db *storage.DB, q readQuerier, agentID, rawTarget string) ([]Conversation, error) {
 	raw := strings.TrimSpace(rawTarget)
 	if raw == "" {
 		return nil, &CommandError{Code: "TARGET_REQUIRED", Message: "target must be a non-empty string"}
@@ -505,7 +590,15 @@ func (s *Store) resolveTargetsQ(ctx context.Context, db *storage.DB, q queryRunn
 
 // ResolveTarget resolves rawTarget to a single conversation, failing on ambiguity.
 func (s *Store) ResolveTarget(ctx context.Context, agentID, rawTarget string) (*Conversation, error) {
-	targets, err := s.ResolveTargets(ctx, agentID, rawTarget)
+	db, err := s.db(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.resolveTargetQ(ctx, db, db.SQL, agentID, rawTarget)
+}
+
+func (s *Store) resolveTargetQ(ctx context.Context, db *storage.DB, q readQuerier, agentID, rawTarget string) (*Conversation, error) {
+	targets, err := s.resolveTargetsQ(ctx, db, q, agentID, rawTarget)
 	if err != nil {
 		return nil, err
 	}
@@ -527,7 +620,7 @@ func (s *Store) GetMessage(ctx context.Context, agentID, msgID string) (*Message
 	return s.getMessageQ(ctx, db, db.SQL, agentID, msgID)
 }
 
-func (s *Store) getMessageQ(ctx context.Context, db *storage.DB, q queryRunner, agentID, msgID string) (*Message, error) {
+func (s *Store) getMessageQ(ctx context.Context, db *storage.DB, q readQuerier, agentID, msgID string) (*Message, error) {
 	var row *sql.Row
 	if agentID != "" {
 		row = queryRowSQL(ctx, db, q,
@@ -555,13 +648,13 @@ func (s *Store) getMessageQ(ctx context.Context, db *storage.DB, q queryRunner, 
 	return &m, nil
 }
 
-func (s *Store) loadAttachments(ctx context.Context, db *storage.DB, q queryRunner, msgs []Message) error {
+func (s *Store) loadAttachments(ctx context.Context, db *storage.DB, q readQuerier, msgs []Message) error {
 	return s.attachMessagesQ(ctx, db, q, msgs, func(i int, atts []Attachment) {
 		msgs[i].Attachments = atts
 	})
 }
 
-func (s *Store) attachMessagesQ(ctx context.Context, db *storage.DB, q queryRunner, msgs []Message, assign func(int, []Attachment)) error {
+func (s *Store) attachMessagesQ(ctx context.Context, db *storage.DB, q readQuerier, msgs []Message, assign func(int, []Attachment)) error {
 	if len(msgs) == 0 {
 		return nil
 	}
@@ -576,11 +669,11 @@ func (s *Store) attachMessagesQ(ctx context.Context, db *storage.DB, q queryRunn
 		idxByID[m.ID] = append(idxByID[m.ID], i)
 	}
 	rows, err := querySQL(ctx, db, q,
-		`SELECT id, message_id, conversation_id, attachment_id, filename, content_type,
+		`SELECT id, message_id, conversation_id, attachment_id, ordinal, filename, kind, content_type,
 		        size_bytes, sha256, local_path, status, error_reason, created_at
 		 FROM message_attachments
 		 WHERE message_id IN (`+strings.Join(placeholders, ",")+`)
-		 ORDER BY created_at ASC, id ASC`,
+		 ORDER BY ordinal ASC, id ASC`,
 		args...,
 	)
 	if err != nil {
@@ -592,7 +685,7 @@ func (s *Store) attachMessagesQ(ctx context.Context, db *storage.DB, q queryRunn
 	for rows.Next() {
 		var a Attachment
 		if err := rows.Scan(
-			&a.ID, &a.MessageID, &a.ConversationID, &a.AttachmentID, &a.Filename, &a.ContentType,
+			&a.ID, &a.MessageID, &a.ConversationID, &a.AttachmentID, &a.Ordinal, &a.Filename, &a.Kind, &a.ContentType,
 			&a.SizeBytes, &a.SHA256, &a.LocalPath, &a.Status, &a.ErrorReason, &a.CreatedAt,
 		); err != nil {
 			return err
@@ -604,7 +697,18 @@ func (s *Store) attachMessagesQ(ctx context.Context, db *storage.DB, q queryRunn
 	}
 	for msgID, atts := range grouped {
 		for _, idx := range idxByID[msgID] {
-			assign(idx, atts)
+			// Hydrate optional lazy remoteRef metadata from the owning message.
+			if rawRefs, ok := msgs[idx].Metadata["attachment_remote_refs"].(map[string]any); ok && len(rawRefs) > 0 {
+				cloned := slices.Clone(atts)
+				for ai := range cloned {
+					if refMap, ok := rawRefs[cloned[ai].ID].(map[string]any); ok {
+						cloned[ai].RemoteRef = refMap
+					}
+				}
+				assign(idx, cloned)
+			} else {
+				assign(idx, atts)
+			}
 		}
 	}
 	return nil
@@ -617,15 +721,15 @@ func (s *Store) GetAttachment(ctx context.Context, attID string) (Attachment, bo
 		return Attachment{}, false, err
 	}
 	var a Attachment
-	err = queryRowSQL(ctx, db, db.SQL,
-		`SELECT id, message_id, conversation_id, attachment_id, filename, content_type,
+	err = queryRowSQL(ctx, db, db.Reader(),
+		`SELECT id, message_id, conversation_id, attachment_id, ordinal, filename, kind, content_type,
 		        size_bytes, sha256, local_path, status, error_reason, created_at
 		 FROM message_attachments
 		 WHERE id = ? OR attachment_id = ?
 		 LIMIT 1`,
 		attID, attID,
 	).Scan(
-		&a.ID, &a.MessageID, &a.ConversationID, &a.AttachmentID, &a.Filename, &a.ContentType,
+		&a.ID, &a.MessageID, &a.ConversationID, &a.AttachmentID, &a.Ordinal, &a.Filename, &a.Kind, &a.ContentType,
 		&a.SizeBytes, &a.SHA256, &a.LocalPath, &a.Status, &a.ErrorReason, &a.CreatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -635,6 +739,35 @@ func (s *Store) GetAttachment(ctx context.Context, attID string) (Attachment, bo
 		return Attachment{}, false, err
 	}
 	return a, true, nil
+}
+
+// ListReferencedAttachmentPaths returns all non-empty workspace-relative local_path values
+// referenced by attachments belonging to agentID (used for 0.3 startup orphan reconciliation, F18).
+func (s *Store) ListReferencedAttachmentPaths(ctx context.Context, agentID string) ([]string, error) {
+	db, err := s.db(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := querySQL(ctx, db, db.Reader(),
+		`SELECT DISTINCT a.local_path
+		 FROM message_attachments a
+		 JOIN messages m ON m.id = a.message_id
+		 WHERE m.agent_id = ? AND a.local_path != ''`,
+		agentID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
 }
 
 // UpdateAttachment updates status, local path, size, sha256, and error reason for an attachment.
@@ -709,26 +842,21 @@ func requireApproved(c Conversation, rawTarget string) error {
 	return nil
 }
 
-func (s *Store) nextSeqTx(ctx context.Context, db *storage.DB, tx *sql.Tx, convID string) (int64, error) {
-	if db.SupportsForUpdate() {
-		// Serialize sequence allocation across pooled PostgreSQL/MySQL connections by row-locking the parent conversation.
-		var ignored int64
-		if err := queryRowSQL(ctx, db, tx,
-			`SELECT latest_seq FROM conversations WHERE id = ? FOR UPDATE`,
-			convID,
-		).Scan(&ignored); err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return 0, err
-		}
-	}
+// nextSeqTx allocates a globally unique, monotonically increasing message sequence number
+// across ALL conversations (0.3 F37 parity).
+func (s *Store) nextSeqTx(ctx context.Context, db *storage.DB, tx *sql.Tx, _ string) (int64, error) {
+	s.seqMu.Lock()
+	defer s.seqMu.Unlock()
 	var next int64
 	err := queryRowSQL(ctx, db, tx,
-		`SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE conversation_id = ?`,
-		convID,
+		`SELECT COALESCE(MAX(seq), 0) + 1 FROM messages`,
 	).Scan(&next)
 	return next, err
 }
 
-func (s *Store) resolveReferencedMessagesQ(ctx context.Context, db *storage.DB, q queryRunner, convID string, msgs []Message, displayTarget string) ([]Message, error) {
+// resolveReferencedMessagesQ resolves reply_to_id references outside msgs (0.3 F38 parity:
+// ONLY reply_to_id, never edit_of_id; returns an error if a referenced message is missing).
+func (s *Store) resolveReferencedMessagesQ(ctx context.Context, db *storage.DB, q readQuerier, convID string, msgs []Message, displayTarget string) ([]Message, error) {
 	if len(msgs) == 0 {
 		return nil, nil
 	}
@@ -739,19 +867,18 @@ func (s *Store) resolveReferencedMessagesQ(ctx context.Context, db *storage.DB, 
 	var wantIDs []string
 	seenWant := make(map[string]struct{})
 	for _, m := range msgs {
-		for _, refID := range []string{m.ReplyToID, m.EditOfID} {
-			if refID == "" {
-				continue
-			}
-			if _, ok := present[refID]; ok {
-				continue
-			}
-			if _, dup := seenWant[refID]; dup {
-				continue
-			}
-			seenWant[refID] = struct{}{}
-			wantIDs = append(wantIDs, refID)
+		refID := m.ReplyToID
+		if refID == "" {
+			continue
 		}
+		if _, ok := present[refID]; ok {
+			continue
+		}
+		if _, dup := seenWant[refID]; dup {
+			continue
+		}
+		seenWant[refID] = struct{}{}
+		wantIDs = append(wantIDs, refID)
 	}
 	if len(wantIDs) == 0 {
 		return nil, nil
@@ -761,12 +888,12 @@ func (s *Store) resolveReferencedMessagesQ(ctx context.Context, db *storage.DB, 
 		row := queryRowSQL(ctx, db, q,
 			`SELECT `+messageSelectCols+` FROM messages
 			 WHERE conversation_id = ? AND id = ?
-			   AND (is_outbound = 0 OR delivery_state IN ('', 'sent', 'queued'))`,
+			   AND (is_outbound = 0 OR delivery_state IN ('sent', 'queued'))`,
 			convID, refID,
 		)
 		m, err := scanMessage(row)
 		if errors.Is(err, sql.ErrNoRows) {
-			continue
+			return nil, fmt.Errorf("conversation: referenced reply_to message not found: %s", refID)
 		}
 		if err != nil {
 			return nil, err

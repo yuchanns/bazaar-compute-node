@@ -286,6 +286,9 @@ func (d *Dialect) Migrate(ctx context.Context, db *sql.DB) error {
 		}
 	}
 	if appliedVersion < currentSchemaVersion {
+		if err := normalizeLegacyDataTx(ctx, tx); err != nil {
+			return fmt.Errorf("%w: normalize legacy data failed: %w", storage.ErrMigration, err)
+		}
 		for _, dropStmt := range []string{
 			`DROP INDEX IF EXISTS idx_messages_provider_dedup`,
 			`DROP INDEX IF EXISTS idx_reminders_status_fire`,
@@ -369,6 +372,93 @@ func ensureColumnTx(ctx context.Context, tx *sql.Tx, u columnUpgrade) error {
 	return nil
 }
 
+func normalizeLegacyDataTx(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, `UPDATE message_attachments SET status = 'downloading' WHERE status = 'pending'`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE messages SET edit_version = '' WHERE edit_version = 0 OR edit_version = '0'`); err != nil {
+		return err
+	}
+	var total, distinct int64
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*), COUNT(DISTINCT seq) FROM messages`).Scan(&total, &distinct); err != nil {
+		return err
+	}
+	if total > distinct {
+		rows, err := tx.QueryContext(ctx, `SELECT id, conversation_id, seq FROM messages ORDER BY created_at ASC, seq ASC, id ASC`)
+		if err != nil {
+			return err
+		}
+		type rowRec struct {
+			id     string
+			convID string
+			oldSeq int64
+		}
+		var recs []rowRec
+		for rows.Next() {
+			var r rowRec
+			if err := rows.Scan(&r.id, &r.convID, &r.oldSeq); err != nil {
+				rows.Close()
+				return err
+			}
+			recs = append(recs, r)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+
+		cRows, err := tx.QueryContext(ctx, `SELECT id, delivered_seq, latest_seq FROM conversations`)
+		if err != nil {
+			return err
+		}
+		type convCursor struct {
+			delivered int64
+			latest    int64
+		}
+		cursors := make(map[string]convCursor)
+		for cRows.Next() {
+			var cid string
+			var d, l int64
+			if err := cRows.Scan(&cid, &d, &l); err != nil {
+				cRows.Close()
+				return err
+			}
+			cursors[cid] = convCursor{delivered: d, latest: l}
+		}
+		if err := cRows.Err(); err != nil {
+			cRows.Close()
+			return err
+		}
+		cRows.Close()
+
+		newDelivered := make(map[string]int64, len(cursors))
+		newLatest := make(map[string]int64, len(cursors))
+		if _, err := tx.ExecContext(ctx, `UPDATE messages SET seq = -rowid`); err != nil {
+			return err
+		}
+		for i, r := range recs {
+			newSeq := int64(i + 1)
+			if _, err := tx.ExecContext(ctx, `UPDATE messages SET seq = ? WHERE id = ?`, newSeq, r.id); err != nil {
+				return err
+			}
+			cur := cursors[r.convID]
+			if cur.delivered > 0 && r.oldSeq <= cur.delivered && newSeq > newDelivered[r.convID] {
+				newDelivered[r.convID] = newSeq
+			}
+			if newSeq > newLatest[r.convID] {
+				newLatest[r.convID] = newSeq
+			}
+		}
+		for cid := range cursors {
+			if _, err := tx.ExecContext(ctx, `UPDATE conversations SET delivered_seq = ?, latest_seq = ? WHERE id = ?`, newDelivered[cid], newLatest[cid], cid); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func coreTableStatements() []string {
 	return []string{
 		`CREATE TABLE IF NOT EXISTS conversations (
@@ -398,7 +488,7 @@ func coreTableStatements() []string {
 			id TEXT PRIMARY KEY,
 			conversation_id TEXT NOT NULL,
 			agent_id TEXT NOT NULL,
-			seq INTEGER NOT NULL CHECK (seq > 0),
+			seq INTEGER NOT NULL UNIQUE CHECK (seq > 0),
 			target TEXT NOT NULL,
 			provider_msg_id TEXT NOT NULL DEFAULT '',
 			provider_msg_ids_json TEXT NOT NULL DEFAULT '[]',
@@ -409,7 +499,7 @@ func coreTableStatements() []string {
 			body TEXT NOT NULL DEFAULT '',
 			reply_to_id TEXT NOT NULL DEFAULT '',
 			edit_of_id TEXT NOT NULL DEFAULT '',
-			edit_version INTEGER NOT NULL DEFAULT 0,
+			edit_version TEXT NOT NULL DEFAULT '',
 			mentions_agent INTEGER NOT NULL DEFAULT 0 CHECK (mentions_agent IN (0, 1)),
 			notifies_runtime INTEGER NOT NULL DEFAULT 1 CHECK (notifies_runtime IN (0, 1)),
 			is_outbound INTEGER NOT NULL DEFAULT 0 CHECK (is_outbound IN (0, 1)),
@@ -438,7 +528,7 @@ func coreTableStatements() []string {
 			size_bytes INTEGER NOT NULL DEFAULT 0,
 			sha256 TEXT NOT NULL DEFAULT '',
 			local_path TEXT NOT NULL DEFAULT '',
-			status TEXT NOT NULL DEFAULT 'downloading',
+			status TEXT NOT NULL DEFAULT 'downloading' CHECK (status IN ('downloading', 'ready', 'failed')),
 			error_reason TEXT NOT NULL DEFAULT '',
 			created_at INTEGER NOT NULL
 		)`,
@@ -517,6 +607,7 @@ func coreIndexStatements() []string {
 		`CREATE INDEX IF NOT EXISTS idx_conversations_agent_target ON conversations (agent_id, target)`,
 		`CREATE INDEX IF NOT EXISTS idx_conversations_agent_key ON conversations (agent_id, channel_id, conversation_key)`,
 		`CREATE INDEX IF NOT EXISTS idx_conversations_handle ON conversations (agent_id, kind, target_handle_key)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_seq_unique ON messages (seq)`,
 		`CREATE INDEX IF NOT EXISTS idx_messages_conv_seq ON messages (conversation_id, seq)`,
 		`CREATE INDEX IF NOT EXISTS idx_messages_conv_notify ON messages (conversation_id, notifies_runtime, seq)`,
 		`CREATE INDEX IF NOT EXISTS idx_messages_agent_created ON messages (agent_id, created_at)`,

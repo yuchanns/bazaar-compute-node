@@ -213,10 +213,12 @@ func (d *Dispatcher) handleMessageSearch(ctx context.Context, claims ipc.Session
 		Query:               p.Query,
 		RawTarget:           p.Target,
 		Sender:              p.Sender,
+		SenderSet:           p.SenderSet,
 		AfterMs:             p.AfterMs,
 		BeforeMs:            p.BeforeMs,
 		Sort:                p.Sort,
 		Limit:               p.Limit,
+		LimitSet:            p.LimitSet,
 		Offset:              p.Offset,
 		ReviewStatus:        conversation.ReviewApproved,
 	})

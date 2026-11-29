@@ -71,9 +71,8 @@ func FormatAttachmentSuffix(atts []conversation.Attachment) string {
 		case "ready":
 			meta.WriteString("path:")
 			meta.WriteString(a.LocalPath)
-		case "downloading", "pending":
-			meta.WriteString("state:")
-			meta.WriteString(a.Status)
+		case "downloading":
+			meta.WriteString("state:downloading")
 		default:
 			meta.WriteString("state:failed, error:")
 			meta.WriteString(a.ErrorReason)
@@ -310,7 +309,7 @@ func FormatSearch(res *conversation.SearchResult) string {
 			plural = ""
 		}
 		if res.Query != "" {
-			fmt.Fprintf(&b, "Search results for: %q (%d result%s)\n\n", res.Query, shown, plural)
+			fmt.Fprintf(&b, "Search results for: \"%s\" (%d result%s)\n\n", res.Query, shown, plural)
 		} else {
 			fmt.Fprintf(&b, "Filtered message results (%d result%s)\n\n", shown, plural)
 		}

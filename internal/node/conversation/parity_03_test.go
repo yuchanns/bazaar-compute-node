@@ -118,8 +118,21 @@ func TestSendPerPartImmediatePersistenceAndMidSendQuotedReply03Parity(t *testing
 		t.Fatal("timed out waiting for chunk 1 delivery")
 	}
 
-	// While chunk 2 is STILL blocked in flight, inject a human quoted reply referencing prov-part-1.
-	// This MUST NOT deadlock on conv:<id> AND must resolve reply_to_message_id to chunk 1's local ID!
+	// While chunk 2 is STILL blocked in flight, verify chunk 1 is ALREADY persisted in SQLite
+	// via a concurrent snapshot read (SearchMessages does not take conv:<id>!) AND that
+	// concurrent RecordInbound serializes behind the shared conv:<id> lock held across transport.Send (F45).
+	midSearch, err := st.SearchMessages(ctx, conversation.SearchRequest{
+		AgentID:   "ag-1",
+		RawTarget: rec.Conversation.Target,
+		Query:     "Part one",
+	})
+	if err != nil {
+		t.Fatalf("mid-send SearchMessages: %v", err)
+	}
+	if len(midSearch.Hits) != 1 {
+		t.Fatalf("expected chunk 1 persisted immediately during in-flight send, got %+v", midSearch.Hits)
+	}
+
 	quoteDone := make(chan *conversation.RecordInboundResult, 1)
 	quoteErr := make(chan error, 1)
 	go func() {
@@ -140,13 +153,14 @@ func TestSendPerPartImmediatePersistenceAndMidSendQuotedReply03Parity(t *testing
 		quoteDone <- qrec
 	}()
 
-	var quoted *conversation.RecordInboundResult
+	// Under 0.3 F45 (shared ThreadConcurrency lock across _deliver), RecordInbound MUST wait
+	// until SendMessage finishes instead of interleaving mid-send.
 	select {
-	case err := <-quoteErr:
-		t.Fatalf("mid-send RecordInbound failed: %v", err)
-	case quoted = <-quoteDone:
-	case <-time.After(3 * time.Second):
-		t.Fatal("DEADLOCK: conv:<id> was held across transport.Send, blocking mid-send inbound reply")
+	case q := <-quoteDone:
+		t.Fatalf("expected RecordInbound to serialize behind in-flight SendMessage (F45), but completed early: %+v", q)
+	case qerr := <-quoteErr:
+		t.Fatalf("RecordInbound failed unexpectedly: %v", qerr)
+	case <-time.After(80 * time.Millisecond):
 	}
 
 	close(allowChunk2)
@@ -162,6 +176,15 @@ func TestSendPerPartImmediatePersistenceAndMidSendQuotedReply03Parity(t *testing
 	}
 	if sr.outcome == nil || sr.outcome.Status != conversation.DeliverySent || sr.outcome.MessageID == "" {
 		t.Fatalf("unexpected SendOutcome: %+v", sr.outcome)
+	}
+
+	var quoted *conversation.RecordInboundResult
+	select {
+	case err := <-quoteErr:
+		t.Fatalf("serialized RecordInbound failed: %v", err)
+	case quoted = <-quoteDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for serialized RecordInbound after SendMessage completed")
 	}
 
 	readRes, err := st.ReadHistory(ctx, "ag-1", "", rec.Conversation.Target, "", 20, conversation.ReviewApproved)

@@ -280,8 +280,26 @@ func runMessage(ctx context.Context, client *Client, args []string, stdin io.Rea
 		if rc := parseNoExtraArgs(fs, args[1:], stderr); rc >= 0 {
 			return rc
 		}
+		seenFlags := make(map[string]bool)
+		fs.Visit(func(f *flag.Flag) {
+			seenFlags[f.Name] = true
+		})
+		// Match 0.3 message.py:80-113 (F40): CLI validates limit [1,50], offset >= 0,
+		// case-sensitive sort choice, and parses explicit --after/--before even when empty.
+		if *limit < 1 || *limit > 50 {
+			fmt.Fprintln(stderr, FormatError(&ipc.RPCError{Code: "INVALID_LIMIT", Message: "search limit must be between 1 and 50"}))
+			return 2
+		}
+		if *offset < 0 {
+			fmt.Fprintln(stderr, FormatError(&ipc.RPCError{Code: "INVALID_OFFSET", Message: "offset must be a non-negative integer"}))
+			return 2
+		}
+		if *sortBy != "time" && *sortBy != "relevance" {
+			fmt.Fprintln(stderr, FormatError(&ipc.RPCError{Code: "INVALID_SORT", Message: "sort must be time or relevance"}))
+			return 2
+		}
 		var afterMs, beforeMs *int64
-		if strings.TrimSpace(*afterStr) != "" {
+		if seenFlags["after"] {
 			ms, err := parseSearchBound(*afterStr, false)
 			if err != nil {
 				fmt.Fprintln(stderr, FormatError(&ipc.RPCError{Code: "INVALID_TIME", Message: "Use an ISO 8601 date or datetime for --after."}))
@@ -289,7 +307,7 @@ func runMessage(ctx context.Context, client *Client, args []string, stdin io.Rea
 			}
 			afterMs = &ms
 		}
-		if strings.TrimSpace(*beforeStr) != "" {
+		if seenFlags["before"] {
 			ms, err := parseSearchBound(*beforeStr, true)
 			if err != nil {
 				fmt.Fprintln(stderr, FormatError(&ipc.RPCError{Code: "INVALID_TIME", Message: "Use an ISO 8601 date or datetime for --before."}))
@@ -299,14 +317,16 @@ func runMessage(ctx context.Context, client *Client, args []string, stdin io.Rea
 		}
 		var res conversation.SearchResult
 		if err := client.Call(ctx, MethodMessageSearch, MessageSearchParams{
-			Query:    *query,
-			Target:   *target,
-			Sender:   *sender,
-			AfterMs:  afterMs,
-			BeforeMs: beforeMs,
-			Sort:     *sortBy,
-			Limit:    *limit,
-			Offset:   *offset,
+			Query:     *query,
+			Target:    *target,
+			Sender:    *sender,
+			SenderSet: seenFlags["sender"],
+			AfterMs:   afterMs,
+			BeforeMs:  beforeMs,
+			Sort:      *sortBy,
+			Limit:     *limit,
+			LimitSet:  seenFlags["limit"],
+			Offset:    *offset,
 		}, &res); err != nil {
 			fmt.Fprintln(stderr, FormatError(err))
 			return 1

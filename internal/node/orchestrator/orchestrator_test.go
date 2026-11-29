@@ -2021,7 +2021,8 @@ func TestApprovingParentGroupWakesPendingChildTopic(t *testing.T) {
 		t.Fatalf("expected auto-created parent group, got %+v (err=%v)", parentConv, err)
 	}
 
-	// Approve ONLY the parent group via reviews.decide -> child topic must cascade to approved AND wake immediately!
+	// 0.3 parity (F47): approving ONLY the parent group must NOT cascade-approve already-existing
+	// pending topic 42; only newly seen topics created after parent approval inherit approval.
 	if _, err := orch.HandleControl(t.Context(), "reviews.decide", map[string]any{
 		"agentId":        agentID,
 		"conversationId": parentConv.ID,
@@ -2030,64 +2031,66 @@ func TestApprovingParentGroupWakesPendingChildTopic(t *testing.T) {
 		t.Fatalf("reviews.decide parent: %v", err)
 	}
 
+	time.Sleep(150 * time.Millisecond)
+	if got := len(harnSrv.turnList()); got != 0 {
+		t.Fatalf("expected existing pending topic 42 NOT to cascade-wake on parent approval (F47), got %d turns", got)
+	}
+	topic42, err := orch.ConversationStore().GetConversationByKey(t.Context(), agentID, "ch-1", "telegram:1:-10088:42")
+	if err != nil || topic42 == nil || topic42.ReviewStatus != conversation.ReviewPending {
+		t.Fatalf("expected existing pending topic 42 to stay pending (F47), got %+v err=%v", topic42, err)
+	}
+
+	// Explicitly approving topic 42 wakes its buffered message immediately.
+	if _, err := orch.HandleControl(t.Context(), "reviews.decide", map[string]any{
+		"agentId":        agentID,
+		"conversationId": topic42.ID,
+		"decision":       conversation.ReviewApproved,
+	}); err != nil {
+		t.Fatalf("reviews.decide topic42: %v", err)
+	}
+
 	waitUntil(t, 4*time.Second, func() bool {
 		bodyMu.Lock()
 		n := len(drainedBodies)
 		bodyMu.Unlock()
 		return len(harnSrv.turnList()) == 1 && n == 1
-	}, "cascaded child topic woke agent and drained message on parent approval")
+	}, "explicitly approved topic 42 woke agent and drained message")
 
 	bodyMu.Lock()
 	gotBodies := append([]string(nil), drainedBodies...)
 	bodyMu.Unlock()
 	if len(gotBodies) != 1 || gotBodies[0] != "hello from pending topic" {
-		t.Fatalf("expected cascaded child topic message drained, got %+v", gotBodies)
+		t.Fatalf("expected topic 42 message drained, got %+v", gotBodies)
 	}
 
-	// Verify silent inbound linking a migrated unlinked pending child under the already-approved parent
-	// activates and wakes the previously buffered message!
-	if _, err := orch.ConversationStore().RecordInbound(t.Context(), agentID, "ch-1", "bot-1", channel.InboundEvent{
-		Type:            "message",
-		Target:          "group:-10088:topic:77",
-		ConversationKey: "telegram:1:-10088:77",
-		Kind:            conversation.KindThread,
-		DisplayName:     "Forum Group / Topic 77",
-		ProviderMsgID:   "casc-mig-1",
-		SenderID:        "u1",
-		SenderHandle:    "alice",
-		SenderType:      conversation.SenderHuman,
-		Body:            "migrated buffered topic msg",
-		MentionsAgent:   true,
-	}, conversation.ReviewPending); err != nil {
-		t.Fatal(err)
-	}
+	// A BRAND NEW topic created under the already-approved parent inherits approved status and wakes immediately!
 	chSrv.push(map[string]any{
 		"type":                  "message",
-		"target":                "group:-10088:topic:77",
-		"conversationKey":       "telegram:1:-10088:77",
+		"target":                "group:-10088:topic:99",
+		"conversationKey":       "telegram:1:-10088:99",
 		"parentConversationKey": "telegram:1:-10088:0",
 		"parentTarget":          "group:-10088",
 		"parentDisplayName":     "Forum Group",
 		"kind":                  "thread",
-		"displayName":           "Forum Group / Topic 77",
-		"providerMsgId":         "casc-mig-silent",
+		"displayName":           "Forum Group / Topic 99",
+		"providerMsgId":         "new-topic-99-1",
 		"senderId":              "u1",
 		"senderHandle":          "alice",
 		"senderType":            "human",
-		"body":                  "silent quoted context",
-		"silent":                true,
+		"body":                  "brand new topic under approved parent",
+		"mentionsAgent":         true,
 	})
 	waitUntil(t, 4*time.Second, func() bool {
 		bodyMu.Lock()
 		n := len(drainedBodies)
 		bodyMu.Unlock()
 		return n == 2
-	}, "silent linking woke migrated pending topic's buffered message")
+	}, "new topic under approved parent inherited approval and woke agent")
 	bodyMu.Lock()
 	gotBodies = append([]string(nil), drainedBodies...)
 	bodyMu.Unlock()
-	if len(gotBodies) != 2 || gotBodies[1] != "migrated buffered topic msg" {
-		t.Fatalf("expected migrated buffered topic msg woken via silent promotion, got %+v", gotBodies)
+	if len(gotBodies) != 2 || gotBodies[1] != "brand new topic under approved parent" {
+		t.Fatalf("expected new topic 99 message drained, got %+v", gotBodies)
 	}
 }
 

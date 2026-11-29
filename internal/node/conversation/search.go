@@ -3,6 +3,7 @@ package conversation
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"regexp"
@@ -12,15 +13,16 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/storage"
 )
 
+var reSearchHighlightToken = regexp.MustCompile(`"[^"]+"|\S+`)
+
 // SearchMessages executes SQL-level message history search with strict 0.3 parity:
 //   - Max 5 whitespace-separated query fragments (all must match case-insensitively).
-//   - Limit in [1, 50] (default 20), offset >= 0.
-//   - Validates sender (`""` or `"@"` -> INVALID_SENDER), time range (after > before -> INVALID_TIME_RANGE),
-//     and requires at least one filter in agent-scoped (`dangerous_individual`) mode (SEARCH_FILTER_REQUIRED).
-//   - Supports sort="time" (default) and sort="relevance" (BM25 scoring over matched messages).
-//   - Builds 240-char preview snippets centered on earliest match with highlighted SnippetParts.
+//   - Limit in [1, 50] (default 20 when not explicitly set), offset >= 0.
+//   - Case-sensitive sort ("time" or "relevance"), explicit empty/whitespace sender rejection.
+//   - Executes target lookup, BM25 corpus stats, candidate query, and target display resolution
+//     inside a single snapshot read transaction (F43).
 func (s *Store) SearchMessages(ctx context.Context, req SearchRequest) (*SearchResult, error) {
-	if req.Limit == 0 {
+	if !req.LimitSet && req.Limit == 0 {
 		req.Limit = 20
 	}
 	if req.Limit < 1 || req.Limit > 50 {
@@ -29,7 +31,7 @@ func (s *Store) SearchMessages(ctx context.Context, req SearchRequest) (*SearchR
 	if req.Offset < 0 {
 		return nil, &CommandError{Code: "INVALID_OFFSET", Message: "offset must be a non-negative integer"}
 	}
-	sortMode := strings.ToLower(strings.TrimSpace(req.Sort))
+	sortMode := req.Sort
 	if sortMode == "" {
 		sortMode = "time"
 	}
@@ -44,7 +46,7 @@ func (s *Store) SearchMessages(ctx context.Context, req SearchRequest) (*SearchR
 	normQuery := strings.Join(fragments, " ")
 
 	sender := strings.TrimSpace(req.Sender)
-	if req.Sender != "" && (sender == "" || sender == "@") {
+	if (req.SenderSet || req.Sender != "") && (sender == "" || sender == "@") {
 		return nil, &CommandError{Code: "INVALID_SENDER", Message: "sender must be a handle, id, or self"}
 	}
 	if req.AfterMs != nil && req.BeforeMs != nil && *req.AfterMs > *req.BeforeMs {
@@ -79,86 +81,15 @@ func (s *Store) SearchMessages(ctx context.Context, req SearchRequest) (*SearchR
 		return nil, err
 	}
 
-	where := []string{
-		`m.agent_id = ?`,
-		`(m.is_outbound = 0 OR m.delivery_state IN ('', 'sent', 'queued'))`,
-	}
-	args := []any{req.AgentID}
-
-	if req.ScopeConversationID != "" {
-		where = append(where, `m.conversation_id = ?`)
-		args = append(args, req.ScopeConversationID)
-	}
-	if strings.TrimSpace(req.RawTarget) != "" {
-		conv, err := s.ResolveTarget(ctx, req.AgentID, req.RawTarget)
-		if err != nil {
-			return nil, err
-		}
-		if err := requireInReach(req.ScopeConversationID, conv.ID, req.RawTarget); err != nil {
-			return nil, err
-		}
-		if reviewFilter != "*" && conv.ReviewStatus != reviewFilter {
-			return nil, &CommandError{
-				Code:    "TARGET_NOT_FOUND",
-				Message: fmt.Sprintf("inbox target is not %s: %s", reviewFilter, req.RawTarget),
-			}
-		}
-		if req.ScopeConversationID == "" {
-			where = append(where, `m.conversation_id = ?`)
-			args = append(args, conv.ID)
-		}
-	}
-	if reviewFilter != "*" {
-		where = append(where, `c.review_status = ?`)
-		args = append(args, reviewFilter)
-	}
-	if sender == "self" {
-		where = append(where, `m.is_outbound = 1`)
-	} else if sender != "" {
-		tok := strings.TrimPrefix(sender, "@")
-		where = append(where, `m.is_outbound = 0 AND (`+db.LowerExpr("m.sender_handle")+` = ? OR m.sender_id = ?)`)
-		args = append(args, strings.ToLower(tok), tok)
-	}
-	if req.AfterMs != nil {
-		where = append(where, `m.created_at >= ?`)
-		args = append(args, *req.AfterMs)
-	}
-	if req.BeforeMs != nil {
-		where = append(where, `m.created_at <= ?`)
-		args = append(args, *req.BeforeMs)
-	}
-	// Preserve authorized corpus scope (target/sender/time/review filters WITHOUT query fragments)
-	// so BM25 IDF and average document length reflect the full scoped corpus, matching 0.3.
-	corpusWhere := slices.Clone(where)
-	corpusArgs := slices.Clone(args)
-
-	if len(fragments) > 0 {
-		handled := false
-		if ts, ok := db.Dialect.(storage.TextSearchDialect); ok {
-			if clause, tsArgs, okTS := ts.TextSearchPredicate("m", "body", fragments); okTS && strings.TrimSpace(clause) != "" {
-				where = append(where, "("+clause+")")
-				args = append(args, tsArgs...)
-				handled = true
-			}
-		}
-		if !handled {
-			lowerBody := db.LowerExpr("m.body")
-			for _, frag := range fragments {
-				where = append(where, lowerBody+` LIKE ? ESCAPE '!'`)
-				args = append(args, "%"+escapeLike(strings.ToLower(frag))+"%")
-			}
-		}
-	}
-
-	// Terms eligible for BM25 relevance ranking (matches 0.3: len >= 3; otherwise fall back to time).
+	// Terms eligible for BM25 relevance ranking: deduplicate case-sensitively on original
+	// fragments with len >= 3 (matching 0.3 repository/__init__.py:1585-1587, F34).
 	var terms []string
 	seenTerm := make(map[string]struct{})
 	for _, frag := range fragments {
 		if len([]rune(frag)) >= 3 {
-			low := strings.ToLower(frag)
-			if _, dup := seenTerm[low]; !dup {
-				seenTerm[low] = struct{}{}
-				terms = append(terms, low)
+			if _, dup := seenTerm[frag]; !dup {
+				seenTerm[frag] = struct{}{}
+				terms = append(terms, strings.ToLower(frag))
 			}
 		}
 	}
@@ -167,154 +98,244 @@ func (s *Store) SearchMessages(ctx context.Context, req SearchRequest) (*SearchR
 		effectiveSort = "time"
 	}
 
-	baseSelect := `SELECT m.id, m.conversation_id, m.agent_id, m.seq, m.target, m.provider_msg_id, m.provider_msg_ids_json,
-	                      m.sender_id, m.sender_handle, m.sender_name, m.sender_type, m.body, m.reply_to_id, m.edit_of_id, m.edit_version,
-	                      m.mentions_agent, m.notifies_runtime, m.is_outbound, m.delivery_state, m.error_message, m.metadata_json, m.created_at,
-	                      c.channel_id, c.kind, c.display_name, c.target_handle, c.target_handle_key
-	               FROM messages m
-	               JOIN conversations c ON c.id = m.conversation_id
-	               WHERE ` + strings.Join(where, " AND ")
+	var result *SearchResult
+	readOpts := storage.ReadOptions{
+		Snapshot:    true,
+		QueryBudget: req.QueryBudget,
+	}
+	err = db.Read(ctx, readOpts, func(rctx context.Context, q storage.Querier) error {
+		const searchTimeExpr = `COALESCE(m.provider_time_ms, m.received_at_ms, m.created_at)`
 
-	var (
-		cands   []searchCandidate
-		hasMore bool
-	)
+		where := []string{
+			`m.agent_id = ?`,
+			`(m.is_outbound = 0 OR m.delivery_state IN ('sent', 'queued'))`,
+		}
+		args := []any{req.AgentID}
 
-	if effectiveSort == "time" {
-		qArgs := append(slices.Clone(args), req.Limit+1, req.Offset)
-		rows, err := querySQL(ctx, db, db.SQL,
-			baseSelect+` ORDER BY m.created_at DESC, m.seq DESC LIMIT ? OFFSET ?`,
-			qArgs...,
+		if req.ScopeConversationID != "" {
+			where = append(where, `m.conversation_id = ?`)
+			args = append(args, req.ScopeConversationID)
+		}
+		if strings.TrimSpace(req.RawTarget) != "" {
+			conv, err := s.resolveTargetQ(rctx, db, q, req.AgentID, req.RawTarget)
+			if err != nil {
+				return err
+			}
+			if err := requireInReach(req.ScopeConversationID, conv.ID, req.RawTarget); err != nil {
+				return err
+			}
+			if reviewFilter != "*" && conv.ReviewStatus != reviewFilter {
+				return &CommandError{
+					Code:    "TARGET_NOT_FOUND",
+					Message: fmt.Sprintf("inbox target is not %s: %s", reviewFilter, req.RawTarget),
+				}
+			}
+			if req.ScopeConversationID == "" {
+				where = append(where, `m.conversation_id = ?`)
+				args = append(args, conv.ID)
+			}
+		}
+		if reviewFilter != "*" {
+			where = append(where, `c.review_status = ?`)
+			args = append(args, reviewFilter)
+		}
+		if sender == "self" {
+			where = append(where, `m.is_outbound = 1`)
+		} else if sender != "" {
+			tok := strings.TrimPrefix(sender, "@")
+			// Match 0.3 repository/__init__.py:1608-1640 (F34): only fall back to sender_id when sender_handle is empty.
+			where = append(where, `m.is_outbound = 0 AND (`+db.LowerExpr("m.sender_handle")+` = ? OR (m.sender_handle = '' AND m.sender_id = ?))`)
+			args = append(args, strings.ToLower(tok), tok)
+		}
+		if req.AfterMs != nil {
+			where = append(where, searchTimeExpr+` >= ?`)
+			args = append(args, *req.AfterMs)
+		}
+		if req.BeforeMs != nil {
+			where = append(where, searchTimeExpr+` <= ?`)
+			args = append(args, *req.BeforeMs)
+		}
+		// Preserve authorized corpus scope (target/sender/time/review filters WITHOUT query fragments)
+		// so BM25 IDF and average document length reflect the full scoped corpus, matching 0.3.
+		corpusWhere := slices.Clone(where)
+		corpusArgs := slices.Clone(args)
+
+		if len(fragments) > 0 {
+			handled := false
+			if ts, ok := db.Dialect.(storage.TextSearchDialect); ok {
+				if clause, tsArgs, okTS := ts.TextSearchPredicate("m", "body", fragments); okTS && strings.TrimSpace(clause) != "" {
+					where = append(where, "("+clause+")")
+					args = append(args, tsArgs...)
+					handled = true
+				}
+			}
+			if !handled {
+				lowerBody := db.LowerExpr("m.body")
+				for _, frag := range fragments {
+					where = append(where, lowerBody+` LIKE ? ESCAPE '!'`)
+					args = append(args, "%"+escapeLike(strings.ToLower(frag))+"%")
+				}
+			}
+		}
+
+		baseSelect := `SELECT ` + qualifiedMessageSelectCols + `,
+		                      ` + searchTimeExpr + ` AS search_at_ms,
+		                      c.channel_id, c.kind, c.display_name, c.target_handle, c.target_handle_key
+		               FROM messages m
+		               JOIN conversations c ON c.id = m.conversation_id
+		               WHERE ` + strings.Join(where, " AND ")
+
+		var (
+			cands   []searchCandidate
+			hasMore bool
 		)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			cand, scanErr := scanSearchCandidate(rows)
-			if scanErr != nil {
-				rows.Close()
-				return nil, scanErr
-			}
-			cands = append(cands, cand)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		rows.Close()
-		if len(cands) > req.Limit {
-			hasMore = true
-			cands = cands[:req.Limit]
-		}
-	} else {
-		// Relevance sort: compute BM25 corpus statistics (N, avgLen, df) across the full scoped
-		// corpus BEFORE query-fragment filtering so rare terms outweigh common terms (0.3 parity),
-		// then load and score matched candidates.
-		corpusStats, err := computeCorpusBM25Stats(ctx, db, corpusWhere, corpusArgs, terms)
-		if err != nil {
-			return nil, err
-		}
 
-		rows, err := querySQL(ctx, db, db.SQL,
-			baseSelect+` ORDER BY m.created_at DESC, m.seq DESC`,
-			args...,
-		)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			cand, scanErr := scanSearchCandidate(rows)
-			if scanErr != nil {
+		if effectiveSort == "time" {
+			qArgs := append(slices.Clone(args), req.Limit+1, req.Offset)
+			rows, err := querySQL(rctx, db, q,
+				baseSelect+` ORDER BY `+searchTimeExpr+` DESC, m.seq DESC LIMIT ? OFFSET ?`,
+				qArgs...,
+			)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				cand, scanErr := scanSearchCandidate(rows)
+				if scanErr != nil {
+					rows.Close()
+					return scanErr
+				}
+				cands = append(cands, cand)
+			}
+			if err := rows.Err(); err != nil {
 				rows.Close()
-				return nil, scanErr
+				return err
 			}
-			cands = append(cands, cand)
-		}
-		if err := rows.Err(); err != nil {
 			rows.Close()
-			return nil, err
-		}
-		rows.Close()
-
-		scoreBM25(cands, terms, corpusStats)
-		slices.SortFunc(cands, func(a, b searchCandidate) int {
-			if c := cmp.Compare(b.score, a.score); c != 0 {
-				return c
-			}
-			if c := cmp.Compare(b.msg.CreatedAt, a.msg.CreatedAt); c != 0 {
-				return c
-			}
-			return cmp.Compare(b.msg.Seq, a.msg.Seq)
-		})
-		if req.Offset >= len(cands) {
-			cands = nil
-		} else {
-			cands = cands[req.Offset:]
 			if len(cands) > req.Limit {
 				hasMore = true
 				cands = cands[:req.Limit]
 			}
-		}
-	}
+		} else {
+			// Relevance sort: compute BM25 corpus statistics (N, avgLen, df) across the full scoped
+			// corpus BEFORE query-fragment filtering so rare terms outweigh common terms (0.3 parity),
+			// then load and score matched candidates inside the same snapshot.
+			corpusStats, err := computeCorpusBM25Stats(rctx, db, q, corpusWhere, corpusArgs, terms)
+			if err != nil {
+				return err
+			}
 
-	targetCache := make(map[string]string, len(cands))
-	hits := make([]SearchHit, 0, len(cands))
-	for _, cand := range cands {
-		displayTarget, ok := targetCache[cand.msg.ConversationID]
-		if !ok {
-			conv := Conversation{
-				ID:              cand.msg.ConversationID,
-				AgentID:         cand.msg.AgentID,
+			rows, err := querySQL(rctx, db, q,
+				baseSelect+` ORDER BY `+searchTimeExpr+` DESC, m.seq DESC`,
+				args...,
+			)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				cand, scanErr := scanSearchCandidate(rows)
+				if scanErr != nil {
+					rows.Close()
+					return scanErr
+				}
+				cands = append(cands, cand)
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return err
+			}
+			rows.Close()
+
+			scoreBM25(cands, terms, corpusStats)
+			slices.SortFunc(cands, func(a, b searchCandidate) int {
+				if c := cmp.Compare(b.score, a.score); c != 0 {
+					return c
+				}
+				if c := cmp.Compare(b.searchAtMs, a.searchAtMs); c != 0 {
+					return c
+				}
+				return cmp.Compare(b.msg.Seq, a.msg.Seq)
+			})
+			if req.Offset >= len(cands) {
+				cands = nil
+			} else {
+				cands = cands[req.Offset:]
+				if len(cands) > req.Limit {
+					hasMore = true
+					cands = cands[:req.Limit]
+				}
+			}
+		}
+
+		targetCache := make(map[string]string, len(cands))
+		hits := make([]SearchHit, 0, len(cands))
+		for _, cand := range cands {
+			displayTarget, ok := targetCache[cand.msg.ConversationID]
+			if !ok {
+				conv := Conversation{
+					ID:              cand.msg.ConversationID,
+					AgentID:         cand.msg.AgentID,
+					Kind:            cand.kind,
+					DisplayName:     cand.displayName,
+					TargetHandle:    cand.targetHandle,
+					TargetHandleKey: cand.targetHandleKey,
+					Target:          cand.msg.Target,
+				}
+				var derr error
+				displayTarget, derr = s.displayTargetQ(rctx, db, q, conv)
+				if derr != nil {
+					// Match 0.3 repository/__init__.py:1849-1857 (F35): propagate target resolution errors.
+					return derr
+				}
+				targetCache[cand.msg.ConversationID] = displayTarget
+			}
+			snippet, parts := buildSnippet(cand.msg.Body, normQuery, fragments)
+			canonical := Conversation{ID: cand.msg.ConversationID, Kind: cand.kind}.CanonicalTarget()
+			hits = append(hits, SearchHit{
+				MessageID:       cand.msg.ID,
+				ConversationID:  cand.msg.ConversationID,
+				Target:          displayTarget,
+				CanonicalTarget: canonical,
+				ChannelID:       cand.channelID,
 				Kind:            cand.kind,
-				DisplayName:     cand.displayName,
-				TargetHandle:    cand.targetHandle,
-				TargetHandleKey: cand.targetHandleKey,
-				Target:          cand.msg.Target,
-			}
-			var derr error
-			displayTarget, derr = s.displayTargetQ(ctx, db, db.SQL, conv)
-			if derr != nil {
-				displayTarget = cand.msg.Target
-			}
-			targetCache[cand.msg.ConversationID] = displayTarget
+				IsOutbound:      cand.msg.IsOutbound,
+				SenderID:        cand.msg.SenderID,
+				SenderHandle:    cand.msg.SenderHandle,
+				SenderName:      cand.msg.SenderName,
+				SenderType:      cand.msg.SenderType,
+				AtMs:            cand.searchAtMs,
+				Body:            cand.msg.Body,
+				Snippet:         snippet,
+				Parts:           parts,
+			})
 		}
-		snippet, parts := buildSnippet(cand.msg.Body, fragments)
-		canonical := Conversation{ID: cand.msg.ConversationID, Kind: cand.kind}.CanonicalTarget()
-		hits = append(hits, SearchHit{
-			MessageID:       cand.msg.ID,
-			ConversationID:  cand.msg.ConversationID,
-			Target:          displayTarget,
-			CanonicalTarget: canonical,
-			ChannelID:       cand.channelID,
-			Kind:            cand.kind,
-			IsOutbound:      cand.msg.IsOutbound,
-			SenderID:        cand.msg.SenderID,
-			SenderHandle:    cand.msg.SenderHandle,
-			SenderName:      cand.msg.SenderName,
-			SenderType:      cand.msg.SenderType,
-			AtMs:            cand.msg.CreatedAt,
-			Body:            cand.msg.Body,
-			Snippet:         snippet,
-			Parts:           parts,
-		})
-	}
 
-	res := &SearchResult{
-		Query:   normQuery,
-		Sort:    effectiveSort,
-		Hits:    hits,
-		Offset:  req.Offset,
-		HasMore: hasMore,
+		res := &SearchResult{
+			Query:   normQuery,
+			Sort:    effectiveSort,
+			Hits:    hits,
+			Offset:  req.Offset,
+			HasMore: hasMore,
+		}
+		if hasMore {
+			next := req.Offset + len(hits)
+			res.NextOffset = &next
+		}
+		result = res
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, storage.ErrStorageQueryTimeout) {
+			return nil, &CommandError{Code: "SEARCH_TIMEOUT", Message: "message search timed out"}
+		}
+		return nil, err
 	}
-	if hasMore {
-		next := req.Offset + len(hits)
-		res.NextOffset = &next
-	}
-	return res, nil
+	return result, nil
 }
 
 type searchCandidate struct {
 	msg             Message
+	searchAtMs      int64
 	channelID       string
 	kind            string
 	displayName     string
@@ -327,20 +348,41 @@ func scanSearchCandidate(scanner interface{ Scan(...any) error }) (searchCandida
 	var out searchCandidate
 	var providerIDsJSON, metadataJSON string
 	var mentions, notifies, outbound int
+	var providerTimeMs, receivedAtMs, providerAttemptedAtMs, completedAtMs *int64
 	err := scanner.Scan(
 		&out.msg.ID, &out.msg.ConversationID, &out.msg.AgentID, &out.msg.Seq, &out.msg.Target,
 		&out.msg.ProviderMsgID, &providerIDsJSON,
 		&out.msg.SenderID, &out.msg.SenderHandle, &out.msg.SenderName, &out.msg.SenderType,
 		&out.msg.Body, &out.msg.ReplyToID, &out.msg.EditOfID, &out.msg.EditVersion,
-		&mentions, &notifies, &outbound, &out.msg.DeliveryState, &out.msg.ErrorMessage, &metadataJSON, &out.msg.CreatedAt,
+		&mentions, &notifies, &outbound, &out.msg.DeliveryState, &out.msg.ErrorMessage, &metadataJSON,
+		&providerTimeMs, &receivedAtMs, &providerAttemptedAtMs, &completedAtMs, &out.msg.ProviderReceiptRef, &out.msg.ErrorKind,
+		&out.msg.CreatedAt,
+		&out.searchAtMs,
 		&out.channelID, &out.kind, &out.displayName, &out.targetHandle, &out.targetHandleKey,
 	)
 	if err != nil {
 		return out, err
 	}
-	out.msg.MentionsAgent = mentions != 0
-	out.msg.NotifiesRuntime = notifies != 0
-	out.msg.IsOutbound = outbound != 0
+	var bErr error
+	if out.msg.MentionsAgent, bErr = decodeRequiredBool("messages.mentions_agent", mentions); bErr != nil {
+		return out, bErr
+	}
+	if out.msg.NotifiesRuntime, bErr = decodeRequiredBool("messages.notifies_runtime", notifies); bErr != nil {
+		return out, bErr
+	}
+	if out.msg.IsOutbound, bErr = decodeRequiredBool("messages.is_outbound", outbound); bErr != nil {
+		return out, bErr
+	}
+	out.msg.ProviderTimeMs = providerTimeMs
+	out.msg.ReceivedAtMs = receivedAtMs
+	out.msg.ProviderAttemptedAtMs = providerAttemptedAtMs
+	out.msg.CompletedAtMs = completedAtMs
+	if out.msg.ProviderMsgIDs, err = decodeProviderIDsJSON(providerIDsJSON); err != nil {
+		return out, err
+	}
+	if out.msg.Metadata, err = decodeMetadataJSON(metadataJSON); err != nil {
+		return out, err
+	}
 	return out, nil
 }
 
@@ -353,6 +395,7 @@ type bm25CorpusStats struct {
 func computeCorpusBM25Stats(
 	ctx context.Context,
 	db *storage.DB,
+	q readQuerier,
 	corpusWhere []string,
 	corpusArgs []any,
 	terms []string,
@@ -363,7 +406,7 @@ func computeCorpusBM25Stats(
 	if len(terms) == 0 {
 		return stats, nil
 	}
-	rows, err := querySQL(ctx, db, db.SQL,
+	rows, err := querySQL(ctx, db, q,
 		`SELECT m.body FROM messages m JOIN conversations c ON c.id = m.conversation_id WHERE `+strings.Join(corpusWhere, " AND "),
 		corpusArgs...,
 	)
@@ -441,15 +484,14 @@ func scoreBM25(cands []searchCandidate, terms []string, stats bm25CorpusStats) {
 	}
 }
 
-func buildSnippet(rawBody string, fragments []string) (string, []SnippetPart) {
+func buildSnippet(rawBody string, normQuery string, fragments []string) (string, []SnippetPart) {
 	collapsed := strings.Join(strings.Fields(rawBody), " ")
 	runes := []rune(collapsed)
 	if len(runes) == 0 {
 		return "", nil
 	}
-	// Find earliest rune index of any fragment (case-insensitive via regexp on original text).
+	// Find earliest rune index of any query fragment (0.3 repository/__init__.py:1857).
 	firstPos := -1
-	res := make([]*regexp.Regexp, 0, len(fragments))
 	for _, frag := range fragments {
 		if frag == "" {
 			continue
@@ -458,7 +500,6 @@ func buildSnippet(rawBody string, fragments []string) (string, []SnippetPart) {
 		if err != nil {
 			continue
 		}
-		res = append(res, re)
 		if loc := re.FindStringIndex(collapsed); loc != nil {
 			rPos := len([]rune(collapsed[:loc[0]]))
 			if firstPos < 0 || rPos < firstPos {
@@ -490,45 +531,51 @@ func buildSnippet(rawBody string, fragments []string) (string, []SnippetPart) {
 	}
 	snippet := prefix + window + suffix
 
-	if len(res) == 0 {
-		return snippet, []SnippetPart{{Text: snippet, Matched: false}}
-	}
-
-	// Highlight non-overlapping case-insensitive fragment occurrences directly on snippet bytes.
-	type span struct{ start, end int }
-	var spans []span
-	for _, re := range res {
-		for _, loc := range re.FindAllStringIndex(snippet, -1) {
-			if loc[1] > loc[0] {
-				spans = append(spans, span{start: loc[0], end: loc[1]})
-			}
+	// Match 0.3 serialize.py:114-137 (F41): group quoted segments, strip quotes/spaces,
+	// sort longest-first, and match with a single non-overlapping case-insensitive alternation regex.
+	highlightSet := make(map[string]struct{})
+	var highlightFrags []string
+	for _, rawTok := range reSearchHighlightToken.FindAllString(normQuery, -1) {
+		cleaned := strings.TrimSpace(strings.Trim(rawTok, `"`))
+		if cleaned == "" {
+			continue
+		}
+		if _, dup := highlightSet[cleaned]; !dup {
+			highlightSet[cleaned] = struct{}{}
+			highlightFrags = append(highlightFrags, cleaned)
 		}
 	}
-	if len(spans) == 0 {
+	if len(highlightFrags) == 0 {
 		return snippet, []SnippetPart{{Text: snippet, Matched: false}}
 	}
-	slices.SortFunc(spans, func(a, b span) int {
-		if c := cmp.Compare(a.start, b.start); c != 0 {
+	slices.SortFunc(highlightFrags, func(a, b string) int {
+		if c := cmp.Compare(len([]rune(b)), len([]rune(a))); c != 0 {
 			return c
 		}
-		return cmp.Compare(b.end, a.end)
+		return cmp.Compare(a, b)
 	})
-	var merged []span
-	for _, sp := range spans {
-		if len(merged) == 0 || sp.start > merged[len(merged)-1].end {
-			merged = append(merged, sp)
-		} else if sp.end > merged[len(merged)-1].end {
-			merged[len(merged)-1].end = sp.end
-		}
+	quoted := make([]string, len(highlightFrags))
+	for i, frag := range highlightFrags {
+		quoted[i] = regexp.QuoteMeta(frag)
+	}
+	pattern, err := regexp.Compile("(?i)(" + strings.Join(quoted, "|") + ")")
+	if err != nil {
+		return snippet, []SnippetPart{{Text: snippet, Matched: false}}
+	}
+	matches := pattern.FindAllStringIndex(snippet, -1)
+	if len(matches) == 0 {
+		return snippet, []SnippetPart{{Text: snippet, Matched: false}}
 	}
 	var parts []SnippetPart
 	pos := 0
-	for _, sp := range merged {
-		if sp.start > pos {
-			parts = append(parts, SnippetPart{Text: snippet[pos:sp.start], Matched: false})
+	for _, loc := range matches {
+		if loc[0] > pos {
+			parts = append(parts, SnippetPart{Text: snippet[pos:loc[0]], Matched: false})
 		}
-		parts = append(parts, SnippetPart{Text: snippet[sp.start:sp.end], Matched: true})
-		pos = sp.end
+		if loc[1] > loc[0] {
+			parts = append(parts, SnippetPart{Text: snippet[loc[0]:loc[1]], Matched: true})
+		}
+		pos = loc[1]
 	}
 	if pos < len(snippet) {
 		parts = append(parts, SnippetPart{Text: snippet[pos:], Matched: false})

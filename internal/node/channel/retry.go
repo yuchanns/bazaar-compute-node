@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math/big"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 	"uuid"
@@ -16,7 +17,8 @@ import (
 
 // RetryPolicy mirrors 0.3 ChannelRetryPolicy (sending.py:28-37):
 // per-attempt timeout, up to MaxAttempts retries with capped exponential backoff + full jitter,
-// preserving a single stable AttemptID across retries and NEVER retrying partial/unknown outcomes.
+// preserving a single stable AttemptID across retries of the same part and NEVER retrying
+// partial/unknown outcomes. Zero InitialBackoff/MaxBackoff is explicitly allowed.
 type RetryPolicy struct {
 	AttemptTimeout time.Duration
 	MaxAttempts    int
@@ -42,8 +44,10 @@ func LongRetryPolicy() RetryPolicy {
 	return p
 }
 
-// SendWithRetry executes sendFn under policy, stamping a stable AttemptID and AttemptTimeout
-// onto each attempt and sleeping via wheel (or a fallback timer) between retryable failures.
+// SendWithRetry executes sendFn under policy, stamping a stable AttemptID per operation part
+// and AttemptTimeout onto each provider attempt (excluding OnDelivery local persistence from
+// the provider attempt timer, F29), preserving SEND_UNKNOWN over SEND_PARTIAL (F30), and
+// sleeping via wheel between retryable failures.
 func SendWithRetry(
 	ctx context.Context,
 	wheel *timerwheel.Wheel,
@@ -54,10 +58,11 @@ func SendWithRetry(
 	if policy.MaxAttempts <= 0 {
 		policy.MaxAttempts = 3
 	}
-	if policy.InitialBackoff <= 0 {
+	// 0.3 parity: allow 0 backoff explicitly; only apply defaults when negative.
+	if policy.InitialBackoff < 0 {
 		policy.InitialBackoff = 250 * time.Millisecond
 	}
-	if policy.MaxBackoff <= 0 {
+	if policy.MaxBackoff < 0 {
 		policy.MaxBackoff = 4 * time.Second
 	}
 	if policy.AttemptTimeout <= 0 {
@@ -79,6 +84,7 @@ func SendWithRetry(
 		everSawPart     = false
 		currentPartIdx  = req.ResumeFromIndex
 		opAttempt       = 0
+		attemptedAtMs   = time.Now().UTC().UnixMilli()
 	)
 	recordIDs := func(ids []string) {
 		for _, id := range ids {
@@ -91,9 +97,77 @@ func SendWithRetry(
 			}
 		}
 	}
-	partialOutcome := func(err error) (SendResult, error) {
+	stampTimes := func(r SendResult) SendResult {
+		if r.ProviderAttemptedAtMs <= 0 {
+			r.ProviderAttemptedAtMs = attemptedAtMs
+		}
+		if r.CompletedAtMs <= 0 {
+			r.CompletedAtMs = time.Now().UTC().UnixMilli()
+		}
+		return r
+	}
+	unknownOutcome := func(err error, res SendResult) (SendResult, error) {
 		ids := slices.Clone(allDeliveredIDs)
 		msg := ""
+		errKind := res.ErrorKind
+		receiptRef := res.ProviderReceiptRef
+		receipt := res.Receipt
+		if oe, ok := errors.AsType[*SendOutcomeError](err); ok {
+			clone := *oe
+			if len(ids) > 0 {
+				clone.IDs = ids
+			}
+			if clone.Message == "" && err != nil {
+				clone.Message = err.Error()
+			}
+			clone.Status = "unknown"
+			if clone.Code == "" {
+				clone.Code = "SEND_UNKNOWN"
+			}
+			return stampTimes(SendResult{
+				Status:             "unknown",
+				IDs:                ids,
+				ProviderReceiptRef: clone.ProviderReceiptRef,
+				Error:              clone.Message,
+				ErrorKind:          clone.ErrorKind,
+				Receipt:            clone.Receipt,
+			}), &clone
+		}
+		if err != nil {
+			msg = err.Error()
+		}
+		return stampTimes(SendResult{
+			Status:             "unknown",
+			IDs:                ids,
+			ProviderReceiptRef: receiptRef,
+			Error:              msg,
+			ErrorKind:          errKind,
+			Receipt:            receipt,
+		}), &SendOutcomeError{
+			Code:               "SEND_UNKNOWN",
+			Status:             "unknown",
+			Message:            msg,
+			ErrorKind:          errKind,
+			NextAction:         "Delivery outcome is unknown. Do not blindly retry the complete send command; confirm whether the message arrived before retrying.",
+			IDs:                ids,
+			ProviderReceiptRef: receiptRef,
+			Receipt:            receipt,
+		}
+	}
+	partialOutcome := func(err error, res SendResult) (SendResult, error) {
+		// 0.3 parity (F30 / sending.py:224-229): unknown delivery state ALWAYS takes precedence
+		// over partial even when earlier parts already reached the peer!
+		if oe, ok := errors.AsType[*SendOutcomeError](err); ok && (oe.Status == "unknown" || oe.Code == "SEND_UNKNOWN") {
+			return unknownOutcome(err, res)
+		}
+		if strings.EqualFold(strings.TrimSpace(res.Status), "unknown") {
+			return unknownOutcome(err, res)
+		}
+		ids := slices.Clone(allDeliveredIDs)
+		msg := ""
+		errKind := res.ErrorKind
+		receiptRef := res.ProviderReceiptRef
+		receipt := res.Receipt
 		if err != nil {
 			msg = err.Error()
 		}
@@ -105,18 +179,39 @@ func SendWithRetry(
 			if clone.Message == "" {
 				clone.Message = msg
 			}
-			return SendResult{Status: "partial", IDs: ids, Error: clone.Message}, &clone
+			return stampTimes(SendResult{
+				Status:             "partial",
+				IDs:                ids,
+				ProviderReceiptRef: clone.ProviderReceiptRef,
+				Error:              clone.Message,
+				ErrorKind:          clone.ErrorKind,
+				Receipt:            clone.Receipt,
+			}), &clone
 		}
-		return SendResult{
-			Status: "partial",
-			IDs:    ids,
-			Error:  msg,
-		}, &SendOutcomeError{
-			Code:       "SEND_PARTIAL",
-			Status:     "partial",
-			Message:    msg,
-			NextAction: "Delivery was partial. Do not blindly retry the complete send command; inspect delivered parts before sending only missing items.",
-			IDs:        ids,
+		if fe, ok := errors.AsType[*SendFailedError](err); ok {
+			if errKind == "" {
+				errKind = fe.ErrorKind
+			}
+			if receipt == nil {
+				receipt = fe.Receipt
+			}
+		}
+		return stampTimes(SendResult{
+			Status:             "partial",
+			IDs:                ids,
+			ProviderReceiptRef: receiptRef,
+			Error:              msg,
+			ErrorKind:          errKind,
+			Receipt:            receipt,
+		}), &SendOutcomeError{
+			Code:               "SEND_PARTIAL",
+			Status:             "partial",
+			Message:            msg,
+			ErrorKind:          errKind,
+			NextAction:         "Delivery was partial. Do not blindly retry the complete send command; inspect delivered parts before sending only missing items.",
+			IDs:                ids,
+			ProviderReceiptRef: receiptRef,
+			Receipt:            receipt,
 		}
 	}
 
@@ -125,35 +220,48 @@ func SendWithRetry(
 		if ctx.Err() != nil {
 			if everSawPart || len(allDeliveredIDs) > 0 {
 				if lastErr != nil {
-					return partialOutcome(lastErr)
+					return partialOutcome(lastErr, lastRes)
 				}
-				return partialOutcome(ctx.Err())
+				return partialOutcome(ctx.Err(), lastRes)
 			}
 			if lastErr != nil {
-				return lastRes, lastErr
+				return stampTimes(lastRes), lastErr
 			}
-			return SendResult{Status: "failed", Error: ctx.Err().Error()}, ctx.Err()
+			return stampTimes(SendResult{Status: "failed", Error: ctx.Err().Error()}), ctx.Err()
 		}
 
+		// 0.3 parity (F29 / sending.py:131-135,201-207): each provider sub-operation
+		// (upload or visible message part) gets its own AttemptTimeout budget via
+		// host.WithOperationActivity, while OnDelivery local DB persistence pauses the
+		// provider attempt timer so DB latency never consumes provider attempt budget.
 		attemptCtx, cancelAttempt := context.WithCancelCause(ctx)
 		var timerMu sync.Mutex
 		timerStopped := false
 		opTimer := time.AfterFunc(policy.AttemptTimeout, func() {
 			cancelAttempt(context.DeadlineExceeded)
 		})
-		resetBudget := func() {
+		pauseBudget := func() {
+			timerMu.Lock()
+			if !timerStopped {
+				opTimer.Stop()
+			}
+			timerMu.Unlock()
+		}
+		resumeFreshBudget := func() {
 			timerMu.Lock()
 			if !timerStopped {
 				opTimer.Reset(policy.AttemptTimeout)
 			}
 			timerMu.Unlock()
 		}
-		attemptCtx = host.WithOperationActivity(attemptCtx, resetBudget)
+		attemptCtx = host.WithOperationActivity(attemptCtx, resumeFreshBudget)
 
 		attemptReq := req
 		attemptReq.ResumeFromIndex = currentPartIdx
 		if origCB := req.OnDelivery; origCB != nil {
 			attemptReq.OnDelivery = func(part DeliveredPart) error {
+				// Pause provider attempt timer while local DB persistence executes (F29).
+				pauseBudget()
 				if partReachedPeer(part) {
 					everSawPart = true
 				}
@@ -166,9 +274,8 @@ func SendWithRetry(
 					cancelAttempt(cbErr)
 					return cbErr
 				}
-				// 0.3 parity (sending.py:127-140): each sequential operation/part receives its own
-				// AttemptTimeout budget; once part i completes and persists, reset the timer for part i+1.
-				resetBudget()
+				// Each sequential visible part gets its own fresh AttemptTimeout budget.
+				resumeFreshBudget()
 				return nil
 			}
 		}
@@ -186,6 +293,7 @@ func SendWithRetry(
 		if len(allDeliveredIDs) > 0 {
 			res.IDs = slices.Clone(allDeliveredIDs)
 		}
+		res = stampTimes(res)
 		lastRes, lastErr = res, err
 		if err == nil {
 			return res, nil
@@ -194,21 +302,22 @@ func SendWithRetry(
 		retryable, retryAfter, nextPartIdx := classifyRetryableSendError(ctx, err)
 		// Per-operation resume (0.3 sending.py:117-187): if a later operation explicitly
 		// reports a retryable not_sent failure with NextPartIndex > 0, independently retry
-		// ONLY from NextPartIndex without replaying already-delivered parts.
+		// ONLY from NextPartIndex with a fresh AttemptID for that new operation.
 		if retryable && nextPartIdx > 0 && nextPartIdx >= currentPartIdx {
 			if nextPartIdx > currentPartIdx {
 				currentPartIdx = nextPartIdx
+				req.AttemptID = uuid.NewV7().String()
 				opAttempt = 1
 				backoff = min(policy.InitialBackoff, policy.MaxBackoff)
 			}
 			if opAttempt >= policy.MaxAttempts {
-				return partialOutcome(err)
+				return partialOutcome(err, res)
 			}
 			delay := max(retryAfter, jitterUpTo(backoff))
 			if delay > 0 {
 				if sleepErr := sleepRetry(ctx, wheel, delay); sleepErr != nil {
 					if everSawPart || len(allDeliveredIDs) > 0 {
-						return partialOutcome(lastErr)
+						return partialOutcome(lastErr, lastRes)
 					}
 					return lastRes, lastErr
 				}
@@ -218,10 +327,9 @@ func SendWithRetry(
 		}
 
 		// Never replay a complete send once any visible part already reached the peer,
-		// and preserve an aggregate partial outcome even if a resumed attempt returned
-		// a terminal non-retryable "failed" status.
+		// preserving SEND_UNKNOWN over SEND_PARTIAL (F30).
 		if everSawPart || len(allDeliveredIDs) > 0 {
-			return partialOutcome(err)
+			return partialOutcome(err, res)
 		}
 
 		if !retryable || opAttempt >= policy.MaxAttempts {
@@ -238,15 +346,14 @@ func SendWithRetry(
 	}
 }
 
+// partReachedPeer restricts peer-reached classification to accepted delivery states
+// (0.3 sending.py:209 parity — failed/unknown parts are NOT treated as accepted).
 func partReachedPeer(part DeliveredPart) bool {
-	switch part.Status {
-	case "", "sent", "queued", "partial":
-		if part.ProviderMsgID != "" || len(part.ProviderMsgIDs) > 0 || part.ProviderThreadID != "" {
-			return true
-		}
-		return part.Status == "sent" || part.Status == "queued" || part.Status == "partial"
+	switch strings.ToLower(strings.TrimSpace(part.Status)) {
+	case "sent", "confirmed", "queued", "partial":
+		return true
 	default:
-		return part.ProviderMsgID != "" || len(part.ProviderMsgIDs) > 0 || part.ProviderThreadID != ""
+		return false
 	}
 }
 

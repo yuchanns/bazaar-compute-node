@@ -172,7 +172,7 @@ package = "bazaar-contrib-agents"
 	}
 	if rep.ConversationsCreated != 2 || rep.MessagesCreated != 2 || rep.HandoffsDropped != 1 ||
 		rep.AttachmentsCreated != 1 || rep.RemindersCreated != 1 || rep.AttemptsCreated != 1 ||
-		rep.SettingsCreated != 2 || rep.AgentsMigrated != 1 || rep.BridgesMigrated != 1 {
+		rep.SettingsCreated != 1 || rep.AgentsMigrated != 1 || rep.BridgesMigrated != 1 {
 		t.Fatalf("unexpected migration counts: %+v", rep)
 	}
 	// Default MUST NOT copy workspace or attachment files!
@@ -490,20 +490,21 @@ mode = "dangerous_individual"
 		// 2) Conversation that will receive a genuinely unread message before cutover.
 		`INSERT INTO channel_sessions VALUES ('cs-2', 'telegram', 'telegram:999:u2', 'dm', 1, 1000, 1500, 1500, 0, 'ag-1', 'Bob', 'bob', 'bob', 'bot999', 'approved')`,
 		`INSERT INTO threads VALUES ('th-unread', 'cs-2', 'ws-1', 1000, 1500, 1500, '{}', 'ag-1')`,
-		`INSERT INTO consumer_cursors VALUES ('th-unread', 1, 1600)`,
-		`INSERT INTO messages VALUES ('m-u1', 1, 'inbound', 'ag-1', 'th-unread', 'cs-2', 'telegram', 'telegram:999:u2', 'pm-u1', 1500, 1500, NULL, 'bob', 'u2', 'Bob', 'human', 'dm:@bob', 'dm', '', 'hi', 1, 1, '', '', '', '', '{}')`,
+		`INSERT INTO consumer_cursors VALUES ('th-unread', 3, 1600)`,
+		`INSERT INTO messages VALUES ('m-u1', 3, 'inbound', 'ag-1', 'th-unread', 'cs-2', 'telegram', 'telegram:999:u2', 'pm-u1', 1500, 1500, NULL, 'bob', 'u2', 'Bob', 'human', 'dm:@bob', 'dm', '', 'hi', 1, 1, '', '', '', '', '{}')`,
 		// 3) Conversation whose cursor advances WITHOUT new messages or updated_at_ms bump.
 		`INSERT INTO channel_sessions VALUES ('cs-3', 'telegram', 'telegram:999:u3', 'dm', 1, 1000, 1500, 1500, 0, 'ag-1', 'Carol', 'carol', 'carol', 'bot999', 'approved')`,
 		`INSERT INTO threads VALUES ('th-cursor', 'cs-3', 'ws-1', 1000, 1500, 1500, '{}', 'ag-1')`,
 		`INSERT INTO consumer_cursors VALUES ('th-cursor', 0, 1000)`,
-		`INSERT INTO messages VALUES ('m-c1', 1, 'inbound', 'ag-1', 'th-cursor', 'cs-3', 'telegram', 'telegram:999:u3', 'pm-c1', 1500, 1500, NULL, 'carol', 'u3', 'Carol', 'human', 'dm:@carol', 'dm', '', 'ping', 1, 1, '', '', '', '', '{}')`,
+		`INSERT INTO messages VALUES ('m-c1', 4, 'inbound', 'ag-1', 'th-cursor', 'cs-3', 'telegram', 'telegram:999:u3', 'pm-c1', 1500, 1500, NULL, 'carol', 'u3', 'Carol', 'human', 'dm:@carol', 'dm', '', 'ping', 1, 1, '', '', '', '', '{}')`,
 		// 4) Pending chat that gets approved & unfollowed before cutover.
 		`INSERT INTO channel_sessions VALUES ('cs-pending', 'telegram', 'telegram:999:u4', 'dm', 1, 1000, 1000, 1000, 0, 'ag-1', 'Dave', 'dave', 'dave', 'bot999', 'pending')`,
 		// 5) Reminders that fire / get canceled before cutover.
 		`INSERT INTO reminders VALUES ('rem-fire', 'ag-1', 'th-1', 'm-1', 'Wait deploy', 'scheduled', 5000, '', 'UTC', 1, 0, 0, 0, 1000, 2000)`,
 		`INSERT INTO reminders VALUES ('rem-cancel', 'ag-1', 'th-1', 'm-1', 'Old check', 'scheduled', 9000, '', 'UTC', 1, 0, 0, 0, 1000, 2000)`,
-		// 6) Setting updated later on 0.3.
+		// 6) Non-review.reply setting updated later on 0.3 (review.reply lives in AgentConfig.ReviewReply, F84).
 		`INSERT INTO settings VALUES ('ag-1', 'review.reply', 'v1', 2000)`,
+		`INSERT INTO settings VALUES ('ag-1', 'custom.pref', 'v1', 2000)`,
 	)
 
 	// Run 1: initial full migration while 0.3 is still running.
@@ -517,26 +518,26 @@ mode = "dangerous_individual"
 
 	// Simulate continued 0.3 activity between initial migration and final cutover.
 	execSrc(
-		// th-1 receives seq 3 (read) + seq 4 (outbound reply), finishes m-2 & att-1, renames topic, rotates provider_thread.
-		`INSERT INTO messages VALUES ('m-3', 3, 'inbound', 'ag-1', 'th-1', 'cs-1', 'telegram', 'telegram:999:-100123:42', 'pm-3', 3500, 3500, NULL, 'alice', 'u1', 'Alice', 'human', '#New Topic:th-1', 'group', '', 'second', 1, 1, '', '', '', '', '{}')`,
-		`INSERT INTO messages VALUES ('m-4', 4, 'outbound', 'ag-1', 'th-1', 'cs-1', 'telegram', 'telegram:999:-100123:42', 'pm-4', NULL, NULL, 4000, 'Kana', '', 'Kana', 'agent', '#New Topic:th-1', 'group', 'm-3', 'done', 0, 0, 'sent', '', '', '', '{}')`,
-		`UPDATE consumer_cursors SET delivered_through_seq = 3, updated_at_ms = 3600 WHERE thread_id = 'th-1'`,
+		// th-1 receives seq 5 (read) + seq 6 (outbound reply), finishes m-2 & att-1, renames topic, rotates provider_thread.
+		`INSERT INTO messages VALUES ('m-3', 5, 'inbound', 'ag-1', 'th-1', 'cs-1', 'telegram', 'telegram:999:-100123:42', 'pm-3', 3500, 3500, NULL, 'alice', 'u1', 'Alice', 'human', '#New Topic:th-1', 'group', '', 'second', 1, 1, '', '', '', '', '{}')`,
+		`INSERT INTO messages VALUES ('m-4', 6, 'outbound', 'ag-1', 'th-1', 'cs-1', 'telegram', 'telegram:999:-100123:42', 'pm-4', NULL, NULL, 4000, 'Kana', '', 'Kana', 'agent', '#New Topic:th-1', 'group', 'm-3', 'done', 0, 0, 'sent', '', '', '', '{}')`,
+		`UPDATE consumer_cursors SET delivered_through_seq = 5, updated_at_ms = 3600 WHERE thread_id = 'th-1'`,
 		`UPDATE channel_sessions SET target_display_name = 'New Topic', updated_at_ms = 4000, last_inbound_at_ms = 3500, last_outbound_at_ms = 4000 WHERE id = 'cs-1'`,
 		`UPDATE threads SET updated_at_ms = 4500, metadata_json = '{"provider_thread_id":"thread-v2","runtime":"antigravity"}' WHERE id = 'th-1'`,
 		`UPDATE messages SET delivery_state = 'sent', provider_message_id = 'pm-2' WHERE message_id = 'm-2'`,
 		`UPDATE inbound_attachments SET state = 'downloaded', relative_path = 'attachments/doc.txt', size_bytes = 42 WHERE attachment_id = 'att-1'`,
-		// th-unread receives seq 2 UNREAD (cursor remains 1).
-		`INSERT INTO messages VALUES ('m-u2', 2, 'inbound', 'ag-1', 'th-unread', 'cs-2', 'telegram', 'telegram:999:u2', 'pm-u2', 4100, 4100, NULL, 'bob', 'u2', 'Bob', 'human', 'dm:@bob', 'dm', '', 'still unread', 1, 1, '', '', '', '', '{}')`,
+		// th-unread receives seq 7 UNREAD (cursor remains 3).
+		`INSERT INTO messages VALUES ('m-u2', 7, 'inbound', 'ag-1', 'th-unread', 'cs-2', 'telegram', 'telegram:999:u2', 'pm-u2', 4100, 4100, NULL, 'bob', 'u2', 'Bob', 'human', 'dm:@bob', 'dm', '', 'still unread', 1, 1, '', '', '', '', '{}')`,
 		// th-cursor advances cursor only (no new messages, no updated_at_ms change).
-		`UPDATE consumer_cursors SET delivered_through_seq = 1, updated_at_ms = 4200 WHERE thread_id = 'th-cursor'`,
+		`UPDATE consumer_cursors SET delivered_through_seq = 4, updated_at_ms = 4200 WHERE thread_id = 'th-cursor'`,
 		// cs-pending is approved and unfollowed.
 		`UPDATE channel_sessions SET review = 'approved', following = 0, updated_at_ms = 4300 WHERE id = 'cs-pending'`,
 		// rem-fire fires, rem-cancel is canceled, rem-new is scheduled.
 		`UPDATE reminders SET state = 'fired', revision = 2, last_occurrence_no = 1, last_fired_at_ms = 5001, updated_at_ms = 5001 WHERE reminder_id = 'rem-fire'`,
 		`UPDATE reminders SET state = 'canceled', revision = 2, canceled_at_ms = 5100, updated_at_ms = 5100 WHERE reminder_id = 'rem-cancel'`,
 		`INSERT INTO reminders VALUES ('rem-new', 'ag-1', 'th-1', 'm-3', 'Post cutover check', 'scheduled', 8000, '', 'UTC', 1, 0, 0, 0, 5200, 5200)`,
-		// review.reply updated.
-		`UPDATE settings SET value = 'v2', updated_at_ms = 5300 WHERE agent_id = 'ag-1' AND key = 'review.reply'`,
+		// custom.pref updated.
+		`UPDATE settings SET value = 'v2', updated_at_ms = 5300 WHERE agent_id = 'ag-1' AND key = 'custom.pref'`,
 	)
 
 	// Run 2: final incremental --db-only catch-up before starting 0.4.
@@ -557,7 +558,7 @@ mode = "dangerous_individual"
 		t.Fatalf("expected 1 created / 2 updated reminders, got %+v", rep2)
 	}
 	if rep2.SettingsCreated != 0 || rep2.SettingsUpdated != 2 || rep2.SettingsSkipped != 0 {
-		t.Fatalf("expected 2 updated settings (review.reply + provider_thread), got %+v", rep2)
+		t.Fatalf("expected 2 updated settings (custom.pref + provider_thread), got %+v", rep2)
 	}
 
 	dstDB, err := v03.OpenSQLite(ctx, filepath.Join(dstDir, "node.sqlite3"))
@@ -571,22 +572,22 @@ mode = "dangerous_individual"
 	if err != nil || th1 == nil {
 		t.Fatalf("GetConversation th-1: %v", err)
 	}
-	if th1.DeliveredSeq != 4 || th1.LatestSeq != 4 || th1.DisplayName != "New Topic" || th1.Target != "#New Topic:th-1" {
+	if th1.DeliveredSeq != 6 || th1.LatestSeq != 6 || th1.DisplayName != "New Topic" || th1.Target != "#New Topic:th-1" {
 		t.Fatalf("unexpected th-1 after incremental sync: %+v", th1)
 	}
 	thUnread, err := convStore.GetConversation(ctx, "ag-1", "th-unread")
 	if err != nil || thUnread == nil {
 		t.Fatalf("GetConversation th-unread: %v", err)
 	}
-	if thUnread.DeliveredSeq != 1 || thUnread.LatestSeq != 2 {
-		t.Fatalf("expected th-unread delivered=1 latest=2, got %+v", thUnread)
+	if thUnread.DeliveredSeq != 3 || thUnread.LatestSeq != 7 {
+		t.Fatalf("expected th-unread delivered=3 latest=7, got %+v", thUnread)
 	}
 	thCursor, err := convStore.GetConversation(ctx, "ag-1", "th-cursor")
 	if err != nil || thCursor == nil {
 		t.Fatalf("GetConversation th-cursor: %v", err)
 	}
-	if thCursor.DeliveredSeq != 1 || thCursor.LatestSeq != 1 {
-		t.Fatalf("expected th-cursor delivered=1 latest=1, got %+v", thCursor)
+	if thCursor.DeliveredSeq != 4 || thCursor.LatestSeq != 4 {
+		t.Fatalf("expected th-cursor delivered=4 latest=4, got %+v", thCursor)
 	}
 	csPending, err := convStore.GetConversation(ctx, "ag-1", "cs-pending")
 	if err != nil || csPending == nil {
@@ -627,15 +628,23 @@ mode = "dangerous_individual"
 	if fireStatus != "fired" || cancelStatus != "canceled" || newStatus != "scheduled" {
 		t.Fatalf("unexpected reminder statuses: fire=%q cancel=%q new=%q", fireStatus, cancelStatus, newStatus)
 	}
-	var revReply, provThread string
-	if err := dstDB.QueryRowContext(ctx, `SELECT v FROM settings WHERE agent_id = 'ag-1' AND k = 'review.reply'`).Scan(&revReply); err != nil {
+	var customPref, provThread string
+	if err := dstDB.QueryRowContext(ctx, `SELECT v FROM settings WHERE agent_id = 'ag-1' AND k = 'custom.pref'`).Scan(&customPref); err != nil {
 		t.Fatal(err)
 	}
 	if err := dstDB.QueryRowContext(ctx, `SELECT v FROM settings WHERE agent_id = 'ag-1' AND k = 'provider_thread:ag-1:ag-h1'`).Scan(&provThread); err != nil {
 		t.Fatal(err)
 	}
-	if revReply != "v2" || provThread != "thread-v2" {
-		t.Fatalf("unexpected settings after incremental sync: review.reply=%q provider_thread=%q", revReply, provThread)
+	if customPref != "v2" || provThread != "thread-v2" {
+		t.Fatalf("unexpected settings after incremental sync: custom.pref=%q provider_thread=%q", customPref, provThread)
+	}
+	// F84: review.reply MUST NOT be duplicated into DB settings where it would shadow AgentConfig.ReviewReply.
+	var reviewSettingCount int
+	if err := dstDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM settings WHERE agent_id = 'ag-1' AND k = 'review.reply'`).Scan(&reviewSettingCount); err != nil {
+		t.Fatal(err)
+	}
+	if reviewSettingCount != 0 {
+		t.Fatalf("expected review.reply absent from DB settings (F84), got count=%d", reviewSettingCount)
 	}
 
 	// Run 3: unchanged re-run must be 100% no-op (0 created, 0 updated).

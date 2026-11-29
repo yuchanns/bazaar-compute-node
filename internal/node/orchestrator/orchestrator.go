@@ -10,14 +10,15 @@ import (
 	"log/slog"
 	"maps"
 	"math"
+	"mime"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 	"uuid"
 
 	"github.com/yuchanns/spacenet"
@@ -569,6 +570,12 @@ func (o *Orchestrator) startAgentRuntime(ctx context.Context, ac config.AgentCon
 		failedChannels:  make(map[string]string),
 		failedHarnesses: make(map[string]string),
 		notified:        make(map[string]int64),
+	}
+	if err := o.reconcileWorkspaceAttachments(arCtx, ar); err != nil {
+		if stopErr := o.stopAgentRuntime(context.Background(), ar); stopErr != nil {
+			return nil, errors.Join(err, fmt.Errorf("cleanup after attachment reconcile failure: %w", stopErr))
+		}
+		return nil, fmt.Errorf("reconcile workspace attachments: %w", err)
 	}
 	if err := o.reconcileAgentRuntime(arCtx, ar, ac, isolateFaults); err != nil {
 		if stopErr := o.stopAgentRuntime(context.Background(), ar); stopErr != nil {
@@ -1407,7 +1414,7 @@ func (o *Orchestrator) handleChannelEvent(ar *agentRuntime, slot *channelSlot, e
 
 		if rec.Conversation.ReviewStatus != conversation.ReviewApproved {
 			for _, att := range rec.Message.Attachments {
-				if att.Status == "pending" || att.Status == "downloading" {
+				if att.Status == "downloading" {
 					_ = o.convStore.UpdateAttachment(ctx, att.ID, "failed", "", att.SizeBytes, att.SHA256, "Attachment download requires an approved conversation.")
 					if o.attStore != nil && att.AttachmentID != "" {
 						_ = o.attStore.Delete(att.AttachmentID)
@@ -1428,7 +1435,7 @@ func (o *Orchestrator) handleChannelEvent(ar *agentRuntime, slot *channelSlot, e
 			return
 		}
 
-		// Approved conversation: materialize any opaque host attachments into agent workspace.
+		// Approved conversation: download (F17) and materialize attachments into agent workspace (F18).
 		o.materializeAttachments(ctx, ar, &rec.Message)
 
 		if !ar.published.Load() {
@@ -1444,32 +1451,113 @@ func (o *Orchestrator) handleChannelEvent(ar *agentRuntime, slot *channelSlot, e
 	}
 }
 
+var reSafeAttachmentSuffix = regexp.MustCompile(`^\.[A-Za-z0-9]{1,10}$`)
+
+// reconcileWorkspaceAttachments removes unreferenced UUID-named attachments and interrupted
+// `.bcn-*.part` temp files under `<workspace>/attachments` on agent bind (0.3 parity, F18).
+func (o *Orchestrator) reconcileWorkspaceAttachments(ctx context.Context, ar *agentRuntime) error {
+	if ar == nil || o.convStore == nil {
+		return nil
+	}
+	root := filepath.Join(ar.workspaceDir, "attachments")
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return err
+	}
+	referenced := make(map[string]struct{})
+	if o.opts.RouteEnumerator != nil && len(storage.RouteMetaFromContext(ctx)) == 0 {
+		routes, err := o.opts.RouteEnumerator(ctx)
+		if err != nil {
+			return err
+		}
+		for _, meta := range routes {
+			refs, err := o.convStore.ListReferencedAttachmentPaths(storage.WithRouteMeta(ctx, meta), ar.id)
+			if err != nil {
+				return err
+			}
+			for _, p := range refs {
+				referenced[p] = struct{}{}
+			}
+		}
+	} else {
+		refs, err := o.convStore.ListReferencedAttachmentPaths(ctx, ar.id)
+		if err != nil {
+			return err
+		}
+		for _, p := range refs {
+			referenced[p] = struct{}{}
+		}
+	}
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() {
+			continue
+		}
+		name := entry.Name()
+		isTempPart := strings.HasPrefix(name, ".bcn-") && strings.HasSuffix(name, ".part")
+		if !isTempPart {
+			stem := strings.TrimSuffix(name, filepath.Ext(name))
+			if _, parseErr := uuid.Parse(stem); parseErr != nil {
+				continue
+			}
+		}
+		if _, ok := referenced["attachments/"+name]; ok {
+			continue
+		}
+		if err := os.Remove(filepath.Join(root, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+func attachmentSuffix(name, mediaType string) string {
+	ext := filepath.Ext(name)
+	if reSafeAttachmentSuffix.MatchString(ext) {
+		return strings.ToLower(ext)
+	}
+	mt := strings.ToLower(strings.TrimSpace(strings.Split(mediaType, ";")[0]))
+	if mt == "" || strings.HasSuffix(mt, "/octet-stream") {
+		return ""
+	}
+	if exts, err := mime.ExtensionsByType(mt); err == nil {
+		for _, guessed := range exts {
+			if reSafeAttachmentSuffix.MatchString(guessed) {
+				return strings.ToLower(guessed)
+			}
+		}
+	}
+	return ""
+}
+
 func (o *Orchestrator) materializeAttachments(ctx context.Context, ar *agentRuntime, msg *conversation.Message) {
 	if msg == nil || len(msg.Attachments) == 0 || o.attStore == nil {
 		return
 	}
-	// 0.3 parity (loop.py:573-576): materialize multiple attachments on the same message
-	// concurrently with atomic temp-file-then-rename into each attachment's isolated directory.
+	// 0.3 parity (loop.py:573-576, F17/F18): download/materialize multiple attachments on the same
+	// message concurrently after approval, writing to workspace/attachments/<attachment_id><suffix>.
 	var wg sync.WaitGroup
 	for i := range msg.Attachments {
 		att := &msg.Attachments[i]
 		if att.Status == "ready" && att.LocalPath != "" {
 			continue
 		}
-		if att.Status != "" && att.Status != "pending" && att.Status != "downloading" {
+		if att.Status != "" && att.Status != "downloading" {
 			continue
 		}
-		if att.AttachmentID == "" {
+		if att.AttachmentID == "" && len(att.RemoteRef) == 0 {
 			continue
 		}
 		wg.Go(func() {
-			o.materializeSingleAttachment(ctx, ar, msg.ID, att)
+			o.materializeSingleAttachment(ctx, ar, msg, att)
 		})
 	}
 	wg.Wait()
 }
 
-func (o *Orchestrator) materializeSingleAttachment(ctx context.Context, ar *agentRuntime, msgID string, att *conversation.Attachment) {
+func (o *Orchestrator) materializeSingleAttachment(ctx context.Context, ar *agentRuntime, msg *conversation.Message, att *conversation.Attachment) {
 	attKey := att.ID
 	if attKey == "" {
 		attKey = att.AttachmentID
@@ -1489,7 +1577,7 @@ func (o *Orchestrator) materializeSingleAttachment(ctx context.Context, ar *agen
 				if cur.Status == "ready" && cur.LocalPath != "" {
 					return
 				}
-				if cur.Status != "" && cur.Status != "pending" && cur.Status != "downloading" {
+				if cur.Status != "" && cur.Status != "downloading" {
 					return
 				}
 			}
@@ -1509,8 +1597,62 @@ func (o *Orchestrator) materializeSingleAttachment(ctx context.Context, ar *agen
 		if cur.Status == "ready" && cur.LocalPath != "" {
 			return
 		}
-		if cur.Status != "" && cur.Status != "pending" && cur.Status != "downloading" {
+		if cur.Status != "" && cur.Status != "downloading" {
 			return
+		}
+	}
+
+	// Lazy download after conversation approval (0.3 parity, F17).
+	if att.AttachmentID == "" && len(att.RemoteRef) > 0 {
+		conv, gerr := o.convStore.GetConversation(ctx, ar.id, msg.ConversationID)
+		if gerr != nil || conv == nil {
+			errMsg := "conversation not found for attachment download"
+			if gerr != nil {
+				errMsg = gerr.Error()
+			}
+			att.Status = "failed"
+			att.ErrorReason = errMsg
+			_ = o.convStore.UpdateAttachment(ctx, att.ID, "failed", "", att.SizeBytes, att.SHA256, att.ErrorReason)
+			return
+		}
+		var ad *channel.Adapter
+		ar.mu.Lock()
+		if slot, ok := ar.channels[conv.ChannelID]; ok && slot != nil {
+			ad = slot.adapter
+		}
+		ar.mu.Unlock()
+		if ad == nil {
+			att.Status = "failed"
+			att.ErrorReason = fmt.Sprintf("channel %q is not connected", conv.ChannelID)
+			_ = o.convStore.UpdateAttachment(ctx, att.ID, "failed", "", att.SizeBytes, att.SHA256, att.ErrorReason)
+			return
+		}
+		dlRes, dlErr := ad.DownloadAttachment(ctx, channel.InboundAttachment{
+			AttachmentID: att.ID,
+			Ordinal:      att.Ordinal,
+			Kind:         att.Kind,
+			Filename:     att.Filename,
+			ContentType:  att.ContentType,
+			RemoteRef:    att.RemoteRef,
+		}, conv.DeliveryTarget())
+		if dlErr != nil || strings.TrimSpace(dlRes.AttachmentID) == "" {
+			errMsg := "attachment download failed"
+			if dlErr != nil {
+				errMsg = dlErr.Error()
+			} else if dlRes.ErrorReason != "" {
+				errMsg = dlRes.ErrorReason
+			}
+			att.Status = "failed"
+			att.ErrorReason = errMsg
+			_ = o.convStore.UpdateAttachment(ctx, att.ID, "failed", "", att.SizeBytes, att.SHA256, errMsg)
+			return
+		}
+		att.AttachmentID = dlRes.AttachmentID
+		if att.Filename == "" && dlRes.Filename != "" {
+			att.Filename = dlRes.Filename
+		}
+		if att.ContentType == "" && dlRes.ContentType != "" {
+			att.ContentType = dlRes.ContentType
 		}
 	}
 
@@ -1525,20 +1667,31 @@ func (o *Orchestrator) materializeSingleAttachment(ctx context.Context, ar *agen
 		_ = o.convStore.UpdateAttachment(ctx, att.ID, "failed", "", att.SizeBytes, att.SHA256, att.ErrorReason)
 		return
 	}
-	// Isolate each attachment under its own attachment ID directory so multiple attachments
-	// sharing the same filename in one message never overwrite one another.
-	relDir := filepath.Join(".bcn", "attachments", msgID, att.ID)
-	dstDir := filepath.Join(ar.workspaceDir, relDir)
-	if err := os.MkdirAll(dstDir, 0o700); err != nil {
+	// Match 0.3 messages/node/attachments.py (F18): write `<workspace>/attachments/<attachment_id><suffix>`
+	// via `.bcn-*.part` temp file + fsync + fstat size verification + atomic rename + 0600 chmod.
+	rootDir := filepath.Join(ar.workspaceDir, "attachments")
+	if err := os.MkdirAll(rootDir, 0o700); err != nil {
 		rc.Close()
 		att.Status = "failed"
 		att.ErrorReason = err.Error()
 		_ = o.convStore.UpdateAttachment(ctx, att.ID, "failed", "", att.SizeBytes, att.SHA256, att.ErrorReason)
 		return
 	}
-	name := sanitizeAttachmentFilename(att.Filename, meta.Filename, att.AttachmentID)
-	dstPath := filepath.Join(dstDir, name)
-	tmpFile, err := os.CreateTemp(dstDir, ".bcn-att-*.tmp")
+	nameForExt := att.Filename
+	if strings.TrimSpace(nameForExt) == "" {
+		nameForExt = meta.Filename
+	}
+	mediaType := att.ContentType
+	if strings.TrimSpace(mediaType) == "" {
+		mediaType = meta.ContentType
+	}
+	stem := att.ID
+	if strings.TrimSpace(stem) == "" {
+		stem = att.AttachmentID
+	}
+	fileName := stem + attachmentSuffix(nameForExt, mediaType)
+	dstPath := filepath.Join(rootDir, fileName)
+	tmpFile, err := os.CreateTemp(rootDir, ".bcn-*.part")
 	if err != nil {
 		rc.Close()
 		att.Status = "failed"
@@ -1547,21 +1700,27 @@ func (o *Orchestrator) materializeSingleAttachment(ctx context.Context, ar *agen
 		return
 	}
 	tmpPath := tmpFile.Name()
-	_ = tmpFile.Chmod(0o600)
-	written, copyErr := io.Copy(tmpFile, rc)
-	closeErr := tmpFile.Close()
+	written, stageErr := io.Copy(tmpFile, rc)
 	rc.Close()
-	if copyErr != nil || closeErr != nil {
-		_ = os.Remove(tmpPath)
-		errMsg := ""
-		if copyErr != nil {
-			errMsg = copyErr.Error()
-		} else {
-			errMsg = closeErr.Error()
+	if stageErr == nil {
+		stageErr = tmpFile.Sync()
+	}
+	if stageErr == nil {
+		if st, statErr := tmpFile.Stat(); statErr != nil {
+			stageErr = statErr
+		} else if st.Size() != written {
+			stageErr = fmt.Errorf("attachment write size mismatch: expected %d, got %d", written, st.Size())
 		}
+	}
+	closeErr := tmpFile.Close()
+	if stageErr == nil {
+		stageErr = closeErr
+	}
+	if stageErr != nil {
+		_ = os.Remove(tmpPath)
 		att.Status = "failed"
-		att.ErrorReason = errMsg
-		_ = o.convStore.UpdateAttachment(ctx, att.ID, "failed", "", att.SizeBytes, att.SHA256, errMsg)
+		att.ErrorReason = stageErr.Error()
+		_ = o.convStore.UpdateAttachment(ctx, att.ID, "failed", "", att.SizeBytes, att.SHA256, att.ErrorReason)
 		return
 	}
 	if renameErr := os.Rename(tmpPath, dstPath); renameErr != nil {
@@ -1571,7 +1730,16 @@ func (o *Orchestrator) materializeSingleAttachment(ctx context.Context, ar *agen
 		_ = o.convStore.UpdateAttachment(ctx, att.ID, "failed", "", att.SizeBytes, att.SHA256, att.ErrorReason)
 		return
 	}
-	relPath := filepath.ToSlash(filepath.Join(relDir, name))
+	if runtime.GOOS != "windows" {
+		if chmodErr := os.Chmod(dstPath, 0o600); chmodErr != nil {
+			_ = os.Remove(dstPath)
+			att.Status = "failed"
+			att.ErrorReason = chmodErr.Error()
+			_ = o.convStore.UpdateAttachment(ctx, att.ID, "failed", "", att.SizeBytes, att.SHA256, att.ErrorReason)
+			return
+		}
+	}
+	relPath := "attachments/" + fileName
 	att.Status = "ready"
 	att.LocalPath = relPath
 	att.SizeBytes = written
@@ -1582,101 +1750,6 @@ func (o *Orchestrator) materializeSingleAttachment(ctx context.Context, ar *agen
 	if updErr := o.convStore.UpdateAttachment(ctx, att.ID, "ready", relPath, written, att.SHA256, ""); updErr == nil {
 		_ = o.attStore.Delete(att.AttachmentID)
 	}
-}
-
-const maxMaterializedFilenameBytes = 120
-
-func sanitizeAttachmentFilename(candidates ...string) string {
-	for _, raw := range candidates {
-		cleaned := sanitizeSingleAttachmentFilename(raw)
-		if cleaned != "" {
-			return cleaned
-		}
-	}
-	return "attachment"
-}
-
-func sanitizeSingleAttachmentFilename(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return ""
-	}
-	// Strip both POSIX and Windows separators before inspecting the base name.
-	s = strings.ReplaceAll(s, "\\", "/")
-	s = filepath.Base(s)
-	if s == "" || s == "." || s == ".." || s == "/" {
-		return ""
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		switch {
-		case r < 0x20 || r == 0x7f:
-			b.WriteByte('_')
-		case strings.ContainsRune(`/:*?"<>|,)]`, r):
-			b.WriteByte('_')
-		default:
-			b.WriteRune(r)
-		}
-	}
-	out := strings.Trim(strings.TrimSpace(b.String()), ".")
-	if out == "" {
-		return ""
-	}
-	// Guard Windows reserved device names (case-insensitive, with or without extension).
-	ext := filepath.Ext(out)
-	stem := strings.TrimSuffix(out, ext)
-	if len(ext) > 16 || !isSafeAttachmentExt(ext) {
-		ext = ""
-		stem = out
-	}
-	if isWindowsReservedDeviceName(stem) {
-		stem = "_" + stem
-	}
-	out = truncateUTF8Bytes(stem, maxMaterializedFilenameBytes-len(ext)) + ext
-	out = strings.Trim(strings.TrimSpace(out), ".")
-	if out == "" {
-		return ""
-	}
-	return out
-}
-
-func isSafeAttachmentExt(ext string) bool {
-	if ext == "" || ext[0] != '.' || len(ext) == 1 {
-		return false
-	}
-	for _, r := range ext[1:] {
-		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-') {
-			return false
-		}
-	}
-	return true
-}
-
-func isWindowsReservedDeviceName(stem string) bool {
-	upper := strings.ToUpper(strings.TrimSpace(stem))
-	switch upper {
-	case "CON", "PRN", "AUX", "NUL",
-		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
-		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
-		return true
-	default:
-		return false
-	}
-}
-
-func truncateUTF8Bytes(s string, maxBytes int) string {
-	if maxBytes <= 0 {
-		return ""
-	}
-	if len(s) <= maxBytes {
-		return s
-	}
-	n := maxBytes
-	for n > 0 && !utf8.RuneStart(s[n]) {
-		n--
-	}
-	return s[:n]
 }
 
 func (o *Orchestrator) sendReviewReplyWithRetry(ctx context.Context, ar *agentRuntime, slot *channelSlot, target, targetKind, replyToID, body string) {
@@ -2147,28 +2220,63 @@ func (t *orchestratorTransport) Send(ctx context.Context, channelID string, req 
 		}
 	}
 	// Stream any workspace attachments through DiskAttachmentStore so Lua channel plugins upload via opaque attachmentIds,
+	// verifying original validated SizeBytes/SHA256 (0.3 parity, F19) without an artificial 64 MiB cap,
 	// and remove temporary staged copies once the send attempt finishes.
 	var stagedIDs []string
-	if len(req.AttachmentPaths) > 0 && t.orch.attStore != nil {
-		stagedIDs = make([]string, 0, len(req.AttachmentPaths))
+	if t.orch.attStore != nil && (len(req.Attachments) > 0 || len(req.AttachmentPaths) > 0) {
 		defer func() {
 			for _, id := range stagedIDs {
 				_ = t.orch.attStore.Delete(id)
 			}
 		}()
-		for _, p := range req.AttachmentPaths {
-			f, err := os.Open(p)
-			if err != nil {
-				return channel.SendResult{Status: "failed", Error: err.Error()}, err
+		if len(req.Attachments) > 0 {
+			staged := make([]channel.OutboundAttachment, len(req.Attachments))
+			copy(staged, req.Attachments)
+			stagedIDs = make([]string, 0, len(staged))
+			for i := range staged {
+				att := &staged[i]
+				f, err := os.Open(att.AbsPath)
+				if err != nil {
+					return channel.SendResult{Status: "failed", Error: err.Error()}, err
+				}
+				name := att.Filename
+				if strings.TrimSpace(name) == "" {
+					name = filepath.Base(att.AbsPath)
+				}
+				meta, putErr := t.orch.attStore.PutStream(ctx, name, att.ContentType, f, 0)
+				f.Close()
+				if putErr != nil {
+					return channel.SendResult{Status: "failed", Error: putErr.Error()}, putErr
+				}
+				stagedIDs = append(stagedIDs, meta.ID)
+				if att.SizeBytes >= 0 && meta.Size != att.SizeBytes {
+					err := fmt.Errorf("attachment %q size changed before upload: expected %d, got %d", name, att.SizeBytes, meta.Size)
+					return channel.SendResult{Status: "failed", Error: err.Error()}, err
+				}
+				if att.SHA256 != "" && !strings.EqualFold(meta.SHA256, att.SHA256) {
+					err := fmt.Errorf("attachment %q sha256 changed before upload: expected %s, got %s", name, att.SHA256, meta.SHA256)
+					return channel.SendResult{Status: "failed", Error: err.Error()}, err
+				}
+				att.AttachmentID = meta.ID
 			}
-			meta, putErr := t.orch.attStore.PutStream(ctx, filepath.Base(p), "", f, host.DefaultMaxAttachmentBytes)
-			f.Close()
-			if putErr != nil {
-				return channel.SendResult{Status: "failed", Error: putErr.Error()}, putErr
+			req.Attachments = staged
+			req.AttachmentIDs = append(req.AttachmentIDs, stagedIDs...)
+		} else {
+			stagedIDs = make([]string, 0, len(req.AttachmentPaths))
+			for _, p := range req.AttachmentPaths {
+				f, err := os.Open(p)
+				if err != nil {
+					return channel.SendResult{Status: "failed", Error: err.Error()}, err
+				}
+				meta, putErr := t.orch.attStore.PutStream(ctx, filepath.Base(p), "", f, 0)
+				f.Close()
+				if putErr != nil {
+					return channel.SendResult{Status: "failed", Error: putErr.Error()}, putErr
+				}
+				stagedIDs = append(stagedIDs, meta.ID)
 			}
-			stagedIDs = append(stagedIDs, meta.ID)
+			req.AttachmentIDs = append(req.AttachmentIDs, stagedIDs...)
 		}
-		req.AttachmentIDs = append(req.AttachmentIDs, stagedIDs...)
 	}
 	return ad.Send(ctx, req)
 }

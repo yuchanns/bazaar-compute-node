@@ -320,32 +320,37 @@ func TestParentGroupAutoCreationAndReviewInheritance(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Approve parent group -> cascades approval to pending topic 42 (activating its buffered message),
-	// preserves explicitly denied topic 43, and newly seen topic 99 inherits approved status!
+	// 0.3 parity (F47): approving parent group updates ONLY the parent group — it does NOT
+	// cascade-approve already-existing pending topic 42 (nor denied topic 43); only NEW topics
+	// created after parent approval inherit approved status.
 	_, changed, activated, err := st.SetReviewStatus(ctx, "ag-1", r1.Conversation.ParentConversationID, conversation.ReviewApproved)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !changed || activated != 1 {
-		t.Fatalf("expected parent approval to change and activate topic 42's 1 message, got changed=%v activated=%d", changed, activated)
+	if !changed || activated != 0 {
+		t.Fatalf("expected parent approval to change without cascading topic 42, got changed=%v activated=%d", changed, activated)
 	}
 
 	t42, err := st.GetConversation(ctx, "ag-1", r1.Conversation.ID)
-	if err != nil || t42 == nil || t42.ReviewStatus != conversation.ReviewApproved {
-		t.Fatalf("expected pending topic 42 cascaded to approved, got %+v (err=%v)", t42, err)
+	if err != nil || t42 == nil || t42.ReviewStatus != conversation.ReviewPending {
+		t.Fatalf("expected existing pending topic 42 to stay pending on parent approval (F47), got %+v (err=%v)", t42, err)
 	}
 	t43, err := st.GetConversation(ctx, "ag-1", rDenied.Conversation.ID)
 	if err != nil || t43 == nil || t43.ReviewStatus != conversation.ReviewDenied {
 		t.Fatalf("expected explicitly denied topic 43 to stay denied, got %+v (err=%v)", t43, err)
 	}
 
-	// Verify topic 42's buffered message is now unread and drained by CheckMessages (and topic 43 is NOT).
+	// Explicitly approving topic 42 activates its buffered message.
+	_, changed42, activated42, err := st.SetReviewStatus(ctx, "ag-1", r1.Conversation.ID, conversation.ReviewApproved)
+	if err != nil || !changed42 || activated42 != 1 {
+		t.Fatalf("expected explicit topic 42 approval to activate 1 message, got changed=%v activated=%d err=%v", changed42, activated42, err)
+	}
 	chk, err := st.CheckMessages(ctx, "ag-1", "")
 	if err != nil {
 		t.Fatalf("CheckMessages: %v", err)
 	}
 	if len(chk.Messages) != 1 || chk.Messages[0].ID != r1.Message.ID {
-		t.Fatalf("expected topic 42's buffered message activated on parent approval, got %+v", chk.Messages)
+		t.Fatalf("expected topic 42's buffered message activated on explicit approval, got %+v", chk.Messages)
 	}
 
 	// An explicitly denied child that writes again under an approved parent re-enters pending (NOT auto-approved).
@@ -432,8 +437,10 @@ func TestParentGroupAutoCreationAndReviewInheritance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rExistingPromoted.Conversation.ReviewStatus != conversation.ReviewApproved || rExistingPromoted.NotifiesRuntime || rExistingPromoted.ActivatedCount != 1 {
-		t.Fatalf("expected silent event linking migrated pending topic 77 to promote and activate 1 buffered msg, got review=%q notifies=%v activated=%d",
+	// 0.3 parity (F47): linking an ALREADY-existing pending child to an approved parent MUST NOT
+	// auto-upgrade the existing pending child; only brand-new child topics inherit parent approval.
+	if rExistingPromoted.Conversation.ReviewStatus != conversation.ReviewPending || rExistingPromoted.NotifiesRuntime || rExistingPromoted.ActivatedCount != 0 {
+		t.Fatalf("expected existing pending topic 77 to remain pending when linked to approved parent (F47), got review=%q notifies=%v activated=%d",
 			rExistingPromoted.Conversation.ReviewStatus, rExistingPromoted.NotifiesRuntime, rExistingPromoted.ActivatedCount)
 	}
 
@@ -705,7 +712,7 @@ func TestReplyToEditOfMultiChunkIDsAndSilentEchoSuppression(t *testing.T) {
 		ConversationKey: "telegram:1:6001",
 		Kind:            conversation.KindDM,
 		ProviderMsgID:   "in-1",
-		EditVersion:     1,
+		EditVersion:     "1",
 		SenderID:        "6001",
 		SenderHandle:    "grace",
 		Body:            "edited question",
@@ -720,7 +727,7 @@ func TestReplyToEditOfMultiChunkIDsAndSilentEchoSuppression(t *testing.T) {
 		ConversationKey: "telegram:1:6001",
 		Kind:            conversation.KindDM,
 		ProviderMsgID:   "in-1",
-		EditVersion:     1,
+		EditVersion:     "1",
 		SenderID:        "6001",
 		SenderHandle:    "grace",
 		Body:            "edited question",
@@ -729,13 +736,14 @@ func TestReplyToEditOfMultiChunkIDsAndSilentEchoSuppression(t *testing.T) {
 		t.Fatalf("expected duplicate edit to be deduplicated, got %+v err=%v", editDup, err)
 	}
 
-	// CheckMessages must include ReferencedMessages for both sent.MessageID (reply_to) and r1.Message.ID (edit_of).
+	// 0.3 parity (F38 / operations.py:439-463): CheckMessages includes ReferencedMessages
+	// ONLY for reply_to (sent.MessageID), NOT edit_of.
 	chk, err := st.CheckMessages(ctx, "ag-1", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(chk.Messages) != 2 || len(chk.ReferencedMessages) != 2 {
-		t.Fatalf("expected 2 new messages + 2 referenced messages, got msgs=%d refs=%d", len(chk.Messages), len(chk.ReferencedMessages))
+	if len(chk.Messages) != 2 || len(chk.ReferencedMessages) != 1 || chk.ReferencedMessages[0].ID != sent.MessageID {
+		t.Fatalf("expected 2 new messages + 1 reply_to referenced message (%s), got msgs=%d refs=%+v", sent.MessageID, len(chk.Messages), chk.ReferencedMessages)
 	}
 }
 
@@ -1069,7 +1077,8 @@ func TestMultiBotFanOutFreshnessOnlyAdvancesPresentedHold(t *testing.T) {
 		},
 	}
 
-	// 1st send: must hold showing the first conversation ONLY (and NOT advance the second conversation's freshness).
+	// 1st send: 0.3 parity (F26 / service.py:1094-1111): hold returns the first target's hold
+	// while advancing freshness snapshots for EVERY held target in the broadcast.
 	out1, err := st.SendMessage(ctx, conversation.SendInput{
 		AgentID:   "ag-1",
 		AgentName: "bot",
@@ -1079,12 +1088,17 @@ func TestMultiBotFanOutFreshnessOnlyAdvancesPresentedHold(t *testing.T) {
 	if err != nil {
 		t.Fatalf("fanout send 1: %v", err)
 	}
-	if out1.Status != "freshness_hold" || out1.FreshnessHold == nil || len(sentTo) != 0 {
-		t.Fatalf("expected 1st freshness hold without sending, got %+v sentTo=%v", out1, sentTo)
+	if out1.Status != "freshness_hold" || out1.FreshnessHold == nil || len(out1.HeldTargets) != 2 || len(sentTo) != 0 {
+		t.Fatalf("expected 1st freshness hold advancing both targets without sending, got %+v sentTo=%v", out1, sentTo)
 	}
-	firstHeldID := out1.FreshnessHold.ConversationID
+	if (out1.HeldTargets[0].ConversationID != rA.Conversation.ID && out1.HeldTargets[0].ConversationID != rB.Conversation.ID) ||
+		(out1.HeldTargets[1].ConversationID != rA.Conversation.ID && out1.HeldTargets[1].ConversationID != rB.Conversation.ID) ||
+		out1.HeldTargets[0].ConversationID == out1.HeldTargets[1].ConversationID {
+		t.Fatalf("unexpected held target IDs: %+v", out1.HeldTargets)
+	}
 
-	// 2nd send (--send-draft): MUST hold again to present the OTHER conversation's unreviewed message!
+	// 2nd send (--send-draft): both conversations had their freshness snapshots advanced in the
+	// broadcast hold, so delivery succeeds cleanly to BOTH bots without a redundant 2nd hold!
 	out2, err := st.SendMessage(ctx, conversation.SendInput{
 		AgentID:   "ag-1",
 		AgentName: "bot",
@@ -1094,30 +1108,8 @@ func TestMultiBotFanOutFreshnessOnlyAdvancesPresentedHold(t *testing.T) {
 	if err != nil {
 		t.Fatalf("fanout send 2: %v", err)
 	}
-	if out2.Status != "freshness_hold" || out2.FreshnessHold == nil || len(sentTo) != 0 {
-		t.Fatalf("expected 2nd freshness hold for second unreviewed conversation, got %+v sentTo=%v", out2, sentTo)
-	}
-	secondHeldID := out2.FreshnessHold.ConversationID
-	if secondHeldID == firstHeldID {
-		t.Fatalf("expected second hold for the other conversation, got same id %s", secondHeldID)
-	}
-	if (firstHeldID != rA.Conversation.ID && firstHeldID != rB.Conversation.ID) ||
-		(secondHeldID != rA.Conversation.ID && secondHeldID != rB.Conversation.ID) {
-		t.Fatalf("unexpected held IDs %s, %s", firstHeldID, secondHeldID)
-	}
-
-	// 3rd send (--send-draft): now both conversations have been presented, so delivery succeeds to BOTH!
-	out3, err := st.SendMessage(ctx, conversation.SendInput{
-		AgentID:   "ag-1",
-		AgentName: "bot",
-		RawTarget: "dm:@shared_alice",
-		SendDraft: true,
-	}, tr)
-	if err != nil {
-		t.Fatalf("fanout send 3: %v", err)
-	}
-	if out3.Status != conversation.DeliverySent || len(sentTo) != 2 {
-		t.Fatalf("expected delivery to both bots after reviewing both holds, got out=%+v sentTo=%v", out3, sentTo)
+	if out2.Status != conversation.DeliverySent || len(sentTo) != 2 {
+		t.Fatalf("expected delivery to both bots after broadcast hold, got out=%+v sentTo=%v", out2, sentTo)
 	}
 }
 
