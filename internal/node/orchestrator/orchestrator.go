@@ -736,6 +736,9 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 	}
 	var dupNotices []dupIdentityNotice
 	ar.mu.Lock()
+	for _, old := range retiringChannels {
+		old.draining.Store(true)
+	}
 	for _, cs := range stagedChannels {
 		ar.channels[cs.cfg.ID] = cs
 	}
@@ -765,9 +768,6 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 		} else {
 			seenIdentities[key] = cs.cfg.ID
 		}
-	}
-	for _, old := range retiringChannels {
-		old.draining.Store(true)
 	}
 	ar.failedChannels = failedChannels
 	ar.cfg = ac
@@ -801,7 +801,7 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 			delete(ar.channels, old.cfg.ID)
 		}
 		ar.mu.Unlock()
-		o.cancelPendingApprovalsForChannel(ar.id, old.cfg.ID, "channel_stopped")
+		o.cancelPendingApprovalsForChannel(ar.id, old.cfg.ID, old.gen, "channel_stopped")
 		old.turnEvents.Close()
 		if old.adapter != nil {
 			dctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -882,11 +882,11 @@ func (o *Orchestrator) drainAgentRuntime(ctx context.Context, ar *agentRuntime) 
 	}
 }
 
-func (o *Orchestrator) cancelPendingApprovalsForChannel(agentID, channelID, reason string) {
+func (o *Orchestrator) cancelPendingApprovalsForChannel(agentID, channelID string, channelGen uint64, reason string) {
 	o.approvalsMu.Lock()
 	var toCancel []*pendingApproval
 	for id, pa := range o.approvals {
-		if pa.agentID == agentID && (channelID == "" || pa.channelID == channelID) {
+		if pa.agentID == agentID && (channelID == "" || pa.channelID == channelID) && (channelGen == 0 || pa.channelGen == channelGen) {
 			toCancel = append(toCancel, pa)
 			delete(o.approvals, id)
 		}
@@ -919,7 +919,7 @@ func (o *Orchestrator) stopAgentRuntime(ctx context.Context, ar *agentRuntime) {
 	if ar == nil {
 		return
 	}
-	o.cancelPendingApprovalsForChannel(ar.id, "", "channel_stopped")
+	o.cancelPendingApprovalsForChannel(ar.id, "", 0, "channel_stopped")
 	ar.cancel()
 	o.stopAgentActors(ctx, ar.id)
 	ar.wg.Wait()
@@ -1264,7 +1264,7 @@ func (o *Orchestrator) handleChannelEvent(ar *agentRuntime, slot *channelSlot, e
 			slot.identity = &cp
 			if id := strings.TrimSpace(cp.ID); id != "" {
 				for otherID, other := range ar.channels {
-					if other == nil || other == slot || other.stopping.Load() || other.cfg.PluginID != slot.cfg.PluginID {
+					if other == nil || other == slot || otherID == slot.cfg.ID || other.stopping.Load() || other.draining.Load() || other.cfg.PluginID != slot.cfg.PluginID {
 						continue
 					}
 					if other.identity != nil && strings.TrimSpace(other.identity.ID) == id {

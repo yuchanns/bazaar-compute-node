@@ -166,6 +166,7 @@ type pendingApproval struct {
 	promptID       string
 	agentID        string
 	channelID      string
+	channelGen     uint64
 	conversationID string
 	sessionID      string
 	turnID         string
