@@ -14,7 +14,7 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/node/channel"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/conversation"
 	"github.com/yuchanns/bazaar-compute-node/internal/storage"
-	"github.com/yuchanns/bazaar-compute-node/internal/storage/sqlitetest"
+	"github.com/yuchanns/bazaar-compute-node/internal/sqlitetest"
 )
 
 func newTestStore(t *testing.T) (*conversation.Store, *atomic.Int64) {

@@ -25,7 +25,7 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/node/templates"
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin/host"
-	"github.com/yuchanns/bazaar-compute-node/internal/storage/sqlitetest"
+	"github.com/yuchanns/bazaar-compute-node/internal/sqlitetest"
 )
 
 func installInlinePlugin(t *testing.T, store *plugin.PackageStore, manifestJSON, luaCode string) {

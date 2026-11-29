@@ -13,9 +13,8 @@ import (
 	"time"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin/host"
-	"github.com/yuchanns/bazaar-compute-node/internal/sqlitedialect"
+	"github.com/yuchanns/bazaar-compute-node/internal/sqlitetest"
 	"github.com/yuchanns/bazaar-compute-node/internal/storage"
-	"github.com/yuchanns/bazaar-compute-node/internal/storage/sqlitetest"
 )
 
 func TestSQLiteRelativeDSN(t *testing.T) {
@@ -35,7 +34,7 @@ func TestSQLiteRelativeDSN(t *testing.T) {
 }
 
 func TestSQLiteDialectSyntaxHelpers(t *testing.T) {
-	sq := sqlitedialect.New()
+	sq := sqlitetest.NewDialect()
 	if sq.SupportsForUpdate() {
 		t.Fatal("expected sqlite SupportsForUpdate=false")
 	}
@@ -46,7 +45,7 @@ func TestSQLiteDialectSyntaxHelpers(t *testing.T) {
 	if !strings.Contains(upsert, "ON CONFLICT(agent_id, k) DO UPDATE SET v = excluded.v") {
 		t.Fatalf("unexpected sqlite upsert: %s", upsert)
 	}
-	sqBuiltin := &sqlitedialect.Dialect{UseBuiltinLower: true}
+	sqBuiltin := &sqlitetest.Dialect{UseBuiltinLower: true}
 	if sqBuiltin.LowerExpr("m.body") != "LOWER(m.body)" {
 		t.Fatalf("unexpected sqlite UseBuiltinLower LowerExpr: %q", sqBuiltin.LowerExpr("m.body"))
 	}
@@ -178,7 +177,7 @@ func TestSQLiteMigrationsPluginKVCollectionsAndPoolInvalidation(t *testing.T) {
 		t.Fatalf("expected DBScopePlugin in resolver ctx, got %q", got)
 	}
 	// Run standalone SQLite migrations explicitly (and verify idempotency).
-	sd := db1.Dialect.(*sqlitedialect.Dialect)
+	sd := db1.Dialect.(*sqlitetest.Dialect)
 	if err := sd.Migrate(ctx, db1.SQL); err != nil {
 		t.Fatalf("first migrate failed: %v", err)
 	}
@@ -264,7 +263,7 @@ func TestSQLiteMigrationsPluginKVCollectionsAndPoolInvalidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open rotated db2: %v", err)
 	}
-	if err := db2.Dialect.(*sqlitedialect.Dialect).Migrate(ctx, db2.SQL); err != nil {
+	if err := db2.Dialect.(*sqlitetest.Dialect).Migrate(ctx, db2.SQL); err != nil {
 		t.Fatalf("migrate rotated db2: %v", err)
 	}
 	if db2 == db1 {
@@ -444,7 +443,7 @@ func TestMigrateUpgradesExistingTablesWithMissingColumns(t *testing.T) {
 	defer db.Close()
 
 	// Second Migrate must remain strictly idempotent.
-	if err := db.Dialect.(*sqlitedialect.Dialect).Migrate(ctx, db.SQL); err != nil {
+	if err := db.Dialect.(*sqlitetest.Dialect).Migrate(ctx, db.SQL); err != nil {
 		t.Fatalf("second Migrate failed: %v", err)
 	}
 

@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/node/conversation"
-	"github.com/yuchanns/bazaar-compute-node/internal/storage/sqlitetest"
+	"github.com/yuchanns/bazaar-compute-node/internal/sqlitetest"
 )
 
 func TestStoreReclaimsConvLocks(t *testing.T) {

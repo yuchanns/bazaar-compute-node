@@ -17,7 +17,7 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/node/conversation"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/ipc"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/reminder"
-	"github.com/yuchanns/bazaar-compute-node/internal/storage/sqlitetest"
+	"github.com/yuchanns/bazaar-compute-node/internal/sqlitetest"
 	"github.com/yuchanns/bazaar-compute-node/internal/timerwheel"
 )
 

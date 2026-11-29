@@ -15,6 +15,7 @@ import (
 	"github.com/BurntSushi/toml"
 	"github.com/spf13/cobra"
 
+	cmdsqlite "github.com/yuchanns/bazaar-compute-node/cmd/internal/sqlite"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/config"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/conversation"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/harness"
@@ -887,7 +888,7 @@ func newAgentReviewCmd(env CLIEnv, resolveHome func() (string, error), configPat
 		if err != nil {
 			return nil, err
 		}
-		return openStorageSQLite(ctx, filepath.Join(home, "node.sqlite3"))
+		return cmdsqlite.OpenStorage(ctx, filepath.Join(home, "node.sqlite3"), "")
 	}
 
 	resolveAgentID := func(ctx context.Context, selector string) (string, error) {

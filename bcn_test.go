@@ -20,8 +20,7 @@ import (
 	bcn "github.com/yuchanns/bazaar-compute-node"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/bcc"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/conversation"
-	"github.com/yuchanns/bazaar-compute-node/internal/sqlitedialect"
-	"github.com/yuchanns/bazaar-compute-node/internal/storage/sqlitetest"
+	"github.com/yuchanns/bazaar-compute-node/internal/sqlitetest"
 )
 
 type accessCheckedPluginSource struct {
@@ -59,8 +58,8 @@ func newMultiTenantSQLiteSource(t *testing.T, tenants ...string) *multiTenantSQL
 		if err != nil {
 			t.Fatalf("open tenant %s db: %v", tenant, err)
 		}
-		// Wrap the already-migrated *sql.DB with sqlitedialect (caller-owned Dialect).
-		pubDB := bcn.NewDB(stDB.SQL, sqlitedialect.New())
+		// Wrap the already-migrated *sql.DB with sqlitetest.NewDialect() (caller-owned Dialect).
+		pubDB := bcn.NewDB(stDB.SQL, sqlitetest.NewDialect())
 		src.dbs[tenant] = pubDB
 	}
 	return src
@@ -133,10 +132,12 @@ func TestSDKMultiTenantEmbeddedChannelAndZeroExecHarness(t *testing.T) {
 			Kind:         bcn.KindChannel,
 			Version:      "0.4.0",
 			Capabilities: []string{"typing"},
+			Collections:  map[string]map[string]string{"sent_log": {"body": "string"}},
 			Files: map[string][]byte{
 				"index.lua": []byte(`
 local task = require("bazaar.task")
 local kv = require("bazaar.kv")
+local collections = require("bazaar.collections")
 local bus = require("app.bus")
 local M = {}
 
@@ -162,10 +163,32 @@ function M.setTyping(target, active, _meta)
 end
 
 function M.send(req)
-	kv.set("last_sent", req.body)
-	local echoed = kv.get("last_sent")
-	assert(echoed == req.body, "kv roundtrip mismatch: " .. tostring(echoed))
-	local id = bus.deliver(req)
+	-- Exercise routed KV, collections, and contextual host module calls inside task.parallel
+	-- so child coroutines are proven to inherit tenant RouteMeta across yields.
+	local id
+	for _, resp in task.parallel({
+		{ function()
+			kv.set("last_sent", req.body)
+			local echoed = kv.get("last_sent")
+			assert(echoed == req.body, "kv roundtrip mismatch: " .. tostring(echoed))
+			return "kv"
+		end },
+		{ function()
+			collections.put("sent_log", "latest", { body = req.body })
+			local doc = collections.get("sent_log", "latest")
+			assert(doc and doc.body == req.body, "collections roundtrip mismatch")
+			return "collections"
+		end },
+		{ function()
+			id = bus.deliver(req)
+			return "bus"
+		end },
+	}) do
+		if resp.error then
+			resp:rethrow()
+		end
+	end
+	assert(id ~= nil, "missing bus delivery id")
 	return { status = "sent", ids = { id } }
 end
 
@@ -267,10 +290,14 @@ return M
 		bcn.WithPluginSource(pluginSrc),
 		bcn.WithHostModule("app.bus", bcn.HostModule{
 			Sync: map[string]bcn.HostSyncFunc{
-				"deliver": func(_ context.Context, _ bcn.PluginInfo, args []any) (any, error) {
+				"deliver": func(callCtx context.Context, _ bcn.PluginInfo, args []any) (any, error) {
 					req, _ := args[0].(map[string]any)
 					meta, _ := req["meta"].(map[string]any)
 					tenant, _ := meta["tenant"].(string)
+					ctxMeta := bcn.RouteMetaFromContext(callCtx)
+					if ctxTenant, _ := ctxMeta["tenant"].(string); ctxTenant != tenant {
+						return nil, fmt.Errorf("app.bus.deliver lost routed context: got tenant=%q want=%q", ctxTenant, tenant)
+					}
 					outMu.Lock()
 					outbound = append(outbound, outboundRecord{
 						target: fmt.Sprint(req["target"]),
@@ -541,7 +568,7 @@ func TestSDKValidationPluginAccessCheckerAndCustomSpaceNet(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pubDB := bcn.NewDB(stDB.SQL, sqlitedialect.New())
+	pubDB := bcn.NewDB(stDB.SQL, sqlitetest.NewDialect())
 
 	// Missing required options fail fast.
 	if _, err := bcn.New(); err == nil {
@@ -671,7 +698,7 @@ func TestSDKHandleControlConfigSaveEnforcesInt64ExpectedRevision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pubDB := bcn.NewDB(stDB.SQL, sqlitedialect.New())
+	pubDB := bcn.NewDB(stDB.SQL, sqlitetest.NewDialect())
 
 	cfgPath := filepath.Join(home, "config.toml")
 	node, err := bcn.New(
@@ -809,7 +836,7 @@ func TestSDKMemoryExecOverridesStartupCancellationAndSecretMaskFailClosed(t *tes
 	slowNode, err := bcn.New(
 		bcn.WithHomeDir(home1),
 		bcn.WithConfigSource(bcn.StaticConfigSource(cancelCfg)),
-		bcn.WithDBSource(bcn.NewDB(stDB1.SQL, sqlitedialect.New())),
+		bcn.WithDBSource(bcn.NewDB(stDB1.SQL, sqlitetest.NewDialect())),
 		bcn.WithPluginSource(&failingPluginSource{blockCh: blockCh}),
 	)
 	if err != nil {
@@ -850,7 +877,7 @@ func TestSDKMemoryExecOverridesStartupCancellationAndSecretMaskFailClosed(t *tes
 	secNode, err := bcn.New(
 		bcn.WithHomeDir(home2),
 		bcn.WithConfigSource(bcn.StaticConfigSource(secCfg)),
-		bcn.WithDBSource(bcn.NewDB(stDB2.SQL, sqlitedialect.New())),
+		bcn.WithDBSource(bcn.NewDB(stDB2.SQL, sqlitetest.NewDialect())),
 		bcn.WithPluginSource(dynSrc),
 	)
 	if err != nil {
@@ -893,7 +920,7 @@ main = "index.lua"
 	futureNode, err := bcn.New(
 		bcn.WithHomeDir(home3),
 		bcn.WithConfigSource(bcn.StaticConfigSource(futureCfg)),
-		bcn.WithDBSource(bcn.NewDB(stDB3.SQL, sqlitedialect.New())),
+		bcn.WithDBSource(bcn.NewDB(stDB3.SQL, sqlitetest.NewDialect())),
 		bcn.WithPluginSource(futureSrc),
 	)
 	if err != nil {

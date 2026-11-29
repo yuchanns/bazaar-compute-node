@@ -13,6 +13,7 @@ import (
 	"github.com/spf13/cobra"
 
 	bcn "github.com/yuchanns/bazaar-compute-node"
+	cmdsqlite "github.com/yuchanns/bazaar-compute-node/cmd/internal/sqlite"
 	"github.com/yuchanns/bazaar-compute-node/internal/service"
 )
 
@@ -61,7 +62,7 @@ func newRunCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {
 			ctx, stopSig := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stopSig()
 
-			db, err := openBCNSQLite(ctx, filepath.Join(home, "node.sqlite3"))
+			db, err := cmdsqlite.OpenBCN(ctx, filepath.Join(home, "node.sqlite3"))
 			if err != nil {
 				return err
 			}

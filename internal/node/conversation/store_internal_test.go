@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/node/channel"
-	"github.com/yuchanns/bazaar-compute-node/internal/storage/sqlitetest"
+	"github.com/yuchanns/bazaar-compute-node/internal/sqlitetest"
 )
 
 func TestStoreReclaimsKeyLocks(t *testing.T) {

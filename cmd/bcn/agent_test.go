@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	cmdsqlite "github.com/yuchanns/bazaar-compute-node/cmd/internal/sqlite"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/channel"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/config"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/conversation"
@@ -371,7 +372,7 @@ func TestAgentReviewOneAndTwoArgParity(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	db, err := openStorageSQLite(t.Context(), filepath.Join(home, "node.sqlite3"))
+	db, err := cmdsqlite.OpenStorage(t.Context(), filepath.Join(home, "node.sqlite3"), "")
 	if err != nil {
 		t.Fatal(err)
 	}

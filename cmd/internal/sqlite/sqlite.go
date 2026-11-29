@@ -1,39 +1,54 @@
-// Package sqlitedialect provides the SQLite Dialect, FTS5 trigram TextSearchDialect, and
-// SQLite schema DDL used exclusively by the standalone CLI binaries (cmd/bcn, cmd/bcn-migrate)
-// and Go tests. Core SDK packages (package bcn, internal/storage, internal/node/*) never import it.
-package sqlitedialect
+// Package sqlite provides the standalone CLI's SQLite Dialect, schema DDL, and
+// modernc.org/sqlite opener. Placing it under cmd/internal restricts imports to
+// cmd/bcn and cmd/bcn-migrate so core SDK packages remain 100% SQLite-free.
+package sqlite
 
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
+
+	msqlite "modernc.org/sqlite"
+
+	bcn "github.com/yuchanns/bazaar-compute-node"
+	"github.com/yuchanns/bazaar-compute-node/internal/storage"
 )
 
-// Dialect implements BCN's SQLite Dialect and optional FTS5 trigram TextSearchDialect
-// without importing any SQLite driver.
-type Dialect struct {
-	// UseBuiltinLower forces SQLite's built-in ASCII LOWER() instead of custom unicode_lower().
-	UseBuiltinLower bool
-	// DisableFTS5 skips creating and querying the optional messages_fts FTS5 trigram index.
-	DisableFTS5 bool
+func init() {
+	_ = msqlite.RegisterDeterministicScalarFunction("unicode_lower", 1, func(_ *msqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+		if len(args) != 1 || args[0] == nil {
+			return nil, nil
+		}
+		switch v := args[0].(type) {
+		case string:
+			return strings.ToLower(v), nil
+		case []byte:
+			return strings.ToLower(string(v)), nil
+		default:
+			return strings.ToLower(fmt.Sprint(v)), nil
+		}
+	})
+}
 
+// Dialect implements BCN's SQLite Dialect and optional FTS5 trigram TextSearchDialect
+// for the standalone CLI binaries.
+type Dialect struct {
 	fts5Ready atomic.Bool
 }
 
-// New returns a new driver-free SQLite Dialect.
-func New() *Dialect { return &Dialect{} }
+// NewDialect returns a standalone CLI SQLite Dialect.
+func NewDialect() *Dialect { return &Dialect{} }
 
 func (*Dialect) Rebind(query string) string { return query }
 
-func (d *Dialect) LowerExpr(column string) string {
-	if d != nil && d.UseBuiltinLower {
-		return "LOWER(" + column + ")"
-	}
-	return "unicode_lower(" + column + ")"
-}
+func (*Dialect) LowerExpr(column string) string { return "unicode_lower(" + column + ")" }
 
 func (*Dialect) UpsertSQL(table string, columns, conflictColumns, updateColumns []string) string {
 	placeholders := make([]string, len(columns))
@@ -57,7 +72,7 @@ func (*Dialect) UpsertSQL(table string, columns, conflictColumns, updateColumns 
 func (*Dialect) SupportsForUpdate() bool { return false }
 
 // TextSearchPredicate accelerates >=3-rune message body search fragments via SQLite FTS5 trigram
-// while pairing with exact LowerExpr LIKE verification so Unicode & punctuation semantics match 0.3.
+// while pairing with exact unicode_lower LIKE verification so Unicode & punctuation semantics match 0.3.
 func (d *Dialect) TextSearchPredicate(tableAlias, column string, fragments []string) (string, []any, bool) {
 	if d == nil || !d.fts5Ready.Load() || column != "body" || len(fragments) == 0 {
 		return "", nil, false
@@ -97,13 +112,90 @@ func escapeLikePattern(s string) string {
 	return b.String()
 }
 
+func normalizeDSN(dsn string) (string, error) {
+	dsn = strings.TrimSpace(dsn)
+	if dsn == "" {
+		return "", fmt.Errorf("sqlite: DSN/path is required")
+	}
+	if dsn == ":memory:" || strings.HasPrefix(dsn, "file:") {
+		return dsn, nil
+	}
+	absPath, err := filepath.Abs(dsn)
+	if err != nil {
+		return "", err
+	}
+	if dir := filepath.Dir(absPath); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return "", err
+		}
+	}
+	slashed := filepath.ToSlash(absPath)
+	if !strings.HasPrefix(slashed, "/") {
+		slashed = "/" + slashed
+	}
+	return "file:" + (&url.URL{Path: slashed}).EscapedPath() + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)", nil
+}
+
+// OpenBCN opens and migrates a standalone SQLite *bcn.DB with WAL, busy_timeout, foreign_keys, and FTS5.
+func OpenBCN(ctx context.Context, dsn string) (*bcn.DB, error) {
+	uri, err := normalizeDSN(dsn)
+	if err != nil {
+		return nil, err
+	}
+	dialect := NewDialect()
+	db, err := bcn.OpenDB(ctx, bcn.DBTarget{
+		DriverName:   "sqlite",
+		DSN:          uri,
+		Dialect:      dialect,
+		MaxOpenConns: 1,
+		MaxIdleConns: 1,
+		CacheKey:     "sqlite:" + dsn,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := dialect.Migrate(ctx, db.SQL); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("sqlite: migrate %s: %w", dsn, err)
+	}
+	return db, nil
+}
+
+// OpenStorage opens and migrates a standalone SQLite *storage.DB for CLI management and migration tools.
+func OpenStorage(ctx context.Context, dsn, cacheKey string) (*storage.DB, error) {
+	uri, err := normalizeDSN(dsn)
+	if err != nil {
+		return nil, err
+	}
+	if cacheKey == "" {
+		cacheKey = "sqlite:" + dsn
+	}
+	dialect := NewDialect()
+	db, err := storage.Open(ctx, storage.Target{
+		DriverName:   "sqlite",
+		DSN:          uri,
+		Dialect:      dialect,
+		MaxOpenConns: 1,
+		MaxIdleConns: 1,
+		CacheKey:     cacheKey,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := dialect.Migrate(ctx, db.SQL); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("sqlite: migrate %s: %w", dsn, err)
+	}
+	return db, nil
+}
+
 type columnUpgrade struct {
 	table      string
 	column     string
 	defaultVal string
 }
 
-var sqliteColumnUpgrades = []columnUpgrade{
+var columnUpgrades = []columnUpgrade{
 	{table: "conversations", column: "provider_target", defaultVal: ""},
 	{table: "messages", column: "metadata_json", defaultVal: "{}"},
 }
@@ -111,28 +203,28 @@ var sqliteColumnUpgrades = []columnUpgrade{
 // Migrate creates or idempotently upgrades the standalone SQLite tables and optional FTS5 index.
 func (d *Dialect) Migrate(ctx context.Context, db *sql.DB) error {
 	if db == nil {
-		return errors.New("sqlitedialect: nil *sql.DB")
+		return errors.New("sqlite: nil *sql.DB")
 	}
-	for i, stmt := range sqliteCoreStatements() {
+	for i, stmt := range coreStatements() {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("sqlitedialect: migration statement %d failed: %w", i+1, err)
+			return fmt.Errorf("sqlite: migration statement %d failed: %w", i+1, err)
 		}
 	}
-	for _, upg := range sqliteColumnUpgrades {
-		if err := ensureSQLiteColumn(ctx, db, upg); err != nil {
-			return fmt.Errorf("sqlitedialect: column upgrade %s.%s failed: %w", upg.table, upg.column, err)
+	for _, upg := range columnUpgrades {
+		if err := ensureColumn(ctx, db, upg); err != nil {
+			return fmt.Errorf("sqlite: column upgrade %s.%s failed: %w", upg.table, upg.column, err)
 		}
 	}
-	if d == nil || d.DisableFTS5 {
+	if d == nil {
 		return nil
 	}
-	if err := ensureSQLiteMessagesFTS5(ctx, db, d.LowerExpr); err == nil {
+	if err := ensureMessagesFTS5(ctx, db, d.LowerExpr); err == nil {
 		d.fts5Ready.Store(true)
 	}
 	return nil
 }
 
-func hasSQLiteColumn(ctx context.Context, db *sql.DB, table, column string) (bool, error) {
+func hasColumn(ctx context.Context, db *sql.DB, table, column string) (bool, error) {
 	rows, err := db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
 	if err != nil {
 		return false, err
@@ -157,8 +249,8 @@ func hasSQLiteColumn(ctx context.Context, db *sql.DB, table, column string) (boo
 	return false, rows.Err()
 }
 
-func ensureSQLiteColumn(ctx context.Context, db *sql.DB, u columnUpgrade) error {
-	exists, err := hasSQLiteColumn(ctx, db, u.table, u.column)
+func ensureColumn(ctx context.Context, db *sql.DB, u columnUpgrade) error {
+	exists, err := hasColumn(ctx, db, u.table, u.column)
 	if err != nil || exists {
 		return err
 	}
@@ -174,7 +266,7 @@ func ensureSQLiteColumn(ctx context.Context, db *sql.DB, u columnUpgrade) error 
 	return nil
 }
 
-func sqliteCoreStatements() []string {
+func coreStatements() []string {
 	return []string{
 		`CREATE TABLE IF NOT EXISTS conversations (
 			id TEXT PRIMARY KEY,
@@ -320,7 +412,7 @@ func sqliteCoreStatements() []string {
 	}
 }
 
-func ensureSQLiteMessagesFTS5(ctx context.Context, db *sql.DB, lowerExpr func(string) string) error {
+func ensureMessagesFTS5(ctx context.Context, db *sql.DB, lowerExpr func(string) string) error {
 	var probe string
 	if err := db.QueryRowContext(ctx, `SELECT `+lowerExpr(`'A'`)).Scan(&probe); err != nil {
 		return err
