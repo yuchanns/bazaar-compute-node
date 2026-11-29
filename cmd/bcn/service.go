@@ -103,8 +103,9 @@ func newServiceCommands(
 	env CLIEnv,
 	resolveHome func() (string, error),
 	homeExplicit func() bool,
+	configPath *string,
 ) (*cobra.Command, []*cobra.Command) {
-	return newServiceCommandsWithBackend(env, resolveHome, homeExplicit, defaultServiceBackend())
+	return newServiceCommandsWithBackend(env, resolveHome, homeExplicit, defaultServiceBackend(), configPath)
 }
 
 func newServiceCommandsWithBackend(
@@ -112,6 +113,7 @@ func newServiceCommandsWithBackend(
 	resolveHome func() (string, error),
 	homeExplicit func() bool,
 	ops serviceBackend,
+	rootConfigPath ...*string,
 ) (*cobra.Command, []*cobra.Command) {
 	if ops.pollInterval <= 0 {
 		ops.pollInterval = 100 * time.Millisecond
@@ -133,7 +135,7 @@ func newServiceCommandsWithBackend(
 		Short:   "Install and control the native cross-platform bcn system service",
 	}
 
-	var installEnvFile, installConfig string
+	var installEnvFile string
 	var installForce bool
 	installCmd := &cobra.Command{
 		Use:   "install",
@@ -160,8 +162,12 @@ func newServiceCommandsWithBackend(
 			} else if absEnv, err := filepath.Abs(envFile); err == nil {
 				envFile = absEnv
 			}
-			cfgFile := strings.TrimSpace(installConfig)
+			cfgFile := ""
+			if len(rootConfigPath) > 0 && rootConfigPath[0] != nil {
+				cfgFile = strings.TrimSpace(*rootConfigPath[0])
+			}
 			if cfgFile != "" {
+				cfgFile = expandHomeDir(cfgFile)
 				if absCfg, err := filepath.Abs(cfgFile); err == nil {
 					cfgFile = absCfg
 				}
@@ -201,7 +207,6 @@ func newServiceCommandsWithBackend(
 		},
 	}
 	installCmd.Flags().StringVar(&installEnvFile, "env-file", "", "Optional runtime environment file loaded by the service")
-	installCmd.Flags().StringVar(&installConfig, "config", "", "Optional config.toml path passed to bcn run")
 	installCmd.Flags().BoolVar(&installForce, "force", false, "Overwrite existing unmanaged service files")
 
 	runStartOrRestart := func(cmd *cobra.Command, action string, waitTimeout time.Duration) error {

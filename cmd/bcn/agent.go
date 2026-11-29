@@ -25,23 +25,25 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/storage"
 )
 
-func newAgentCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {
-	var configPath string
+func newAgentCmd(env CLIEnv, resolveHome func() (string, error), configPath *string) *cobra.Command {
+	if configPath == nil {
+		var empty string
+		configPath = &empty
+	}
 
 	agentCmd := &cobra.Command{
 		Use:   "agent",
 		Short: "Configure agents, inspect runtimes/quotas, and review incoming conversations",
 	}
-	agentCmd.PersistentFlags().StringVar(&configPath, "config", "", "Path to optional config.toml")
 
 	agentCmd.AddCommand(
-		newAgentListCmd(env, resolveHome, &configPath),
-		newAgentQuotaCmd(env, resolveHome, &configPath),
-		newAgentInspectCmd(env, resolveHome, &configPath),
-		newAgentAddCmd(env, resolveHome, &configPath),
-		newAgentEditCmd(env, resolveHome, &configPath),
-		newAgentRemoveCmd(env, resolveHome, &configPath),
-		newAgentReviewCmd(env, resolveHome, &configPath),
+		newAgentListCmd(env, resolveHome, configPath),
+		newAgentQuotaCmd(env, resolveHome, configPath),
+		newAgentInspectCmd(env, resolveHome, configPath),
+		newAgentAddCmd(env, resolveHome, configPath),
+		newAgentEditCmd(env, resolveHome, configPath),
+		newAgentRemoveCmd(env, resolveHome, configPath),
+		newAgentReviewCmd(env, resolveHome, configPath),
 	)
 	return agentCmd
 }
@@ -707,7 +709,7 @@ func replaceProviderList(existing []config.PluginConfig, selected []string) []co
 
 func newAgentAddCmd(env CLIEnv, resolveHome func() (string, error), configPath *string) *cobra.Command {
 	var name, mode, sandbox, reviewReply string
-	var idleTimeout int
+	var idleTimeout float64
 	var channels, harnesses, sets []string
 
 	cmd := &cobra.Command{
@@ -764,7 +766,7 @@ func newAgentAddCmd(env CLIEnv, resolveHome func() (string, error), configPath *
 	cmd.Flags().StringVar(&name, "name", "", "Unique agent name")
 	cmd.Flags().StringVar(&mode, "mode", config.ModeSession, "Actor isolation mode: session or dangerous_individual")
 	cmd.Flags().StringVar(&sandbox, "sandbox", config.SandboxWorkspaceWrite, "Sandbox policy: workspace-write or danger-full-access")
-	cmd.Flags().IntVar(&idleTimeout, "idle-timeout", 0, "Idle teardown seconds (0 disables; 0.3 default)")
+	cmd.Flags().Float64Var(&idleTimeout, "idle-timeout", 0, "Idle teardown seconds (0 disables; 0.3 default)")
 	cmd.Flags().StringVar(&reviewReply, "review-reply", "", "Optional auto-reply sent to unreviewed conversations")
 	cmd.Flags().StringArrayVar(&channels, "channel", nil, "Channel plugin ID or short name (repeatable)")
 	cmd.Flags().StringArrayVar(&harnesses, "harness", nil, "Harness plugin ID or short name in priority order (repeatable)")
@@ -775,7 +777,7 @@ func newAgentAddCmd(env CLIEnv, resolveHome func() (string, error), configPath *
 
 func newAgentEditCmd(env CLIEnv, resolveHome func() (string, error), configPath *string) *cobra.Command {
 	var newName, mode, sandbox, reviewReply string
-	var idleTimeout int
+	var idleTimeout float64
 	var channels, harnesses, sets, unsets []string
 
 	cmd := &cobra.Command{
@@ -848,7 +850,7 @@ func newAgentEditCmd(env CLIEnv, resolveHome func() (string, error), configPath 
 	cmd.Flags().StringVar(&newName, "name", "", "New agent name")
 	cmd.Flags().StringVar(&mode, "mode", "", "New mode: session or dangerous_individual")
 	cmd.Flags().StringVar(&sandbox, "sandbox", "", "New sandbox policy: workspace-write or danger-full-access")
-	cmd.Flags().IntVar(&idleTimeout, "idle-timeout", 0, "New idle timeout seconds")
+	cmd.Flags().Float64Var(&idleTimeout, "idle-timeout", 0, "New idle timeout seconds")
 	cmd.Flags().StringVar(&reviewReply, "review-reply", "", "New auto-reply text")
 	cmd.Flags().StringArrayVar(&channels, "channel", nil, "Replace channel list in order (preserves matching options/secrets)")
 	cmd.Flags().StringArrayVar(&harnesses, "harness", nil, "Replace harness list in priority order (preserves matching options/secrets)")
@@ -1251,10 +1253,10 @@ func applyAgentFieldSet(agent *config.AgentConfig, field string, val any, sandbo
 			return fmt.Errorf("agent.mode must be a string")
 		}
 		agent.Mode = s
-	case "sandbox":
+	case "sandbox", "session.config.sandbox.policy", "sandbox.policy":
 		s, ok := val.(string)
 		if !ok {
-			return fmt.Errorf("agent.sandbox must be a string")
+			return fmt.Errorf("agent.%s must be a string", field)
 		}
 		agent.Sandbox = s
 		if sandboxExplicit != nil {
@@ -1263,9 +1265,9 @@ func applyAgentFieldSet(agent *config.AgentConfig, field string, val any, sandbo
 	case "idle_timeout", "idleTimeout":
 		switch n := val.(type) {
 		case int64:
-			agent.IdleTimeoutSeconds = int(n)
+			agent.IdleTimeoutSeconds = float64(n)
 		case float64:
-			agent.IdleTimeoutSeconds = int(n)
+			agent.IdleTimeoutSeconds = n
 		default:
 			return fmt.Errorf("agent.%s must be a number", field)
 		}
@@ -1361,7 +1363,12 @@ func unsetPluginOption(pc *config.PluginConfig, keyPath []string) {
 		pc.Enabled = nil
 		return
 	}
-	deleteNestedKey(pc.Options, keyPath)
+	// Mark unset keys with explicit nil so online config.save clears writeOnly secrets
+	// cleanly while Migrate() strips nil values before TOML encoding (0.3 F58 parity).
+	if pc.Options == nil {
+		pc.Options = map[string]any{}
+	}
+	setNestedKey(pc.Options, keyPath, nil)
 }
 
 func deleteNestedKey(root map[string]any, path []string) {

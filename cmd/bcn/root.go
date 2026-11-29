@@ -38,12 +38,23 @@ func init() {
 	bcn.Version = HostVersion
 }
 
+func resolveRealAbs(p string) (string, error) {
+	abs, err := filepath.Abs(expandHomeDir(strings.TrimSpace(p)))
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved, nil
+	}
+	return abs, nil
+}
+
 func resolveConfigPath(homeDir, overridePath string) string {
 	if p := strings.TrimSpace(overridePath); p != "" {
-		return p
+		return expandHomeDir(p)
 	}
 	if envPath := strings.TrimSpace(os.Getenv("BCN_CONFIG")); envPath != "" {
-		return envPath
+		return expandHomeDir(envPath)
 	}
 	return filepath.Join(homeDir, "config.toml")
 }
@@ -73,6 +84,7 @@ func DefaultCLIEnv() CLIEnv {
 // NewRootCmd constructs the top-level bcn command tree.
 func NewRootCmd(env CLIEnv) *cobra.Command {
 	var homeDir string
+	var configPath string
 
 	root := &cobra.Command{
 		Use:           "bcn",
@@ -85,21 +97,33 @@ func NewRootCmd(env CLIEnv) *cobra.Command {
 	root.SetIn(env.In)
 	root.SetOut(env.Out)
 	root.SetErr(env.ErrOut)
+	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error {
+		return &exitCodeError{code: 2, err: err}
+	})
 
-	root.PersistentFlags().StringVar(&homeDir, "home", "", "BCN home directory (default $BCN_HOME or ~/.bcn)")
+	root.PersistentFlags().StringVar(&homeDir, "home", "", "BCN data directory (default $BCN_HOME/.bcn or ~/.bcn)")
+	root.PersistentFlags().StringVar(&configPath, "config", "", "Path to optional config.toml (default $BCN_CONFIG or <home>/config.toml)")
 
 	resolveHome := func() (string, error) {
 		if strings.TrimSpace(homeDir) != "" {
-			return filepath.Abs(homeDir)
+			return resolveRealAbs(homeDir)
 		}
 		if envHome := strings.TrimSpace(os.Getenv("BCN_HOME")); envHome != "" {
-			return filepath.Abs(envHome)
+			base, err := resolveRealAbs(envHome)
+			if err != nil {
+				return "", fmt.Errorf("resolve BCN_HOME: %w", err)
+			}
+			return filepath.Join(base, ".bcn"), nil
 		}
 		uHome, err := os.UserHomeDir()
 		if err != nil {
 			return "", fmt.Errorf("resolve home directory: %w", err)
 		}
-		return filepath.Join(uHome, ".bcn"), nil
+		base, err := resolveRealAbs(uHome)
+		if err != nil {
+			return "", fmt.Errorf("resolve home directory: %w", err)
+		}
+		return filepath.Join(base, ".bcn"), nil
 	}
 	homeExplicit := func() bool {
 		return strings.TrimSpace(homeDir) != "" || strings.TrimSpace(os.Getenv("BCN_HOME")) != ""
@@ -113,11 +137,11 @@ func NewRootCmd(env CLIEnv) *cobra.Command {
 		},
 	})
 
-	svcCmd, deprecatedSvcCmds := newServiceCommands(env, resolveHome, homeExplicit)
+	svcCmd, deprecatedSvcCmds := newServiceCommands(env, resolveHome, homeExplicit, &configPath)
 	root.AddCommand(
-		newRunCmd(env, resolveHome),
-		newAgentCmd(env, resolveHome),
-		newPluginCmd(env, resolveHome),
+		newRunCmd(env, resolveHome, &configPath),
+		newAgentCmd(env, resolveHome, &configPath),
+		newPluginCmd(env, resolveHome, &configPath),
 		svcCmd,
 		newUpgradeCmd(),
 	)

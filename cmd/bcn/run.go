@@ -19,8 +19,7 @@ import (
 	cmdsqlite "github.com/yuchanns/bazaar-compute-node/cmd/internal/sqlite"
 )
 
-func newRunCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {
-	var configPath string
+func newRunCmd(env CLIEnv, resolveHome func() (string, error), configPath *string) *cobra.Command {
 	var envFilePath string
 
 	cmd := &cobra.Command{
@@ -39,7 +38,11 @@ func newRunCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {
 				return err
 			}
 
-			cfgPath := resolveConfigPath(home, configPath)
+			var cfgOverride string
+			if configPath != nil {
+				cfgOverride = *configPath
+			}
+			cfgPath := resolveConfigPath(home, cfgOverride)
 			logCfg, err := loadCLILoggingConfig(home, cfgPath)
 			if err != nil {
 				return err
@@ -139,7 +142,6 @@ func newRunCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&configPath, "config", "", "Path to optional config.toml (default $BCN_CONFIG or <home>/config.toml)")
 	cmd.Flags().StringVar(&envFilePath, "env-file", "", "Optional .env / runtime.env file to load before starting (defaults to $BCN_ENV_FILE)")
 	return cmd
 }

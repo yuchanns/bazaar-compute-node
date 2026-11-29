@@ -53,7 +53,7 @@ mode = "session"
 		t.Fatalf("unexpected migrated agents in custom config: %+v", loaded.Agents)
 	}
 	if loaded.Agents[0].IdleTimeoutSeconds != 0 {
-		t.Fatalf("expected default idle_timeout=0 (0.3 parity), got %d", loaded.Agents[0].IdleTimeoutSeconds)
+		t.Fatalf("expected default idle_timeout=0 (0.3 parity), got %v", loaded.Agents[0].IdleTimeoutSeconds)
 	}
 }
 

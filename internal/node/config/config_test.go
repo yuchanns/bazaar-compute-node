@@ -49,18 +49,26 @@ func TestFileStoreOptimisticConcurrencyAndSecretMasking(t *testing.T) {
 		t.Fatalf("expected ErrRevisionConflict, got %v", err)
 	}
 
-	// Secret masking & preservation.
+	// Secret masking & preservation (0.3 F58 parity: omitted or "***" preserves; nil clears; "" passes through).
 	masked := config.MaskSecrets(saved.Agents[0].Channels[0].Options, []string{"token"})
 	if masked["token"] != "***" {
 		t.Fatalf("expected masked token, got %v", masked["token"])
 	}
 	merged := config.MergePreservingSecrets(
 		saved.Agents[0].Channels[0].Options,
-		map[string]any{"token": "", "region": "global"},
+		map[string]any{"region": "global"},
 		[]string{"token"},
 	)
 	if merged["token"] != "secret-123" || merged["region"] != "global" {
 		t.Fatalf("secret merge failed: %+v", merged)
+	}
+	cleared := config.MergePreservingSecrets(
+		saved.Agents[0].Channels[0].Options,
+		map[string]any{"token": nil, "region": "global"},
+		[]string{"token"},
+	)
+	if _, exists := cleared["token"]; exists || cleared["region"] != "global" {
+		t.Fatalf("explicit nil must clear secret: %+v", cleared)
 	}
 }
 

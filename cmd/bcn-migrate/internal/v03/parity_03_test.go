@@ -105,7 +105,7 @@ sandbox_mode = "full-access"
 		t.Fatalf("expected sandbox_mode=full-access -> danger-full-access, got %q", ag.Sandbox)
 	}
 	if ag.IdleTimeoutSeconds != 1800 {
-		t.Fatalf("expected runtime.idle_timeout=1800, got %d", ag.IdleTimeoutSeconds)
+		t.Fatalf("expected runtime.idle_timeout=1800, got %v", ag.IdleTimeoutSeconds)
 	}
 
 	wantChanPlugins := map[string]string{

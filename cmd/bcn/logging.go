@@ -154,6 +154,9 @@ func loadCLILoggingConfig(homeDir, configPath string) (LoggingConfig, error) {
 	if err != nil {
 		return LoggingConfig{}, fmt.Errorf("logging: decode %s: %w", p, err)
 	}
+	if err := checkCLIConfigUndecoded(md); err != nil {
+		return LoggingConfig{}, fmt.Errorf("logging: %w", err)
+	}
 	cfg := def
 	if doc.Logging != nil {
 		cfg = *doc.Logging

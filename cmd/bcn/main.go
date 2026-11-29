@@ -4,9 +4,26 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
 )
+
+func isCLIUsageError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.HasPrefix(msg, "unknown command ") ||
+		strings.HasPrefix(msg, "unknown flag: ") ||
+		strings.HasPrefix(msg, "unknown shorthand flag: ") ||
+		strings.HasPrefix(msg, "flag needs an argument: ") ||
+		strings.HasPrefix(msg, "required flag(s) ") ||
+		strings.HasPrefix(msg, "accepts ") ||
+		strings.HasPrefix(msg, "requires at least ") ||
+		strings.HasPrefix(msg, "requires at most ") ||
+		strings.HasPrefix(msg, "invalid argument ")
+}
 
 type exitCodeError struct {
 	code int
@@ -32,7 +49,8 @@ func main() {
 			os.Exit(ec.code)
 		}
 		fmt.Fprintln(os.Stderr, "Error:", err)
-		if errors.Is(err, plugin.ErrApprovalRequired) ||
+		if isCLIUsageError(err) ||
+			errors.Is(err, plugin.ErrApprovalRequired) ||
 			errors.Is(err, plugin.ErrApprovalDenied) ||
 			errors.Is(err, plugin.ErrApprovalHashMismatch) {
 			os.Exit(2)

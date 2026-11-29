@@ -3,12 +3,14 @@ package v03
 import (
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"maps"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -17,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf16"
 
 	"github.com/BurntSushi/toml"
 	_ "modernc.org/sqlite"
@@ -2616,15 +2619,34 @@ func detectLegacySQLitePath(fromAbs string, doc map[string]any) string {
 		if name == "" {
 			continue
 		}
-		cand := name
-		if !filepath.IsAbs(cand) {
-			cand = filepath.Join(fromAbs, filepath.Clean(cand))
+		if strings.ContainsAny(name, `/\`) || name == "." || name == ".." {
+			continue
 		}
+		cand := filepath.Join(fromAbs, name)
 		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
 			return cand
 		}
 	}
 	return ""
+}
+
+func decodeEnvFileText(raw []byte) string {
+	// Support UTF-16 LE/BE PowerShell env files (0.3 parity) alongside UTF-8 with optional BOM.
+	if len(raw) >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
+		u16 := make([]uint16, (len(raw)-2)/2)
+		for i := range u16 {
+			u16[i] = binary.LittleEndian.Uint16(raw[2+i*2:])
+		}
+		return string(utf16.Decode(u16))
+	}
+	if len(raw) >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
+		u16 := make([]uint16, (len(raw)-2)/2)
+		for i := range u16 {
+			u16[i] = binary.BigEndian.Uint16(raw[2+i*2:])
+		}
+		return string(utf16.Decode(u16))
+	}
+	return strings.TrimPrefix(string(raw), "\uFEFF")
 }
 
 var (
@@ -2639,7 +2661,7 @@ func loadEnvLookup(envFile string) (func(string) (string, bool), error) {
 		if err != nil {
 			return nil, fmt.Errorf("migrate-v03: read env file %s: %w", p, err)
 		}
-		text := strings.TrimPrefix(string(raw), "\uFEFF")
+		text := decodeEnvFileText(raw)
 		if strings.EqualFold(filepath.Ext(p), ".ps1") {
 			cleaned := migratePSBlockRe.ReplaceAllString(text, "")
 			for line := range strings.SplitSeq(cleaned, "\n") {
@@ -2658,7 +2680,8 @@ func loadEnvLookup(envFile string) (func(string) (string, bool), error) {
 				if k == "" {
 					continue
 				}
-				fileVars[k] = parsePowerShellEnvVal(strings.TrimSpace(m[3]))
+				rhs := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(m[3]), ";"))
+				fileVars[k] = parsePowerShellEnvVal(rhs)
 			}
 		} else {
 			for line := range strings.SplitSeq(text, "\n") {
@@ -2870,19 +2893,35 @@ func extractLegacyBridges(doc map[string]any, resolver *pluginResolver, lookupEn
 			addBridge(entry, cfgMap)
 		}
 	}
-	// v0.2 fallback: [node.server] table.
+	// v0.2 fallback: [node.server] table (gated on "server" in node.audit/node.control when present,
+	// and renaming legacy "url" -> "server" per 0.3 converters.py:182-194).
 	if len(out) == 0 {
 		if nodeMap, ok := doc["node"].(map[string]any); ok {
 			if srvMap, ok := nodeMap["server"].(map[string]any); ok && len(srvMap) > 0 {
-				addBridge("starlink", srvMap)
+				auditMode := stringField(nodeMap, "audit")
+				controlMode := stringField(nodeMap, "control")
+				serverEnabled := (auditMode == "" && controlMode == "") ||
+					strings.EqualFold(auditMode, "server") ||
+					strings.EqualFold(controlMode, "server")
+				if serverEnabled {
+					norm := make(map[string]any, len(srvMap))
+					maps.Copy(norm, srvMap)
+					if rawURL, hasURL := norm["url"]; hasURL {
+						if _, hasServer := norm["server"]; !hasServer {
+							norm["server"] = rawURL
+						}
+						delete(norm, "url")
+					}
+					addBridge("starlink", norm)
+				}
 			}
 		}
 	}
 	return out
 }
 
-// extractLegacyAgents extracts agent definitions generically from 0.2/0.3 TOML layouts
-// (both top-level [[agents]]/[agents.<id>] and nested [[contribs.enabled.config.agents]]).
+// extractLegacyAgents extracts agent definitions generically from 0.1/0.2/0.3 TOML layouts
+// (v1 [node]+[channel.<k>]+[runtime], top-level [[agents]]/[agents.<id>], and nested [[contribs.enabled.config.agents]]).
 func extractLegacyAgents(doc map[string]any, resolver *pluginResolver, lookupEnv func(string) (string, bool), reviewReplies map[string]string, warnings *[]string) []legacyAgentEntry {
 	var rawList []map[string]any
 
@@ -2914,9 +2953,48 @@ func extractLegacyAgents(doc map[string]any, resolver *pluginResolver, lookupEnv
 
 	collectAgentsFromMap(doc)
 	for _, contrib := range asTableSlice(doc["contribs"]) {
+		if applies, hasApplies := contrib["applies"].(bool); hasApplies && !applies {
+			continue
+		}
 		for _, enabled := range asTableSlice(contrib["enabled"]) {
 			if cfgMap, ok := enabled["config"].(map[string]any); ok {
 				collectAgentsFromMap(cfgMap)
+			}
+		}
+	}
+
+	// v1 config fallback (0.3 legacy.py:76-173): [node].channel + [node].runtime + [channel.<k>] + [runtime].
+	if len(rawList) == 0 {
+		if nodeMap, ok := doc["node"].(map[string]any); ok {
+			chKind := stringField(nodeMap, "channel")
+			rtKind := stringField(nodeMap, "runtime")
+			if chKind != "" && rtKind != "" {
+				chEntry := map[string]any{"kind": chKind}
+				if chTables, ok := doc["channel"].(map[string]any); ok {
+					if sub, ok := chTables[chKind].(map[string]any); ok {
+						maps.Copy(chEntry, sub)
+						chEntry["kind"] = chKind
+					}
+				}
+				rtEntry := map[string]any{"kind": rtKind}
+				if rtTable, ok := doc["runtime"].(map[string]any); ok {
+					maps.Copy(rtEntry, rtTable)
+					rtEntry["kind"] = rtKind
+				}
+				v1Agent := map[string]any{
+					"id":       stringField(nodeMap, "id"),
+					"name":     firstNonEmpty(stringField(nodeMap, "name"), "agent-1"),
+					"mode":     stringField(nodeMap, "mode"),
+					"channels": []map[string]any{chEntry},
+					"harnesses": []map[string]any{rtEntry},
+				}
+				if idle, ok := rtEntry["idle_timeout"]; ok {
+					v1Agent["idle_timeout"] = idle
+				}
+				if sb, ok := rtEntry["sandbox_mode"]; ok {
+					v1Agent["sandbox_mode"] = sb
+				}
+				rawList = append(rawList, v1Agent)
 			}
 		}
 	}
@@ -2941,12 +3019,12 @@ func extractLegacyAgents(doc map[string]any, resolver *pluginResolver, lookupEnv
 		} else if sandbox != config.SandboxWorkspaceWrite && sandbox != config.SandboxDangerFullAccess {
 			sandbox = config.SandboxWorkspaceWrite
 		}
-		// Strict 0.3 parity: default idle_timeout is 0 (disabled).
+		// Strict 0.3 parity (F06): preserve finite non-negative float64 idle_timeout (default 0).
 		// Check v0.2 nested [runtime].idle_timeout as fallback when top-level idle_timeout is absent.
-		idleSec := intField(m, "idle_timeout", 0)
+		idleSec := floatField(m, "idle_timeout", 0)
 		if _, hasTopIdle := m["idle_timeout"]; !hasTopIdle {
 			if rtMap, ok := m["runtime"].(map[string]any); ok {
-				idleSec = intField(rtMap, "idle_timeout", 0)
+				idleSec = floatField(rtMap, "idle_timeout", 0)
 			}
 		}
 		reviewReply := reviewReplies[id]
@@ -2962,6 +3040,9 @@ func extractLegacyAgents(doc map[string]any, resolver *pluginResolver, lookupEnv
 		channels, chMeta := extractLegacyPlugins(m, []string{"channels", "channel"}, "channel", resolver, lookupEnv, warnings)
 		harnesses, hMeta := extractLegacyPlugins(m, []string{"harnesses", "harness", "runtimes", "runtime"}, "harness", resolver, lookupEnv, warnings)
 		if len(channels) == 0 || len(harnesses) == 0 {
+			if warnings != nil {
+				*warnings = append(*warnings, fmt.Sprintf("skipped incomplete legacy agent %q (%s): channels=%d harnesses=%d", name, id, len(channels), len(harnesses)))
+			}
 			continue
 		}
 		out = append(out, legacyAgentEntry{
@@ -2982,8 +3063,8 @@ func extractLegacyAgents(doc map[string]any, resolver *pluginResolver, lookupEnv
 	return out
 }
 
-// extractLegacySandboxPolicy reads an agent's sandbox policy from either top-level `sandbox`
-// or the 0.3 nested `session.config.sandbox.policy` structure (and `sandbox.policy` / `session.sandbox.policy`).
+// extractLegacySandboxPolicy reads an agent's sandbox policy from either top-level `sandbox`,
+// 0.3 nested `session.config.sandbox.policy`, or v2/v3/v4 `runtime[0].sandbox_mode` (`converters.py:227-237`).
 func extractLegacySandboxPolicy(m map[string]any) string {
 	if s := stringField(m, "sandbox"); s != "" {
 		return s
@@ -3012,6 +3093,19 @@ func extractLegacySandboxPolicy(m map[string]any) string {
 		}
 		if sb, ok := sess["sandbox"].(map[string]any); ok {
 			if s := stringField(sb, "policy"); s != "" {
+				return s
+			}
+		}
+	}
+	// Check v2/v3/v4 runtime/runtimes/harness/harnesses[0].sandbox_mode (0.3 converters.py:227-237).
+	for _, key := range []string{"runtime", "runtimes", "harness", "harnesses"} {
+		if rtMap, ok := m[key].(map[string]any); ok {
+			if s := stringField(rtMap, "sandbox_mode"); s != "" {
+				return s
+			}
+		}
+		if list := asTableSlice(m[key]); len(list) > 0 {
+			if s := stringField(list[0], "sandbox_mode"); s != "" {
 				return s
 			}
 		}
@@ -3159,6 +3253,42 @@ func extractLegacyOptionsWithEnv(item map[string]any, lookupEnv func(string) (st
 			return nil
 		}
 		out = normalizeOptionKeys(raw)
+	}
+	// Convert v2 runtime.env_include list -> env map (0.3 legacy.py:197-208).
+	if rawInc, hasInc := out["envInclude"]; hasInc {
+		var names []string
+		switch list := rawInc.(type) {
+		case []any:
+			for _, elem := range list {
+				if s, ok := elem.(string); ok && strings.TrimSpace(s) != "" {
+					names = append(names, strings.TrimSpace(s))
+				}
+			}
+		case []string:
+			for _, s := range list {
+				if strings.TrimSpace(s) != "" {
+					names = append(names, strings.TrimSpace(s))
+				}
+			}
+		}
+		if len(names) > 0 && lookupEnv != nil {
+			envMap, _ := out["env"].(map[string]any)
+			if envMap == nil {
+				envMap = make(map[string]any)
+			}
+			for _, name := range names {
+				if _, exists := envMap[name]; exists {
+					continue
+				}
+				if val, ok := lookupEnv(name); ok && val != "" {
+					envMap[name] = val
+				}
+			}
+			if len(envMap) > 0 {
+				out["env"] = envMap
+			}
+		}
+		delete(out, "envInclude")
 	}
 	if lookupEnv == nil {
 		return out
@@ -3411,6 +3541,24 @@ func stringField(m map[string]any, key string) string {
 		return strings.TrimSpace(v)
 	}
 	return ""
+}
+
+func floatField(m map[string]any, key string, fallback float64) float64 {
+	switch v := m[key].(type) {
+	case float64:
+		if !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 {
+			return v
+		}
+	case int64:
+		if v >= 0 {
+			return float64(v)
+		}
+	case int:
+		if v >= 0 {
+			return float64(v)
+		}
+	}
+	return fallback
 }
 
 func intField(m map[string]any, key string, fallback int) int {

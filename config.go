@@ -39,7 +39,9 @@ var (
 type Config struct {
 	Version        int            `toml:"version" json:"version"`
 	Revision       int64          `toml:"revision" json:"revision"`
+	ContentHash    string         `toml:"-" json:"contentHash,omitempty"`
 	DiscoveryTopic string         `toml:"discovery_topic,omitempty" json:"discoveryTopic,omitempty"`
+	VersionCheck   *bool          `toml:"version_check,omitempty" json:"versionCheck,omitempty"`
 	Agents         []AgentConfig  `toml:"agents,omitempty" json:"agents,omitempty"`
 	Bridges        []PluginConfig `toml:"bridges,omitempty" json:"bridges,omitempty"`
 }
@@ -50,7 +52,7 @@ type AgentConfig struct {
 	Name               string         `toml:"name" json:"name"`
 	Mode               string         `toml:"mode" json:"mode"`
 	Sandbox            string         `toml:"sandbox" json:"sandbox"`
-	IdleTimeoutSeconds int            `toml:"idle_timeout" json:"idleTimeout"`
+	IdleTimeoutSeconds float64        `toml:"idle_timeout" json:"idleTimeout"`
 	ReviewReply        string         `toml:"review_reply,omitempty" json:"reviewReply,omitempty"`
 	Channels           []PluginConfig `toml:"channels,omitempty" json:"channels,omitempty"`
 	Harnesses          []PluginConfig `toml:"harnesses,omitempty" json:"harnesses,omitempty"`
@@ -174,11 +176,21 @@ func (a *configSourceAdapter) Close() error {
 	return a.closeErr
 }
 
+func cloneBoolPtr(p *bool) *bool {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
 func toInternalConfig(c Config) config.Config {
 	out := config.Config{
 		Version:        c.Version,
 		Revision:       c.Revision,
+		ContentHash:    c.ContentHash,
 		DiscoveryTopic: c.DiscoveryTopic,
+		VersionCheck:   cloneBoolPtr(c.VersionCheck),
 		Agents:         make([]config.AgentConfig, len(c.Agents)),
 		Bridges:        toInternalPlugins(c.Bridges),
 	}
@@ -201,7 +213,9 @@ func fromInternalConfig(c config.Config) Config {
 	out := Config{
 		Version:        c.Version,
 		Revision:       c.Revision,
+		ContentHash:    c.ContentHash,
 		DiscoveryTopic: c.DiscoveryTopic,
+		VersionCheck:   cloneBoolPtr(c.VersionCheck),
 		Agents:         make([]AgentConfig, len(c.Agents)),
 		Bridges:        fromInternalPlugins(c.Bridges),
 	}

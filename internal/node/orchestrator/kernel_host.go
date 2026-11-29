@@ -1105,7 +1105,7 @@ func (o *Orchestrator) supervisorSend(cmd string, args ...any) {
 	_ = o.spaceNet.Send(kernelSupervisorName, sendArgs...)
 }
 
-func (o *Orchestrator) updateAgentActorConfig(ctx context.Context, agentID string, idleTimeoutSec int) {
+func (o *Orchestrator) updateAgentActorConfig(ctx context.Context, agentID string, idleTimeoutSec float64) {
 	if o == nil || o.spaceNet == nil || strings.TrimSpace(agentID) == "" {
 		return
 	}

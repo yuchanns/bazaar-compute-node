@@ -14,16 +14,18 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
 )
 
-func newPluginCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {
+func newPluginCmd(env CLIEnv, resolveHome func() (string, error), configPath *string) *cobra.Command {
 	var discoveryTopic string
-	var configPath string
+	if configPath == nil {
+		var empty string
+		configPath = &empty
+	}
 
 	pluginCmd := &cobra.Command{
 		Use:   "plugin",
 		Short: "Manage Bazaar Compute Node plugins and permissions",
 	}
 	pluginCmd.PersistentFlags().StringVar(&discoveryTopic, "topic", "", "GitHub discovery topic override (default "+plugin.DiscoveryTopic+")")
-	pluginCmd.PersistentFlags().StringVar(&configPath, "config", "", "Path to optional config.toml")
 
 	getStoreOnly := func() (*plugin.PackageStore, error) {
 		home, err := resolveHome()
@@ -49,7 +51,7 @@ func newPluginCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command
 			topic = strings.TrimSpace(env.DiscoveryTopic)
 		}
 		if topic == "" {
-			if cfg, err := loadConfiguredConfig(ctx, home, configPath); err == nil && strings.TrimSpace(cfg.DiscoveryTopic) != "" {
+			if cfg, err := loadConfiguredConfig(ctx, home, *configPath); err == nil && strings.TrimSpace(cfg.DiscoveryTopic) != "" {
 				topic = strings.TrimSpace(cfg.DiscoveryTopic)
 			}
 		}
@@ -67,9 +69,9 @@ func newPluginCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command
 		newPluginInstallCmd(env, getStore),
 		newPluginUpdateCmd(env, getStore),
 		newPluginApproveCmd(env, getStoreOnly),
-		newPluginEnableCmd(env, resolveHome, &configPath, getStoreOnly, true),
-		newPluginEnableCmd(env, resolveHome, &configPath, getStoreOnly, false),
-		newPluginRemoveCmd(env, resolveHome, &configPath, getStoreOnly),
+		newPluginEnableCmd(env, resolveHome, configPath, getStoreOnly, true),
+		newPluginEnableCmd(env, resolveHome, configPath, getStoreOnly, false),
+		newPluginRemoveCmd(env, resolveHome, configPath, getStoreOnly),
 	)
 	return pluginCmd
 }

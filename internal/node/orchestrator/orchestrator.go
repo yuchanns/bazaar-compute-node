@@ -1,6 +1,7 @@
 package orchestrator
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -951,13 +952,16 @@ func (o *Orchestrator) stopAgentRuntime(ctx context.Context, ar *agentRuntime) e
 	ar.harnesses = nil
 	ar.mu.Unlock()
 
+	var errs []error
 	for _, cs := range chans {
 		if cs != nil {
 			cs.turnEvents.Close()
 		}
 		if cs != nil && cs.adapter != nil {
 			dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-			_ = cs.adapter.Disconnect(dctx)
+			if err := cs.adapter.Disconnect(dctx); err != nil {
+				errs = append(errs, fmt.Errorf("disconnect channel %q: %w", cs.cfg.ID, err))
+			}
 			cancel()
 		}
 	}
@@ -965,7 +969,9 @@ func (o *Orchestrator) stopAgentRuntime(ctx context.Context, ar *agentRuntime) e
 		o.quotaWatcher.InvalidateAdapter(ar.id, hs.cfg.ID, hs.adapter)
 		o.kernel.unregisterSlot(hs)
 		if hs != nil && hs.adapter != nil {
-			_ = hs.adapter.Stop()
+			if err := hs.adapter.Stop(); err != nil {
+				errs = append(errs, fmt.Errorf("stop harness %q: %w", hs.cfg.ID, err))
+			}
 		}
 	}
 	if err := removeAgentBCCWrapper(ar.bccCommand); err != nil {
@@ -975,9 +981,9 @@ func (o *Orchestrator) stopAgentRuntime(ctx context.Context, ar *agentRuntime) e
 			slog.String("path", ar.bccCommand),
 			slog.String("error", err.Error()),
 		)
-		return err
+		errs = append(errs, err)
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (o *Orchestrator) pluginLogSink(entry host.LogEntry) {
@@ -2483,7 +2489,9 @@ func (o *Orchestrator) handleConfigSave(ctx context.Context, params map[string]a
 		return nil, err
 	}
 	var incoming config.Config
-	if err := json.Unmarshal(b, &incoming); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&incoming); err != nil {
 		return nil, err
 	}
 	expectedRev := int64(-1)
@@ -2508,7 +2516,10 @@ func (o *Orchestrator) handleConfigSave(ctx context.Context, params map[string]a
 		return nil, err
 	}
 	if err := o.ApplyConfig(ctx, saved); err != nil {
-		return nil, err
+		o.mu.Lock()
+		o.cfg.Revision = saved.Revision
+		o.mu.Unlock()
+		return nil, fmt.Errorf("configuration saved but not applied: %w", err)
 	}
 	masked, err := o.maskConfigSecrets(ctx, saved)
 	if err != nil {

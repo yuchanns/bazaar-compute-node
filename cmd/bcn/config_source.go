@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/BurntSushi/toml"
 
@@ -20,11 +21,33 @@ type cliConfigDoc struct {
 	Logging *LoggingConfig `toml:"logging,omitempty"`
 }
 
+func checkCLIConfigUndecoded(md toml.MetaData) error {
+	undecoded := md.Undecoded()
+	if len(undecoded) == 0 {
+		return nil
+	}
+	var keys []string
+	for _, k := range undecoded {
+		if config.IsDynamicOptionKey(k) {
+			continue
+		}
+		keys = append(keys, k.String())
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	return fmt.Errorf("unknown configuration keys: %s", strings.Join(keys, ", "))
+}
+
 func encodeCLIConfigDoc(cfg config.Config, curRaw []byte) ([]byte, error) {
 	var doc cliConfigDoc
 	if len(bytes.TrimSpace(curRaw)) > 0 {
-		if _, err := toml.Decode(string(curRaw), &doc); err != nil {
+		md, err := toml.Decode(string(curRaw), &doc)
+		if err != nil {
 			return nil, fmt.Errorf("config: decode existing cli toml: %w", err)
+		}
+		if err := checkCLIConfigUndecoded(md); err != nil {
+			return nil, fmt.Errorf("config: %w", err)
 		}
 	}
 	doc.Config = cfg
@@ -42,7 +65,10 @@ type cliConfigSource struct {
 }
 
 func newCLIConfigSource(path string) bcn.ConfigSource {
-	return &cliConfigSource{store: &config.FileStore{Path: path}}
+	return &cliConfigSource{store: &config.FileStore{
+		Path:                path,
+		AllowedTopLevelKeys: []string{"logging"},
+	}}
 }
 
 func (s *cliConfigSource) Load(_ context.Context) (bcn.Config, error) {
@@ -63,11 +89,21 @@ func (s *cliConfigSource) Save(_ context.Context, cfg bcn.Config, expectedRevisi
 
 func (*cliConfigSource) Close() error { return nil }
 
+func cloneCLIBoolPtr(p *bool) *bool {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
 func fromBCNConfig(c bcn.Config) config.Config {
 	out := config.Config{
 		Version:        c.Version,
 		Revision:       c.Revision,
+		ContentHash:    c.ContentHash,
 		DiscoveryTopic: c.DiscoveryTopic,
+		VersionCheck:   cloneCLIBoolPtr(c.VersionCheck),
 		Agents:         make([]config.AgentConfig, len(c.Agents)),
 		Bridges:        fromBCNPlugins(c.Bridges),
 	}
@@ -90,7 +126,9 @@ func toBCNConfig(c config.Config) bcn.Config {
 	out := bcn.Config{
 		Version:        c.Version,
 		Revision:       c.Revision,
+		ContentHash:    c.ContentHash,
 		DiscoveryTopic: c.DiscoveryTopic,
+		VersionCheck:   cloneCLIBoolPtr(c.VersionCheck),
 		Agents:         make([]bcn.AgentConfig, len(c.Agents)),
 		Bridges:        toBCNPlugins(c.Bridges),
 	}

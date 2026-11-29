@@ -42,10 +42,56 @@ func init() {
 	}
 }
 
+func expandHomeDir(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "~" {
+		if uHome, err := os.UserHomeDir(); err == nil {
+			return uHome
+		}
+		return p
+	}
+	if strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		if uHome, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(uHome, p[2:])
+		}
+	}
+	return p
+}
+
+func resolveRealAbs(p string) (string, error) {
+	abs, err := filepath.Abs(expandHomeDir(p))
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved, nil
+	}
+	return abs, nil
+}
+
+func isCLIUsageError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.HasPrefix(msg, "unknown command ") ||
+		strings.HasPrefix(msg, "unknown flag: ") ||
+		strings.HasPrefix(msg, "unknown shorthand flag: ") ||
+		strings.HasPrefix(msg, "flag needs an argument: ") ||
+		strings.HasPrefix(msg, "required flag(s) ") ||
+		strings.HasPrefix(msg, "accepts ") ||
+		strings.HasPrefix(msg, "requires at least ") ||
+		strings.HasPrefix(msg, "requires at most ") ||
+		strings.HasPrefix(msg, "invalid argument ")
+}
+
 func main() {
 	cmd := NewRootCmd(os.Stdin, os.Stdout, os.Stderr)
 	if err := cmd.Execute(); err != nil {
 		fmt.Fprintln(os.Stderr, "Error:", err)
+		if isCLIUsageError(err) {
+			os.Exit(2)
+		}
 		os.Exit(1)
 	}
 }
@@ -59,16 +105,24 @@ func NewRootCmd(in io.Reader, out, errOut io.Writer) *cobra.Command {
 
 	resolveHome := func() (string, error) {
 		if strings.TrimSpace(homeDir) != "" {
-			return filepath.Abs(homeDir)
+			return resolveRealAbs(homeDir)
 		}
 		if envHome := strings.TrimSpace(os.Getenv("BCN_HOME")); envHome != "" {
-			return filepath.Abs(envHome)
+			base, err := resolveRealAbs(envHome)
+			if err != nil {
+				return "", fmt.Errorf("resolve BCN_HOME: %w", err)
+			}
+			return filepath.Join(base, ".bcn"), nil
 		}
 		uHome, err := os.UserHomeDir()
 		if err != nil {
 			return "", fmt.Errorf("resolve home directory: %w", err)
 		}
-		return filepath.Join(uHome, ".bcn"), nil
+		base, err := resolveRealAbs(uHome)
+		if err != nil {
+			return "", fmt.Errorf("resolve home directory: %w", err)
+		}
+		return filepath.Join(base, ".bcn"), nil
 	}
 
 	cmd := &cobra.Command{
@@ -85,6 +139,20 @@ func NewRootCmd(in io.Reader, out, errOut io.Writer) *cobra.Command {
 			srcDir := strings.TrimSpace(fromDir)
 			if srcDir == "" {
 				srcDir = toDir
+			} else {
+				srcDir = expandHomeDir(srcDir)
+			}
+			resolvedCfgPath := strings.TrimSpace(configPath)
+			if resolvedCfgPath != "" {
+				resolvedCfgPath = expandHomeDir(resolvedCfgPath)
+			}
+			resolvedSourceDB := strings.TrimSpace(sourceDB)
+			if resolvedSourceDB != "" {
+				resolvedSourceDB = expandHomeDir(resolvedSourceDB)
+			}
+			resolvedEnvFile := strings.TrimSpace(envFile)
+			if resolvedEnvFile != "" {
+				resolvedEnvFile = expandHomeDir(resolvedEnvFile)
 			}
 			pmap := make(map[string]string, len(pluginMaps))
 			for _, expr := range pluginMaps {
@@ -108,9 +176,9 @@ func NewRootCmd(in io.Reader, out, errOut io.Writer) *cobra.Command {
 			rep, err := v03.Run(cmd.Context(), v03.Options{
 				FromDir:          srcDir,
 				ToDir:            toDir,
-				SourceDBPath:     sourceDB,
-				EnvFile:          envFile,
-				TargetConfigPath: configPath,
+				SourceDBPath:     resolvedSourceDB,
+				EnvFile:          resolvedEnvFile,
+				TargetConfigPath: resolvedCfgPath,
 				AgentID:          agentID,
 				DryRun:           dryRun,
 				DBOnly:           dbOnly,
