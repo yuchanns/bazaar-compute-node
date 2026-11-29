@@ -137,7 +137,7 @@ func TestServiceTemplatesAndEnvFile(t *testing.T) {
 		`Environment="BCN_HOME=/home/alice"`,
 		`Environment="BCN_BINARY_PATH=/usr/local/bin/bcn"`,
 		`ExecStartPre=:/usr/bin/env install -D -m 0755 "/usr/local/bin/bcn" "/home/alice/.bcn/runtime/bcn.running"`,
-		`ExecStart=:"/home/alice/.bcn/runtime/bcn.running" run --home "/home/alice/.bcn" --env-file "/home/alice/.config/bcn/runtime.env" --config "/home/alice/.bcn/config.04.toml"`,
+		`ExecStart=:/usr/bin/env -- "/home/alice/.bcn/runtime/bcn.running" run --home "/home/alice/.bcn" --env-file "/home/alice/.config/bcn/runtime.env" --config "/home/alice/.bcn/config.04.toml"`,
 		"Restart=always",
 		"RestartSec=1",
 		"KillSignal=SIGTERM",

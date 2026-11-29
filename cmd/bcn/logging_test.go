@@ -65,9 +65,9 @@ func waitForRotateBackground(t *testing.T, dir, baseName string) {
 			_, err := os.Lstat(filepath.Join(dir, baseName))
 			return err == nil
 		}, baseName+" symlink")
-		return
 	}
-	time.Sleep(50 * time.Millisecond)
+	// Let phuslu/log's detached rotation symlink/cleaner goroutines settle before TempDir RemoveAll.
+	time.Sleep(150 * time.Millisecond)
 }
 
 func TestOpenNodeLoggerJSONAndTextWithSlogFiltering(t *testing.T) {
