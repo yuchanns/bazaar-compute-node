@@ -302,3 +302,82 @@ func TestBCCShimSubprocessE2E(t *testing.T) {
 		}
 	}
 }
+
+func TestBCCWrapperRemovalErrorPropagatesOnAgentRemoval(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("chmod 0o500 directory unlink restriction is non-root Unix only")
+	}
+	chSrv := newFakeChannelServer(t)
+	harnSrv := newFakeHarnessServer(t)
+
+	var homeDir string
+	cfg := config.Config{
+		Version: config.CurrentVersion,
+		Agents: []config.AgentConfig{{
+			ID:      "ag-rm-err",
+			Name:    "RemoveErrBot",
+			Mode:    config.ModeSession,
+			Sandbox: config.SandboxWorkspaceWrite,
+			Channels: []config.PluginConfig{{
+				ID:       "ch-1",
+				PluginID: "chan-fake",
+				Options:  map[string]any{"baseUrl": chSrv.srv.URL},
+			}},
+			Harnesses: []config.PluginConfig{{
+				ID:       "h-1",
+				PluginID: "harn-fake",
+				Options:  map[string]any{"baseUrl": harnSrv.srv.URL},
+			}},
+		}},
+	}
+	orch, _ := newTestOrchestrator(t, cfg, func(opts *orchestrator.Options) {
+		homeDir = opts.HomeDir
+	})
+
+	shimDir := filepath.Join(homeDir, "workspaces", "ag-rm-err", ".bcn", "bin")
+	shimBin := filepath.Join(shimDir, "bcc")
+	if _, err := os.Stat(shimBin); err != nil {
+		t.Fatalf("expected per-agent bcc wrapper at %s: %v", shimBin, err)
+	}
+
+	// Make .bcn/bin read-only so unlinking bcc fails with permission error.
+	if err := os.Chmod(shimDir, 0o500); err != nil {
+		t.Fatalf("chmod shimDir 0500: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(shimDir, 0o700)
+	})
+
+	beforeEvs, err := orch.EventBus().Since(t.Context(), 0, 500)
+	if err != nil {
+		t.Fatalf("EventBus.Since: %v", err)
+	}
+	var beforeSeq int64
+	for _, ev := range beforeEvs {
+		if ev.Seq > beforeSeq {
+			beforeSeq = ev.Seq
+		}
+	}
+	emptyCfg := config.Config{Version: config.CurrentVersion}
+	if err := orch.ApplyConfig(t.Context(), emptyCfg); err == nil {
+		t.Fatal("expected ApplyConfig to fail when removing agent bcc wrapper fails")
+	}
+	// config.applied must NOT be emitted when agent removal fails.
+	afterEvs, err := orch.EventBus().Since(t.Context(), beforeSeq, 50)
+	if err != nil {
+		t.Fatalf("EventBus.Since after: %v", err)
+	}
+	for _, ev := range afterEvs {
+		if ev.Type == "config.applied" {
+			t.Fatalf("unexpected config.applied event emitted after failed agent removal: %#v", ev)
+		}
+	}
+
+	// Restore permissions so Stop/cleanup succeeds cleanly.
+	if err := os.Chmod(shimDir, 0o700); err != nil {
+		t.Fatalf("restore shimDir 0700: %v", err)
+	}
+	if err := orch.Stop(t.Context()); err != nil {
+		t.Fatalf("orch.Stop: %v", err)
+	}
+}

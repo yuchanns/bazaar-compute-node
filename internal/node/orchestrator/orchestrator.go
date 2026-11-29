@@ -440,9 +440,15 @@ func (o *Orchestrator) applyConfig(ctx context.Context, nextCfg config.Config, i
 	}
 	o.mu.Unlock()
 
+	var removeErrs []error
 	for _, ar := range toRemoveAgents {
-		o.stopAgentRuntime(ctx, ar)
+		if err := o.stopAgentRuntime(ctx, ar); err != nil {
+			removeErrs = append(removeErrs, fmt.Errorf("stop agent %q: %w", ar.id, err))
+		}
 		o.quotaWatcher.InvalidateAgent(ar.id)
+	}
+	if err := errors.Join(removeErrs...); err != nil {
+		return fmt.Errorf("orchestrator: remove agents: %w", err)
 	}
 
 	for _, ac := range migrated.Agents {
@@ -467,7 +473,9 @@ func (o *Orchestrator) applyConfig(ctx context.Context, nextCfg config.Config, i
 				o.mu.Lock()
 				delete(o.agents, ac.ID)
 				o.mu.Unlock()
-				o.stopAgentRuntime(ctx, ar)
+				if err := o.stopAgentRuntime(ctx, ar); err != nil {
+					return fmt.Errorf("orchestrator: stop agent %q for restart: %w", ac.Name, err)
+				}
 				ar = nil
 			}
 		}
@@ -562,7 +570,9 @@ func (o *Orchestrator) startAgentRuntime(ctx context.Context, ac config.AgentCon
 		notified:        make(map[string]int64),
 	}
 	if err := o.reconcileAgentRuntime(arCtx, ar, ac, isolateFaults); err != nil {
-		o.stopAgentRuntime(context.Background(), ar)
+		if stopErr := o.stopAgentRuntime(context.Background(), ar); stopErr != nil {
+			return nil, errors.Join(err, fmt.Errorf("cleanup after start failure: %w", stopErr))
+		}
 		return nil, err
 	}
 	return ar, nil
