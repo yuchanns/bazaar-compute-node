@@ -108,6 +108,10 @@ type Orchestrator struct {
 	settleMu sync.Mutex
 	settling map[string]*agentSettleTask
 
+	failedTeardownMu sync.Mutex
+	failedTeardowns  map[string][]chan struct{}
+	failedTeardownWg sync.WaitGroup
+
 	healthWg     sync.WaitGroup
 	stopping     atomic.Bool
 	shutdownOnce sync.Once
@@ -247,10 +251,11 @@ type agentRuntime struct {
 	lifecycleState  string
 	lifecycleReason string
 	failedOnce      sync.Once
-	channels        map[string]*channelSlot
-	failedChannels  map[string]string
-	harnesses       []*harnessSlot
-	failedHarnesses map[string]string
+	channels          map[string]*channelSlot
+	failedChannels    map[string]string
+	harnesses         []*harnessSlot
+	retiringHarnesses []*harnessSlot
+	failedHarnesses   map[string]string
 	notified        map[string]int64 // conversationID -> highest seq queued to actor
 	published       atomic.Bool
 }

@@ -863,7 +863,10 @@ func (l *Loop) DispatchWithContext(ctx context.Context, fn moelua.Value, args []
 // Must be called on the scheduler goroutine. Returns (unregister, registered).
 func (l *Loop) OnCurrentCallCancel(fn func()) (func(), bool) {
 	cid := l.activeCallID
-	if cid <= 0 || l.activeIsChild || fn == nil {
+	if cid <= 0 || fn == nil {
+		return nil, false
+	}
+	if _, active := l.calls[cid]; !active {
 		return nil, false
 	}
 	l.nextHookID++

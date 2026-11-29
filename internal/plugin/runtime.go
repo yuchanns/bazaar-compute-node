@@ -59,6 +59,7 @@ type InstanceConfig struct {
 	AccessChecker   host.AccessChecker
 	LogSink         host.LogSink
 	AuditSink       host.AuditSink
+	AuditHold       host.AuditHold
 	TimerWheel      *timerwheel.Wheel
 	SpaceNet        *spacenet.Node
 	OnError         func(err error)

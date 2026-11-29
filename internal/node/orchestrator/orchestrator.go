@@ -476,6 +476,7 @@ func (o *Orchestrator) Stop(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("stop agent %q: %w", ar.id, err))
 		}
 	}
+	o.failedTeardownWg.Wait()
 
 	ipc.RemoveAdminEndpoint(o.opts.HomeDir)
 	if ipcCancel != nil {
@@ -940,7 +941,30 @@ func (o *Orchestrator) applyConfigWithResult(ctx context.Context, nextCfg config
 	return false, nil
 }
 
+func (o *Orchestrator) waitFailedAgentTeardown(ctx context.Context, agentID string) error {
+	for {
+		o.failedTeardownMu.Lock()
+		waiters := slices.Clone(o.failedTeardowns[agentID])
+		o.failedTeardownMu.Unlock()
+		if len(waiters) == 0 {
+			return nil
+		}
+		for _, ch := range waiters {
+			select {
+			case <-ch:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	}
+}
+
 func (o *Orchestrator) startAgentRuntime(ctx context.Context, ac config.AgentConfig, isolateFaults bool) (*agentRuntime, error) {
+	// Wait for any asynchronous failed-runtime teardown for this same agentID (e.g. from
+	// duplicate channel identity) to finish before installing workspace/bcc/actors (B2).
+	if err := o.waitFailedAgentTeardown(ctx, ac.ID); err != nil {
+		return nil, err
+	}
 	wsDir := filepath.Join(o.opts.HomeDir, "workspaces", ac.ID)
 	if err := os.MkdirAll(wsDir, 0o700); err != nil {
 		return nil, err
@@ -1006,10 +1030,32 @@ func (o *Orchestrator) disconnectChannelSlot(ctx context.Context, ar *agentRunti
 	return nil
 }
 
+func (o *Orchestrator) removeRetiringHarness(ar *agentRuntime, target *harnessSlot) {
+	if ar == nil || target == nil {
+		return
+	}
+	ar.mu.Lock()
+	defer ar.mu.Unlock()
+	if len(ar.retiringHarnesses) == 0 {
+		return
+	}
+	kept := ar.retiringHarnesses[:0]
+	for _, s := range ar.retiringHarnesses {
+		if s != target {
+			kept = append(kept, s)
+		}
+	}
+	for i := len(kept); i < len(ar.retiringHarnesses); i++ {
+		ar.retiringHarnesses[i] = nil
+	}
+	ar.retiringHarnesses = kept
+}
+
 func (o *Orchestrator) stopHarnessSlot(ar *agentRuntime, old *harnessSlot) error {
 	if old == nil {
 		return nil
 	}
+	o.removeRetiringHarness(ar, old)
 	o.quotaWatcher.InvalidateAdapter(ar.id, old.cfg.ID, old.adapter)
 	o.kernel.unregisterSlot(old)
 	if old.adapter != nil {
@@ -1025,6 +1071,7 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 	for _, s := range ar.harnesses {
 		existingHarnesses[s.cfg.ID] = s
 	}
+	prevRetiringHarnesses := slices.Clone(ar.retiringHarnesses)
 	existingChannels := make(map[string]*channelSlot, len(ar.channels))
 	for id, c := range ar.channels {
 		existingChannels[id] = c
@@ -1100,6 +1147,22 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 		}
 	}
 
+	for _, prev := range prevRetiringHarnesses {
+		if prev == nil {
+			continue
+		}
+		dup := false
+		for _, cur := range retiringHarnesses {
+			if cur == prev {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			retiringHarnesses = append(retiringHarnesses, prev)
+		}
+	}
+
 	nextHarnesses := make([]*harnessSlot, 0, len(stagedHarnesses))
 	ar.mu.Lock()
 	for _, st := range stagedHarnesses {
@@ -1110,6 +1173,7 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 		old.stopping.Store(true)
 	}
 	ar.harnesses = nextHarnesses
+	ar.retiringHarnesses = slices.Clone(retiringHarnesses)
 	ar.failedHarnesses = failedHarnesses
 	ar.cfg.Harnesses = slices.Clone(ac.Harnesses)
 	ar.mu.Unlock()
@@ -1549,8 +1613,9 @@ func (o *Orchestrator) stopAgentRuntime(ctx context.Context, ar *agentRuntime) e
 		chans = append(chans, cs)
 		delete(ar.channels, id)
 	}
-	harns := ar.harnesses
+	harns := append(slices.Clone(ar.harnesses), ar.retiringHarnesses...)
 	ar.harnesses = nil
+	ar.retiringHarnesses = nil
 	ar.mu.Unlock()
 
 	var errs []error
@@ -2062,8 +2127,25 @@ func (o *Orchestrator) failAgentRuntimeOnDuplicateIdentity(ctx context.Context, 
 				h.stopping.Store(true)
 			}
 		}
+		for _, h := range ar.retiringHarnesses {
+			if h != nil {
+				h.stopping.Store(true)
+			}
+		}
 		cfg := ar.cfg
 		ar.mu.Unlock()
+
+		// Register failed-runtime teardown tracking BEFORE removing o.agents[ar.id] and
+		// publishing agent.failed so any immediate ApplyConfig recreating this agentID or
+		// Orchestrator.Stop() strictly waits for this teardown to finish first (B2).
+		teardownDone := make(chan struct{})
+		o.failedTeardownMu.Lock()
+		if o.failedTeardowns == nil {
+			o.failedTeardowns = make(map[string][]chan struct{})
+		}
+		o.failedTeardowns[ar.id] = append(o.failedTeardowns[ar.id], teardownDone)
+		o.failedTeardownWg.Add(1)
+		o.failedTeardownMu.Unlock()
 
 		o.mu.Lock()
 		if o.agents[ar.id] == ar {
@@ -2105,6 +2187,24 @@ func (o *Orchestrator) failAgentRuntimeOnDuplicateIdentity(ctx context.Context, 
 			ar.cancel()
 		}
 		go func() {
+			defer o.failedTeardownWg.Done()
+			defer func() {
+				o.failedTeardownMu.Lock()
+				list := o.failedTeardowns[ar.id]
+				kept := list[:0]
+				for _, ch := range list {
+					if ch != teardownDone {
+						kept = append(kept, ch)
+					}
+				}
+				if len(kept) == 0 {
+					delete(o.failedTeardowns, ar.id)
+				} else {
+					o.failedTeardowns[ar.id] = kept
+				}
+				o.failedTeardownMu.Unlock()
+				close(teardownDone)
+			}()
 			if err := o.stopAgentRuntime(context.Background(), ar); err != nil {
 				o.logger.Error("teardown after duplicate channel identity failure returned error",
 					slog.String("source", "orchestrator"),
@@ -2236,6 +2336,7 @@ func (o *Orchestrator) handleChannelEvent(ar *agentRuntime, slot *channelSlot, e
 			"channelId":      slot.cfg.ID,
 			"conversationId": rec.Conversation.ID,
 			"messageId":      rec.Message.ID,
+			"providerMsgId":  ev.ProviderMsgID,
 			"target":         rec.Conversation.Target,
 			"reviewStatus":   rec.Conversation.ReviewStatus,
 			"senderId":       rec.Message.SenderID,

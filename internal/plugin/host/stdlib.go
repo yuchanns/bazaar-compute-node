@@ -61,6 +61,12 @@ type AuditEntry struct {
 // AuditSink receives redacted structured audit events from plugin instances.
 type AuditSink func(entry AuditEntry)
 
+// AuditHold is an optional hook that can suspend the emitting Lua coroutine on specific
+// audit events (returning a non-nil channel that closes when execution may continue, matching
+// 0.3 audit_hold.py for real E2E boundary/lifecycle verification). When nil or returning nil,
+// bazaar.audit.emit returns synchronously with zero coroutine yield.
+type AuditHold func(ctx context.Context, entry AuditEntry) <-chan struct{}
+
 var monotonicOrigin = time.Now()
 
 func monotonicNowNs() int64 {
@@ -186,80 +192,140 @@ func NewLogNamespace(_ *moelua.State, pluginID, instanceID string, redactor *Red
 	}
 }
 
+func parseAuditEntry(s *moelua.State, args []moelua.Value, pluginID, instanceID string, redactor *Redactor) (AuditEntry, error) {
+	eventType, err := luatask.ArgString(s, args, 0)
+	if err != nil || strings.TrimSpace(eventType) == "" {
+		return AuditEntry{}, errors.New("bazaar.audit.emit: event type is required")
+	}
+	entry := AuditEntry{
+		PluginID:     pluginID,
+		InstanceID:   instanceID,
+		Type:         strings.TrimSpace(eventType),
+		OccurredAtMs: time.Now().UnixMilli(),
+		MonotonicNs:  monotonicNowNs(),
+	}
+	if pv := luatask.Arg(args, 1); pv.IsTable() {
+		if raw, err := luatask.ToGo(s, pv); err == nil {
+			if m, ok := raw.(map[string]any); ok {
+				if redacted, ok := redactor.RedactValue(m).(map[string]any); ok {
+					entry.Payload = redacted
+				}
+			}
+		}
+	}
+	if ov := luatask.Arg(args, 2); ov.IsTable() {
+		if raw, err := luatask.ToGo(s, ov); err == nil {
+			if opts, ok := raw.(map[string]any); ok {
+				if lvl, ok := opts["level"].(string); ok && strings.TrimSpace(lvl) != "" {
+					entry.Level = strings.TrimSpace(lvl)
+				}
+				if v, ok := opts["occurredAtMs"]; ok {
+					if ms, ok := toFloat(v); ok && ms > 0 {
+						entry.OccurredAtMs = int64(ms)
+					}
+				} else if v, ok := opts["occurred_at_ms"]; ok {
+					if ms, ok := toFloat(v); ok && ms > 0 {
+						entry.OccurredAtMs = int64(ms)
+					}
+				}
+				if v, ok := opts["monotonicNs"]; ok {
+					if ns, ok := toFloat(v); ok && ns > 0 {
+						entry.MonotonicNs = int64(ns)
+					}
+				} else if v, ok := opts["monotonic_ns"]; ok {
+					if ns, ok := toFloat(v); ok && ns > 0 {
+						entry.MonotonicNs = int64(ns)
+					}
+				}
+				if ctxMap, ok := opts["context"].(map[string]any); ok {
+					if redacted, ok := redactor.RedactValue(ctxMap).(map[string]any); ok {
+						entry.Context = redacted
+					}
+				}
+				switch errVal := opts["error"].(type) {
+				case map[string]any:
+					if redacted, ok := redactor.RedactValue(errVal).(map[string]any); ok {
+						entry.Error = redacted
+					}
+				case string:
+					if strings.TrimSpace(errVal) != "" {
+						entry.Error = map[string]any{"message": redactor.RedactString(errVal)}
+					}
+				}
+			}
+		}
+	}
+	return entry, nil
+}
+
 // NewAuditNamespace exposes bazaar.audit.emit(eventType, payload, opts) with automatic secret redaction.
 func NewAuditNamespace(_ *moelua.State, pluginID, instanceID string, redactor *Redactor, sink AuditSink) map[string]any {
 	emit := moelua.GoFunc1(func(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
-		eventType, err := luatask.ArgString(s, args, 0)
-		if err != nil || strings.TrimSpace(eventType) == "" {
-			return moelua.Nil(), errors.New("bazaar.audit.emit: event type is required")
+		entry, err := parseAuditEntry(s, args, pluginID, instanceID, redactor)
+		if err != nil {
+			return moelua.Nil(), err
 		}
-		if sink == nil {
-			return moelua.Nil(), nil
+		if sink != nil {
+			sink(entry)
 		}
-		entry := AuditEntry{
-			PluginID:     pluginID,
-			InstanceID:   instanceID,
-			Type:         strings.TrimSpace(eventType),
-			OccurredAtMs: time.Now().UnixMilli(),
-			MonotonicNs:  monotonicNowNs(),
-		}
-		if pv := luatask.Arg(args, 1); pv.IsTable() {
-			if raw, err := luatask.ToGo(s, pv); err == nil {
-				if m, ok := raw.(map[string]any); ok {
-					if redacted, ok := redactor.RedactValue(m).(map[string]any); ok {
-						entry.Payload = redacted
-					}
-				}
-			}
-		}
-		if ov := luatask.Arg(args, 2); ov.IsTable() {
-			if raw, err := luatask.ToGo(s, ov); err == nil {
-				if opts, ok := raw.(map[string]any); ok {
-					if lvl, ok := opts["level"].(string); ok && strings.TrimSpace(lvl) != "" {
-						entry.Level = strings.TrimSpace(lvl)
-					}
-					if v, ok := opts["occurredAtMs"]; ok {
-						if ms, ok := toFloat(v); ok && ms > 0 {
-							entry.OccurredAtMs = int64(ms)
-						}
-					} else if v, ok := opts["occurred_at_ms"]; ok {
-						if ms, ok := toFloat(v); ok && ms > 0 {
-							entry.OccurredAtMs = int64(ms)
-						}
-					}
-					if v, ok := opts["monotonicNs"]; ok {
-						if ns, ok := toFloat(v); ok && ns > 0 {
-							entry.MonotonicNs = int64(ns)
-						}
-					} else if v, ok := opts["monotonic_ns"]; ok {
-						if ns, ok := toFloat(v); ok && ns > 0 {
-							entry.MonotonicNs = int64(ns)
-						}
-					}
-					if ctxMap, ok := opts["context"].(map[string]any); ok {
-						if redacted, ok := redactor.RedactValue(ctxMap).(map[string]any); ok {
-							entry.Context = redacted
-						}
-					}
-					switch errVal := opts["error"].(type) {
-					case map[string]any:
-						if redacted, ok := redactor.RedactValue(errVal).(map[string]any); ok {
-							entry.Error = redacted
-						}
-					case string:
-						if strings.TrimSpace(errVal) != "" {
-							entry.Error = map[string]any{"message": redactor.RedactString(errVal)}
-						}
-					}
-				}
-			}
-		}
-		sink(entry)
 		return moelua.Nil(), nil
 	})
 	return map[string]any{
 		"emit": emit,
 	}
+}
+
+// RegisterAuditModule preloads bazaar.audit on loop. When hold is nil or returns nil,
+// emit returns synchronously without yielding; when hold returns a channel, only the calling
+// coroutine suspends until that channel closes (allowing concurrent actor calls like steerTurn).
+func RegisterAuditModule(loop *luatask.Loop, baseCtx context.Context, pluginID, instanceID string, redactor *Redactor, sink AuditSink, hold AuditHold) error {
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	return luatask.WrapError(loop.State().Preload("bazaar.audit", func(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+		tbl, err := s.TryNewTable(0, 1)
+		if err != nil {
+			return nil, luatask.WrapError(err)
+		}
+		pin := s.Pin(tbl.Value())
+		defer pin.Release()
+
+		if err := loop.SetAsyncMethod(tbl, "emit", "bazaar.audit.emit", func(s *moelua.State, args []moelua.Value) (int64, []moelua.Value, error) {
+			entry, err := parseAuditEntry(s, args, pluginID, instanceID, redactor)
+			if err != nil {
+				return 0, nil, err
+			}
+			if sink != nil {
+				sink(entry)
+			}
+			if hold == nil {
+				return 0, nil, nil
+			}
+			callCtx := loop.CurrentCallContext()
+			if callCtx == nil {
+				callCtx = baseCtx
+			}
+			waitCh := hold(callCtx, entry)
+			if waitCh == nil {
+				return 0, nil, nil
+			}
+			opID, resolve := loop.NewAsyncOp()
+			go func() {
+				select {
+				case <-waitCh:
+					luatask.ResolveNil(resolve)
+				case <-callCtx.Done():
+					luatask.ResolveErr(resolve, callCtx.Err())
+				case <-baseCtx.Done():
+					luatask.ResolveErr(resolve, baseCtx.Err())
+				}
+			}()
+			return opID, nil, nil
+		}); err != nil {
+			return nil, err
+		}
+		return []moelua.Value{tbl.Value()}, nil
+	}))
 }
 
 // NewSecretsNamespace exposes host.secrets.get(name) and host.secrets.register(val),

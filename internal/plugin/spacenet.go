@@ -353,7 +353,7 @@ func (s *pluginActorService) Init(actor *spnrt.Actor, launchToken string) error 
 		}
 	}
 	if allowModule("bazaar.audit") {
-		if err := preloadMap("bazaar.audit", host.NewAuditNamespace(state, spec.arc.Manifest.ID, spec.instID, inst.redactor, spec.cfg.AuditSink)); err != nil {
+		if err := host.RegisterAuditModule(loop, spec.instCtx, spec.arc.Manifest.ID, spec.instID, inst.redactor, spec.cfg.AuditSink, spec.cfg.AuditHold); err != nil {
 			return err
 		}
 	}

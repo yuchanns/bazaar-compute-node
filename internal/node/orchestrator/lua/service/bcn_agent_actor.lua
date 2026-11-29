@@ -472,6 +472,7 @@ local function execute_turn(batch)
 					sessionId = session_id,
 					turnId = turn_id,
 					harnessId = slot.slotId,
+					inputText = text,
 				})
 				spacenet.fork(function()
 					local ok, err_msg, reason, reconcile = host_call("start_turn", attempt_id, text)
