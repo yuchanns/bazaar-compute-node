@@ -26,7 +26,7 @@ func buildOutdatedZip(t *testing.T, id, version string) (string, []byte, string)
 	}
 	zw := zip.NewWriter(f)
 	w1, _ := zw.Create("plugin.toml")
-	_, _ = w1.Write([]byte("id = \"" + id + "\"\nname = \"Demo\"\nkind = \"bridge\"\nversion = \"" + version + "\"\napi_version = 1\nmin_host_version = \"0.4.0\"\nmain = \"index.lua\"\n"))
+	_, _ = w1.Write([]byte("id = \"" + id + "\"\nname = \"Demo\"\nkind = \"bridge\"\nversion = \"" + version + "\"\napi_version = 1\nmin_host_version = \"" + HostVersion + "\"\nmain = \"index.lua\"\n"))
 	w2, _ := zw.Create("index.lua")
 	_, _ = w2.Write([]byte(`return { start = function() end, stop = function() end }`))
 	_ = zw.Close()
@@ -183,7 +183,7 @@ func TestPluginOutdatedCLI(t *testing.T) {
 	}
 
 	homePre := t.TempDir()
-	storePre := plugin.NewPackageStore(homePre, plugin.HostNode, "0.4.0")
+	storePre := plugin.NewPackageStore(homePre, plugin.HostNode, HostVersion)
 	_, stable100Bytes, stable100SHA := buildOutdatedZip(t, "br-pre", "1.0.0")
 	zipRC1, _, _ := buildOutdatedZip(t, "br-pre", "1.1.0-rc.1")
 	_, rc2Bytes, rc2SHA := buildOutdatedZip(t, "br-pre", "1.1.0-rc.2")

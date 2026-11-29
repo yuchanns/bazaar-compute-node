@@ -78,7 +78,7 @@ name = "CLIQuota"
 kind = "harness"
 version = "0.4.0"
 api_version = 1
-min_host_version = "0.4.0"
+min_host_version = "` + HostVersion + `"
 main = "index.lua"
 capabilities = ["inspect", "quota"]
 `),
@@ -194,7 +194,7 @@ name = "` + id + `"
 kind = "` + kind + `"
 version = "0.4.0"
 api_version = 1
-min_host_version = "0.4.0"
+min_host_version = "` + HostVersion + `"
 main = "index.lua"
 `,
 			code,

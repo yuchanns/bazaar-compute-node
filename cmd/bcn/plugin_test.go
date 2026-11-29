@@ -49,15 +49,15 @@ func TestCLIHeadlessPermissionApprovalFlow(t *testing.T) {
 	work := t.TempDir()
 
 	v1 := makeCLIPluginZip(t, work, "demo-v1.zip",
-		"id = \"ch-cli\"\nname = \"CLI Channel\"\nkind = \"channel\"\nversion = \"0.4.0\"\napi_version = 1\nmin_host_version = \"0.4.0\"\nmain = \"index.lua\"\n[permissions]\nnetwork = [\"api.cli.example\"]\nenv = true\n",
+		"id = \"ch-cli\"\nname = \"CLI Channel\"\nkind = \"channel\"\nversion = \"0.4.0\"\napi_version = 1\nmin_host_version = \""+HostVersion+"\"\nmain = \"index.lua\"\n[permissions]\nnetwork = [\"api.cli.example\"]\nenv = true\n",
 		`return { connect = function() end, send = function() end, disconnect = function() end }`,
 	)
 	v2Same := makeCLIPluginZip(t, work, "demo-v2.zip",
-		"id = \"ch-cli\"\nname = \"CLI Channel\"\nkind = \"channel\"\nversion = \"0.4.1\"\napi_version = 1\nmin_host_version = \"0.4.0\"\nmain = \"index.lua\"\n[permissions]\nnetwork = [\"api.cli.example\"]\nenv = true\n",
+		"id = \"ch-cli\"\nname = \"CLI Channel\"\nkind = \"channel\"\nversion = \"0.4.1\"\napi_version = 1\nmin_host_version = \""+HostVersion+"\"\nmain = \"index.lua\"\n[permissions]\nnetwork = [\"api.cli.example\"]\nenv = true\n",
 		`return { connect = function() end, send = function() end, disconnect = function() end }`,
 	)
 	v3Expand := makeCLIPluginZip(t, work, "demo-v3.zip",
-		"id = \"ch-cli\"\nname = \"CLI Channel\"\nkind = \"channel\"\nversion = \"0.4.2\"\napi_version = 1\nmin_host_version = \"0.4.0\"\nmain = \"index.lua\"\n[permissions]\nnetwork = [\"api.cli.example\", \"extra.cli.example\"]\nenv = true\n",
+		"id = \"ch-cli\"\nname = \"CLI Channel\"\nkind = \"channel\"\nversion = \"0.4.2\"\napi_version = 1\nmin_host_version = \""+HostVersion+"\"\nmain = \"index.lua\"\n[permissions]\nnetwork = [\"api.cli.example\", \"extra.cli.example\"]\nenv = true\n",
 		`return { connect = function() end, send = function() end, disconnect = function() end }`,
 	)
 
@@ -137,7 +137,7 @@ func TestCLIHeadlessPermissionApprovalFlow(t *testing.T) {
 
 	// 7. Pending install + list + approve flow.
 	pendingZip := makeCLIPluginZip(t, work, "pending.zip",
-		"id = \"ch-pend\"\nname = \"Pending\"\nkind = \"channel\"\nversion = \"0.4.0\"\napi_version = 1\nmin_host_version = \"0.4.0\"\nmain = \"index.lua\"\n[permissions]\nnetwork = [\"api.pend.example\"]\n",
+		"id = \"ch-pend\"\nname = \"Pending\"\nkind = \"channel\"\nversion = \"0.4.0\"\napi_version = 1\nmin_host_version = \""+HostVersion+"\"\nmain = \"index.lua\"\n[permissions]\nnetwork = [\"api.pend.example\"]\n",
 		`return { connect = function() end, send = function() end, disconnect = function() end }`,
 	)
 	if _, _, err := runCLI(home, "", false, "plugin", "install", "--pending", pendingZip); err != nil {
@@ -160,7 +160,7 @@ func TestCLIHeadlessPermissionApprovalFlow(t *testing.T) {
 
 	// 8. Updating ch-cli with an archive naming a different zero-permission plugin must fail BEFORE mutating the store.
 	wrongIDZip := makeCLIPluginZip(t, work, "other.zip",
-		"id = \"ch-other\"\nname = \"Other\"\nkind = \"channel\"\nversion = \"0.4.0\"\napi_version = 1\nmin_host_version = \"0.4.0\"\nmain = \"index.lua\"\n",
+		"id = \"ch-other\"\nname = \"Other\"\nkind = \"channel\"\nversion = \"0.4.0\"\napi_version = 1\nmin_host_version = \""+HostVersion+"\"\nmain = \"index.lua\"\n",
 		`return { connect = function() end, send = function() end, disconnect = function() end }`,
 	)
 	if _, _, err := runCLI(home, "", false, "plugin", "update", "ch-cli", wrongIDZip); err == nil || !strings.Contains(err.Error(), "does not match requested plugin") {
@@ -174,11 +174,11 @@ func TestCLIHeadlessPermissionApprovalFlow(t *testing.T) {
 	// 9. Direct URL install preserves query string for subsequent `bcn plugin update <id>`.
 	var currentBytes []byte
 	urlV1, _ := plugin.PackArchive(map[string][]byte{
-		"plugin.toml": []byte("id = \"ch-url\"\nname = \"URL\"\nkind = \"channel\"\nversion = \"0.4.0\"\napi_version = 1\nmin_host_version = \"0.4.0\"\nmain = \"index.lua\"\n"),
+		"plugin.toml": []byte("id = \"ch-url\"\nname = \"URL\"\nkind = \"channel\"\nversion = \"0.4.0\"\napi_version = 1\nmin_host_version = \"" + HostVersion + "\"\nmain = \"index.lua\"\n"),
 		"index.lua":   []byte(`return { connect = function() end, send = function() end, disconnect = function() end }`),
 	})
 	urlV2, _ := plugin.PackArchive(map[string][]byte{
-		"plugin.toml": []byte("id = \"ch-url\"\nname = \"URL\"\nkind = \"channel\"\nversion = \"0.4.1\"\napi_version = 1\nmin_host_version = \"0.4.0\"\nmain = \"index.lua\"\n"),
+		"plugin.toml": []byte("id = \"ch-url\"\nname = \"URL\"\nkind = \"channel\"\nversion = \"0.4.1\"\napi_version = 1\nmin_host_version = \"" + HostVersion + "\"\nmain = \"index.lua\"\n"),
 		"index.lua":   []byte(`return { connect = function() end, send = function() end, disconnect = function() end }`),
 	})
 	currentBytes = urlV1
