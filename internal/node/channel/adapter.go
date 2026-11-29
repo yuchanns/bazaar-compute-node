@@ -368,7 +368,15 @@ func (a *Adapter) Send(ctx context.Context, req SendRequest) (SendResult, error)
 		// operation with NextPartIndex > 0, expose SendFailedError so SendWithRetry can
 		// independently retry ONLY that operation (passing ResumeFromIndex) without ever
 		// replaying already-delivered parts (0.3 sending.py per-operation retry parity).
-		if res.NextPartIndex > 0 && ((res.Retryable != nil && *res.Retryable) || res.RetryAfterMs > 0) {
+		// Match failed/error precedence: explicit retryable=false always refuses retry
+		// even if retryAfterMs is also set.
+		retryable := false
+		if res.Retryable != nil {
+			retryable = *res.Retryable
+		} else if res.RetryAfterMs > 0 {
+			retryable = true
+		}
+		if res.NextPartIndex > 0 && retryable {
 			return res, &SendFailedError{
 				Message:       msg,
 				Retryable:     true,

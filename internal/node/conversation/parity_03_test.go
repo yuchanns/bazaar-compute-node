@@ -742,3 +742,56 @@ return M
 		t.Fatalf("expected combined delivered IDs [m1 m2], got %v (callbacks=%v)", result.IDs, delivered)
 	}
 }
+
+// Codex P2 & @gobugobot regression: partial send with explicit retryable=false AND
+// positive retryAfterMs MUST honor the explicit refusal and NEVER invoke the plugin again.
+func TestIndependentPR212PartialExplicitRetryableFalseOverridesRetryAfter(t *testing.T) {
+	var part2Hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		if r.URL.Path == "/part2" {
+			part2Hits.Add(1)
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		_, _ = w.Write([]byte("m1"))
+	}))
+	defer srv.Close()
+
+	ad := startRealLuaChannel(t, fmt.Sprintf(`
+local http = require("bazaar.http")
+local M = {}
+function M.connect() end
+function M.disconnect() end
+function M.send(req, onDelivery)
+  local baseUrl = %q
+  local resumeFrom = tonumber(req.resumeFromIndex) or 0
+  local ids = {}
+  if resumeFrom < 1 then
+    http.request({method = "POST", url = baseUrl .. "/part1", body = "p1"})
+    onDelivery({index = 1, providerMsgId = "m1", status = "sent", body = "p1"})
+    ids[#ids + 1] = "m1"
+  end
+  http.request({method = "POST", url = baseUrl .. "/part2", body = "p2"})
+  return {status = "partial", ids = ids, retryable = false, retryAfterMs = 15, nextPartIndex = 1, error = "do not retry"}
+end
+return M
+`, srv.URL))
+
+	result, err := channel.SendWithRetry(t.Context(), nil, channel.RetryPolicy{
+		AttemptTimeout: 2 * time.Second,
+		MaxAttempts:    3,
+		InitialBackoff: 10 * time.Millisecond,
+		MaxBackoff:     50 * time.Millisecond,
+	}, channel.SendRequest{
+		Target:     "dm:local",
+		Body:       "two parts",
+		OnDelivery: func(channel.DeliveredPart) error { return nil },
+	}, ad.Send)
+	if err == nil || result.Status != "partial" {
+		t.Fatalf("expected non-retryable partial outcome, got status=%q err=%v", result.Status, err)
+	}
+	if part2Hits.Load() != 1 {
+		t.Fatalf("explicit retryable=false MUST NOT be overridden by retryAfterMs; part2 hits=%d want 1", part2Hits.Load())
+	}
+}

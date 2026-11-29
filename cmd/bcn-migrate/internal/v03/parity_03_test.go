@@ -21,7 +21,7 @@ func TestMigrateOfficialShortNamesWithoutInstalledPluginsAndPS1EnvAndV02Fallback
 	dstDir := t.TempDir()
 
 	ps1Env := filepath.Join(t.TempDir(), "bcn.env.ps1")
-	if err := os.WriteFile(ps1Env, []byte("$env:TG_TOK = 'tg''secret'\n$env:WC_TOK = \"wc-secret\"\n$env:SL_TOK = 'sl-secret'\n"), 0o600); err != nil {
+	if err := os.WriteFile(ps1Env, []byte("$env:TG_TOK = 'tg''secret' # inline credential comment\n$env:WC_TOK = \"wc-secret\" # double-quoted comment\n$env:SL_TOK = 'sl#secret' # hash inside quotes\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -93,8 +93,8 @@ sandbox_mode = "full-access"
 	if len(migrated.Bridges) != 1 || migrated.Bridges[0].PluginID != "bridge-starlink" {
 		t.Fatalf("expected bridge-starlink from [node.server], got %+v", migrated.Bridges)
 	}
-	if migrated.Bridges[0].Options["token"] != "sl-secret" {
-		t.Fatalf("expected PS1 env SL_TOK resolved to sl-secret, got %#v", migrated.Bridges[0].Options)
+	if migrated.Bridges[0].Options["token"] != "sl#secret" {
+		t.Fatalf("expected PS1 env SL_TOK resolved to sl#secret, got %#v", migrated.Bridges[0].Options)
 	}
 
 	if len(migrated.Agents) != 1 {

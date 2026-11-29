@@ -2690,6 +2690,44 @@ func loadEnvLookup(envFile string) (func(string) (string, bool), error) {
 }
 
 func parsePowerShellEnvVal(v string) string {
+	v = strings.TrimSpace(v)
+	// Strip inline '#' comments outside single/double quotes before unquoting.
+	inSingle := false
+	inDouble := false
+	for i := 0; i < len(v); i++ {
+		ch := v[i]
+		if inSingle {
+			if ch == '\'' {
+				if i+1 < len(v) && v[i+1] == '\'' {
+					i++
+					continue
+				}
+				inSingle = false
+			}
+			continue
+		}
+		if inDouble {
+			if ch == '`' && i+1 < len(v) {
+				i++
+				continue
+			}
+			if ch == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		switch ch {
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case '#':
+			if i == 0 || v[i-1] == ' ' || v[i-1] == '\t' {
+				v = strings.TrimSpace(v[:i])
+				i = len(v)
+			}
+		}
+	}
 	if len(v) >= 2 && v[0] == '\'' && v[len(v)-1] == '\'' {
 		return strings.ReplaceAll(v[1:len(v)-1], "''", "'")
 	}
@@ -2697,9 +2735,6 @@ func parsePowerShellEnvVal(v string) string {
 		inner := v[1 : len(v)-1]
 		r := strings.NewReplacer("`\"", "\"", "``", "`", "`n", "\n", "`r", "\r", "`t", "\t", "`$", "$")
 		return r.Replace(inner)
-	}
-	if idx := strings.Index(v, " #"); idx >= 0 {
-		v = strings.TrimSpace(v[:idx])
 	}
 	return v
 }
