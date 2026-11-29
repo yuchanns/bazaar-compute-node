@@ -515,22 +515,29 @@ func TestHarnessE2ELifecycle(t *testing.T) {
 	time.Sleep(500 * time.Millisecond)
 
 	// Verify audit continuity across all 3 sessions and zero leaked children.
-	entries := auditRec.snapshot()
-	type srcMsg struct {
-		seq int64
+	asInt64 := func(v any) int64 {
+		switch n := v.(type) {
+		case int64:
+			return n
+		case int:
+			return int64(n)
+		case float64:
+			return int64(n)
+		default:
+			return 0
+		}
 	}
+	entries := auditRec.snapshot()
 	bySource := map[string][]int64{}
 	closed := map[string]int64{}
 	for _, ev := range entries {
 		switch ev.Type {
 		case "harness.source.sent", "harness.source.received":
 			sid := fmt.Sprint(ev.Payload["source_id"])
-			seqF, _ := ev.Payload["sequence"].(float64)
-			bySource[sid] = append(bySource[sid], int64(seqF))
+			bySource[sid] = append(bySource[sid], asInt64(ev.Payload["sequence"]))
 		case "harness.source.closed":
 			sid := fmt.Sprint(ev.Payload["source_id"])
-			seqF, _ := ev.Payload["sequence"].(float64)
-			closed[sid] = int64(seqF)
+			closed[sid] = asInt64(ev.Payload["sequence"])
 		}
 	}
 	holdMu.Lock()
