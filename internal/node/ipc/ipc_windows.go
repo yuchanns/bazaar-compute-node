@@ -82,6 +82,8 @@ func dialLocal(ctx context.Context, endpoint string) (net.Conn, error) {
 	return d.DialContext(ctx, "tcp", strings.TrimSpace(endpoint))
 }
 
-func cleanupLocal(homeDir string) {
-	_ = os.Remove(filepath.Join(homeDir, "runtime", "bcn.endpoint"))
+func cleanupLocal(homeDir string, _ string) {
+	if homeDir != "" {
+		_ = os.Remove(filepath.Join(homeDir, "runtime", "bcn.endpoint"))
+	}
 }

@@ -2190,7 +2190,7 @@ func (o *Orchestrator) registerNodeIPC() {
 	o.ipcServer.RegisterNoTimeout("node.version", func(_ context.Context, _ ipc.SessionClaims, _ json.RawMessage) (any, error) {
 		return map[string]any{"version": o.hostVersion()}, nil
 	})
-	o.ipcServer.RegisterWithTimeout("control.call", ipc.DefaultAdminCallTimeout, func(ctx context.Context, claims ipc.SessionClaims, raw json.RawMessage) (any, error) {
+	o.ipcServer.RegisterNoTimeout("control.call", func(ctx context.Context, claims ipc.SessionClaims, raw json.RawMessage) (any, error) {
 		if !claims.IsAdmin {
 			return nil, &ipc.RPCError{Code: "FORBIDDEN", Message: "admin token is required for control.call"}
 		}

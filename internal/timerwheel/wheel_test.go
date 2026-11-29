@@ -82,7 +82,7 @@ func TestTimerWaiterLifecycle(t *testing.T) {
 	deadline := time.Now().Add(time.Second)
 	for {
 		w.mu.Lock()
-		waiting := tm3.waiting
+		waiting := tm3.waiter != nil
 		w.mu.Unlock()
 		if waiting {
 			break
@@ -315,13 +315,18 @@ func TestWheelLevelPlacementCascadeAndRebuild(t *testing.T) {
 
 func TestWheelRejectsInvalidDelaysAndSupportsAfterFunc(t *testing.T) {
 	w := New()
-	if _, err := w.Create(10 * time.Millisecond); !errors.Is(err, ErrWheelNotStarted) {
-		t.Fatalf("expected ErrWheelNotStarted before Start, got %v", err)
+	// 0.3 parity: open unstarted wheel allows creating/resetting timers prior to Start().
+	preStart, err := w.Create(20 * time.Millisecond)
+	if err != nil {
+		t.Fatalf("Create before Start failed: %v", err)
 	}
 	if err := w.Start(); err != nil {
 		t.Fatal(err)
 	}
 	defer w.Close()
+	if err := preStart.Wait(context.Background()); err != nil {
+		t.Fatalf("Wait on pre-start timer failed: %v", err)
+	}
 
 	if _, err := w.Create(-1); !errors.Is(err, ErrInvalidDelay) {
 		t.Fatalf("expected ErrInvalidDelay for negative duration, got %v", err)
@@ -331,6 +336,11 @@ func TestWheelRejectsInvalidDelaysAndSupportsAfterFunc(t *testing.T) {
 	}
 	if _, err := w.CreateMs((1 << 32) * w.TickMs()); !errors.Is(err, ErrInvalidDelay) {
 		t.Fatalf("expected ErrInvalidDelay above horizon, got %v", err)
+	}
+
+	// 0.3 parity: Reset on inactive timer returns ErrTimerNotActive BEFORE delay validation.
+	if err := preStart.Reset(-1); !errors.Is(err, ErrTimerNotActive) {
+		t.Fatalf("expected ErrTimerNotActive before delay validation, got %v", err)
 	}
 
 	fired := make(chan struct{}, 1)
@@ -345,15 +355,34 @@ func TestWheelRejectsInvalidDelaysAndSupportsAfterFunc(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("AfterFunc did not fire")
 	}
+	// 0.3 parity (F74): Cancel on an unconsumed expired timer returns false (was not active)
+	// while transitioning the timer to canceled and preserving ExpiredGeneration.
 	if tm.Cancel() {
 		t.Fatal("Cancel after AfterFunc fired should return false")
 	}
-	if err := tm.Err(); err != nil {
-		t.Fatalf("Cancel after normal expiry must preserve nil Err(), got %v", err)
+	if err := tm.Err(); !errors.Is(err, ErrTimerCanceled) {
+		t.Fatalf("Cancel after unconsumed expiry must set ErrTimerCanceled, got %v", err)
+	}
+	if gen, ok := tm.ExpiredGeneration(); !ok || gen != 1 {
+		t.Fatalf("Cancel after expiry must preserve ExpiredGeneration=1, got (%d, %v)", gen, ok)
+	}
+	if err := tm.Wait(context.Background()); !errors.Is(err, ErrTimerCanceled) {
+		t.Fatalf("Wait after Cancel on unconsumed expired timer must return ErrTimerCanceled, got %v", err)
+	}
+
+	// 0.3 parity: WithTimeout propagates context.DeadlineExceeded on expiry and ErrWheelClosed on close.
+	tctx, tcancel, err := w.WithTimeout(context.Background(), 20*time.Millisecond)
+	if err != nil {
+		t.Fatalf("WithTimeout failed: %v", err)
+	}
+	defer tcancel()
+	<-tctx.Done()
+	if !errors.Is(tctx.Err(), context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded from WithTimeout, got %v", tctx.Err())
 	}
 }
 
-func TestTimerDeadlineRoundsAbsoluteTargetUpBetweenTicks(t *testing.T) {
+func TestTimerDeadlineMatches03TickCeilFormula(t *testing.T) {
 	var fakeNs atomic.Int64
 	w := New(Options{
 		Tick:         DefaultTick, // 10ms
@@ -361,45 +390,40 @@ func TestTimerDeadlineRoundsAbsoluteTargetUpBetweenTicks(t *testing.T) {
 		nowNs:        func() int64 { return fakeNs.Load() },
 	})
 	w.mu.Lock()
-	w.started = true
 	w.currentTick = 0
 	w.mu.Unlock()
-	defer func() {
-		w.mu.Lock()
-		w.started = false
-		w.mu.Unlock()
-		_ = w.Close()
-	}()
+	defer w.Close()
 
-	// Creating a 10ms timer at wheel time 9ms must schedule for tick 2 (20ms), never tick 1 (10ms = only 1ms later).
+	// 0.3 parity (F74 / wheel.py:323-327): deadline = currentTick + max(1, ceil(delay / tick)).
+	// At wheel time 9ms (currentTick=0), a 10ms timer schedules for tick 0 + 1 = 1 (10ms).
 	fakeNs.Store(int64(9 * time.Millisecond))
 	tm, err := w.Create(10 * time.Millisecond)
 	if err != nil {
 		t.Fatalf("Create failed: %v", err)
 	}
-	if got := tm.DeadlineMs(); got != 20 {
-		t.Fatalf("expected deadline 20ms for 10ms timer created at 9ms, got %dms", got)
+	if got := tm.DeadlineMs(); got != 10 {
+		t.Fatalf("expected deadline 10ms (tick 1) for 10ms timer created at 9ms, got %dms", got)
 	}
 
-	// Advancing to tick 1 (10ms) must NOT expire the timer early.
-	w.mu.Lock()
-	var cbs []func()
-	w.advanceToLocked(1, &cbs)
-	w.mu.Unlock()
-	if !tm.Active() {
-		t.Fatal("timer expired prematurely at 10ms (only 1ms after creation at 9ms)")
+	// At wheel time 9ms (currentTick=0), an 11ms timer rounds ceil(11/10) = 2 ticks -> tick 2 (20ms).
+	tm11, err := w.Create(11 * time.Millisecond)
+	if err != nil {
+		t.Fatalf("Create(11ms) failed: %v", err)
+	}
+	if got := tm11.DeadlineMs(); got != 20 {
+		t.Fatalf("expected deadline 20ms (tick 2) for 11ms timer created at 9ms, got %dms", got)
 	}
 
-	// Resetting at wheel time 19ms for 10ms must move deadline to tick 3 (30ms), never tick 2 (20ms).
+	// Resetting at wheel time 19ms (currentTick advances to 1) for 10ms -> tick 1 + 1 = 2 (20ms).
 	fakeNs.Store(int64(19 * time.Millisecond))
-	if err := tm.Reset(10 * time.Millisecond); err != nil {
+	if err := tm11.Reset(10 * time.Millisecond); err != nil {
 		t.Fatalf("Reset failed: %v", err)
 	}
-	if got := tm.DeadlineMs(); got != 30 {
-		t.Fatalf("expected deadline 30ms after Reset(10ms) at 19ms, got %dms", got)
+	if got := tm11.DeadlineMs(); got != 20 {
+		t.Fatalf("expected deadline 20ms after Reset(10ms) at 19ms, got %dms", got)
 	}
 
-	// Exact tick boundary (20ms) + 10ms -> tick 3 (30ms) with no extra tick inflation.
+	// Exact tick boundary (20ms -> currentTick=2) + 10ms -> tick 3 (30ms).
 	fakeNs.Store(int64(20 * time.Millisecond))
 	tmExact, err := w.Create(10 * time.Millisecond)
 	if err != nil {
@@ -410,5 +434,6 @@ func TestTimerDeadlineRoundsAbsoluteTargetUpBetweenTicks(t *testing.T) {
 	}
 
 	tm.Cancel()
+	tm11.Cancel()
 	tmExact.Cancel()
 }

@@ -343,7 +343,7 @@ func (s *PluginCollectionStore) Query(ctx context.Context, pluginID, instanceID,
 				`SELECT doc_id, body FROM plugin_docs WHERE plugin_id = ? AND instance_id = ? AND collection = ? AND doc_id IN (%s)`,
 				strings.Join(placeholders, ","),
 			)
-			rows, err := db.QueryContext(ctx, query, args...)
+			rows, err := db.QueryContext(dbCtx, query, args...)
 			if err != nil {
 				return nil, err
 			}
@@ -367,7 +367,7 @@ func (s *PluginCollectionStore) Query(ctx context.Context, pluginID, instanceID,
 			}
 		}
 	} else {
-		rows, err := db.QueryContext(ctx,
+		rows, err := db.QueryContext(dbCtx,
 			`SELECT doc_id, body FROM plugin_docs WHERE plugin_id = ? AND instance_id = ? AND collection = ?`,
 			pluginID, instanceID, collection,
 		)

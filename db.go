@@ -66,10 +66,11 @@ type TextSearchDialect interface {
 	TextSearchPredicate(tableAlias, column string, fragments []string) (whereClause string, args []any, handled bool)
 }
 
-// DB pairs a caller-provided *sql.DB pool with its SQL Dialect.
+// DB pairs a caller-provided writer *sql.DB pool (and optional concurrent ReadSQL pool) with its SQL Dialect.
 // *DB implements DBSource directly for single-database deployments.
 type DB struct {
 	SQL     *sql.DB
+	ReadSQL *sql.DB
 	Dialect Dialect
 	Key     string
 }
@@ -90,12 +91,23 @@ func (d *DB) DB(context.Context) (*DB, error) {
 	return d, nil
 }
 
-// Close closes the underlying *sql.DB connection pool.
+// Close closes the underlying *sql.DB connection pools.
 func (d *DB) Close() error {
-	if d == nil || d.SQL == nil {
+	if d == nil {
 		return nil
 	}
-	return d.SQL.Close()
+	var errs []error
+	if d.ReadSQL != nil && d.ReadSQL != d.SQL {
+		if err := d.ReadSQL.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if d.SQL != nil {
+		if err := d.SQL.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // DBSource resolves the active *DB for ctx (which may carry RouteMeta and DBScope)
@@ -114,13 +126,16 @@ func (DBSourceFunc) Close() error                          { return nil }
 
 // DBTarget describes a database connection opened via database/sql with a caller-registered driver.
 type DBTarget struct {
-	DriverName      string
-	DSN             string
-	Dialect         Dialect
-	MaxOpenConns    int
-	MaxIdleConns    int
-	ConnMaxLifetime time.Duration
-	CacheKey        string
+	DriverName       string
+	DSN              string
+	ReadDSN          string
+	Dialect          Dialect
+	MaxOpenConns     int
+	MaxIdleConns     int
+	ReadMaxOpenConns int
+	ReadMaxIdleConns int
+	ConnMaxLifetime  time.Duration
+	CacheKey         string
 }
 
 // OpenDB opens a database connection using a caller-registered database/sql driver and verifies connectivity.
@@ -131,6 +146,7 @@ func OpenDB(ctx context.Context, target DBTarget) (*DB, error) {
 	}
 	return &DB{
 		SQL:     st.SQL,
+		ReadSQL: st.ReadSQL,
 		Dialect: target.Dialect,
 		Key:     st.Key,
 	}, nil
@@ -178,6 +194,7 @@ func (m *PoolManager) DB(ctx context.Context) (*DB, error) {
 	}
 	return &DB{
 		SQL:     st.SQL,
+		ReadSQL: st.ReadSQL,
 		Dialect: unwrapPublicDialect(st.Dialect),
 		Key:     st.Key,
 	}, nil
@@ -200,13 +217,16 @@ func (m *PoolManager) Close() error {
 
 func toInternalTarget(t DBTarget) storage.Target {
 	return storage.Target{
-		DriverName:      t.DriverName,
-		DSN:             t.DSN,
-		Dialect:         wrapStorageDialect(t.Dialect),
-		MaxOpenConns:    t.MaxOpenConns,
-		MaxIdleConns:    t.MaxIdleConns,
-		ConnMaxLifetime: t.ConnMaxLifetime,
-		CacheKey:        t.CacheKey,
+		DriverName:       t.DriverName,
+		DSN:              t.DSN,
+		ReadDSN:          t.ReadDSN,
+		Dialect:          wrapStorageDialect(t.Dialect),
+		MaxOpenConns:     t.MaxOpenConns,
+		MaxIdleConns:     t.MaxIdleConns,
+		ReadMaxOpenConns: t.ReadMaxOpenConns,
+		ReadMaxIdleConns: t.ReadMaxIdleConns,
+		ConnMaxLifetime:  t.ConnMaxLifetime,
+		CacheKey:         t.CacheKey,
 	}
 }
 
@@ -229,6 +249,7 @@ func (a *dbSourceAdapter) DB(ctx context.Context) (*storage.DB, error) {
 	}
 	return &storage.DB{
 		SQL:     db.SQL,
+		ReadSQL: db.ReadSQL,
 		Dialect: wrapStorageDialect(db.Dialect),
 		Key:     db.Key,
 	}, nil

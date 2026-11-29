@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
+	"strings"
 )
 
 // DBScope identifies which logical BCN subsystem is requesting a database connection.
@@ -23,6 +25,42 @@ const (
 // (such as background recovery) invokes DB(ctx) without route metadata
 // and no default/control database is configured.
 var ErrRouteRequired = errors.New("storage: route metadata required to resolve database")
+
+// 0.3 parity typed storage sentinel errors (contrib/storage/contracts.py:29-55).
+var (
+	ErrStorage             = errors.New("storage: operation failed")
+	ErrStorageClosed       = fmt.Errorf("%w: database is closed", ErrStorage)
+	ErrStorageUnavailable  = fmt.Errorf("%w: database unavailable or busy", ErrStorage)
+	ErrStorageIntegrity    = fmt.Errorf("%w: data integrity constraint violated", ErrStorage)
+	ErrStorageQuery        = fmt.Errorf("%w: query failed", ErrStorage)
+	ErrStorageQueryTimeout = fmt.Errorf("%w: query exceeded execution budget", ErrStorage)
+	ErrMigration           = fmt.Errorf("%w: schema migration failed", ErrStorage)
+)
+
+// ClassifyError wraps common database/driver errors with the matching 0.3 storage sentinel
+// while preserving the underlying error chain for errors.Is / errors.As.
+func ClassifyError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ErrStorage) || errors.Is(err, ErrRouteRequired) {
+		return err
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%w: %w", ErrStorageQueryTimeout, err)
+	}
+	low := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(low, "database is closed") || strings.Contains(low, "connection is already closed"):
+		return fmt.Errorf("%w: %w", ErrStorageClosed, err)
+	case strings.Contains(low, "database is locked") || strings.Contains(low, "database table is locked") || strings.Contains(low, "sqlite_busy") || strings.Contains(low, "sqlite_locked"):
+		return fmt.Errorf("%w: %w", ErrStorageUnavailable, err)
+	case strings.Contains(low, "constraint failed") || strings.Contains(low, "unique constraint") || strings.Contains(low, "foreign key constraint") || strings.Contains(low, "check constraint") || strings.Contains(low, "not null constraint"):
+		return fmt.Errorf("%w: %w", ErrStorageIntegrity, err)
+	default:
+		return err
+	}
+}
 
 type routeMetaContextKey struct{}
 type dbScopeContextKey struct{}

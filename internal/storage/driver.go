@@ -16,13 +16,16 @@ import (
 // Target describes a database connection to open via database/sql with an explicit Dialect.
 // Core packages never blank-import SQL drivers; callers register whichever driver they need.
 type Target struct {
-	DriverName      string
-	DSN             string
-	Dialect         Dialect
-	MaxOpenConns    int
-	MaxIdleConns    int
-	ConnMaxLifetime time.Duration
-	CacheKey        string
+	DriverName       string
+	DSN              string
+	ReadDSN          string
+	Dialect          Dialect
+	MaxOpenConns     int
+	MaxIdleConns     int
+	ReadMaxOpenConns int
+	ReadMaxIdleConns int
+	ConnMaxLifetime  time.Duration
+	CacheKey         string
 }
 
 // Resolver resolves a contextual request into a concrete database Target.
@@ -58,9 +61,23 @@ type DBSourceFunc func(ctx context.Context) (*DB, error)
 func (f DBSourceFunc) DB(ctx context.Context) (*DB, error) { return f(ctx) }
 func (DBSourceFunc) Close() error                          { return nil }
 
-// DB wraps a standard *sql.DB paired with a pluggable Dialect.
+// Querier abstracts query execution against a *sql.DB reader pool or read-only *sql.Tx
+// with automatic dialect placeholder rebinding.
+type Querier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// ReadOptions configures (*DB).Read snapshot isolation and query execution budget (0.3 storage.Database.read).
+type ReadOptions struct {
+	Snapshot    bool
+	QueryBudget time.Duration
+}
+
+// DB wraps a writer *sql.DB paired with an optional concurrent read-only *sql.DB pool and Dialect.
 type DB struct {
 	SQL     *sql.DB
+	ReadSQL *sql.DB
 	Dialect Dialect
 	Key     string
 }
@@ -110,19 +127,65 @@ func Open(ctx context.Context, target Target) (*DB, error) {
 		return nil, fmt.Errorf("storage: ping %s: %w", target.DriverName, err)
 	}
 
+	var readRaw *sql.DB
+	if strings.TrimSpace(target.ReadDSN) != "" {
+		readRaw, err = sql.Open(target.DriverName, target.ReadDSN)
+		if err != nil {
+			_ = raw.Close()
+			return nil, fmt.Errorf("storage: open reader %s: %w", target.DriverName, err)
+		}
+		if target.ReadMaxOpenConns > 0 {
+			readRaw.SetMaxOpenConns(target.ReadMaxOpenConns)
+		}
+		if target.ReadMaxIdleConns > 0 {
+			readRaw.SetMaxIdleConns(target.ReadMaxIdleConns)
+		}
+		if target.ConnMaxLifetime > 0 {
+			readRaw.SetConnMaxLifetime(target.ConnMaxLifetime)
+		}
+		if err := readRaw.PingContext(ctx); err != nil {
+			_ = readRaw.Close()
+			_ = raw.Close()
+			return nil, fmt.Errorf("storage: ping reader %s: %w", target.DriverName, err)
+		}
+	}
+
 	return &DB{
 		SQL:     raw,
+		ReadSQL: readRaw,
 		Dialect: target.Dialect,
 		Key:     target.CacheKey,
 	}, nil
 }
 
-// Close closes the underlying *sql.DB connection pool.
-func (d *DB) Close() error {
-	if d == nil || d.SQL == nil {
+// Reader returns the dedicated read-only pool if configured, otherwise the primary writer pool.
+func (d *DB) Reader() *sql.DB {
+	if d == nil {
 		return nil
 	}
-	return d.SQL.Close()
+	if d.ReadSQL != nil {
+		return d.ReadSQL
+	}
+	return d.SQL
+}
+
+// Close closes the underlying *sql.DB connection pools.
+func (d *DB) Close() error {
+	if d == nil {
+		return nil
+	}
+	var errs []error
+	if d.ReadSQL != nil && d.ReadSQL != d.SQL {
+		if err := d.ReadSQL.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if d.SQL != nil {
+		if err := d.SQL.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // Rebind translates '?' placeholders via d.Dialect.
@@ -155,15 +218,76 @@ func (d *DB) SupportsForUpdate() bool {
 }
 
 func (d *DB) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
-	return d.SQL.ExecContext(ctx, d.Rebind(query), args...)
+	res, err := d.SQL.ExecContext(ctx, d.Rebind(query), args...)
+	return res, ClassifyError(err)
 }
 
 func (d *DB) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
-	return d.SQL.QueryContext(ctx, d.Rebind(query), args...)
+	rows, err := d.Reader().QueryContext(ctx, d.Rebind(query), args...)
+	return rows, ClassifyError(err)
 }
 
 func (d *DB) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
-	return d.SQL.QueryRowContext(ctx, d.Rebind(query), args...)
+	return d.Reader().QueryRowContext(ctx, d.Rebind(query), args...)
+}
+
+type reboundQuerier struct {
+	db *DB
+	q  Querier
+}
+
+func (r reboundQuerier) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	rows, err := r.q.QueryContext(ctx, r.db.Rebind(query), args...)
+	return rows, ClassifyError(err)
+}
+
+func (r reboundQuerier) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	return r.q.QueryRowContext(ctx, r.db.Rebind(query), args...)
+}
+
+// Read executes fn on the read pool, optionally holding a single read-only snapshot transaction
+// and enforcing opts.QueryBudget (mapped to ErrStorageQueryTimeout on budget expiration).
+func (d *DB) Read(ctx context.Context, opts ReadOptions, fn func(ctx context.Context, q Querier) error) error {
+	if d == nil || d.Reader() == nil {
+		return fmt.Errorf("%w: nil database", ErrStorageClosed)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	readCtx := ctx
+	var cancel context.CancelFunc
+	if opts.QueryBudget > 0 {
+		readCtx, cancel = context.WithTimeout(ctx, opts.QueryBudget)
+		defer cancel()
+	}
+	wrapBudgetErr := func(err error) error {
+		if err == nil {
+			return nil
+		}
+		if opts.QueryBudget > 0 && errors.Is(readCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+			if errors.Is(err, ErrStorageQueryTimeout) {
+				return err
+			}
+			return fmt.Errorf("%w: %w", ErrStorageQueryTimeout, err)
+		}
+		return ClassifyError(err)
+	}
+	pool := d.Reader()
+	if opts.Snapshot {
+		tx, err := pool.BeginTx(readCtx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return wrapBudgetErr(err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		if err := fn(readCtx, reboundQuerier{db: d, q: tx}); err != nil {
+			return wrapBudgetErr(err)
+		}
+		return nil
+	}
+	if err := fn(readCtx, reboundQuerier{db: d, q: pool}); err != nil {
+		return wrapBudgetErr(err)
+	}
+	return nil
 }
 
 // PoolManager manages a bounded LRU cache of *DB pools resolved via Resolver with smooth
@@ -362,15 +486,18 @@ func (m *PoolManager) drainClose(db *DB) {
 
 	m.drains.Go(func() {
 		if delay > 0 {
+			waitedOnWheel := false
 			if wheel != nil {
 				if tm, err := wheel.Create(delay); err == nil {
+					waitedOnWheel = true
 					select {
 					case <-tm.Done():
 					case <-m.closeCh:
 						tm.Cancel()
 					}
 				}
-			} else {
+			}
+			if !waitedOnWheel {
 				t := time.NewTimer(delay)
 				select {
 				case <-t.C:

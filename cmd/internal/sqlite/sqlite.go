@@ -12,13 +12,22 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	msqlite "modernc.org/sqlite"
 
 	bcn "github.com/yuchanns/bazaar-compute-node"
 	"github.com/yuchanns/bazaar-compute-node/internal/storage"
+)
+
+const (
+	// startupMaintenanceBudget mirrors 0.3 contrib-sqlite/database.py:276 (60s shared open/reclaim budget).
+	startupMaintenanceBudget = 60 * time.Second
+	schemaModuleName         = "bcn_core"
+	currentSchemaVersion     = 2
 )
 
 func init() {
@@ -112,120 +121,273 @@ func escapeLikePattern(s string) string {
 	return b.String()
 }
 
-func normalizeDSN(dsn string) (string, error) {
+func isSharedTempDir(dir string) bool {
+	clean := filepath.Clean(dir)
+	if clean == "/tmp" || clean == "/private/tmp" || clean == "/var/tmp" {
+		return true
+	}
+	if tmp := strings.TrimSpace(os.TempDir()); tmp != "" && clean == filepath.Clean(tmp) {
+		return true
+	}
+	return false
+}
+
+func normalizeDSN(dsn string) (writerURI, readerURI, filePath string, err error) {
 	dsn = strings.TrimSpace(dsn)
 	if dsn == "" {
-		return "", fmt.Errorf("sqlite: DSN/path is required")
+		return "", "", "", fmt.Errorf("sqlite: DSN/path is required")
 	}
 	if dsn == ":memory:" || strings.HasPrefix(dsn, "file:") {
-		return dsn, nil
+		return dsn, "", "", nil
 	}
 	absPath, err := filepath.Abs(dsn)
 	if err != nil {
-		return "", err
+		return "", "", "", err
 	}
 	if dir := filepath.Dir(absPath); dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return "", err
+			return "", "", "", err
+		}
+		if runtime.GOOS != "windows" && !isSharedTempDir(dir) {
+			if err := os.Chmod(dir, 0o700); err != nil {
+				return "", "", "", err
+			}
 		}
 	}
 	slashed := filepath.ToSlash(absPath)
 	if !strings.HasPrefix(slashed, "/") {
 		slashed = "/" + slashed
 	}
-	return "file:" + (&url.URL{Path: slashed}).EscapedPath() + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)", nil
+	base := "file:" + (&url.URL{Path: slashed}).EscapedPath()
+	pragmas := "_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
+	return base + "?" + pragmas, base + "?" + pragmas + "&_pragma=query_only(1)", absPath, nil
 }
 
-// OpenBCN opens and migrates a standalone SQLite *bcn.DB with WAL, busy_timeout, foreign_keys, and FTS5.
+func reclaimStartup(ctx context.Context, db *sql.DB) error {
+	var freelistCount int64
+	if err := db.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&freelistCount); err != nil {
+		return fmt.Errorf("%w: query SQLite freelist_count: %w", storage.ErrMigration, err)
+	}
+	if freelistCount > 0 {
+		if _, err := db.ExecContext(ctx, `VACUUM`); err != nil {
+			return fmt.Errorf("%w: SQLite startup VACUUM failed: %w", storage.ErrMigration, err)
+		}
+	}
+	var busy, logPages, checkpointed int
+	if err := db.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logPages, &checkpointed); err != nil {
+		return fmt.Errorf("%w: SQLite WAL checkpoint failed: %w", storage.ErrMigration, err)
+	}
+	if busy != 0 {
+		return fmt.Errorf("%w: SQLite WAL checkpoint could not complete (busy=%d)", storage.ErrMigration, busy)
+	}
+	return nil
+}
+
+func openSQLitePools(ctx context.Context, dsn string) (writer *sql.DB, reader *sql.DB, dialect *Dialect, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	openCtx := ctx
+	var cancel context.CancelFunc
+	if dl, ok := ctx.Deadline(); !ok || time.Until(dl) > startupMaintenanceBudget {
+		openCtx, cancel = context.WithTimeout(ctx, startupMaintenanceBudget)
+		defer cancel()
+	}
+
+	writerURI, readerURI, filePath, err := normalizeDSN(dsn)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	dialect = NewDialect()
+	writer, err = sql.Open("sqlite", writerURI)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("sqlite: open %s: %w", dsn, err)
+	}
+	writer.SetMaxOpenConns(1)
+	writer.SetMaxIdleConns(1)
+	if err := writer.PingContext(openCtx); err != nil {
+		_ = writer.Close()
+		return nil, nil, nil, fmt.Errorf("sqlite: ping %s: %w", dsn, err)
+	}
+
+	if filePath != "" {
+		if runtime.GOOS != "windows" {
+			if err := os.Chmod(filePath, 0o600); err != nil {
+				_ = writer.Close()
+				return nil, nil, nil, fmt.Errorf("sqlite: chmod %s: %w", filePath, err)
+			}
+		}
+		if err := reclaimStartup(openCtx, writer); err != nil {
+			_ = writer.Close()
+			return nil, nil, nil, err
+		}
+	}
+
+	if err := dialect.Migrate(openCtx, writer); err != nil {
+		_ = writer.Close()
+		return nil, nil, nil, fmt.Errorf("sqlite: migrate %s: %w", dsn, err)
+	}
+
+	if readerURI != "" {
+		reader, err = sql.Open("sqlite", readerURI)
+		if err != nil {
+			_ = writer.Close()
+			return nil, nil, nil, fmt.Errorf("sqlite: open reader %s: %w", dsn, err)
+		}
+		maxReaders := max(4, runtime.NumCPU())
+		reader.SetMaxOpenConns(maxReaders)
+		reader.SetMaxIdleConns(min(2, maxReaders))
+		if err := reader.PingContext(openCtx); err != nil {
+			_ = reader.Close()
+			_ = writer.Close()
+			return nil, nil, nil, fmt.Errorf("sqlite: ping reader %s: %w", dsn, err)
+		}
+	}
+
+	return writer, reader, dialect, nil
+}
+
+// OpenBCN opens and migrates a standalone SQLite *bcn.DB with WAL, synchronous=NORMAL,
+// startup maintenance (0700/0600, freelist VACUUM, TRUNCATE checkpoint), dedicated concurrent
+// query_only reader pool, transactional schema ledger, and FTS5.
 func OpenBCN(ctx context.Context, dsn string) (*bcn.DB, error) {
-	uri, err := normalizeDSN(dsn)
+	writer, reader, dialect, err := openSQLitePools(ctx, dsn)
 	if err != nil {
 		return nil, err
 	}
-	dialect := NewDialect()
-	db, err := bcn.OpenDB(ctx, bcn.DBTarget{
-		DriverName:   "sqlite",
-		DSN:          uri,
-		Dialect:      dialect,
-		MaxOpenConns: 1,
-		MaxIdleConns: 1,
-		CacheKey:     "sqlite:" + dsn,
-	})
-	if err != nil {
-		return nil, err
-	}
-	if err := dialect.Migrate(ctx, db.SQL); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("sqlite: migrate %s: %w", dsn, err)
-	}
-	return db, nil
+	return &bcn.DB{
+		SQL:     writer,
+		ReadSQL: reader,
+		Dialect: dialect,
+		Key:     "sqlite:" + dsn,
+	}, nil
 }
 
 // OpenStorage opens and migrates a standalone SQLite *storage.DB for CLI management and migration tools.
 func OpenStorage(ctx context.Context, dsn, cacheKey string) (*storage.DB, error) {
-	uri, err := normalizeDSN(dsn)
-	if err != nil {
-		return nil, err
-	}
 	if cacheKey == "" {
 		cacheKey = "sqlite:" + dsn
 	}
-	dialect := NewDialect()
-	db, err := storage.Open(ctx, storage.Target{
-		DriverName:   "sqlite",
-		DSN:          uri,
-		Dialect:      dialect,
-		MaxOpenConns: 1,
-		MaxIdleConns: 1,
-		CacheKey:     cacheKey,
-	})
+	writer, reader, dialect, err := openSQLitePools(ctx, dsn)
 	if err != nil {
 		return nil, err
 	}
-	if err := dialect.Migrate(ctx, db.SQL); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("sqlite: migrate %s: %w", dsn, err)
-	}
-	return db, nil
+	return &storage.DB{
+		SQL:     writer,
+		ReadSQL: reader,
+		Dialect: dialect,
+		Key:     cacheKey,
+	}, nil
 }
 
 type columnUpgrade struct {
 	table      string
 	column     string
-	defaultVal string
+	sqlType    string
+	defaultSQL string
 }
 
 var columnUpgrades = []columnUpgrade{
-	{table: "conversations", column: "provider_target", defaultVal: ""},
-	{table: "messages", column: "metadata_json", defaultVal: "{}"},
+	{table: "conversations", column: "provider_target", sqlType: "TEXT", defaultSQL: "NOT NULL DEFAULT ''"},
+	{table: "messages", column: "metadata_json", sqlType: "TEXT", defaultSQL: "NOT NULL DEFAULT '{}'"},
+	{table: "messages", column: "provider_time_ms", sqlType: "INTEGER", defaultSQL: "DEFAULT NULL"},
+	{table: "messages", column: "received_at_ms", sqlType: "INTEGER", defaultSQL: "DEFAULT NULL"},
+	{table: "messages", column: "provider_attempted_at_ms", sqlType: "INTEGER", defaultSQL: "DEFAULT NULL"},
+	{table: "messages", column: "completed_at_ms", sqlType: "INTEGER", defaultSQL: "DEFAULT NULL"},
+	{table: "messages", column: "provider_receipt_ref", sqlType: "TEXT", defaultSQL: "NOT NULL DEFAULT ''"},
+	{table: "messages", column: "error_kind", sqlType: "TEXT", defaultSQL: "NOT NULL DEFAULT ''"},
+	{table: "message_attachments", column: "ordinal", sqlType: "INTEGER", defaultSQL: "NOT NULL DEFAULT 0"},
+	{table: "message_attachments", column: "kind", sqlType: "TEXT", defaultSQL: "NOT NULL DEFAULT ''"},
 }
 
-// Migrate creates or idempotently upgrades the standalone SQLite tables and optional FTS5 index.
+// Migrate creates or idempotently upgrades the standalone SQLite tables, indexes, ledger,
+// and FTS5 index inside ONE atomic transaction, rejecting unknown higher schema versions (F66).
 func (d *Dialect) Migrate(ctx context.Context, db *sql.DB) error {
 	if db == nil {
 		return errors.New("sqlite: nil *sql.DB")
 	}
-	for i, stmt := range coreStatements() {
-		if _, err := db.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("sqlite: migration statement %d failed: %w", i+1, err)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("%w: begin migration tx: %w", storage.ErrMigration, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
+		module TEXT PRIMARY KEY,
+		version INTEGER NOT NULL,
+		name TEXT NOT NULL,
+		applied_at INTEGER NOT NULL
+	)`); err != nil {
+		return fmt.Errorf("%w: create schema_migrations: %w", storage.ErrMigration, err)
+	}
+
+	var appliedVersion int
+	err = tx.QueryRowContext(ctx, `SELECT version FROM schema_migrations WHERE module = ?`, schemaModuleName).Scan(&appliedVersion)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("%w: read schema_migrations: %w", storage.ErrMigration, err)
+	}
+	if appliedVersion > currentSchemaVersion {
+		return fmt.Errorf("%w: unknown applied schema version %d for %s (supported <= %d)", storage.ErrMigration, appliedVersion, schemaModuleName, currentSchemaVersion)
+	}
+
+	for i, stmt := range coreTableStatements() {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("%w: migration statement %d failed: %w", storage.ErrMigration, i+1, err)
 		}
 	}
 	for _, upg := range columnUpgrades {
-		if err := ensureColumn(ctx, db, upg); err != nil {
-			return fmt.Errorf("sqlite: column upgrade %s.%s failed: %w", upg.table, upg.column, err)
+		if err := ensureColumnTx(ctx, tx, upg); err != nil {
+			return fmt.Errorf("%w: column upgrade %s.%s failed: %w", storage.ErrMigration, upg.table, upg.column, err)
 		}
 	}
-	if d == nil {
-		return nil
+	// When upgrading from an unversioned/pre-v2 DB, recreate narrowed/non-unique indexes cleanly.
+	if appliedVersion < currentSchemaVersion {
+		for _, dropStmt := range []string{
+			`DROP INDEX IF EXISTS idx_messages_provider_dedup`,
+			`DROP INDEX IF EXISTS idx_reminders_status_fire`,
+		} {
+			if _, err := tx.ExecContext(ctx, dropStmt); err != nil {
+				return fmt.Errorf("%w: drop legacy index failed: %w", storage.ErrMigration, err)
+			}
+		}
 	}
-	if err := ensureMessagesFTS5(ctx, db, d.LowerExpr); err == nil {
+	for i, stmt := range coreIndexStatements() {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("%w: index statement %d failed: %w", storage.ErrMigration, i+1, err)
+		}
+	}
+
+	if d != nil {
+		if err := ensureMessagesFTS5Tx(ctx, tx, d.LowerExpr); err != nil {
+			return fmt.Errorf("%w: ensure messages_fts failed: %w", storage.ErrMigration, err)
+		}
+	}
+
+	if appliedVersion < currentSchemaVersion {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO schema_migrations (module, version, name, applied_at) VALUES (?, ?, ?, ?)
+			 ON CONFLICT(module) DO UPDATE SET version = excluded.version, name = excluded.name, applied_at = excluded.applied_at`,
+			schemaModuleName, currentSchemaVersion, "strict_03_parity", time.Now().UTC().UnixMilli(),
+		); err != nil {
+			return fmt.Errorf("%w: record schema version: %w", storage.ErrMigration, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("%w: commit migration tx: %w", storage.ErrMigration, err)
+	}
+	if d != nil {
 		d.fts5Ready.Store(true)
 	}
 	return nil
 }
 
-func hasColumn(ctx context.Context, db *sql.DB, table, column string) (bool, error) {
-	rows, err := db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
+func hasColumnTx(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {
+	rows, err := tx.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
 	if err != nil {
 		return false, err
 	}
@@ -249,14 +411,13 @@ func hasColumn(ctx context.Context, db *sql.DB, table, column string) (bool, err
 	return false, rows.Err()
 }
 
-func ensureColumn(ctx context.Context, db *sql.DB, u columnUpgrade) error {
-	exists, err := hasColumn(ctx, db, u.table, u.column)
+func ensureColumnTx(ctx context.Context, tx *sql.Tx, u columnUpgrade) error {
+	exists, err := hasColumnTx(ctx, tx, u.table, u.column)
 	if err != nil || exists {
 		return err
 	}
-	escapedDefault := strings.ReplaceAll(u.defaultVal, "'", "''")
-	stmt := fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s TEXT NOT NULL DEFAULT '%s'`, u.table, u.column, escapedDefault)
-	if _, err := db.ExecContext(ctx, stmt); err != nil {
+	stmt := fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s %s`, u.table, u.column, u.sqlType, u.defaultSQL)
+	if _, err := tx.ExecContext(ctx, stmt); err != nil {
 		low := strings.ToLower(err.Error())
 		if strings.Contains(low, "duplicate column") || strings.Contains(low, "already exists") {
 			return nil
@@ -266,7 +427,7 @@ func ensureColumn(ctx context.Context, db *sql.DB, u columnUpgrade) error {
 	return nil
 }
 
-func coreStatements() []string {
+func coreTableStatements() []string {
 	return []string{
 		`CREATE TABLE IF NOT EXISTS conversations (
 			id TEXT PRIMARY KEY,
@@ -281,8 +442,8 @@ func coreStatements() []string {
 			target_handle TEXT NOT NULL DEFAULT '',
 			target_handle_key TEXT NOT NULL DEFAULT '',
 			channel_identity TEXT NOT NULL DEFAULT '',
-			review_status TEXT NOT NULL DEFAULT 'pending',
-			following INTEGER NOT NULL DEFAULT 0,
+			review_status TEXT NOT NULL DEFAULT 'pending' CHECK (review_status IN ('pending', 'approved', 'denied')),
+			following INTEGER NOT NULL DEFAULT 0 CHECK (following IN (0, 1)),
 			delivered_seq INTEGER NOT NULL DEFAULT 0,
 			latest_seq INTEGER NOT NULL DEFAULT 0,
 			last_inbound_at INTEGER NOT NULL DEFAULT 0,
@@ -290,15 +451,12 @@ func coreStatements() []string {
 			created_at INTEGER NOT NULL,
 			updated_at INTEGER NOT NULL
 		)`,
-		`CREATE INDEX IF NOT EXISTS idx_conversations_agent_target ON conversations (agent_id, target)`,
-		`CREATE INDEX IF NOT EXISTS idx_conversations_agent_key ON conversations (agent_id, channel_id, conversation_key)`,
-		`CREATE INDEX IF NOT EXISTS idx_conversations_handle ON conversations (agent_id, kind, target_handle_key)`,
 
 		`CREATE TABLE IF NOT EXISTS messages (
 			id TEXT PRIMARY KEY,
 			conversation_id TEXT NOT NULL,
 			agent_id TEXT NOT NULL,
-			seq INTEGER NOT NULL,
+			seq INTEGER NOT NULL CHECK (seq > 0),
 			target TEXT NOT NULL,
 			provider_msg_id TEXT NOT NULL DEFAULT '',
 			provider_msg_ids_json TEXT NOT NULL DEFAULT '[]',
@@ -310,34 +468,38 @@ func coreStatements() []string {
 			reply_to_id TEXT NOT NULL DEFAULT '',
 			edit_of_id TEXT NOT NULL DEFAULT '',
 			edit_version INTEGER NOT NULL DEFAULT 0,
-			mentions_agent INTEGER NOT NULL DEFAULT 0,
-			notifies_runtime INTEGER NOT NULL DEFAULT 1,
-			is_outbound INTEGER NOT NULL DEFAULT 0,
-			delivery_state TEXT NOT NULL DEFAULT '',
+			mentions_agent INTEGER NOT NULL DEFAULT 0 CHECK (mentions_agent IN (0, 1)),
+			notifies_runtime INTEGER NOT NULL DEFAULT 1 CHECK (notifies_runtime IN (0, 1)),
+			is_outbound INTEGER NOT NULL DEFAULT 0 CHECK (is_outbound IN (0, 1)),
+			delivery_state TEXT NOT NULL DEFAULT '' CHECK (delivery_state IN ('', 'pending', 'queued', 'sent', 'partial', 'failed', 'unknown')),
 			error_message TEXT NOT NULL DEFAULT '',
 			metadata_json TEXT NOT NULL DEFAULT '{}',
-			created_at INTEGER NOT NULL
+			provider_time_ms INTEGER DEFAULT NULL,
+			received_at_ms INTEGER DEFAULT NULL,
+			provider_attempted_at_ms INTEGER DEFAULT NULL,
+			completed_at_ms INTEGER DEFAULT NULL,
+			provider_receipt_ref TEXT NOT NULL DEFAULT '',
+			error_kind TEXT NOT NULL DEFAULT '',
+			created_at INTEGER NOT NULL,
+			CHECK ((is_outbound = 0 AND delivery_state = '') OR (is_outbound = 1 AND delivery_state != ''))
 		)`,
-		`CREATE INDEX IF NOT EXISTS idx_messages_conv_seq ON messages (conversation_id, seq)`,
-		`CREATE INDEX IF NOT EXISTS idx_messages_conv_notify ON messages (conversation_id, notifies_runtime, seq)`,
-		`CREATE INDEX IF NOT EXISTS idx_messages_agent_created ON messages (agent_id, created_at)`,
-		`CREATE INDEX IF NOT EXISTS idx_messages_provider_dedup ON messages (conversation_id, provider_msg_id, edit_version)`,
 
 		`CREATE TABLE IF NOT EXISTS message_attachments (
 			id TEXT PRIMARY KEY,
 			message_id TEXT NOT NULL,
 			conversation_id TEXT NOT NULL,
 			attachment_id TEXT NOT NULL DEFAULT '',
+			ordinal INTEGER NOT NULL DEFAULT 0,
 			filename TEXT NOT NULL DEFAULT '',
+			kind TEXT NOT NULL DEFAULT '',
 			content_type TEXT NOT NULL DEFAULT '',
 			size_bytes INTEGER NOT NULL DEFAULT 0,
 			sha256 TEXT NOT NULL DEFAULT '',
 			local_path TEXT NOT NULL DEFAULT '',
-			status TEXT NOT NULL DEFAULT 'pending',
+			status TEXT NOT NULL DEFAULT 'downloading',
 			error_reason TEXT NOT NULL DEFAULT '',
 			created_at INTEGER NOT NULL
 		)`,
-		`CREATE INDEX IF NOT EXISTS idx_attachments_msg ON message_attachments (message_id)`,
 
 		`CREATE TABLE IF NOT EXISTS reminders (
 			id TEXT PRIMARY KEY,
@@ -347,7 +509,7 @@ func coreStatements() []string {
 			anchor_message_id TEXT NOT NULL,
 			anchor_sender_id TEXT NOT NULL DEFAULT '',
 			title TEXT NOT NULL,
-			status TEXT NOT NULL DEFAULT 'scheduled',
+			status TEXT NOT NULL DEFAULT 'scheduled' CHECK (status IN ('scheduled', 'fired', 'canceled')),
 			fire_at INTEGER NOT NULL,
 			repeat_rule TEXT NOT NULL DEFAULT '',
 			tz TEXT NOT NULL DEFAULT 'UTC',
@@ -358,8 +520,6 @@ func coreStatements() []string {
 			created_at INTEGER NOT NULL,
 			updated_at INTEGER NOT NULL
 		)`,
-		`CREATE INDEX IF NOT EXISTS idx_reminders_status_fire ON reminders (status, fire_at)`,
-		`CREATE INDEX IF NOT EXISTS idx_reminders_conv ON reminders (agent_id, conversation_id)`,
 
 		`CREATE TABLE IF NOT EXISTS runtime_attempts (
 			turn_id TEXT PRIMARY KEY,
@@ -368,7 +528,6 @@ func coreStatements() []string {
 			client_message_id TEXT NOT NULL DEFAULT '',
 			started_at INTEGER NOT NULL
 		)`,
-		`CREATE INDEX IF NOT EXISTS idx_runtime_attempts_session ON runtime_attempts (agent_id, session_id, started_at)`,
 
 		`CREATE TABLE IF NOT EXISTS settings (
 			agent_id TEXT NOT NULL,
@@ -408,13 +567,31 @@ func coreStatements() []string {
 			doc_id TEXT NOT NULL,
 			PRIMARY KEY (plugin_id, instance_id, collection, field, doc_id)
 		)`,
+	}
+}
+
+func coreIndexStatements() []string {
+	return []string{
+		`CREATE INDEX IF NOT EXISTS idx_conversations_agent_target ON conversations (agent_id, target)`,
+		`CREATE INDEX IF NOT EXISTS idx_conversations_agent_key ON conversations (agent_id, channel_id, conversation_key)`,
+		`CREATE INDEX IF NOT EXISTS idx_conversations_handle ON conversations (agent_id, kind, target_handle_key)`,
+		`CREATE INDEX IF NOT EXISTS idx_messages_conv_seq ON messages (conversation_id, seq)`,
+		`CREATE INDEX IF NOT EXISTS idx_messages_conv_notify ON messages (conversation_id, notifies_runtime, seq)`,
+		`CREATE INDEX IF NOT EXISTS idx_messages_agent_created ON messages (agent_id, created_at)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_provider_dedup ON messages (conversation_id, provider_msg_id, edit_version) WHERE is_outbound = 0 AND provider_msg_id != ''`,
+		`CREATE INDEX IF NOT EXISTS idx_attachments_msg ON message_attachments (message_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_attachments_msg_ordinal ON message_attachments (message_id, ordinal, id)`,
+		`CREATE INDEX IF NOT EXISTS idx_reminders_status_fire ON reminders (status, fire_at, agent_id, id)`,
+		`CREATE INDEX IF NOT EXISTS idx_reminders_conv ON reminders (agent_id, conversation_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_reminders_conv_status ON reminders (agent_id, conversation_id, status, updated_at, id)`,
+		`CREATE INDEX IF NOT EXISTS idx_runtime_attempts_session ON runtime_attempts (agent_id, session_id, started_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_plugin_doc_idx_lookup ON plugin_doc_indexes (plugin_id, instance_id, collection, field, val_hash, val_num)`,
 	}
 }
 
-func ensureMessagesFTS5(ctx context.Context, db *sql.DB, lowerExpr func(string) string) error {
+func ensureMessagesFTS5Tx(ctx context.Context, tx *sql.Tx, lowerExpr func(string) string) error {
 	var probe string
-	if err := db.QueryRowContext(ctx, `SELECT `+lowerExpr(`'A'`)).Scan(&probe); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT `+lowerExpr(`'A'`)).Scan(&probe); err != nil {
 		return err
 	}
 
@@ -422,11 +599,11 @@ func ensureMessagesFTS5(ctx context.Context, db *sql.DB, lowerExpr func(string) 
 	lowerBody := lowerExpr("body")
 
 	var tableSQL, triggerSQL string
-	tableErr := db.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts' LIMIT 1`).Scan(&tableSQL)
+	tableErr := tx.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts' LIMIT 1`).Scan(&tableSQL)
 	if tableErr != nil && !errors.Is(tableErr, sql.ErrNoRows) {
 		return tableErr
 	}
-	trigErr := db.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'trigger' AND name = 'messages_fts_ai' LIMIT 1`).Scan(&triggerSQL)
+	trigErr := tx.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'trigger' AND name = 'messages_fts_ai' LIMIT 1`).Scan(&triggerSQL)
 	if trigErr != nil && !errors.Is(trigErr, sql.ErrNoRows) {
 		return trigErr
 	}
@@ -437,12 +614,6 @@ func ensureMessagesFTS5(ctx context.Context, db *sql.DB, lowerExpr func(string) 
 		strings.Contains(strings.ToLower(triggerSQL), strings.ToLower(lowerNewBody)) {
 		return nil
 	}
-
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
 
 	stmts := []string{
 		`DROP TRIGGER IF EXISTS messages_fts_ai`,
@@ -467,5 +638,5 @@ func ensureMessagesFTS5(ctx context.Context, db *sql.DB, lowerExpr func(string) 
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }

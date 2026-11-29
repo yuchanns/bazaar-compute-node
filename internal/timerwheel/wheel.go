@@ -72,7 +72,7 @@ type Timer struct {
 	expiredGen uint64
 	hasExpired bool
 	consumed   bool
-	waiting    bool
+	waiter     chan error
 	doneCh     chan struct{}
 	doneClosed bool
 	callback   func()
@@ -131,6 +131,9 @@ func (t *Timer) Err() error {
 
 // Reset reschedules an active timer to fire after delay from now.
 func (t *Timer) Reset(delay time.Duration) error {
+	if !t.Active() {
+		return ErrTimerNotActive
+	}
 	delayNs, err := t.wheel.validateDelay(delay)
 	if err != nil {
 		return err
@@ -140,6 +143,9 @@ func (t *Timer) Reset(delay time.Duration) error {
 
 // ResetMs reschedules an active timer to fire after delayMs milliseconds from now.
 func (t *Timer) ResetMs(delayMs int64) error {
+	if !t.Active() {
+		return ErrTimerNotActive
+	}
 	delayNs, err := t.wheel.validateDelayMs(delayMs)
 	if err != nil {
 		return err
@@ -147,12 +153,13 @@ func (t *Timer) ResetMs(delayMs int64) error {
 	return t.wheel.rescheduleDelay(t, delayNs)
 }
 
-// Cancel stops the timer before expiry. It returns true if the timer was active and stopped.
-// Calling Cancel on an already-expired, canceled, or closed timer is a no-op returning false.
+// Cancel stops the timer before expiry, or transitions an expired timer to canceled while
+// preserving its ExpiredGeneration (matching 0.3 timer/wheel/wheel.py:114-122).
+// Returns true iff the timer was active and removed from the wheel.
 func (t *Timer) Cancel() bool {
 	w := t.wheel
 	w.mu.Lock()
-	if t.expired || t.canceled || t.closed {
+	if t.canceled || t.closed {
 		w.mu.Unlock()
 		return false
 	}
@@ -163,6 +170,12 @@ func (t *Timer) Cancel() bool {
 	t.active = false
 	t.canceled = true
 	t.closeDoneLocked()
+	if t.waiter != nil {
+		select {
+		case t.waiter <- ErrTimerCanceled:
+		default:
+		}
+	}
 	w.mu.Unlock()
 	return wasActive
 }
@@ -172,7 +185,7 @@ func (t *Timer) Cancel() bool {
 func (t *Timer) Wait(ctx context.Context) error {
 	w := t.wheel
 	w.mu.Lock()
-	if t.waiting {
+	if t.waiter != nil {
 		w.mu.Unlock()
 		return ErrTimerAlreadyWaited
 	}
@@ -184,42 +197,39 @@ func (t *Timer) Wait(ctx context.Context) error {
 		w.mu.Unlock()
 		return ErrTimerCanceled
 	}
+	if t.consumed {
+		w.mu.Unlock()
+		return ErrTimerConsumed
+	}
 	if t.hasExpired {
-		if t.consumed {
-			w.mu.Unlock()
-			return ErrTimerConsumed
-		}
 		t.consumed = true
 		w.mu.Unlock()
 		return nil
 	}
-	t.waiting = true
-	doneCh := t.doneCh
+	waiter := make(chan error, 1)
+	t.waiter = waiter
 	w.mu.Unlock()
-
-	defer func() {
-		w.mu.Lock()
-		t.waiting = false
-		w.mu.Unlock()
-	}()
 
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	select {
-	case <-doneCh:
+	case err := <-waiter:
 		w.mu.Lock()
-		defer w.mu.Unlock()
-		if t.canceled {
-			return ErrTimerCanceled
+		t.waiter = nil
+		if err == nil {
+			t.consumed = true
 		}
-		if t.closed {
-			return ErrWheelClosed
-		}
-		t.consumed = true
-		return nil
+		w.mu.Unlock()
+		return err
 	case <-ctx.Done():
-		t.Cancel()
+		w.mu.Lock()
+		t.waiter = nil
+		wasActive := t.active
+		w.mu.Unlock()
+		if wasActive {
+			t.Cancel()
+		}
 		return ctx.Err()
 	}
 }
@@ -233,6 +243,12 @@ func (t *Timer) expireLocked(generation uint64, callbacks *[]func()) {
 	t.hasExpired = true
 	t.expiredGen = generation
 	t.closeDoneLocked()
+	if t.waiter != nil {
+		select {
+		case t.waiter <- nil:
+		default:
+		}
+	}
 	if t.callback != nil {
 		*callbacks = append(*callbacks, t.callback)
 	}
@@ -242,6 +258,12 @@ func (t *Timer) closeLocked() {
 	t.active = false
 	t.closed = true
 	t.closeDoneLocked()
+	if t.waiter != nil {
+		select {
+		case t.waiter <- ErrWheelClosed:
+		default:
+		}
+	}
 }
 
 func (t *Timer) closeDoneLocked() {
@@ -284,6 +306,8 @@ func New(opts ...Options) *Wheel {
 	tick := o.Tick
 	if tick <= 0 {
 		tick = DefaultTick
+	} else if tick < time.Millisecond {
+		tick = time.Millisecond
 	}
 	lockThread := true
 	if o.LockOSThread != nil {
@@ -366,6 +390,7 @@ func (w *Wheel) NowMs() int64 {
 
 // Start launches the wheel's single driver goroutine. Idempotent if already started.
 func (w *Wheel) Start() error {
+	var expiredCBs []func()
 	w.mu.Lock()
 	if w.closed {
 		w.mu.Unlock()
@@ -376,9 +401,13 @@ func (w *Wheel) Start() error {
 		return nil
 	}
 	w.started = true
-	w.currentTick = w.nowTickLocked()
+	w.advanceToLocked(w.nowTickLocked(), &expiredCBs)
+	if len(w.entries) > 0 {
+		w.pokeLocked()
+	}
 	w.mu.Unlock()
 
+	dispatchCallbacks(expiredCBs)
 	go w.run()
 	return nil
 }
@@ -461,6 +490,82 @@ func (w *Wheel) Sleep(ctx context.Context, delay time.Duration) error {
 	return t.Wait(ctx)
 }
 
+type wheelTimeoutContext struct {
+	parent   context.Context
+	deadline time.Time
+	done     chan struct{}
+	once     sync.Once
+	mu       sync.Mutex
+	err      error
+}
+
+func (c *wheelTimeoutContext) Deadline() (time.Time, bool) {
+	if pd, ok := c.parent.Deadline(); ok && pd.Before(c.deadline) {
+		return pd, true
+	}
+	return c.deadline, true
+}
+
+func (c *wheelTimeoutContext) Done() <-chan struct{} { return c.done }
+
+func (c *wheelTimeoutContext) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
+}
+
+func (c *wheelTimeoutContext) Value(key any) any { return c.parent.Value(key) }
+
+func (c *wheelTimeoutContext) finish(err error) {
+	c.once.Do(func() {
+		c.mu.Lock()
+		c.err = err
+		c.mu.Unlock()
+		close(c.done)
+	})
+}
+
+// WithTimeout returns a derived context bounded by delay on this wheel, propagating
+// context.DeadlineExceeded on timer expiry and ErrWheelClosed if the wheel closes first.
+func (w *Wheel) WithTimeout(ctx context.Context, delay time.Duration) (context.Context, context.CancelFunc, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tm, err := w.Create(delay)
+	if err != nil {
+		return nil, nil, err
+	}
+	tc := &wheelTimeoutContext{
+		parent:   ctx,
+		deadline: time.Now().Add(delay),
+		done:     make(chan struct{}),
+	}
+	stopParent := context.AfterFunc(ctx, func() {
+		tm.Cancel()
+		tc.finish(ctx.Err())
+	})
+	go func() {
+		waitErr := tm.Wait(ctx)
+		stopParent()
+		switch {
+		case waitErr == nil:
+			tc.finish(context.DeadlineExceeded)
+		case errors.Is(waitErr, ErrWheelClosed):
+			tc.finish(ErrWheelClosed)
+		case errors.Is(waitErr, ErrTimerCanceled):
+			tc.finish(context.Canceled)
+		default:
+			tc.finish(waitErr)
+		}
+	}()
+	cancel := func() {
+		stopParent()
+		tm.Cancel()
+		tc.finish(context.Canceled)
+	}
+	return tc, cancel, nil
+}
+
 func (w *Wheel) createDelay(delayNs uint64, callback func()) (*Timer, error) {
 	w.mu.Lock()
 	if err := w.requireRunningLocked(); err != nil {
@@ -515,23 +620,15 @@ func (w *Wheel) rescheduleDelay(t *Timer, delayNs uint64) error {
 	return nil
 }
 
-// advanceAndComputeDeadlineLocked advances the wheel to the current monotonic tick and rounds the
-// absolute monotonic target (now + delay) UP to a tick boundary so a timer scheduled between ticks
-// never fires before the requested delay has elapsed.
+// advanceAndComputeDeadlineLocked advances the wheel to the current monotonic tick and computes
+// currentTick + max(1, ceil(delay / tick)), matching 0.3 timer/wheel/wheel.py:323-327.
 func (w *Wheel) advanceAndComputeDeadlineLocked(delayNs uint64, callbacks *[]func()) uint64 {
-	nowNs := max(w.nowNsFn(), 0)
-	tickNs := uint64(w.tickNs)
-	nowTick := uint64(nowNs) / tickNs
-	remNs := uint64(nowNs) % tickNs
-	if nowTick < w.currentTick {
-		remNs = 0
-	} else {
-		w.advanceToLocked(nowTick, callbacks)
-	}
+	w.advanceToLocked(w.nowTickLocked(), callbacks)
 	if delayNs == 0 {
 		return w.currentTick + 1
 	}
-	deltaTicks := (remNs + delayNs + tickNs - 1) / tickNs
+	tickNs := uint64(w.tickNs)
+	deltaTicks := (delayNs + tickNs - 1) / tickNs
 	if deltaTicks == 0 {
 		deltaTicks = 1
 	}
@@ -787,9 +884,6 @@ func (w *Wheel) validateDelayMs(delayMs int64) (uint64, error) {
 func (w *Wheel) requireRunningLocked() error {
 	if w.closed {
 		return ErrWheelClosed
-	}
-	if !w.started {
-		return ErrWheelNotStarted
 	}
 	return nil
 }

@@ -14,18 +14,16 @@ import (
 )
 
 const (
-	defaultMaxPluginTimers = 1024
-	timerMetaName          = "__bazaar_timer"
+	timerMetaName = "__bazaar_timer"
 )
 
 // TimerManager exposes the host's hierarchical TimerWheel to a single Lua plugin instance
 // under `host.timers`, tracking all timers owned by the instance and canceling them on Stop.
 type TimerManager struct {
-	loop      *luatask.Loop
-	base      context.Context
-	wheel     *timerwheel.Wheel
-	ownWheel  bool
-	maxActive int
+	loop     *luatask.Loop
+	base     context.Context
+	wheel    *timerwheel.Wheel
+	ownWheel bool
 
 	mu     sync.Mutex
 	timers map[uint64]*timerwheel.Timer
@@ -54,12 +52,11 @@ func NewTimerManager(loop *luatask.Loop, ctx context.Context, wheel *timerwheel.
 		own = true
 	}
 	return &TimerManager{
-		loop:      loop,
-		base:      ctx,
-		wheel:     wheel,
-		ownWheel:  own,
-		maxActive: defaultMaxPluginTimers,
-		timers:    make(map[uint64]*timerwheel.Timer),
+		loop:     loop,
+		base:     ctx,
+		wheel:    wheel,
+		ownWheel: own,
+		timers:   make(map[uint64]*timerwheel.Timer),
 	}
 }
 
@@ -233,6 +230,19 @@ func (m *TimerManager) registerMetatable(s *moelua.State) error {
 	}); err != nil {
 		return err
 	}
+	if err := setSync("expiredGeneration", func(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
+		h, err := checkTimer(s, args, "expiredGeneration")
+		if err != nil {
+			return moelua.Nil(), err
+		}
+		gen, ok := h.tm.ExpiredGeneration()
+		if !ok {
+			return moelua.Nil(), nil
+		}
+		return moelua.Int(int64(gen)), nil
+	}); err != nil {
+		return err
+	}
 	if err := setSync("reset", func(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 		h, err := checkTimer(s, args, "reset")
 		if err != nil {
@@ -347,14 +357,24 @@ func (m *TimerManager) luaSleepStart(_ *moelua.State, args []moelua.Value) (int6
 	if err != nil {
 		return 0, fmt.Errorf("host.timers.sleep: %w", err)
 	}
+	callCtx := m.loop.CurrentCallContext()
+	if callCtx == nil {
+		callCtx = m.base
+	}
+	if callCtx.Err() != nil {
+		return 0, callCtx.Err()
+	}
 	tm, err := m.trackNewTimer(delayMs)
 	if err != nil {
 		return 0, fmt.Errorf("host.timers.sleep: %w", err)
 	}
-	callCtx := m.loop.CurrentCallContext()
 	opID, resolve := m.loop.NewAsyncOp()
 	go func() {
-		waitErr := tm.Wait(callCtx)
+		waitCtx, cancelWait := context.WithCancel(callCtx)
+		stopBase := context.AfterFunc(m.base, cancelWait)
+		waitErr := tm.Wait(waitCtx)
+		stopBase()
+		cancelWait()
 		m.untrack(tm.ID())
 		if waitErr != nil {
 			luatask.ResolveErr(resolve, waitErr)
@@ -371,12 +391,8 @@ func (m *TimerManager) trackNewTimer(delayMs int64) (*timerwheel.Timer, error) {
 		m.mu.Unlock()
 		return nil, timerwheel.ErrWheelClosed
 	}
-	if len(m.timers) >= m.maxActive {
+	if len(m.timers) >= 1024 {
 		m.pruneInactiveLocked()
-	}
-	if len(m.timers) >= m.maxActive {
-		m.mu.Unlock()
-		return nil, fmt.Errorf("too many active plugin timers (limit %d)", m.maxActive)
 	}
 	m.mu.Unlock()
 
@@ -390,14 +406,6 @@ func (m *TimerManager) trackNewTimer(delayMs int64) (*timerwheel.Timer, error) {
 		m.mu.Unlock()
 		tm.Cancel()
 		return nil, timerwheel.ErrWheelClosed
-	}
-	if len(m.timers) >= m.maxActive {
-		m.pruneInactiveLocked()
-	}
-	if len(m.timers) >= m.maxActive {
-		m.mu.Unlock()
-		tm.Cancel()
-		return nil, fmt.Errorf("too many active plugin timers (limit %d)", m.maxActive)
 	}
 	m.timers[tm.ID()] = tm
 	m.mu.Unlock()

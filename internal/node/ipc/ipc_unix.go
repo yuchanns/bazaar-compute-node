@@ -65,7 +65,7 @@ func dialLocal(ctx context.Context, endpoint string) (net.Conn, error) {
 	return d.DialContext(ctx, "unix", endpoint)
 }
 
-func cleanupLocal(endpoint string) {
+func cleanupLocal(_ string, endpoint string) {
 	if endpoint != "" {
 		_ = os.Remove(endpoint)
 	}

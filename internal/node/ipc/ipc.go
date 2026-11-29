@@ -2,6 +2,7 @@ package ipc
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -16,15 +17,19 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"uuid"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/storage"
 )
 
-// Request is a single line-delimited JSON-RPC request over local IPC.
+// Request is a single line-delimited JSON-RPC frame over local IPC (supporting both call and cancel frames).
 type Request struct {
+	Kind   string          `json:"kind,omitempty"`
+	ID     string          `json:"id,omitempty"`
 	Token  string          `json:"token,omitempty"`
-	Method string          `json:"method"`
+	Method string          `json:"method,omitempty"`
 	Params json.RawMessage `json:"params,omitempty"`
 }
 
@@ -49,6 +54,7 @@ func (e *RPCError) Error() string { return e.Message }
 type SessionClaims struct {
 	AgentID        string
 	ActorID        string
+	SessionID      string
 	ConversationID string
 	WorkspaceDir   string
 	Mode           string
@@ -62,14 +68,17 @@ type Handler func(ctx context.Context, claims SessionClaims, params json.RawMess
 const (
 	// DefaultCallTimeout bounds standard local IPC requests.
 	DefaultCallTimeout = 30 * time.Second
-	// NoTimeout disables server-side per-call deadlines (0.3 bcc timeout=None parity).
+	// NoTimeout disables server-side per-call deadlines (0.3 bcc/admin timeout=None parity).
 	NoTimeout = time.Duration(-1)
-	// DefaultAdminCallTimeout gives admin control RPCs enough room for hot-reload drains.
-	DefaultAdminCallTimeout = 2 * time.Minute
+
+	connectAttempts = 3
+	firstRetryDelay = 250 * time.Millisecond
+	lastRetryDelay  = 4 * time.Second
 )
 
 // Server serves local JSON-RPC over a Unix domain socket (Unix) or loopback endpoint (Windows).
 type Server struct {
+	homeDir  string
 	endpoint string
 	listener net.Listener
 
@@ -90,6 +99,7 @@ func NewServer(homeDir string) (*Server, error) {
 		return nil, err
 	}
 	return &Server{
+		homeDir:        homeDir,
 		endpoint:       endpoint,
 		listener:       ln,
 		handlers:       make(map[string]Handler),
@@ -241,20 +251,20 @@ func (s *Server) Start(ctx context.Context) {
 	})
 }
 
-// Close closes the IPC listener, removes socket files, and waits for active handlers.
+// Close closes the IPC listener, removes socket/endpoint files, and waits for active handlers.
 func (s *Server) Close() error {
 	if s.cancel != nil {
 		s.cancel()
 	}
 	err := s.listener.Close()
-	cleanupLocal(s.endpoint)
+	cleanupLocal(s.homeDir, s.endpoint)
 	s.wg.Wait()
 	return err
 }
 
 func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(DefaultCallTimeout))
+	_ = conn.SetReadDeadline(time.Now().Add(DefaultCallTimeout))
 
 	stopCancel := context.AfterFunc(ctx, func() {
 		_ = conn.SetDeadline(time.Now())
@@ -281,7 +291,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		return
 	}
 
-	line, err := readLineMax(br, 8<<20)
+	line, err := readUnlimitedLine(br)
 	if err != nil {
 		return
 	}
@@ -289,6 +299,9 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	var req Request
 	if err := json.Unmarshal(line, &req); err != nil {
 		writeResp(conn, Response{Error: &RPCError{Code: "INVALID_REQUEST", Message: err.Error()}})
+		return
+	}
+	if req.Kind == "cancel" {
 		return
 	}
 
@@ -307,38 +320,68 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		return
 	}
 
-	reqCtx := ctx
-	var cancel context.CancelFunc
+	// Clear the read deadline once the request frame is received so we can monitor for
+	// caller disconnect or explicit cancel frames (0.3 sidecar/streams.py:217-222, F69).
+	_ = conn.SetDeadline(time.Time{})
+
+	var reqCtx context.Context
+	var cancelReq context.CancelFunc
 	if timeout == NoTimeout {
-		_ = conn.SetDeadline(time.Time{})
+		reqCtx, cancelReq = context.WithCancel(ctx)
 	} else {
 		if timeout <= 0 {
 			timeout = DefaultCallTimeout
 		}
-		_ = conn.SetDeadline(time.Now().Add(timeout))
-		reqCtx, cancel = context.WithTimeout(ctx, timeout)
-		defer cancel()
+		reqCtx, cancelReq = context.WithTimeout(ctx, timeout)
 	}
+	defer cancelReq()
+
 	if len(claims.RouteMeta) > 0 {
 		reqCtx = storage.WithRouteMeta(reqCtx, claims.RouteMeta)
 	}
 
+	var handlerDone atomic.Bool
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		for {
+			nextLine, rerr := readUnlimitedLine(br)
+			if rerr != nil {
+				if !handlerDone.Load() {
+					cancelReq()
+				}
+				return
+			}
+			var frame Request
+			if json.Unmarshal(nextLine, &frame) == nil && frame.Kind == "cancel" {
+				if frame.ID == "" || req.ID == "" || frame.ID == req.ID {
+					cancelReq()
+					return
+				}
+			}
+		}
+	}()
+
 	res, err := handler(reqCtx, claims, req.Params)
+	handlerDone.Store(true)
+
+	_ = conn.SetWriteDeadline(time.Now().Add(DefaultCallTimeout))
 	if err != nil {
 		if rpcErr, ok := errors.AsType[*RPCError](err); ok {
 			writeResp(conn, Response{Error: rpcErr})
-			return
+		} else {
+			writeResp(conn, Response{Error: &RPCError{Code: "INTERNAL_ERROR", Message: err.Error()}})
 		}
-		writeResp(conn, Response{Error: &RPCError{Code: "INTERNAL_ERROR", Message: err.Error()}})
-		return
+	} else {
+		raw, merr := json.Marshal(res)
+		if merr != nil {
+			writeResp(conn, Response{Error: &RPCError{Code: "ENCODE_ERROR", Message: merr.Error()}})
+		} else {
+			writeResp(conn, Response{Result: raw})
+		}
 	}
-
-	raw, err := json.Marshal(res)
-	if err != nil {
-		writeResp(conn, Response{Error: &RPCError{Code: "ENCODE_ERROR", Message: err.Error()}})
-		return
-	}
-	writeResp(conn, Response{Result: raw})
+	_ = conn.Close()
+	<-watchDone
 }
 
 func writeResp(conn net.Conn, resp Response) {
@@ -347,24 +390,17 @@ func writeResp(conn net.Conn, resp Response) {
 	_, _ = conn.Write(b)
 }
 
-func readLineMax(br *bufio.Reader, maxBytes int) ([]byte, error) {
-	var out []byte
-	for {
-		frag, err := br.ReadSlice('\n')
-		out = append(out, frag...)
-		if len(out) > maxBytes {
-			return nil, errors.New("ipc: request exceeds max size")
+// readUnlimitedLine reads one newline-delimited JSON frame without an arbitrary byte cap
+// (0.3 sidecar/streams.py:43-67 UnlimitedLineReader parity, F68).
+func readUnlimitedLine(br *bufio.Reader) ([]byte, error) {
+	line, err := br.ReadBytes('\n')
+	if err != nil {
+		if errors.Is(err, io.EOF) && len(line) > 0 {
+			return bytes.TrimRight(line, "\r\n"), nil
 		}
-		if err == nil {
-			return out, nil
-		}
-		if !errors.Is(err, bufio.ErrBufferFull) {
-			if errors.Is(err, io.EOF) && len(out) > 0 {
-				return out, nil
-			}
-			return nil, err
-		}
+		return nil, err
 	}
+	return bytes.TrimRight(line, "\r\n"), nil
 }
 
 type bufferedResponseWriter struct {
@@ -450,12 +486,45 @@ type DialError struct {
 func (e *DialError) Error() string { return fmt.Sprintf("ipc: connect %s: %v", e.Endpoint, e.Err) }
 func (e *DialError) Unwrap() error { return e.Err }
 
+// dialLocalWithRetry retries local IPC connection establishment up to 3 times with
+// exponential backoff (250ms -> 500ms, capped at 4s), matching 0.3 sidecar/streams.py:147-165 (F70).
+// Requests already written to a connection are never replayed.
+func dialLocalWithRetry(ctx context.Context, endpoint string) (net.Conn, error) {
+	delay := firstRetryDelay
+	var lastErr error
+	for attempt := 1; attempt <= connectAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		conn, err := dialLocal(ctx, endpoint)
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+		if attempt == connectAttempts || ctx.Err() != nil {
+			break
+		}
+		t := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return nil, ctx.Err()
+		case <-t.C:
+		}
+		delay = min(delay*2, lastRetryDelay)
+	}
+	return nil, lastErr
+}
+
 // Call invokes a local IPC method directly (used by built-in bcc and CLI admin commands).
 func Call(ctx context.Context, endpoint, token, method string, params any, resultOut any) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	conn, err := dialLocal(ctx, endpoint)
+	conn, err := dialLocalWithRetry(ctx, endpoint)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
@@ -470,7 +539,19 @@ func Call(ctx context.Context, endpoint, token, method string, params any, resul
 		_ = conn.SetDeadline(time.Time{})
 	}
 
+	reqID := uuid.NewV7().String()
+	var requestWritten atomic.Bool
+	var writeMu sync.Mutex
+
 	stopCancel := context.AfterFunc(ctx, func() {
+		if requestWritten.Load() {
+			cancelLine, _ := json.Marshal(Request{Kind: "cancel", ID: reqID})
+			cancelLine = append(cancelLine, '\n')
+			writeMu.Lock()
+			_ = conn.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
+			_, _ = conn.Write(cancelLine)
+			writeMu.Unlock()
+		}
 		_ = conn.SetDeadline(time.Now())
 		_ = conn.Close()
 	})
@@ -488,35 +569,41 @@ func Call(ctx context.Context, endpoint, token, method string, params any, resul
 		}
 	}
 
-	line, err := json.Marshal(Request{Token: token, Method: method, Params: rawParams})
+	line, err := json.Marshal(Request{Kind: "call", ID: reqID, Token: token, Method: method, Params: rawParams})
 	if err != nil {
 		return err
 	}
 	line = append(line, '\n')
-	if _, err := conn.Write(line); err != nil {
+	writeMu.Lock()
+	_, err = conn.Write(line)
+	if err == nil {
+		requestWritten.Store(true)
+	}
+	writeMu.Unlock()
+	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
 		return err
 	}
 
-	scanner := bufio.NewScanner(conn)
-	scanner.Buffer(make([]byte, 64<<10), 8<<20)
-	if !scanner.Scan() {
+	br := bufio.NewReaderSize(conn, 64<<10)
+	respLine, err := readUnlimitedLine(br)
+	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
-		if err := scanner.Err(); err != nil {
-			return err
+		if errors.Is(err, io.EOF) {
+			return errors.New("ipc: empty response from node")
 		}
-		return errors.New("ipc: empty response from node")
+		return err
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ctxErr
 	}
 
 	var resp Response
-	if err := json.Unmarshal(scanner.Bytes(), &resp); err != nil {
+	if err := json.Unmarshal(respLine, &resp); err != nil {
 		return err
 	}
 	if resp.Error != nil {
@@ -589,13 +676,12 @@ func CallAdmin(ctx context.Context, homeDir, controlMethod string, params map[st
 	if err := json.Unmarshal(raw, &info); err != nil || info.Endpoint == "" || info.Token == "" {
 		return false, nil
 	}
-	callCtx := ctx
-	var cancel context.CancelFunc
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		callCtx, cancel = context.WithTimeout(ctx, DefaultAdminCallTimeout)
-		defer cancel()
+	// 0.3 parity (agent/command/__init__.py:66-81, F67): admin client calls have no
+	// arbitrary 2-minute deadline so long hot-reload/busy drains are not truncated.
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	err = Call(callCtx, info.Endpoint, info.Token, "control.call", map[string]any{
+	err = Call(ctx, info.Endpoint, info.Token, "control.call", map[string]any{
 		"method": controlMethod,
 		"params": params,
 	}, resultOut)
