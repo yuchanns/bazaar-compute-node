@@ -1423,8 +1423,56 @@ func (o *Orchestrator) materializeAttachments(ctx context.Context, ar *agentRunt
 }
 
 func (o *Orchestrator) materializeSingleAttachment(ctx context.Context, ar *agentRuntime, msgID string, att *conversation.Attachment) {
+	attKey := att.ID
+	if attKey == "" {
+		attKey = att.AttachmentID
+	}
+	// Deduplicate concurrent materialization of the same attachment (e.g. live inbound
+	// overlapping reconnect unread recovery) while preserving parallelism across distinct attachments.
+	for {
+		done := make(chan struct{})
+		if existing, loaded := o.attInFlight.LoadOrStore(attKey, done); loaded {
+			select {
+			case <-existing.(chan struct{}):
+			case <-ctx.Done():
+				return
+			}
+			if cur, ok, gerr := o.convStore.GetAttachment(ctx, attKey); gerr == nil && ok {
+				*att = cur
+				if cur.Status == "ready" && cur.LocalPath != "" {
+					return
+				}
+				if cur.Status != "" && cur.Status != "pending" && cur.Status != "downloading" {
+					return
+				}
+			}
+			continue
+		}
+		defer func() {
+			o.attInFlight.Delete(attKey)
+			close(done)
+		}()
+		break
+	}
+
+	// Recheck durable state after acquiring the per-attachment slot in case another worker
+	// already materialized and deleted the opaque source before we entered.
+	if cur, ok, gerr := o.convStore.GetAttachment(ctx, attKey); gerr == nil && ok {
+		*att = cur
+		if cur.Status == "ready" && cur.LocalPath != "" {
+			return
+		}
+		if cur.Status != "" && cur.Status != "pending" && cur.Status != "downloading" {
+			return
+		}
+	}
+
 	rc, meta, err := o.attStore.Open(att.AttachmentID)
 	if err != nil {
+		if cur, ok, gerr := o.convStore.GetAttachment(ctx, attKey); gerr == nil && ok && cur.Status == "ready" && cur.LocalPath != "" {
+			*att = cur
+			return
+		}
 		att.Status = "failed"
 		att.ErrorReason = err.Error()
 		_ = o.convStore.UpdateAttachment(ctx, att.ID, "failed", "", att.SizeBytes, att.SHA256, att.ErrorReason)

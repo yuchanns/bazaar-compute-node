@@ -76,6 +76,7 @@ func SendWithRetry(
 		lastErr         error
 		allDeliveredIDs []string
 		seenIDs         = make(map[string]struct{})
+		everSawPart     = false
 		currentPartIdx  = req.ResumeFromIndex
 		opAttempt       = 0
 	)
@@ -90,17 +91,50 @@ func SendWithRetry(
 			}
 		}
 	}
+	partialOutcome := func(err error) (SendResult, error) {
+		ids := slices.Clone(allDeliveredIDs)
+		msg := ""
+		if err != nil {
+			msg = err.Error()
+		}
+		if oe, ok := errors.AsType[*SendOutcomeError](err); ok && oe.Status == "partial" {
+			clone := *oe
+			if len(ids) > 0 {
+				clone.IDs = ids
+			}
+			if clone.Message == "" {
+				clone.Message = msg
+			}
+			return SendResult{Status: "partial", IDs: ids, Error: clone.Message}, &clone
+		}
+		return SendResult{
+			Status: "partial",
+			IDs:    ids,
+			Error:  msg,
+		}, &SendOutcomeError{
+			Code:       "SEND_PARTIAL",
+			Status:     "partial",
+			Message:    msg,
+			NextAction: "Delivery was partial. Do not blindly retry the complete send command; inspect delivered parts before sending only missing items.",
+			IDs:        ids,
+		}
+	}
 
 	for {
 		opAttempt++
 		if ctx.Err() != nil {
+			if everSawPart || len(allDeliveredIDs) > 0 {
+				if lastErr != nil {
+					return partialOutcome(lastErr)
+				}
+				return partialOutcome(ctx.Err())
+			}
 			if lastErr != nil {
 				return lastRes, lastErr
 			}
 			return SendResult{Status: "failed", Error: ctx.Err().Error()}, ctx.Err()
 		}
 
-		sawPart := false
 		attemptCtx, cancelAttempt := context.WithCancelCause(ctx)
 		var timerMu sync.Mutex
 		timerStopped := false
@@ -121,7 +155,7 @@ func SendWithRetry(
 		if origCB := req.OnDelivery; origCB != nil {
 			attemptReq.OnDelivery = func(part DeliveredPart) error {
 				if partReachedPeer(part) {
-					sawPart = true
+					everSawPart = true
 				}
 				if part.ProviderMsgID != "" {
 					recordIDs([]string{part.ProviderMsgID})
@@ -168,21 +202,14 @@ func SendWithRetry(
 				backoff = min(policy.InitialBackoff, policy.MaxBackoff)
 			}
 			if opAttempt >= policy.MaxAttempts {
-				return SendResult{
-					Status: "partial",
-					IDs:    slices.Clone(allDeliveredIDs),
-					Error:  err.Error(),
-				}, &SendOutcomeError{
-					Code:       "SEND_PARTIAL",
-					Status:     "partial",
-					Message:    err.Error(),
-					NextAction: "Delivery was partial. Do not blindly retry the complete send command; inspect delivered parts before sending only missing items.",
-					IDs:        slices.Clone(allDeliveredIDs),
-				}
+				return partialOutcome(err)
 			}
 			delay := max(retryAfter, jitterUpTo(backoff))
 			if delay > 0 {
 				if sleepErr := sleepRetry(ctx, wheel, delay); sleepErr != nil {
+					if everSawPart || len(allDeliveredIDs) > 0 {
+						return partialOutcome(lastErr)
+					}
 					return lastRes, lastErr
 				}
 			}
@@ -190,9 +217,11 @@ func SendWithRetry(
 			continue
 		}
 
-		// Never replay a complete send once any visible part already reached the peer.
-		if sawPart || len(allDeliveredIDs) > 0 {
-			return res, err
+		// Never replay a complete send once any visible part already reached the peer,
+		// and preserve an aggregate partial outcome even if a resumed attempt returned
+		// a terminal non-retryable "failed" status.
+		if everSawPart || len(allDeliveredIDs) > 0 {
+			return partialOutcome(err)
 		}
 
 		if !retryable || opAttempt >= policy.MaxAttempts {

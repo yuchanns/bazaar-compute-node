@@ -113,6 +113,8 @@ type Orchestrator struct {
 
 	approvalsMu sync.Mutex
 	approvals   map[string]*pendingApproval
+
+	attInFlight sync.Map // attID -> chan struct{} (deduplicates concurrent materialization per attachment)
 }
 
 type bridgeSlot struct {

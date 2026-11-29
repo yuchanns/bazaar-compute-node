@@ -177,4 +177,76 @@ func TestSendWithRetry03ParityContract(t *testing.T) {
 			t.Fatalf("expected 1 call and error on canceled parent ctx, got calls=%d err=%v", calls, err)
 		}
 	})
+
+	t.Run("preserves partial outcome when resumed attempt fails non-retryably", func(t *testing.T) {
+		calls := 0
+		res, err := channel.SendWithRetry(t.Context(), w, channel.RetryPolicy{
+			AttemptTimeout: time.Second,
+			MaxAttempts:    3,
+			InitialBackoff: time.Millisecond,
+			MaxBackoff:     5 * time.Millisecond,
+		}, channel.SendRequest{
+			Target: "dm:u1",
+			Body:   "multi-part",
+			OnDelivery: func(_ channel.DeliveredPart) error {
+				return nil
+			},
+		}, func(_ context.Context, req channel.SendRequest) (channel.SendResult, error) {
+			calls++
+			if calls == 1 {
+				if req.ResumeFromIndex != 0 {
+					t.Errorf("attempt 1 ResumeFromIndex = %d, want 0", req.ResumeFromIndex)
+				}
+				_ = req.OnDelivery(channel.DeliveredPart{
+					Index:         0,
+					ID:            "prov-1",
+					ProviderMsgID: "prov-1",
+					Status:        "sent",
+					Body:          "part 1",
+				})
+				return channel.SendResult{
+					Status:        "partial",
+					IDs:           []string{"prov-1"},
+					Retryable:     new(true),
+					NextPartIndex: 1,
+					Error:         "rate limited on part 2",
+				}, &channel.SendFailedError{
+					Message:       "rate limited on part 2",
+					Retryable:     true,
+					NextPartIndex: 1,
+				}
+			}
+			if req.ResumeFromIndex != 1 {
+				t.Errorf("attempt 2 ResumeFromIndex = %d, want 1", req.ResumeFromIndex)
+			}
+			// Terminal non-retryable failure on the resumed part.
+			return channel.SendResult{
+				Status:    "failed",
+				Retryable: new(false),
+				Error:     "400 bad request on part 2",
+			}, &channel.SendFailedError{
+				Message:   "400 bad request on part 2",
+				Retryable: false,
+			}
+		})
+		if calls != 2 {
+			t.Fatalf("calls = %d, want 2", calls)
+		}
+		if res.Status != "partial" {
+			t.Fatalf("res.Status = %q, want partial", res.Status)
+		}
+		if len(res.IDs) != 1 || res.IDs[0] != "prov-1" {
+			t.Fatalf("res.IDs = %v, want [prov-1]", res.IDs)
+		}
+		outcomeErr, ok := errors.AsType[*channel.SendOutcomeError](err)
+		if !ok {
+			t.Fatalf("expected *channel.SendOutcomeError (SEND_PARTIAL), got %T: %v", err, err)
+		}
+		if outcomeErr.Code != "SEND_PARTIAL" || outcomeErr.Status != "partial" {
+			t.Fatalf("outcomeErr = %+v, want SEND_PARTIAL/partial", outcomeErr)
+		}
+		if len(outcomeErr.IDs) != 1 || outcomeErr.IDs[0] != "prov-1" {
+			t.Fatalf("outcomeErr.IDs = %v, want [prov-1]", outcomeErr.IDs)
+		}
+	})
 }

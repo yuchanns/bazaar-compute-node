@@ -610,6 +610,33 @@ func (s *Store) attachMessagesQ(ctx context.Context, db *storage.DB, q queryRunn
 	return nil
 }
 
+// GetAttachment fetches a single persisted attachment record by row ID or opaque attachment ID.
+func (s *Store) GetAttachment(ctx context.Context, attID string) (Attachment, bool, error) {
+	db, err := s.db(ctx)
+	if err != nil {
+		return Attachment{}, false, err
+	}
+	var a Attachment
+	err = queryRowSQL(ctx, db, db.SQL,
+		`SELECT id, message_id, conversation_id, attachment_id, filename, content_type,
+		        size_bytes, sha256, local_path, status, error_reason, created_at
+		 FROM message_attachments
+		 WHERE id = ? OR attachment_id = ?
+		 LIMIT 1`,
+		attID, attID,
+	).Scan(
+		&a.ID, &a.MessageID, &a.ConversationID, &a.AttachmentID, &a.Filename, &a.ContentType,
+		&a.SizeBytes, &a.SHA256, &a.LocalPath, &a.Status, &a.ErrorReason, &a.CreatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Attachment{}, false, nil
+	}
+	if err != nil {
+		return Attachment{}, false, err
+	}
+	return a, true, nil
+}
+
 // UpdateAttachment updates status, local path, size, sha256, and error reason for an attachment.
 func (s *Store) UpdateAttachment(ctx context.Context, attID, status, localPath string, sizeBytes int64, sha256Hex, errReason string) error {
 	db, err := s.db(ctx)
