@@ -117,8 +117,8 @@ func Apply(ctx context.Context, opts Options) (*Result, error) {
 		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
 			exe = resolved
 		}
-		// When running under `bcn service supervise`, os.Executable() points to the ephemeral
-		// bcn.running copy while BCN_BINARY_PATH holds the real installed binary path.
+		// When running under the Windows system service wrapper, os.Executable() points to the
+		// ephemeral bcn.running.exe copy while BCN_BINARY_PATH holds the real installed binary path.
 		if strings.HasPrefix(strings.ToLower(filepath.Base(exe)), "bcn.running") {
 			if realBin := strings.TrimSpace(os.Getenv("BCN_BINARY_PATH")); realBin != "" {
 				exe = realBin
@@ -127,7 +127,7 @@ func Apply(ctx context.Context, opts Options) (*Result, error) {
 		targetPath = exe
 	}
 	if strings.HasPrefix(strings.ToLower(filepath.Base(targetPath)), "bcn.running") {
-		return nil, fmt.Errorf("upgrade: refusing to overwrite ephemeral supervisor copy %q; pass --target pointing to the installed bcn binary", targetPath)
+		return nil, fmt.Errorf("upgrade: refusing to overwrite ephemeral runtime copy %q; pass --target pointing to the installed bcn binary", targetPath)
 	}
 
 	var srcPath string

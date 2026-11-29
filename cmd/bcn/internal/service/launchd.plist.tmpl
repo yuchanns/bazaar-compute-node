@@ -5,17 +5,11 @@
 <dict>
   <key>Label</key>
   <string>{{.Label}}</string>
+  <key>Comment</key>
+  <string>{{.ManagedMarker}}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>{{.BinaryPath}}</string>
-    <string>service</string>
-    <string>supervise</string>
-    <string>--home</string>
-    <string>{{.HomeDir}}</string>
-{{- if .EnvFile}}
-    <string>--env-file</string>
-    <string>{{.EnvFile}}</string>
-{{- end}}
+    <string>{{.WrapperPath}}</string>
 {{- if .Config}}
     <string>--config</string>
     <string>{{.Config}}</string>
@@ -25,6 +19,18 @@
   <dict>
     <key>BCN_HOME</key>
     <string>{{.HomeDir}}</string>
+    <key>BCN_EXECUTABLE</key>
+    <string>{{.BinaryPath}}</string>
+    <key>BCN_LOG_DIR</key>
+    <string>{{.LogDir}}</string>
+    <key>BCN_LOG_MAX_BYTES</key>
+    <string>{{.LogMaxBytes}}</string>
+    <key>BCN_LOG_RETENTION_DAYS</key>
+    <string>{{.LogRetentionDays}}</string>
+{{- if .EnvFile}}
+    <key>BCN_ENV_FILE</key>
+    <string>{{.EnvFile}}</string>
+{{- end}}
   </dict>
   <key>WorkingDirectory</key>
   <string>{{.HomeDir}}</string>
@@ -32,6 +38,10 @@
   <true/>
   <key>KeepAlive</key>
   <true/>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
   <key>StandardOutPath</key>
   <string>{{.StdoutLog}}</string>
   <key>StandardErrorPath</key>

@@ -1,0 +1,19 @@
+# {{.ManagedMarker}}
+[Unit]
+Description=Bazaar Compute Node
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory={{.HomeDirRaw}}
+Environment={{.HomeEnv}}
+ExecStart={{.BinaryPath}} run --home {{.HomeDir}}{{if .EnvFile}} --env-file {{.EnvFile}}{{end}}{{if .Config}} --config {{.Config}}{{end}}
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=15
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

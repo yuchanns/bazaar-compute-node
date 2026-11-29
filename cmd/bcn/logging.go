@@ -19,7 +19,6 @@ import (
 
 const (
 	nodeLogFilename         = "bcn.log"
-	serviceLogFilename      = "service.log"
 	rotatedTimeFormat       = "2006-01-02T15-04-05.000000000"
 	defaultLogMaxSizeBytes  = int64(20 * 1024 * 1024) // 20 MiB
 	defaultLogRetentionDays = 7
@@ -336,9 +335,4 @@ func openNodeLogger(cfg LoggingConfig) (*slog.Logger, io.Closer, error) {
 		handler = phuslog.SlogNewJSONHandler(w, opts)
 	}
 	return slog.New(handler), w, nil
-}
-
-// openServiceLogWriter opens a rotating service.log writer for `bcn service supervise`.
-func openServiceLogWriter(cfg LoggingConfig) (io.WriteCloser, error) {
-	return openRotatingFileWriter(cfg, serviceLogFilename)
 }

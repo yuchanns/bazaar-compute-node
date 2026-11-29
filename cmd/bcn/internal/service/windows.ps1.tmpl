@@ -1,0 +1,331 @@
+# {{.ManagedMarker}}
+$ErrorActionPreference = 'Stop'
+
+$executable = {{.BinaryPathPS}}
+$homeDir = {{.HomeDirPS}}
+$runtimeDir = Join-Path $homeDir 'runtime'
+$runningPath = Join-Path $runtimeDir 'bcn.running.exe'
+$arguments = {{.ArgumentsPS}}
+$environmentScript = {{.EnvFilePS}}
+$logPath = {{.LogPathPS}}
+$logMaxBytes = [int64]{{.LogMaxBytesPS}}
+$logRetentionDays = [int]{{.LogRetentionDaysPS}}
+
+$logDir = Split-Path -Parent $logPath
+if ($logDir) {
+    [void][IO.Directory]::CreateDirectory($logDir)
+}
+[void][IO.Directory]::CreateDirectory($runtimeDir)
+
+if (-not ('BcnNoWindowProcess' -as [type])) {
+    try {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading.Tasks;
+
+public static class BcnNoWindowProcess
+{
+    private static readonly Regex ArchiveTimestampRe = new Regex(
+        @"^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:\.\d+)?$",
+        RegexOptions.Compiled
+    );
+
+    private sealed class RotatingLogWriter : IDisposable
+    {
+        private readonly string _logPath;
+        private readonly long _maxBytes;
+        private readonly int _retentionDays;
+        private readonly object _lock = new object();
+        private FileStream _stream;
+        private long _currentSize;
+        private DateTime _currentDate;
+
+        public RotatingLogWriter(string logPath, long maxBytes, int retentionDays)
+        {
+            _logPath = logPath;
+            _maxBytes = maxBytes > 0 ? maxBytes : 20L * 1024L * 1024L;
+            _retentionDays = retentionDays > 0 ? retentionDays : 7;
+            string dir = Path.GetDirectoryName(_logPath);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+            OpenStreamLocked();
+        }
+
+        private void OpenStreamLocked()
+        {
+            bool existed = File.Exists(_logPath);
+            DateTime existingDate = existed ? File.GetLastWriteTime(_logPath).Date : DateTime.Now.Date;
+            _stream = new FileStream(
+                _logPath,
+                FileMode.Append,
+                FileAccess.Write,
+                FileShare.ReadWrite | FileShare.Delete
+            );
+            _currentSize = _stream.Length;
+            _currentDate = _currentSize > 0 ? existingDate : DateTime.Now.Date;
+        }
+
+        public void Write(byte[] buffer, int offset, int count)
+        {
+            if (count <= 0)
+            {
+                return;
+            }
+            lock (_lock)
+            {
+                DateTime now = DateTime.Now;
+                if (_currentSize > 0 && (now.Date != _currentDate || _currentSize + count > _maxBytes))
+                {
+                    RotateLocked(now);
+                }
+                _stream.Write(buffer, offset, count);
+                _stream.Flush();
+                _currentSize += count;
+            }
+        }
+
+        private void RotateLocked(DateTime now)
+        {
+            if (_stream != null)
+            {
+                _stream.Dispose();
+                _stream = null;
+            }
+            string dir = Path.GetDirectoryName(_logPath);
+            string effectiveDir = string.IsNullOrEmpty(dir) ? "." : dir;
+            string baseName = Path.GetFileNameWithoutExtension(_logPath);
+            string ext = Path.GetExtension(_logPath);
+            string prefix = baseName + ".";
+            if (File.Exists(_logPath))
+            {
+                string stamp = now.ToString("yyyy-MM-ddTHH-mm-ss.fffffff", CultureInfo.InvariantCulture);
+                string archive = Path.Combine(effectiveDir, prefix + stamp + ext);
+                int seq = 0;
+                while (File.Exists(archive))
+                {
+                    seq++;
+                    archive = Path.Combine(effectiveDir, prefix + stamp + seq.ToString(CultureInfo.InvariantCulture) + ext);
+                }
+                try
+                {
+                    File.Move(_logPath, archive);
+                }
+                catch (IOException)
+                {
+                }
+            }
+            PruneArchives(effectiveDir, prefix, ext, _retentionDays, now);
+            OpenStreamLocked();
+        }
+
+        private static void PruneArchives(string dir, string prefix, string ext, int retentionDays, DateTime now)
+        {
+            if (!Directory.Exists(dir) || retentionDays <= 0)
+            {
+                return;
+            }
+            DateTime cutoff = now.Date.AddDays(-(retentionDays - 1));
+            string[] files;
+            try
+            {
+                files = Directory.GetFiles(dir, prefix + "*" + ext);
+            }
+            catch (IOException)
+            {
+                return;
+            }
+            List<FileInfo> kept = new List<FileInfo>();
+            for (int i = 0; i < files.Length; i++)
+            {
+                string filePath = files[i];
+                string fileName = Path.GetFileName(filePath);
+                if (!fileName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ||
+                    !fileName.EndsWith(ext, StringComparison.OrdinalIgnoreCase) ||
+                    fileName.Length <= prefix.Length + ext.Length)
+                {
+                    continue;
+                }
+                string stampPart = fileName.Substring(prefix.Length, fileName.Length - prefix.Length - ext.Length);
+                if (!ArchiveTimestampRe.IsMatch(stampPart))
+                {
+                    continue;
+                }
+                try
+                {
+                    FileInfo info = new FileInfo(filePath);
+                    if (info.LastWriteTime < cutoff)
+                    {
+                        info.Delete();
+                    }
+                    else
+                    {
+                        kept.Add(info);
+                    }
+                }
+                catch (IOException)
+                {
+                }
+            }
+            int maxArchives = Math.Max(retentionDays * 4, 20);
+            if (kept.Count > maxArchives)
+            {
+                kept.Sort(delegate(FileInfo a, FileInfo b)
+                {
+                    int cmp = DateTime.Compare(a.LastWriteTimeUtc, b.LastWriteTimeUtc);
+                    if (cmp != 0)
+                    {
+                        return cmp;
+                    }
+                    return StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name);
+                });
+                int excess = kept.Count - maxArchives;
+                for (int i = 0; i < excess; i++)
+                {
+                    try
+                    {
+                        kept[i].Delete();
+                    }
+                    catch (IOException)
+                    {
+                    }
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (_lock)
+            {
+                if (_stream != null)
+                {
+                    _stream.Dispose();
+                    _stream = null;
+                }
+            }
+        }
+    }
+
+    public static void AppendMessage(string logPath, long maxBytes, int retentionDays, string message)
+    {
+        if (string.IsNullOrEmpty(message))
+        {
+            return;
+        }
+        byte[] data = Encoding.UTF8.GetBytes(message);
+        using (RotatingLogWriter writer = new RotatingLogWriter(logPath, maxBytes, retentionDays))
+        {
+            writer.Write(data, 0, data.Length);
+        }
+    }
+
+    public static int Run(string fileName, string arguments, string workingDirectory, string logPath, long maxBytes, int retentionDays)
+    {
+        ProcessStartInfo startInfo = new ProcessStartInfo();
+        startInfo.FileName = fileName;
+        startInfo.Arguments = arguments;
+        startInfo.WorkingDirectory = workingDirectory;
+        startInfo.UseShellExecute = false;
+        startInfo.CreateNoWindow = true;
+        startInfo.RedirectStandardInput = true;
+        startInfo.RedirectStandardOutput = true;
+        startInfo.RedirectStandardError = true;
+
+        using (Process process = new Process())
+        using (RotatingLogWriter logWriter = new RotatingLogWriter(logPath, maxBytes, retentionDays))
+        {
+            process.StartInfo = startInfo;
+            process.Start();
+            process.StandardInput.Close();
+
+            Task stdoutTask = CopyToLogAsync(process.StandardOutput.BaseStream, logWriter);
+            Task stderrTask = CopyToLogAsync(process.StandardError.BaseStream, logWriter);
+
+            process.WaitForExit();
+            Task.WaitAll(stdoutTask, stderrTask);
+            return process.ExitCode;
+        }
+    }
+
+    private static async Task CopyToLogAsync(Stream source, RotatingLogWriter destination)
+    {
+        byte[] buffer = new byte[8192];
+        int bytesRead;
+        while ((bytesRead = await source.ReadAsync(buffer, 0, buffer.Length)) > 0)
+        {
+            destination.Write(buffer, 0, bytesRead);
+        }
+    }
+}
+'@
+    } catch {
+        $_ | Out-String | Add-Content -LiteralPath $logPath -Encoding utf8
+        exit 1
+    }
+}
+
+$baseEnv = @{}
+foreach ($entry in [Environment]::GetEnvironmentVariables().GetEnumerator()) {
+    $k = [string]$entry.Key
+    if ($k -and -not $k.Contains('=')) {
+        $baseEnv[$k] = [string]$entry.Value
+    }
+}
+
+function Reset-BcnEnvironment([hashtable]$baseline) {
+    $currentKeys = @()
+    foreach ($entry in [Environment]::GetEnvironmentVariables().GetEnumerator()) {
+        $k = [string]$entry.Key
+        if ($k -and -not $k.Contains('=')) {
+            $currentKeys += $k
+        }
+    }
+    foreach ($key in $currentKeys) {
+        if (-not $baseline.ContainsKey($key)) {
+            [Environment]::SetEnvironmentVariable($key, $null, [EnvironmentVariableTarget]::Process)
+        }
+    }
+    foreach ($key in $baseline.Keys) {
+        [Environment]::SetEnvironmentVariable($key, $baseline[$key], [EnvironmentVariableTarget]::Process)
+    }
+}
+
+function Import-BcnEnvironment([string]$scriptPath) {
+    if ($scriptPath -and (Test-Path -LiteralPath $scriptPath)) {
+        . $scriptPath
+    }
+}
+
+while ($true) {
+    try {
+        Reset-BcnEnvironment $baseEnv
+        Import-BcnEnvironment $environmentScript
+        $env:BCN_HOME = $homeDir
+        $env:BCN_BINARY_PATH = $executable
+
+        $tmpPath = Join-Path $runtimeDir ('.bcn.running.' + [Guid]::NewGuid().ToString('N') + '.tmp')
+        try {
+            [IO.File]::Copy($executable, $tmpPath, $true)
+            if (Test-Path -LiteralPath $runningPath) {
+                [IO.File]::Delete($runningPath)
+            }
+            [IO.File]::Move($tmpPath, $runningPath)
+        } finally {
+            if (Test-Path -LiteralPath $tmpPath) {
+                [IO.File]::Delete($tmpPath)
+            }
+        }
+
+        [void][BcnNoWindowProcess]::Run($runningPath, $arguments, $homeDir, $logPath, $logMaxBytes, $logRetentionDays)
+    } catch {
+        [BcnNoWindowProcess]::AppendMessage($logPath, $logMaxBytes, $logRetentionDays, ($_ | Out-String))
+    }
+    Start-Sleep -Seconds 1
+}

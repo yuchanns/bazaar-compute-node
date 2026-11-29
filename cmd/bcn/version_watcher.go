@@ -7,7 +7,7 @@ import (
 	"time"
 
 	bcn "github.com/yuchanns/bazaar-compute-node"
-	"github.com/yuchanns/bazaar-compute-node/internal/upgrade"
+	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/upgrade"
 )
 
 const (

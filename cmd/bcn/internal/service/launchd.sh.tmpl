@@ -1,0 +1,52 @@
+#!/bin/sh
+# {{.ManagedMarker}}
+set -eu
+
+directory=$BCN_HOME
+executable=$BCN_EXECUTABLE
+env_file=${BCN_ENV_FILE:-}
+log_dir=${BCN_LOG_DIR:-$directory/logs}
+max_bytes=${BCN_LOG_MAX_BYTES:-20971520}
+retention_days=${BCN_LOG_RETENTION_DAYS:-7}
+unset BCN_ENV_FILE
+
+mkdir -p "$log_dir"
+
+rotate_log() {
+    log_path=$1
+    base=${log_path%.log}
+    prefix="$(basename "$base")."
+    if [ -f "$log_path" ]; then
+        size=$(wc -c < "$log_path" 2>/dev/null || printf 0)
+        size=$(printf '%s' "$size" | tr -d '[:space:]')
+        if [ "${size:-0}" -ge "$max_bytes" ]; then
+            ts=$(date '+%Y-%m-%dT%H-%M-%S')
+            archive="${base}.${ts}.$$.log"
+            mv -f "$log_path" "$archive" 2>/dev/null || true
+        fi
+    fi
+    mtime_days=$((retention_days - 1))
+    [ "$mtime_days" -lt 0 ] && mtime_days=0
+    find "$log_dir" -maxdepth 1 -type f -name "${prefix}*.log" -mtime "+$mtime_days" -delete 2>/dev/null || true
+
+    max_archives=$((retention_days * 4))
+    [ "$max_archives" -lt 20 ] && max_archives=20
+    i=0
+    find "$log_dir" -maxdepth 1 -type f -name "${prefix}*.log" -print 2>/dev/null | sort -r | while IFS= read -r old; do
+        i=$((i + 1))
+        if [ "$i" -gt "$max_archives" ]; then
+            rm -f "$old" 2>/dev/null || true
+        fi
+    done
+}
+
+stdout_log="$log_dir/service.out.log"
+stderr_log="$log_dir/service.err.log"
+rotate_log "$stdout_log"
+rotate_log "$stderr_log"
+
+export BCN_HOME="$directory"
+if [ -n "$env_file" ]; then
+    exec "$executable" run --home "$directory" --env-file "$env_file" "$@" >>"$stdout_log" 2>>"$stderr_log"
+fi
+exec "$executable" run --home "$directory" "$@" >>"$stdout_log" 2>>"$stderr_log"

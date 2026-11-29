@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -13,8 +14,8 @@ import (
 	"github.com/spf13/cobra"
 
 	bcn "github.com/yuchanns/bazaar-compute-node"
+	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/service"
 	cmdsqlite "github.com/yuchanns/bazaar-compute-node/cmd/internal/sqlite"
-	"github.com/yuchanns/bazaar-compute-node/internal/service"
 )
 
 func newRunCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {
@@ -33,19 +34,8 @@ func newRunCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {
 			if effectiveEnvFile == "" {
 				effectiveEnvFile = strings.TrimSpace(os.Getenv("BCN_ENV_FILE"))
 			}
-			if effectiveEnvFile != "" {
-				loadedEnv, err := service.ParseEnvFile(effectiveEnvFile)
-				if err != nil {
-					return fmt.Errorf("load env file %s: %w", effectiveEnvFile, err)
-				}
-				for k, v := range loadedEnv {
-					if strings.EqualFold(k, "BCN_HOME") {
-						continue
-					}
-					if _, exists := os.LookupEnv(k); !exists {
-						_ = os.Setenv(k, v)
-					}
-				}
+			if err := applyRuntimeEnvFile(effectiveEnvFile); err != nil {
+				return err
 			}
 
 			cfgPath := resolveConfigPath(home, configPath)
@@ -58,6 +48,9 @@ func newRunCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {
 				return fmt.Errorf("open node log: %w", err)
 			}
 			defer func() { _ = logCloser.Close() }()
+			prevDefaultLogger := slog.Default()
+			slog.SetDefault(nodeLogger)
+			defer slog.SetDefault(prevDefaultLogger)
 
 			ctx, stopSig := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stopSig()
@@ -102,6 +95,26 @@ func newRunCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {
 	cmd.Flags().StringVar(&configPath, "config", "", "Path to optional config.toml (default $BCN_CONFIG or <home>/config.toml)")
 	cmd.Flags().StringVar(&envFilePath, "env-file", "", "Optional .env / runtime.env file to load before starting (defaults to $BCN_ENV_FILE)")
 	return cmd
+}
+
+func applyRuntimeEnvFile(path string) error {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return nil
+	}
+	loadedEnv, err := service.ParseEnvFile(path)
+	if err != nil {
+		return fmt.Errorf("load env file %s: %w", path, err)
+	}
+	for k, v := range loadedEnv {
+		if strings.EqualFold(k, "BCN_HOME") || strings.EqualFold(k, "BCN_BINARY_PATH") {
+			continue
+		}
+		if err := os.Setenv(k, v); err != nil {
+			return fmt.Errorf("set env %s from %s: %w", k, path, err)
+		}
+	}
+	return nil
 }
 
 func printRunSummary(ui *cliUI, home, logDir string, node *bcn.Node) {

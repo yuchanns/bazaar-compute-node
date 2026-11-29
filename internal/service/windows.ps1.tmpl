@@ -1,3 +1,0 @@
-# {{.ManagedMarker}}
-$env:BCN_HOME = '{{.HomeDirPS}}'
-& '{{.BinaryPathPS}}' service supervise --home '{{.HomeDirPS}}'{{if .EnvFilePS}} --env-file '{{.EnvFilePS}}'{{end}}{{if .ConfigPS}} --config '{{.ConfigPS}}'{{end}}
