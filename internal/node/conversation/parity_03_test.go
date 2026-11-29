@@ -3,6 +3,10 @@ package conversation_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +17,8 @@ import (
 
 	"github.com/yuchanns/bazaar-compute-node/internal/node/channel"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/conversation"
+	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
+	"github.com/yuchanns/bazaar-compute-node/internal/sqlitetest"
 )
 
 // Ported from 0.3 contrib/messages/tests/installed_smoke.py:394-451 (I01):
@@ -54,7 +60,7 @@ func TestSendPerPartImmediatePersistenceAndMidSendQuotedReply03Parity(t *testing
 				t.Error("expected non-nil OnDelivery callback")
 			}
 			// Chunk 1 delivered immediately.
-			req.OnDelivery(channel.DeliveredPart{
+			_ = req.OnDelivery(channel.DeliveredPart{
 				Index:         0,
 				ID:            "prov-part-1",
 				ProviderMsgID: "prov-part-1",
@@ -66,14 +72,14 @@ func TestSendPerPartImmediatePersistenceAndMidSendQuotedReply03Parity(t *testing
 			// Block before chunk 2 so a human can quote chunk 1 while SendMessage is still in flight!
 			<-allowChunk2
 
-			req.OnDelivery(channel.DeliveredPart{
+			_ = req.OnDelivery(channel.DeliveredPart{
 				Index:         1,
 				ID:            "prov-part-2",
 				ProviderMsgID: "prov-part-2",
 				Status:        conversation.DeliverySent,
 				Body:          "Part two: details. ",
 			})
-			req.OnDelivery(channel.DeliveredPart{
+			_ = req.OnDelivery(channel.DeliveredPart{
 				Index:           2,
 				ID:              "prov-part-3",
 				ProviderMsgID:   "prov-part-3",
@@ -257,7 +263,7 @@ func TestPartialReceiptAndPrePeerFailure03Parity(t *testing.T) {
 	partialTr := &fakeTransport{
 		sendFn: func(_ context.Context, _ string, req channel.SendRequest) (channel.SendResult, error) {
 			if req.OnDelivery != nil {
-				req.OnDelivery(channel.DeliveredPart{
+				_ = req.OnDelivery(channel.DeliveredPart{
 					Index:         0,
 					ID:            "prov-partial-1",
 					ProviderMsgID: "prov-partial-1",
@@ -442,5 +448,167 @@ func TestMultiTargetBroadcastRunsConcurrently03Parity(t *testing.T) {
 	}
 	if maxInFlight.Load() < 2 {
 		t.Fatalf("expected maxInFlight >= 2 for concurrent broadcast, got %d", maxInFlight.Load())
+	}
+}
+
+type realAdapterTransport struct{ ad *channel.Adapter }
+
+func (tr realAdapterTransport) Send(ctx context.Context, _ string, req channel.SendRequest) (channel.SendResult, error) {
+	return tr.ad.Send(ctx, req)
+}
+func (tr realAdapterTransport) ResolveDM(context.Context, string, string, channel.DMResolveContact) (string, string, error) {
+	return "", "", fmt.Errorf("unused")
+}
+
+func startRealLuaChannel(t *testing.T, src string) *channel.Adapter {
+	t.Helper()
+	source, err := plugin.NewMemorySource(plugin.PluginSpec{
+		ID:    "audit-delivery",
+		Kind:  plugin.KindChannel,
+		Files: map[string][]byte{"index.lua": []byte(src)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst, err := plugin.StartFromSource(t.Context(), source, "audit-delivery", plugin.InstanceConfig{InstanceID: "audit-delivery-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = inst.Stop() })
+	ad, err := channel.NewAdapter("audit-delivery-1", inst, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ad
+}
+
+// Independent audit verification tests from @gobugobot (R01, R02, R03):
+// Real Lua runtime + channel.Adapter + local HTTP + SQLite.
+func TestIndependentPR212UnconfirmedPOSTIsNotReplayed(t *testing.T) {
+	var accepted atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		accepted.Add(1)
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err == nil {
+			_ = conn.Close()
+		}
+	}))
+	defer srv.Close()
+	ad := startRealLuaChannel(t, fmt.Sprintf(`
+local http=require("bazaar.http")
+local M={}
+function M.connect() end
+function M.disconnect() end
+function M.send(req)
+  http.request({method="POST",url=%q,body=req.body})
+  return {status="sent"}
+end
+return M
+`, srv.URL))
+	_, err := channel.SendWithRetry(t.Context(), nil, channel.RetryPolicy{
+		AttemptTimeout: time.Second,
+		MaxAttempts:    3,
+		InitialBackoff: time.Millisecond,
+		MaxBackoff:     time.Millisecond,
+	}, channel.SendRequest{Target: "dm:local", Body: "ordinary delivery contract"}, ad.Send)
+	if err == nil {
+		t.Fatal("expected lost receipt error")
+	}
+	if got := accepted.Load(); got != 1 {
+		t.Fatalf("ambiguous non-idempotent POST was accepted %d times; want exactly 1", got)
+	}
+}
+
+func TestIndependentPR212PersistenceFailureStopsLaterParts(t *testing.T) {
+	db, err := sqlitetest.Open(t.Context(), filepath.Join(t.TempDir(), "audit.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	st := conversation.NewStore(db)
+	rec, err := st.RecordInbound(t.Context(), "audit", "channel", "bot", channel.InboundEvent{
+		ConversationKey: "dm:local", Kind: conversation.KindDM, ProviderMsgID: "in-1",
+		SenderID: "local", SenderType: conversation.SenderHuman, Body: "seed",
+	}, conversation.ReviewApproved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = st.CheckMessages(t.Context(), "audit", rec.Conversation.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.SQL.ExecContext(t.Context(), `CREATE TRIGGER reject_outbound BEFORE INSERT ON messages WHEN NEW.is_outbound=1 BEGIN SELECT RAISE(ABORT,'audit persistence unavailable'); END;`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var accepted atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		accepted.Add(1)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+	ad := startRealLuaChannel(t, fmt.Sprintf(`
+local http=require("bazaar.http")
+local M={}
+function M.connect() end
+function M.disconnect() end
+function M.send(req,onDelivery)
+  for i=1,2 do
+    http.request({method="POST",url=%q,body="part "..i})
+    onDelivery({index=i-1,id="part-"..i,providerMsgId="part-"..i,status="sent",body="part "..i})
+  end
+  return {status="sent",ids={"part-1","part-2"}}
+end
+return M
+`, srv.URL))
+	_, err = st.SendMessage(t.Context(), conversation.SendInput{
+		AgentID: "audit", AgentName: "audit", RawTarget: rec.Conversation.Target, Body: "two parts",
+	}, realAdapterTransport{ad})
+	if err == nil || !strings.Contains(err.Error(), "audit persistence unavailable") {
+		t.Fatalf("expected SQLite persistence error, got %v", err)
+	}
+	if got := accepted.Load(); got != 1 {
+		t.Fatalf("sent %d visible parts despite first-part SQLite failure; want stop after 1", got)
+	}
+}
+
+func TestIndependentPR212EachOperationGetsItsOwnTimeout(t *testing.T) {
+	var accepted atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		select {
+		case <-time.After(150 * time.Millisecond):
+		case <-r.Context().Done():
+			return
+		}
+		accepted.Add(1)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+	ad := startRealLuaChannel(t, fmt.Sprintf(`
+local http=require("bazaar.http")
+local M={}
+function M.connect() end
+function M.disconnect() end
+function M.send(req,onDelivery)
+  for i=1,2 do
+    http.request({method="POST",url=%q,body="part "..i})
+    onDelivery({index=i-1,providerMsgId="part-"..i,status="sent",body="part "..i})
+  end
+  return {status="sent",ids={"part-1","part-2"}}
+end
+return M
+`, srv.URL))
+	result, err := channel.SendWithRetry(t.Context(), nil, channel.RetryPolicy{
+		AttemptTimeout: 250 * time.Millisecond,
+		MaxAttempts:    1,
+	}, channel.SendRequest{
+		Target:     "dm:local",
+		Body:       "two parts",
+		OnDelivery: func(channel.DeliveredPart) error { return nil },
+	}, ad.Send)
+	if err != nil || result.Status != "sent" {
+		t.Fatalf("two 150ms operations should each fit a 250ms attempt budget; accepted=%d status=%q err=%v", accepted.Load(), result.Status, err)
 	}
 }

@@ -109,13 +109,14 @@ func TestSendWithRetry03ParityContract(t *testing.T) {
 		}, channel.SendRequest{
 			Target: "dm:u1",
 			Body:   "multi-part",
-			OnDelivery: func(p channel.DeliveredPart) {
+			OnDelivery: func(p channel.DeliveredPart) error {
 				parts = append(parts, p)
+				return nil
 			},
 		}, func(_ context.Context, req channel.SendRequest) (channel.SendResult, error) {
 			calls++
 			if req.OnDelivery != nil {
-				req.OnDelivery(channel.DeliveredPart{
+				_ = req.OnDelivery(channel.DeliveredPart{
 					Index:         0,
 					ID:            "prov-1",
 					ProviderMsgID: "prov-1",
@@ -139,26 +140,23 @@ func TestSendWithRetry03ParityContract(t *testing.T) {
 		}
 	})
 
-	t.Run("retries per-attempt deadline exceeded when parent ctx is still alive", func(t *testing.T) {
+	t.Run("never retries unclassified deadline exceeded on non-idempotent send", func(t *testing.T) {
 		calls := 0
-		res, err := channel.SendWithRetry(t.Context(), w, channel.RetryPolicy{
+		_, err := channel.SendWithRetry(t.Context(), w, channel.RetryPolicy{
 			AttemptTimeout: 40 * time.Millisecond,
-			MaxAttempts:    2,
+			MaxAttempts:    3,
 			InitialBackoff: time.Millisecond,
 			MaxBackoff:     5 * time.Millisecond,
 		}, channel.SendRequest{Target: "dm:u1", Body: "slow"}, func(aCtx context.Context, _ channel.SendRequest) (channel.SendResult, error) {
 			calls++
-			if calls == 1 {
-				<-aCtx.Done()
-				return channel.SendResult{Status: "failed"}, aCtx.Err()
-			}
-			return channel.SendResult{Status: "sent", IDs: []string{"ok-2"}}, nil
+			<-aCtx.Done()
+			return channel.SendResult{Status: "unknown"}, aCtx.Err()
 		})
-		if err != nil {
-			t.Fatalf("expected second attempt to succeed after first attempt timeout, got %v", err)
+		if err == nil {
+			t.Fatal("expected deadline error")
 		}
-		if calls != 2 || res.Status != "sent" {
-			t.Fatalf("expected 2 calls and sent, got calls=%d res=%+v", calls, res)
+		if calls != 1 {
+			t.Fatalf("unclassified timeout on non-idempotent send must NOT retry; calls=%d", calls)
 		}
 	})
 

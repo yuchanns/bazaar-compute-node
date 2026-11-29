@@ -490,38 +490,51 @@ local function execute_turn(batch)
 			end
 
 			local turn_timeout_ms = host_call("get_turn_timeout_ms")
+			local turn_deadline_ms = 0
 			local turn_tid = nil
-			if not cur.finished and not stopped and turn_timeout_ms and turn_timeout_ms > 0 then
-				turn_tid = host_call("timer_create", turn_timeout_ms)
+			local function arm_turn_timeout(delay_ms)
 				if turn_tid and turn_tid > 0 then
-					if cur.finished or stopped then
-						host_send("timer_cancel", turn_tid)
-						turn_tid = nil
-					else
-						spacenet.fork(function()
-							local st = host_call("timer_wait", turn_tid)
-							if st == "fired" and not cur.finished then
-								host_call("cancel_turn", attempt_id)
-								if not cur.finished then
-									cur.terminal = {
-										type = "turn_failed",
-										sessionId = session_id,
-										turnId = turn_id,
-										error = "turn execution timed out",
-										failureReason = "timeout",
-										reconcile = true,
-									}
-									cur.finished = true
-								end
-								if cur.waitCo then
-									local co = cur.waitCo
-									cur.waitCo = nil
-									spacenet.wakeup(co)
-								end
-							end
-						end)
-					end
+					host_send("timer_cancel", turn_tid)
+					turn_tid = nil
 				end
+				if cur.finished or stopped or not delay_ms or delay_ms <= 0 then
+					return
+				end
+				local tid = host_call("timer_create", delay_ms)
+				if not tid or tid <= 0 then
+					return
+				end
+				if cur.finished or stopped then
+					host_send("timer_cancel", tid)
+					return
+				end
+				turn_tid = tid
+				spacenet.fork(function()
+					local st = host_call("timer_wait", tid)
+					if st == "fired" and turn_tid == tid and not cur.finished then
+						host_call("cancel_turn", attempt_id)
+						if not cur.finished then
+							cur.terminal = {
+								type = "turn_failed",
+								sessionId = session_id,
+								turnId = turn_id,
+								error = "turn execution timed out",
+								failureReason = "timeout",
+								reconcile = true,
+							}
+							cur.finished = true
+						end
+						if cur.waitCo then
+							local co = cur.waitCo
+							cur.waitCo = nil
+							spacenet.wakeup(co)
+						end
+					end
+				end)
+			end
+			if not cur.finished and not stopped and turn_timeout_ms and turn_timeout_ms > 0 then
+				turn_deadline_ms = (host_call("now_ms") or 0) + turn_timeout_ms
+				arm_turn_timeout(turn_timeout_ms)
 			end
 
 			local start_reconcile_used = false
@@ -634,10 +647,32 @@ local function execute_turn(batch)
 							cur.reconciledTerminal = nil
 							cur.finished = true
 						else
-							cur.terminal = nil
-							cur.finished = false
-							cur.running = true
-							cur.providerStarted = true
+							if turn_deadline_ms > 0 then
+								local rem_ms = turn_deadline_ms - (host_call("now_ms") or 0)
+								if rem_ms <= 0 then
+									host_call("cancel_turn", attempt_id)
+									cur.terminal = {
+										type = "turn_failed",
+										sessionId = session_id,
+										turnId = turn_id,
+										error = "turn execution timed out",
+										failureReason = "timeout",
+										reconcile = false,
+									}
+									cur.finished = true
+									break
+								end
+								cur.terminal = nil
+								cur.finished = false
+								cur.running = true
+								cur.providerStarted = true
+								arm_turn_timeout(rem_ms)
+							else
+								cur.terminal = nil
+								cur.finished = false
+								cur.running = true
+								cur.providerStarted = true
+							end
 						end
 					else
 						cur.reconciledTerminal = nil

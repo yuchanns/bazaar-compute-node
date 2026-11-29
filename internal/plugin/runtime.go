@@ -383,6 +383,18 @@ func (i *Instance) Call(ctx context.Context, exportName string, goArgs ...any) (
 // CallWithCallback invokes an exported Lua function passing a Go event callback as the final
 // Lua function argument (used for connect(ctx, config, emit), openSession(..., emit), watch(..., emit)).
 func (i *Instance) CallWithCallback(ctx context.Context, exportName string, onEvent func(event any), goArgs ...any) (any, error) {
+	if onEvent == nil {
+		return i.CallWithCallbackE(ctx, exportName, nil, goArgs...)
+	}
+	return i.CallWithCallbackE(ctx, exportName, func(event any) error {
+		onEvent(event)
+		return nil
+	}, goArgs...)
+}
+
+// CallWithCallbackE invokes exportName with a trailing Lua callback function whose Go error
+// return value propagates synchronously back to Lua (raising an error to abort further work).
+func (i *Instance) CallWithCallbackE(ctx context.Context, exportName string, onEvent func(event any) error, goArgs ...any) (any, error) {
 	if i.closed.Load() {
 		return nil, ErrInstanceClosed
 	}
@@ -392,7 +404,9 @@ func (i *Instance) CallWithCallback(ctx context.Context, exportName string, onEv
 			if err != nil {
 				return moelua.Nil(), err
 			}
-			onEvent(val)
+			if cbErr := onEvent(val); cbErr != nil {
+				return moelua.Nil(), cbErr
+			}
 		}
 		return moelua.Nil(), nil
 	})

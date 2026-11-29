@@ -100,3 +100,27 @@ func TestMigrateLegacyDarwinServiceRemovesV03LaunchdPlist(t *testing.T) {
 		t.Fatalf("expected launchctl bootout/unload for %s, got:\n%s", service.LegacyV03LaunchdLabel, joined)
 	}
 }
+
+// Independent audit verification tests from @gobugobot (R05 / I20):
+// Verifies POSIX shell double-quote literal `\n` and preservation of quoted/escaped trailing spaces.
+func TestIndependentPR212POSIXQuotedLiteralBackslashesAndWhitespace(t *testing.T) {
+	for _, tc := range []struct{ name, assignment, want string }{
+		{"backslash_n", `AUDIT_VALUE="alpha\nbeta"`, `alpha\nbeta`},
+		{"quoted_trailing_space_comment", `AUDIT_VALUE='alpha ' # comment`, "alpha "},
+		{"escaped_trailing_space", `AUDIT_VALUE=alpha\ `, "alpha "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "audit.env")
+			if err := os.WriteFile(path, []byte(tc.assignment+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got, err := service.ParseEnvFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got["AUDIT_VALUE"] != tc.want {
+				t.Fatalf("POSIX literal changed: got %q want %q", got["AUDIT_VALUE"], tc.want)
+			}
+		})
+	}
+}

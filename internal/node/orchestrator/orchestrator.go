@@ -896,6 +896,24 @@ func (o *Orchestrator) cancelPendingApprovalsForChannel(agentID, channelID, reas
 	}
 }
 
+func (o *Orchestrator) cancelPendingApprovalsForSession(agentID, sessionID, reason string) {
+	if strings.TrimSpace(sessionID) == "" {
+		return
+	}
+	o.approvalsMu.Lock()
+	var toCancel []*pendingApproval
+	for id, pa := range o.approvals {
+		if pa.agentID == agentID && pa.sessionID == sessionID {
+			toCancel = append(toCancel, pa)
+			delete(o.approvals, id)
+		}
+	}
+	o.approvalsMu.Unlock()
+	for _, pa := range toCancel {
+		pa.resolve(approvalDecision{approved: false, reason: reason})
+	}
+}
+
 func (o *Orchestrator) stopAgentRuntime(ctx context.Context, ar *agentRuntime) {
 	if ar == nil {
 		return
@@ -1860,55 +1878,98 @@ func (o *Orchestrator) handleIPCMessageSend(ctx context.Context, claims ipc.Sess
 		SendDraft:           p.SendDraft,
 		CreatedAtMs:         p.CreatedAtMs,
 	}, &orchestratorTransport{orch: o, agentID: claims.AgentID})
-	if err != nil {
-		// 0.3 I03 parity (service.py:842-896): publish channel.outbound.<state> and
-		// tool.bcc.message.send.<state> even on failed/partial/unknown sends.
-		deliveryState := conversation.DeliveryFailed
-		errCode := "COMMAND_FAILED"
-		errMsg := err.Error()
-		if cmdErr, ok := errors.AsType[*conversation.CommandError](err); ok {
-			errCode = cmdErr.Code
-			errMsg = cmdErr.Message
-			switch cmdErr.Code {
-			case "SEND_PARTIAL":
-				deliveryState = conversation.DeliveryPartial
-			case "SEND_UNKNOWN":
-				deliveryState = conversation.DeliveryUnknown
-			case "SEND_FAILED":
-				deliveryState = conversation.DeliveryFailed
-			}
-		} else if rpcErr, ok := errors.AsType[*ipc.RPCError](err); ok {
-			errCode = rpcErr.Code
-			errMsg = rpcErr.Message
+	publishDeliveryAudit := func(d conversation.TargetDeliveryOutcome) {
+		deliveryState := strings.TrimSpace(d.Status)
+		if deliveryState == "" {
+			deliveryState = conversation.DeliveryFailed
 		}
-		auditPayload := map[string]any{
-			"target":        p.Target,
-			"deliveryState": deliveryState,
-			"code":          errCode,
-			"error":         errMsg,
+		actorScope := d.ConversationID
+		if actorScope == "" {
+			actorScope = claims.ActorID
 		}
-		_, _ = o.events.Publish(ctx, "channel.outbound."+deliveryState, claims.AgentID, claims.ActorID, "", auditPayload)
-		_, _ = o.events.Publish(ctx, "tool.bcc.message.send."+deliveryState, claims.AgentID, claims.ActorID, "", map[string]any{
+		payload := map[string]any{
+			"conversationId": d.ConversationID,
+			"channelId":      d.ChannelID,
+			"target":         d.Target,
+			"deliveryState":  deliveryState,
+			"messageId":      d.MessageID,
+			"providerIds":    d.ProviderIDs,
+			"replyToId":      p.ReplyToID,
+			"body":           p.Body,
+		}
+		if len(p.AttachmentPaths) > 0 {
+			payload["attachmentCount"] = len(p.AttachmentPaths)
+		}
+		if d.ErrorCode != "" {
+			payload["code"] = d.ErrorCode
+		}
+		if d.ErrorMessage != "" {
+			payload["error"] = d.ErrorMessage
+		}
+		_, _ = o.events.Publish(ctx, "channel.outbound."+deliveryState, claims.AgentID, actorScope, "", payload)
+		toolPayload := map[string]any{
 			"kind":      "tool_call",
 			"operation": "bcc.message.send",
 			"status":    deliveryState,
-			"code":      errCode,
-			"error":     errMsg,
 			"arguments": map[string]any{
-				"target":         p.Target,
+				"conversationId": d.ConversationID,
+				"channelId":      d.ChannelID,
+				"target":         d.Target,
+				"messageId":      d.MessageID,
 				"delivery_state": deliveryState,
 			},
-		})
-		if rpcErr, ok := errors.AsType[*ipc.RPCError](err); ok {
-			return nil, rpcErr
 		}
+		if d.ErrorCode != "" {
+			toolPayload["code"] = d.ErrorCode
+		}
+		if d.ErrorMessage != "" {
+			toolPayload["error"] = d.ErrorMessage
+		}
+		_, _ = o.events.Publish(ctx, "tool.bcc.message.send."+deliveryState, claims.AgentID, actorScope, "", toolPayload)
+		if deliveryState == conversation.DeliverySent || deliveryState == conversation.DeliveryQueued {
+			_, _ = o.events.Publish(ctx, "message.sent", claims.AgentID, actorScope, "", map[string]any{
+				"conversationId": d.ConversationID,
+				"channelId":      d.ChannelID,
+				"target":         d.Target,
+				"status":         deliveryState,
+				"messageId":      d.MessageID,
+			})
+		}
+	}
+
+	if err != nil {
+		// 0.3 I03 / R04 parity (service.py:842-899, 936-977): publish one correlated audit pair per
+		// attempted target delivery (and do not misclassify pre-send parameter validation errors as
+		// channel delivery failures when no target transport was attempted).
 		if cmdErr, ok := errors.AsType[*conversation.CommandError](err); ok {
+			if len(cmdErr.Deliveries) > 0 {
+				for _, d := range cmdErr.Deliveries {
+					publishDeliveryAudit(d)
+				}
+			} else if cmdErr.Code == "SEND_FAILED" || cmdErr.Code == "SEND_PARTIAL" || cmdErr.Code == "SEND_UNKNOWN" {
+				deliveryState := conversation.DeliveryFailed
+				switch cmdErr.Code {
+				case "SEND_PARTIAL":
+					deliveryState = conversation.DeliveryPartial
+				case "SEND_UNKNOWN":
+					deliveryState = conversation.DeliveryUnknown
+				}
+				publishDeliveryAudit(conversation.TargetDeliveryOutcome{
+					Target:       p.Target,
+					Status:       deliveryState,
+					ErrorCode:    cmdErr.Code,
+					ErrorMessage: cmdErr.Message,
+				})
+			}
 			return nil, &ipc.RPCError{
 				Code:       cmdErr.Code,
 				Message:    cmdErr.Message,
 				DraftSaved: cmdErr.DraftSaved,
 				NextAction: cmdErr.NextAction,
 			}
+		}
+		if rpcErr, ok := errors.AsType[*ipc.RPCError](err); ok {
+			return nil, rpcErr
 		}
 		return nil, &ipc.RPCError{Code: "COMMAND_FAILED", Message: err.Error()}
 	}
@@ -1934,30 +1995,20 @@ func (o *Orchestrator) handleIPCMessageSend(ctx context.Context, claims ipc.Sess
 					"draft_replaced": hold.DraftReplaced,
 				},
 			})
+		} else if len(outcome.Deliveries) > 0 {
+			for _, d := range outcome.Deliveries {
+				publishDeliveryAudit(d)
+			}
 		} else {
 			deliveryState := strings.TrimSpace(outcome.Status)
 			if deliveryState == "" {
 				deliveryState = conversation.DeliverySent
 			}
-			_, _ = o.events.Publish(ctx, "channel.outbound."+deliveryState, claims.AgentID, claims.ActorID, "", map[string]any{
-				"target":        outcome.Target,
-				"deliveryState": deliveryState,
-				"messageId":     outcome.MessageID,
-				"providerIds":   outcome.ProviderIDs,
-			})
-			_, _ = o.events.Publish(ctx, "tool.bcc.message.send."+deliveryState, claims.AgentID, claims.ActorID, "", map[string]any{
-				"kind":      "tool_call",
-				"operation": "bcc.message.send",
-				"status":    deliveryState,
-				"arguments": map[string]any{
-					"target":         outcome.Target,
-					"delivery_state": deliveryState,
-				},
-			})
-			_, _ = o.events.Publish(ctx, "message.sent", claims.AgentID, claims.ActorID, "", map[string]any{
-				"target":    outcome.Target,
-				"status":    deliveryState,
-				"messageId": outcome.MessageID,
+			publishDeliveryAudit(conversation.TargetDeliveryOutcome{
+				Target:      outcome.Target,
+				Status:      deliveryState,
+				MessageID:   outcome.MessageID,
+				ProviderIDs: outcome.ProviderIDs,
 			})
 		}
 	}

@@ -483,13 +483,15 @@ func parseUnixEnv(content string) map[string]string {
 	out := make(map[string]string)
 	scanner := bufio.NewScanner(strings.NewReader(content))
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+		// Preserve trailing spaces (e.g. `FOO=alpha\ ` or `FOO='alpha ' # comment`);
+		// only trim CR and leading horizontal whitespace.
+		line := strings.TrimLeft(strings.TrimSuffix(scanner.Text(), "\r"), " \t")
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 		// Strip optional leading `export` keyword separated by POSIX whitespace (space or tab).
 		if strings.HasPrefix(line, "export") && len(line) > len("export") && (line[len("export")] == ' ' || line[len("export")] == '\t') {
-			line = strings.TrimSpace(line[len("export"):])
+			line = strings.TrimLeft(line[len("export"):], " \t")
 		}
 		k, rawVal, ok := strings.Cut(line, "=")
 		if !ok {
@@ -504,8 +506,10 @@ func parseUnixEnv(content string) map[string]string {
 	return out
 }
 
-// parsePOSIXEnvValue parses a single shell assignment RHS supporting concatenated single/double
-// quoted segments (e.g. `'alpha'\''beta'`), backslash escapes, and unquoted `#` trailing comments.
+// parsePOSIXEnvValue parses a single POSIX shell assignment RHS supporting concatenated
+// single/double quoted segments (e.g. `'alpha'\''beta'`), POSIX double-quote escapes
+// (only `"`, `\`, `$`, `` ` `` — preserving literal `\n`/`\t`/`\r`), backslash-escaped
+// whitespace, and unquoted `#` trailing comments without stripping quoted/escaped spaces.
 func parsePOSIXEnvValue(raw string) string {
 	var b strings.Builder
 	b.Grow(len(raw))
@@ -515,6 +519,7 @@ func parsePOSIXEnvValue(raw string) string {
 		stateDouble
 	)
 	state := stateUnquoted
+	lastKeepLen := 0
 	n := len(raw)
 	for i := 0; i < n; i++ {
 		ch := raw[i]
@@ -529,23 +534,30 @@ func parsePOSIXEnvValue(raw string) string {
 				if i+1 < n {
 					i++
 					b.WriteByte(raw[i])
+					lastKeepLen = b.Len()
 				} else {
 					b.WriteByte('\\')
+					lastKeepLen = b.Len()
 				}
 			case '#':
 				// Unquoted '#' starts a comment only at start of value or preceded by whitespace.
 				if i == 0 || raw[i-1] == ' ' || raw[i-1] == '\t' {
-					return strings.TrimRight(b.String(), " \t")
+					return b.String()[:lastKeepLen]
 				}
+				b.WriteByte(ch)
+				lastKeepLen = b.Len()
+			case ' ', '\t':
 				b.WriteByte(ch)
 			default:
 				b.WriteByte(ch)
+				lastKeepLen = b.Len()
 			}
 		case stateSingle:
 			if ch == '\'' {
 				state = stateUnquoted
 			} else {
 				b.WriteByte(ch)
+				lastKeepLen = b.Len()
 			}
 		case stateDouble:
 			switch ch {
@@ -558,32 +570,22 @@ func parsePOSIXEnvValue(raw string) string {
 					case '"', '\\', '$', '`':
 						b.WriteByte(next)
 						i++
-					case 'n':
-						b.WriteByte('\n')
-						i++
-					case 't':
-						b.WriteByte('\t')
-						i++
-					case 'r':
-						b.WriteByte('\r')
-						i++
 					default:
 						b.WriteByte('\\')
 					}
 				} else {
 					b.WriteByte('\\')
 				}
+				lastKeepLen = b.Len()
 			default:
 				b.WriteByte(ch)
+				lastKeepLen = b.Len()
 			}
 		}
 	}
 	res := b.String()
 	if state == stateUnquoted {
-		// Trim unquoted trailing spaces only when the value did not end with a quote or escape.
-		if n > 0 && raw[n-1] != '\'' && raw[n-1] != '"' {
-			res = strings.TrimRight(res, " \t")
-		}
+		return res[:lastKeepLen]
 	}
 	return res
 }

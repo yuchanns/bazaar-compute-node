@@ -3,6 +3,7 @@ package orchestrator_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1028,5 +1029,115 @@ func TestSandboxHotReloadDrainDuplicateBotIdentityAndAttachmentSanitize03Parity(
 		}
 	case <-time.After(4 * time.Second):
 		t.Fatal("timed out waiting for ApplyConfig(Sandbox) after turn finished")
+	}
+}
+
+// Independent audit verification test from @gobugobot (R04 / I03):
+// Broadcast to two bot conversations publishes two correlated channel.outbound.sent and tool.bcc.message.send.sent events.
+func TestIndependentPR212BroadcastAuditsEveryTarget(t *testing.T) {
+	c1, c2 := newFakeChannelServer(t), newFakeChannelServer(t)
+	h := newFakeHarnessServer(t)
+	var mu sync.Mutex
+	var token, endpoint string
+	h.nextAction = func(turn map[string]any) map[string]any {
+		env, _ := turn["env"].(map[string]any)
+		mu.Lock()
+		token, _ = env["BCN_SESSION_TOKEN"].(string)
+		endpoint, _ = env["BCN_IPC_ENDPOINT"].(string)
+		mu.Unlock()
+		return map[string]any{"outcome": "completed"}
+	}
+	cfg := config.Config{Version: config.CurrentVersion, Agents: []config.AgentConfig{{
+		ID: "audit", Name: "Audit", Mode: config.ModeDangerousIndividual, Sandbox: config.SandboxWorkspaceWrite,
+		Channels: []config.PluginConfig{
+			{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": c1.srv.URL, "botId": "bot-1"}},
+			{ID: "ch-2", PluginID: "chan-fake", Options: map[string]any{"baseUrl": c2.srv.URL, "botId": "bot-2"}},
+		},
+		Harnesses: []config.PluginConfig{{ID: "h-1", PluginID: "harn-fake", Options: map[string]any{"baseUrl": h.srv.URL}}},
+	}}}
+	orch, _ := newTestOrchestrator(t, cfg, nil)
+	for i := 1; i <= 2; i++ {
+		_, err := orch.ConversationStore().RecordInbound(t.Context(), "audit", fmt.Sprintf("ch-%d", i), fmt.Sprintf("bot-%d", i), channel.InboundEvent{
+			ConversationKey: "dm:alice", Kind: conversation.KindDM, ProviderMsgID: "seed",
+			SenderID: "alice", SenderHandle: "alice", SenderType: conversation.SenderHuman, Body: "seed",
+		}, conversation.ReviewApproved)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	c1.push(map[string]any{
+		"type": "message", "target": "dm:alice", "conversationKey": "dm:alice",
+		"kind": "dm", "providerMsgId": "wake", "senderId": "alice", "senderHandle": "alice", "senderType": "human",
+		"body": "start", "mentionsAgent": true,
+	})
+	waitUntil(t, 4*time.Second, func() bool { mu.Lock(); defer mu.Unlock(); return token != "" && endpoint != "" }, "IPC session")
+	mu.Lock()
+	client := &bcc.Client{Endpoint: endpoint, Token: token}
+	mu.Unlock()
+	if _, err := orch.ConversationStore().CheckMessages(t.Context(), "audit", ""); err != nil {
+		t.Fatal(err)
+	}
+	var res bcc.MessageSendResult
+	if err := client.Call(t.Context(), bcc.MethodMessageSend, bcc.MessageSendParams{Target: "dm:@alice", Body: "broadcast evidence"}, &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(c1.sentList()) != 1 || len(c2.sentList()) != 1 {
+		t.Fatalf("expected two actual deliveries; got %d and %d", len(c1.sentList()), len(c2.sentList()))
+	}
+	events, err := orch.EventBus().Since(t.Context(), 0, 500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := map[string]int{}
+	for _, ev := range events {
+		counts[ev.Type]++
+	}
+	for _, kind := range []string{"channel.outbound.sent", "tool.bcc.message.send.sent"} {
+		if counts[kind] != 2 {
+			t.Errorf("two targets reached, but %s count=%d; want 2 independently correlated results", kind, counts[kind])
+		}
+	}
+}
+
+// Codex P1 regression: when the first configured harness is disabled (enabled = false),
+// the first ENABLED harness is treated as primary so inbound wakeups succeed normally.
+func TestWakeupSucceedsWhenFirstConfiguredHarnessIsDisabled03Parity(t *testing.T) {
+	chSrv := newFakeChannelServer(t)
+	harnDisabled := newFakeHarnessServer(t)
+	harnEnabled := newFakeHarnessServer(t)
+	disabled := false
+	enabled := true
+
+	cfg := config.Config{
+		Version: config.CurrentVersion,
+		Agents: []config.AgentConfig{{
+			ID:      "ag-dis0",
+			Name:    "Kana",
+			Mode:    config.ModeSession,
+			Sandbox: config.SandboxWorkspaceWrite,
+			Channels: []config.PluginConfig{
+				{ID: "ch-1", PluginID: "chan-fake", Options: map[string]any{"baseUrl": chSrv.srv.URL}},
+			},
+			Harnesses: []config.PluginConfig{
+				{ID: "h-0", PluginID: "harn-fake", Enabled: &disabled, Options: map[string]any{"baseUrl": harnDisabled.srv.URL}},
+				{ID: "h-1", PluginID: "harn-fake", Enabled: &enabled, Options: map[string]any{"baseUrl": harnEnabled.srv.URL}},
+			},
+		}},
+	}
+	orch, _ := newTestOrchestrator(t, cfg, nil)
+	if _, err := orch.ConversationStore().RecordInbound(t.Context(), "ag-dis0", "ch-1", "bot-1", channel.InboundEvent{
+		ConversationKey: "dm:dis0", Kind: conversation.KindDM, ProviderMsgID: "seed",
+		SenderID: "u1", SenderHandle: "u1", SenderType: conversation.SenderHuman, Body: "seed",
+	}, conversation.ReviewApproved); err != nil {
+		t.Fatal(err)
+	}
+	chSrv.push(map[string]any{
+		"type": "message", "target": "dm:dis0", "conversationKey": "dm:dis0",
+		"kind": "dm", "providerMsgId": "m-dis0", "senderId": "u1", "senderHandle": "u1", "senderType": "human",
+		"body": "wake enabled secondary", "mentionsAgent": true,
+	})
+	waitUntil(t, 4*time.Second, func() bool { return len(harnEnabled.turnList()) == 1 }, "enabled harness h-1 executed wakeup")
+	if len(harnDisabled.turnList()) != 0 {
+		t.Fatalf("disabled harness h-0 must not run turns, got %d", len(harnDisabled.turnList()))
 	}
 }

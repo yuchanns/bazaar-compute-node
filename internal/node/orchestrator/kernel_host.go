@@ -937,6 +937,7 @@ func (h *bcnHostService) handleAsyncOp(_ *spnrt.Actor, source uint32, op string,
 		}
 		if sessionID != "" {
 			h.kernel.sessionRoutes.Delete(sessionID)
+			o.cancelPendingApprovalsForSession(agentID, sessionID, "session_closed")
 		}
 		slot := h.kernel.lookupSlot(slotGen)
 		if slot != nil && slot.adapter != nil {

@@ -2662,12 +2662,12 @@ func loadEnvLookup(envFile string) (func(string) (string, bool), error) {
 			}
 		} else {
 			for line := range strings.SplitSeq(text, "\n") {
-				s := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+				s := strings.TrimLeft(strings.TrimSuffix(line, "\r"), " \t")
 				if s == "" || strings.HasPrefix(s, "#") {
 					continue
 				}
 				if strings.HasPrefix(s, "export") && len(s) > len("export") && (s[6] == ' ' || s[6] == '\t') {
-					s = strings.TrimSpace(s[6:])
+					s = strings.TrimLeft(s[6:], " \t")
 				}
 				k, v, ok := strings.Cut(s, "=")
 				if !ok {
@@ -2713,6 +2713,7 @@ func parseEnvValue(raw string) string {
 		stDouble
 	)
 	st := stUnquoted
+	lastKeepLen := 0
 	n := len(raw)
 	for i := 0; i < n; i++ {
 		ch := raw[i]
@@ -2727,22 +2728,29 @@ func parseEnvValue(raw string) string {
 				if i+1 < n {
 					i++
 					b.WriteByte(raw[i])
+					lastKeepLen = b.Len()
 				} else {
 					b.WriteByte('\\')
+					lastKeepLen = b.Len()
 				}
 			case '#':
 				if i == 0 || raw[i-1] == ' ' || raw[i-1] == '\t' {
-					return strings.TrimRight(b.String(), " \t")
+					return b.String()[:lastKeepLen]
 				}
+				b.WriteByte(ch)
+				lastKeepLen = b.Len()
+			case ' ', '\t':
 				b.WriteByte(ch)
 			default:
 				b.WriteByte(ch)
+				lastKeepLen = b.Len()
 			}
 		case stSingle:
 			if ch == '\'' {
 				st = stUnquoted
 			} else {
 				b.WriteByte(ch)
+				lastKeepLen = b.Len()
 			}
 		case stDouble:
 			switch ch {
@@ -2755,29 +2763,22 @@ func parseEnvValue(raw string) string {
 					case '"', '\\', '$', '`':
 						b.WriteByte(next)
 						i++
-					case 'n':
-						b.WriteByte('\n')
-						i++
-					case 't':
-						b.WriteByte('\t')
-						i++
-					case 'r':
-						b.WriteByte('\r')
-						i++
 					default:
 						b.WriteByte('\\')
 					}
 				} else {
 					b.WriteByte('\\')
 				}
+				lastKeepLen = b.Len()
 			default:
 				b.WriteByte(ch)
+				lastKeepLen = b.Len()
 			}
 		}
 	}
 	res := b.String()
-	if st == stUnquoted && n > 0 && raw[n-1] != '\'' && raw[n-1] != '"' {
-		res = strings.TrimRight(res, " \t")
+	if st == stUnquoted {
+		return res[:lastKeepLen]
 	}
 	return res
 }

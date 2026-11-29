@@ -417,6 +417,8 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 	releaseConv()
 
 	type deliveryItemResult struct {
+		convID        string
+		channelID     string
 		displayTarget string
 		state         string
 		reached       bool
@@ -446,16 +448,16 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 			Body:            p.draft.Body,
 			ReplyToID:       p.replyToProvID,
 			AttachmentPaths: attPaths,
-			OnDelivery: func(part channel.DeliveredPart) {
+			OnDelivery: func(part channel.DeliveredPart) error {
 				partState := normalizePartState(part)
 				pIDs := collectPartProviderIDs(part)
 				if !reachedPeer(partState, pIDs, part.ProviderThreadID) {
-					return
+					return nil
 				}
 				partMu.Lock()
 				defer partMu.Unlock()
 				if partPersistErr != nil {
-					return
+					return partPersistErr
 				}
 				msgID := outboundID
 				if len(persistedParts) > 0 {
@@ -484,10 +486,11 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 				cancelCommit()
 				if perr != nil {
 					partPersistErr = perr
-					return
+					return perr
 				}
 				persistedParts = append(persistedParts, msg)
 				partIDsAll = append(partIDsAll, pIDs...)
+				return nil
 			},
 		}
 		sendRes, sendErr := channel.SendWithRetry(ctx, s.wheel, s.sendRetryPolicy(), sendReq, func(aCtx context.Context, aReq channel.SendRequest) (channel.SendResult, error) {
@@ -501,7 +504,7 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 		pErr := partPersistErr
 		partMu.Unlock()
 		if pErr != nil {
-			results[idx] = deliveryItemResult{displayTarget: p.displayTarget, fatalErr: pErr}
+			results[idx] = deliveryItemResult{convID: p.conv.ID, channelID: p.conv.ChannelID, displayTarget: p.displayTarget, fatalErr: pErr}
 			return
 		}
 		if len(allIDs) == 0 {
@@ -532,7 +535,7 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 			unlockMeta()
 			cancelCommit()
 			if uerr != nil {
-				results[idx] = deliveryItemResult{displayTarget: p.displayTarget, fatalErr: uerr}
+				results[idx] = deliveryItemResult{convID: p.conv.ID, channelID: p.conv.ChannelID, displayTarget: p.displayTarget, fatalErr: uerr}
 				return
 			}
 			persisted = first
@@ -545,7 +548,7 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 			unlockCommit()
 			cancelCommit()
 			if perr != nil {
-				results[idx] = deliveryItemResult{displayTarget: p.displayTarget, fatalErr: perr}
+				results[idx] = deliveryItemResult{convID: p.conv.ID, channelID: p.conv.ChannelID, displayTarget: p.displayTarget, fatalErr: perr}
 				return
 			}
 			persisted = msg
@@ -561,6 +564,8 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 			out.MessageID = persisted.ID
 		}
 		results[idx] = deliveryItemResult{
+			convID:        p.conv.ID,
+			channelID:     p.conv.ChannelID,
 			displayTarget: p.displayTarget,
 			state:         state,
 			reached:       didReach,
@@ -585,12 +590,28 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 		firstOutcome *SendOutcome
 		reached      []string
 		firstFailure *CommandError
+		deliveries   = make([]TargetDeliveryOutcome, 0, len(results))
 		allConfirmed = len(prepared) > 0
 	)
 	for _, r := range results {
 		if r.fatalErr != nil {
 			return nil, r.fatalErr
 		}
+		td := TargetDeliveryOutcome{
+			ConversationID: r.convID,
+			ChannelID:      r.channelID,
+			Target:         r.displayTarget,
+			Status:         r.state,
+		}
+		if r.outcome != nil {
+			td.MessageID = r.outcome.MessageID
+			td.ProviderIDs = r.outcome.ProviderIDs
+		}
+		if r.cmdErr != nil {
+			td.ErrorCode = r.cmdErr.Code
+			td.ErrorMessage = r.cmdErr.Message
+		}
+		deliveries = append(deliveries, td)
 		if r.reached {
 			reached = append(reached, r.displayTarget)
 		}
@@ -614,9 +635,15 @@ func (s *Store) SendMessage(ctx context.Context, in SendInput, transport Channel
 				Code:       firstFailure.Code,
 				Message:    fmt.Sprintf("%s Already reached %s.", firstFailure.Message, strings.Join(reached, ", ")),
 				NextAction: strings.TrimSpace(firstFailure.NextAction + " A resend reaches the conversations already reached again."),
+				Deliveries: deliveries,
 			}
 		}
-		return nil, firstFailure
+		cp := *firstFailure
+		cp.Deliveries = deliveries
+		return nil, &cp
+	}
+	if firstOutcome != nil {
+		firstOutcome.Deliveries = deliveries
 	}
 	return firstOutcome, nil
 }
@@ -806,23 +833,23 @@ func (s *Store) tryOpenDM(ctx context.Context, in SendInput, attSpecs []Attachme
 		TargetKind:      KindDM,
 		Body:            in.Body,
 		AttachmentPaths: attPaths,
-		OnDelivery: func(part channel.DeliveredPart) {
+		OnDelivery: func(part channel.DeliveredPart) error {
 			partState := normalizePartState(part)
 			pIDs := collectPartProviderIDs(part)
 			if !reachedPeer(partState, pIDs, part.ProviderThreadID) {
-				return
+				return nil
 			}
 			dmPartMu.Lock()
 			defer dmPartMu.Unlock()
 			if dmPersistErr != nil {
-				return
+				return dmPersistErr
 			}
 			commitCtx, cancelCommit := deliveryCommitContext(ctx)
 			defer cancelCommit()
 			db, dberr := s.db(commitCtx)
 			if dberr != nil {
 				dmPersistErr = dberr
-				return
+				return dberr
 			}
 			msgID := outboundID
 			if len(dmParts) > 0 {
@@ -850,10 +877,11 @@ func (s *Store) tryOpenDM(ctx context.Context, in SendInput, attSpecs []Attachme
 			msg, perr := openConvAndPersistPart(commitCtx, db, partState, partRes, partDraft, msgID, meta)
 			if perr != nil {
 				dmPersistErr = perr
-				return
+				return perr
 			}
 			dmParts = append(dmParts, msg)
 			dmPartIDs = append(dmPartIDs, pIDs...)
+			return nil
 		},
 	}
 	sendRes, sendErr := channel.SendWithRetry(ctx, s.wheel, s.sendRetryPolicy(), dmReq, func(aCtx context.Context, aReq channel.SendRequest) (channel.SendResult, error) {
@@ -893,8 +921,20 @@ func (s *Store) tryOpenDM(ctx context.Context, in SendInput, attSpecs []Attachme
 			)
 		}
 		cancelCommit()
+		td := TargetDeliveryOutcome{
+			ConversationID: first.ConversationID,
+			ChannelID:      known.ChannelID,
+			Target:         displayTarget,
+			Status:         state,
+			MessageID:      first.ID,
+			ProviderIDs:    allIDs,
+		}
 		if cmdErr != nil {
-			return nil, cmdErr
+			td.ErrorCode = cmdErr.Code
+			td.ErrorMessage = cmdErr.Message
+			cp := *cmdErr
+			cp.Deliveries = []TargetDeliveryOutcome{td}
+			return nil, &cp
 		}
 		return &SendOutcome{
 			Status:      state,
@@ -902,14 +942,24 @@ func (s *Store) tryOpenDM(ctx context.Context, in SendInput, attSpecs []Attachme
 			Message:     first,
 			MessageID:   first.ID,
 			ProviderIDs: allIDs,
+			Deliveries:  []TargetDeliveryOutcome{td},
 		}, nil
 	}
 
 	if !reachedPeer(state, sendRes.IDs, sendRes.ProviderThreadID) {
-		if cmdErr != nil {
-			return nil, cmdErr
+		td := TargetDeliveryOutcome{
+			ChannelID: known.ChannelID,
+			Target:    raw,
+			Status:    state,
 		}
-		return &SendOutcome{Status: state, Target: raw}, nil
+		if cmdErr != nil {
+			td.ErrorCode = cmdErr.Code
+			td.ErrorMessage = cmdErr.Message
+			cp := *cmdErr
+			cp.Deliveries = []TargetDeliveryOutcome{td}
+			return nil, &cp
+		}
+		return &SendOutcome{Status: state, Target: raw, Deliveries: []TargetDeliveryOutcome{td}}, nil
 	}
 
 	// Delivery reached the peer without per-part callbacks — persist auto-approved DM conversation

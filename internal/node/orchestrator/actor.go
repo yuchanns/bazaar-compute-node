@@ -143,8 +143,18 @@ func (ar *agentRuntime) actorKeyForConversation(convID, routeKey string) (actorI
 func (ar *agentRuntime) hasPrimaryHarnessRunning() bool {
 	ar.mu.Lock()
 	defer ar.mu.Unlock()
+	primaryID := ""
+	for _, hc := range ar.cfg.Harnesses {
+		if hc.IsEnabled() {
+			primaryID = hc.ID
+			break
+		}
+	}
+	if primaryID == "" {
+		return false
+	}
 	for _, slot := range ar.harnesses {
-		if slot != nil && slot.priority == 0 && !slot.stopping.Load() && slot.adapter != nil {
+		if slot != nil && slot.cfg.ID == primaryID && !slot.stopping.Load() && slot.adapter != nil {
 			return true
 		}
 	}
@@ -1007,6 +1017,14 @@ func (ar *agentRuntime) handleApprovalRequest(actorID string, slot *harnessSlot,
 			cctx, cancel := context.WithTimeout(storage.WithRouteMeta(context.Background(), primary.routeMeta), 5*time.Second)
 			_ = chAdapter.CancelInteraction(cctx, promptID, "cancelled")
 			cancel()
+			return
+		}
+		if !d.approved && d.reason == "session_closed" {
+			cleanupApproval()
+			cctx, cancel := context.WithTimeout(storage.WithRouteMeta(context.Background(), primary.routeMeta), 5*time.Second)
+			_ = chAdapter.CancelInteraction(cctx, promptID, "session_closed")
+			cancel()
+			respond("deny", "Session closed before approval was decided.")
 			return
 		}
 		if d.approved && slices.Contains(scopes, d.scope) {

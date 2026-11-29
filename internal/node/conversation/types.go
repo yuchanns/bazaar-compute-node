@@ -41,12 +41,26 @@ func NormalizeReviewStatus(raw string) (string, error) {
 	}
 }
 
+// TargetDeliveryOutcome records one per-conversation delivery outcome inside a SendOutcome
+// or failed multi-target CommandError so callers and audit listeners observe every target.
+type TargetDeliveryOutcome struct {
+	ConversationID string   `json:"conversationId,omitempty"`
+	ChannelID      string   `json:"channelId,omitempty"`
+	Target         string   `json:"target"`
+	Status         string   `json:"status"`
+	MessageID      string   `json:"messageId,omitempty"`
+	ProviderIDs    []string `json:"providerIds,omitempty"`
+	ErrorCode      string   `json:"errorCode,omitempty"`
+	ErrorMessage   string   `json:"errorMessage,omitempty"`
+}
+
 // CommandError mirrors 0.3 CommandDispatchError with stable error code, draft flag, and recovery hint.
 type CommandError struct {
 	Code       string
 	Message    string
 	DraftSaved bool
 	NextAction string
+	Deliveries []TargetDeliveryOutcome
 }
 
 func (e *CommandError) Error() string { return e.Message }
@@ -237,16 +251,17 @@ type SendInput struct {
 
 // SendOutcome describes the result of SendMessage (delivery success, freshness hold, or delivery error).
 type SendOutcome struct {
-	Status        string         `json:"status"` // sent | queued | freshness_hold | partial | unknown | failed
-	Target        string         `json:"target"`
-	Message       *Message       `json:"message,omitempty"`
-	MessageID     string         `json:"messageId,omitempty"`
-	ProviderIDs   []string       `json:"providerIds,omitempty"`
-	FreshnessHold *FreshnessHold `json:"freshnessHold,omitempty"`
-	ErrorCode     string         `json:"errorCode,omitempty"`
-	ErrorMessage  string         `json:"errorMessage,omitempty"`
-	NextAction    string         `json:"nextAction,omitempty"`
-	DraftSaved    bool           `json:"draftSaved,omitempty"`
+	Status        string                  `json:"status"` // sent | queued | freshness_hold | partial | unknown | failed
+	Target        string                  `json:"target"`
+	Message       *Message                `json:"message,omitempty"`
+	MessageID     string                  `json:"messageId,omitempty"`
+	ProviderIDs   []string                `json:"providerIds,omitempty"`
+	Deliveries    []TargetDeliveryOutcome `json:"deliveries,omitempty"`
+	FreshnessHold *FreshnessHold          `json:"freshnessHold,omitempty"`
+	ErrorCode     string                  `json:"errorCode,omitempty"`
+	ErrorMessage  string                  `json:"errorMessage,omitempty"`
+	NextAction    string                  `json:"nextAction,omitempty"`
+	DraftSaved    bool                    `json:"draftSaved,omitempty"`
 }
 
 // RecordInboundResult describes the persisted outcome of an inbound channel event.

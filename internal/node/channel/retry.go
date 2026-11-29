@@ -81,19 +81,34 @@ func SendWithRetry(
 		}
 
 		sawPart := false
+		attemptCtx, cancelAttempt := context.WithCancelCause(ctx)
+		opTimer := time.AfterFunc(policy.AttemptTimeout, func() {
+			cancelAttempt(context.DeadlineExceeded)
+		})
 		attemptReq := req
 		if origCB := req.OnDelivery; origCB != nil {
-			attemptReq.OnDelivery = func(part DeliveredPart) {
+			attemptReq.OnDelivery = func(part DeliveredPart) error {
 				if partReachedPeer(part) {
 					sawPart = true
 				}
-				origCB(part)
+				cbErr := origCB(part)
+				if cbErr != nil {
+					cancelAttempt(cbErr)
+					return cbErr
+				}
+				// 0.3 parity (sending.py:127-140): each sequential operation/part receives its own
+				// AttemptTimeout budget; once part i completes and persists, reset the timer for part i+1.
+				opTimer.Reset(policy.AttemptTimeout)
+				return nil
 			}
 		}
 
-		attemptCtx, cancel := context.WithTimeout(ctx, policy.AttemptTimeout)
 		res, err := sendFn(attemptCtx, attemptReq)
-		cancel()
+		opTimer.Stop()
+		cancelAttempt(nil)
+		if err != nil && errors.Is(err, context.Canceled) && errors.Is(context.Cause(attemptCtx), context.DeadlineExceeded) {
+			err = context.DeadlineExceeded
+		}
 		lastRes, lastErr = res, err
 		if err == nil {
 			return res, nil
@@ -135,18 +150,20 @@ func classifyRetryableSendError(parentCtx context.Context, err error) (bool, tim
 	if err == nil || parentCtx.Err() != nil {
 		return false, 0
 	}
-	// Never retry partial or unknown delivery outcomes (0.3 sending.py).
+	// Never retry partial or unknown delivery outcomes (0.3 sending.py:139-160).
 	if _, ok := errors.AsType[*SendOutcomeError](err); ok {
 		return false, 0
 	}
+	// Only retry failures explicitly confirmed retryable (not_sent before reaching the peer,
+	// or an idempotent upstream operation). Unclassified transport/timeout errors on
+	// non-idempotent sends are uncertain and MUST NOT be retried blindly.
 	if failedErr, ok := errors.AsType[*SendFailedError](err); ok {
 		if !failedErr.Retryable {
 			return false, 0
 		}
 		return true, time.Duration(max(int64(0), failedErr.RetryAfterMs)) * time.Millisecond
 	}
-	// Untyped transport/deadline errors while parent ctx is still alive are retryable.
-	return true, 0
+	return false, 0
 }
 
 func jitterUpTo(maxDelay time.Duration) time.Duration {

@@ -86,10 +86,10 @@ type SendRequest struct {
 	ReplyToID       string              `json:"replyToId,omitempty"`
 	AttachmentIDs   []string            `json:"attachmentIds,omitempty"`
 	AttachmentPaths []string            `json:"attachmentPaths,omitempty"`
-	AttemptID       string              `json:"attemptId,omitempty"`
-	TimeoutMs       int64               `json:"timeoutMs,omitempty"`
-	Meta            map[string]any      `json:"meta,omitempty"`
-	OnDelivery      func(DeliveredPart) `json:"-"`
+	AttemptID       string                    `json:"attemptId,omitempty"`
+	TimeoutMs       int64                     `json:"timeoutMs,omitempty"`
+	Meta            map[string]any            `json:"meta,omitempty"`
+	OnDelivery      func(DeliveredPart) error `json:"-"`
 }
 
 // SendResult is returned by a channel plugin's send() export.
@@ -279,27 +279,54 @@ func (a *Adapter) Connect(ctx context.Context, onEvent func(InboundEvent)) error
 // Send delivers a message through the channel plugin.
 func (a *Adapter) Send(ctx context.Context, req SendRequest) (SendResult, error) {
 	var (
-		raw any
-		err error
+		raw        any
+		err        error
+		persistMu  sync.Mutex
+		persistErr error
 	)
 	if req.OnDelivery != nil {
 		cb := req.OnDelivery
-		raw, err = a.inst.CallWithCallback(ctx, "send", func(rawPart any) {
+		callCtx, cancelCall := context.WithCancel(ctx)
+		defer cancelCall()
+		raw, err = a.inst.CallWithCallbackE(callCtx, "send", func(rawPart any) error {
 			var part DeliveredPart
 			if decodeAny(rawPart, &part) != nil {
-				return
+				return nil
 			}
 			if part.Error != "" {
 				part.Error = a.inst.Redact(part.Error)
 			}
-			cb(part)
+			if cbErr := cb(part); cbErr != nil {
+				persistMu.Lock()
+				if persistErr == nil {
+					persistErr = cbErr
+				}
+				persistMu.Unlock()
+				cancelCall()
+				return cbErr
+			}
+			return nil
 		}, structToMap(req))
 	} else {
 		raw, err = a.inst.Call(ctx, "send", structToMap(req))
 	}
 	if err != nil {
+		persistMu.Lock()
+		pErr := persistErr
+		persistMu.Unlock()
+		if pErr != nil {
+			return SendResult{Status: "failed", Error: pErr.Error()}, pErr
+		}
 		redacted := a.inst.Redact(err.Error())
-		return SendResult{Status: "failed", Error: redacted}, errors.New(redacted)
+		// 0.3 parity (sending.py:139-145): an unclassified exception, connection reset,
+		// or timeout thrown during a non-idempotent send() has unknown delivery state
+		// and MUST NOT be blindly retried by the host.
+		return SendResult{Status: "unknown", Error: redacted}, &SendOutcomeError{
+			Code:       "SEND_UNKNOWN",
+			Status:     "unknown",
+			Message:    redacted,
+			NextAction: "Delivery outcome is unknown. Do not blindly retry the complete send command; confirm whether the message arrived before retrying.",
+		}
 	}
 	var res SendResult
 	if err := decodeAny(raw, &res); err != nil {

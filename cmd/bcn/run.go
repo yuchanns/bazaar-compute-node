@@ -8,6 +8,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -59,6 +60,20 @@ func newRunCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {
 			signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 			defer signal.Stop(sigCh)
 
+			// Cancel ctx immediately if SIGINT/SIGTERM arrives during startup as well as steady-state run.
+			var gotSig atomic.Value
+			sigWatchDone := make(chan struct{})
+			defer close(sigWatchDone)
+			go func() {
+				select {
+				case sig := <-sigCh:
+					gotSig.Store(sig)
+					cancelRun()
+				case <-sigWatchDone:
+				case <-ctx.Done():
+				}
+			}()
+
 			db, err := cmdsqlite.OpenBCN(ctx, filepath.Join(home, "node.sqlite3"))
 			if err != nil {
 				return err
@@ -94,6 +109,11 @@ func newRunCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {
 			defer func() { _ = node.Close() }()
 
 			if err := node.Start(ctx); err != nil {
+				if sig, _ := gotSig.Load().(os.Signal); sig == os.Interrupt {
+					return &exitCodeError{code: 130}
+				} else if sig == syscall.SIGTERM {
+					return nil
+				}
 				return err
 			}
 
@@ -103,10 +123,7 @@ func newRunCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {
 			ui := newCLIUI(env, cmd.OutOrStdout())
 			printRunSummary(ui, home, logCfg.Dir, node)
 
-			var gotSig os.Signal
 			select {
-			case gotSig = <-sigCh:
-				cancelRun()
 			case <-node.ShutdownChan():
 				cancelRun()
 			case <-ctx.Done():
@@ -116,7 +133,7 @@ func newRunCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {
 			defer cancel()
 			_ = node.Stop(shutdownCtx)
 			// 0.3 parity (run_cases.py:57): SIGTERM and graceful RPC shutdown exit 0; SIGINT exits non-zero.
-			if gotSig == os.Interrupt {
+			if sig, _ := gotSig.Load().(os.Signal); sig == os.Interrupt {
 				return &exitCodeError{code: 130}
 			}
 			return nil
