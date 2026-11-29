@@ -183,7 +183,7 @@ func TestPluginOutdatedCLI(t *testing.T) {
 	}
 
 	homePre := t.TempDir()
-	storePre := plugin.NewPackageStore(homePre, plugin.HostNode, "0.4.0")
+	storePre := plugin.NewPackageStore(homePre, plugin.HostNode, HostVersion)
 	_, stable100Bytes, stable100SHA := buildOutdatedZip(t, "br-pre", "1.0.0")
 	zipRC1, _, _ := buildOutdatedZip(t, "br-pre", "1.1.0-rc.1")
 	_, rc2Bytes, rc2SHA := buildOutdatedZip(t, "br-pre", "1.1.0-rc.2")
