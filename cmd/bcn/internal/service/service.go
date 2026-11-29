@@ -40,8 +40,8 @@ const (
 	windowsStopInterval = 50 * time.Millisecond
 	windowsStopTimeout  = 10 * time.Second
 
-	defaultWindowsLogMaxBytes      int64 = 20 * 1024 * 1024 // 20 MiB
-	defaultWindowsLogRetentionDays       = 7
+	defaultServiceLogMaxBytes      int64 = 20 * 1024 * 1024 // 20 MiB
+	defaultServiceLogRetentionDays       = 7
 )
 
 var (
@@ -148,16 +148,27 @@ func RenderLaunchdPlist(spec Spec, wrapperPath string) (string, error) {
 	if strings.TrimSpace(logDir) == "" {
 		logDir = filepath.Join(spec.HomeDir, "logs")
 	}
+	logMaxBytes := spec.LogMaxBytes
+	if logMaxBytes <= 0 {
+		logMaxBytes = defaultServiceLogMaxBytes
+	}
+	logRetentionDays := spec.LogRetentionDays
+	if logRetentionDays <= 0 {
+		logRetentionDays = defaultServiceLogRetentionDays
+	}
 	data := map[string]string{
-		"ManagedMarker": xmlEscape(ManagedMarker),
-		"Label":         xmlEscape(LaunchdLabel),
-		"WrapperPath":   xmlEscape(wrapperPath),
-		"BinaryPath":    xmlEscape(spec.BinaryPath),
-		"HomeDir":       xmlEscape(spec.HomeDir),
-		"EnvFile":       xmlEscape(spec.EnvFile),
-		"Config":        xmlEscape(spec.Config),
-		"StdoutLog":     xmlEscape(filepath.Join(logDir, "service.out.log")),
-		"StderrLog":     xmlEscape(filepath.Join(logDir, "service.err.log")),
+		"ManagedMarker":    xmlEscape(ManagedMarker),
+		"Label":            xmlEscape(LaunchdLabel),
+		"WrapperPath":      xmlEscape(wrapperPath),
+		"BinaryPath":       xmlEscape(spec.BinaryPath),
+		"HomeDir":          xmlEscape(spec.HomeDir),
+		"LogDir":           xmlEscape(logDir),
+		"LogMaxBytes":      strconv.FormatInt(logMaxBytes, 10),
+		"LogRetentionDays": strconv.Itoa(logRetentionDays),
+		"EnvFile":          xmlEscape(spec.EnvFile),
+		"Config":           xmlEscape(spec.Config),
+		"StdoutLog":        xmlEscape(filepath.Join(logDir, "service.out.log")),
+		"StderrLog":        xmlEscape(filepath.Join(logDir, "service.err.log")),
 	}
 	return executeServiceTemplate("launchd.plist.tmpl", data)
 }
@@ -203,11 +214,11 @@ func RenderWindowsWrapper(spec Spec) ([]byte, error) {
 	}
 	logMaxBytes := spec.LogMaxBytes
 	if logMaxBytes <= 0 {
-		logMaxBytes = defaultWindowsLogMaxBytes
+		logMaxBytes = defaultServiceLogMaxBytes
 	}
 	logRetentionDays := spec.LogRetentionDays
 	if logRetentionDays <= 0 {
-		logRetentionDays = defaultWindowsLogRetentionDays
+		logRetentionDays = defaultServiceLogRetentionDays
 	}
 	args := []string{"run", "--home", spec.HomeDir}
 	if strings.TrimSpace(spec.Config) != "" {

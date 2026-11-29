@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -47,6 +48,9 @@ func newRunCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {
 				return fmt.Errorf("open node log: %w", err)
 			}
 			defer func() { _ = logCloser.Close() }()
+			prevDefaultLogger := slog.Default()
+			slog.SetDefault(nodeLogger)
+			defer slog.SetDefault(prevDefaultLogger)
 
 			ctx, stopSig := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stopSig()

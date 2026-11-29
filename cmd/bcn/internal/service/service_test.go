@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf16"
 
 	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/service"
@@ -69,7 +70,7 @@ func TestServiceTemplatesAndEnvFile(t *testing.T) {
 	}
 	if strings.Contains(wrapper, "\r") ||
 		!strings.HasPrefix(wrapper, "#!/bin/sh\n") ||
-		!strings.Contains(wrapper, `exec "$executable" run --home "$directory" "$@"`) ||
+		!strings.Contains(wrapper, `exec "$executable" run --home "$directory" --env-file "$env_file" "$@"`) ||
 		strings.Contains(wrapper, "supervise") ||
 		!service.IsManagedContent([]byte(wrapper)) {
 		t.Fatalf("unexpected launchd wrapper:\n%q", wrapper)
@@ -87,6 +88,12 @@ func TestServiceTemplatesAndEnvFile(t *testing.T) {
 		"<string>" + wrapperPath + "</string>",
 		"<key>BCN_EXECUTABLE</key>",
 		"<string>/usr/local/bin/bcn</string>",
+		"<key>BCN_LOG_DIR</key>",
+		"<string>/home/alice/.bcn/logs</string>",
+		"<key>BCN_LOG_MAX_BYTES</key>",
+		"<string>10485760</string>",
+		"<key>BCN_LOG_RETENTION_DAYS</key>",
+		"<string>14</string>",
 		"<key>BCN_ENV_FILE</key>",
 		"<string>/home/alice/.config/bcn/runtime.env</string>",
 		"<string>--config</string>",
@@ -302,7 +309,8 @@ func TestLaunchdWrapperExecutesBinaryAndProtectsHomeAndExecutable(t *testing.T) 
 	}
 	dir := t.TempDir()
 	home := filepath.Join(dir, "my home")
-	if err := os.MkdirAll(home, 0o700); err != nil {
+	logDir := filepath.Join(home, "custom logs")
+	if err := os.MkdirAll(logDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 
@@ -316,14 +324,38 @@ func TestLaunchdWrapperExecutesBinaryAndProtectsHomeAndExecutable(t *testing.T) 
 	}
 
 	binPath := filepath.Join(dir, "fake bcn")
-	binScript := "#!/bin/sh\nprintf 'args=%s|home=%s|var=%s|envfile=%s\\n' \"$*\" \"$BCN_HOME\" \"${LAUNCHD_TEST_VAR:-}\" \"${BCN_ENV_FILE:-unset}\"\n"
+	binScript := "#!/bin/sh\nprintf 'args=%s|home=%s|envfile=%s\\n' \"$*\" \"$BCN_HOME\" \"${BCN_ENV_FILE:-unset}\"\n"
 	if err := os.WriteFile(binPath, []byte(binScript), 0o700); err != nil {
 		t.Fatal(err)
 	}
 
+	// Include a literal `$UNSET_TOKEN_SUFFIX` value that would fail under POSIX `set -u` sourcing,
+	// verifying launchd.sh delegates env parsing to `bcn run --env-file` cleanly.
 	envPath := filepath.Join(dir, "runtime.env")
-	envBody := "LAUNCHD_TEST_VAR=from-env-file\nBCN_HOME=/should/be/ignored\nBCN_EXECUTABLE=/nonexistent/hijack\n"
+	envBody := "API_TOKEN=\"prefix$UNSET_TOKEN_SUFFIX\"\nBCN_HOME=/should/be/ignored\nBCN_EXECUTABLE=/nonexistent/hijack\n"
 	if err := os.WriteFile(envPath, []byte(envBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	parsedEnv, err := service.ParseEnvFile(envPath)
+	if err != nil || parsedEnv["API_TOKEN"] != "prefix$UNSET_TOKEN_SUFFIX" {
+		t.Fatalf("ParseEnvFile literal $ token failed: env=%+v err=%v", parsedEnv, err)
+	}
+
+	// Seed an oversized service.out.log, an expired archive (must be pruned), and an unrelated file (must survive).
+	stdoutLog := filepath.Join(logDir, "service.out.log")
+	expiredArchive := filepath.Join(logDir, "service.out.2020-01-01T00-00-00.1.log")
+	keepFile := filepath.Join(logDir, "keep.txt")
+	if err := os.WriteFile(stdoutLog, []byte(strings.Repeat("x", 64)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(expiredArchive, []byte("expired\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().AddDate(0, 0, -10)
+	if err := os.Chtimes(expiredArchive, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keepFile, []byte("keep\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -333,14 +365,32 @@ func TestLaunchdWrapperExecutesBinaryAndProtectsHomeAndExecutable(t *testing.T) 
 		"BCN_HOME="+home,
 		"BCN_EXECUTABLE="+binPath,
 		"BCN_ENV_FILE="+envPath,
+		"BCN_LOG_DIR="+logDir,
+		"BCN_LOG_MAX_BYTES=32",
+		"BCN_LOG_RETENTION_DAYS=3",
 	)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("launchd wrapper failed: %v\n%s", err, string(out))
 	}
-	want := "args=run --home " + home + " --config " + cfgPath + "|home=" + home + "|var=from-env-file|envfile=unset"
-	if got := strings.TrimSpace(string(out)); got != want {
-		t.Fatalf("launchd wrapper output:\n got: %q\nwant: %q", got, want)
+
+	if _, err := os.Stat(expiredArchive); !os.IsNotExist(err) {
+		t.Fatalf("expected expired archive %s to be pruned, stat err=%v", expiredArchive, err)
+	}
+	if _, err := os.Stat(keepFile); err != nil {
+		t.Fatalf("expected companion file %s to be preserved: %v", keepFile, err)
+	}
+	rotated, err := filepath.Glob(filepath.Join(logDir, "service.out.*.log"))
+	if err != nil || len(rotated) != 1 {
+		t.Fatalf("expected 1 rotated service.out archive, got %v (err=%v)", rotated, err)
+	}
+	freshOut, err := os.ReadFile(stdoutLog)
+	if err != nil {
+		t.Fatalf("read rotated fresh service.out.log: %v", err)
+	}
+	want := "args=run --home " + home + " --env-file " + envPath + " --config " + cfgPath + "|home=" + home + "|envfile=unset"
+	if got := strings.TrimSpace(string(freshOut)); got != want {
+		t.Fatalf("launchd wrapper stdout log:\n got: %q\nwant: %q", got, want)
 	}
 }
 
