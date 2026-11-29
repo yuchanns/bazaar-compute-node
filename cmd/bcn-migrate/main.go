@@ -106,7 +106,6 @@ func NewRootCmd(in io.Reader, out, errOut io.Writer) *cobra.Command {
 				ToDir:            toDir,
 				SourceDBPath:     sourceDB,
 				EnvFile:          envFile,
-				TargetDBPath:     boot.DBResolver.DSN,
 				TargetConfigPath: boot.ConfigSource.Path,
 				BootstrapPath:    bootstrapPath,
 				AgentID:          agentID,
@@ -170,7 +169,7 @@ func NewRootCmd(in io.Reader, out, errOut io.Writer) *cobra.Command {
 	cmd.Flags().StringVar(&fromDir, "from", "", "Source 0.2/0.3 BCN directory (defaults to --home / ~/.bcn)")
 	cmd.Flags().StringVar(&sourceDB, "source-db", "", "Optional explicit source SQLite database file (defaults to sqlite.name from 0.3 config.toml or <from>/bcn.sqlite3)")
 	cmd.Flags().StringVar(&envFile, "env-file", "", "Optional 0.3 .env / runtime.env file to expand *_env credentials into 0.4 config.toml (when omitted, *_env options are preserved as-is)")
-	cmd.Flags().StringVar(&bootstrapPath, "bootstrap", "", "Optional path to 0.4 bootstrap.toml selecting the destination database")
+	cmd.Flags().StringVar(&bootstrapPath, "bootstrap", "", "Optional path to 0.4 bootstrap.toml selecting the destination config path")
 	cmd.Flags().StringVar(&agentID, "agent-id", "", "Optional owning destination agent ID for v0.2 databases when multiple agents are configured")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Inspect source data and print migration summary without writing anything")
 	cmd.Flags().BoolVar(&dbOnly, "db-only", false, "Import SQLite history/reminders only; skip config.toml migration")

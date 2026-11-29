@@ -35,9 +35,8 @@ mode = "session"
 	}
 
 	customCfgPath := filepath.Join(dstDir, "custom", "agents.toml")
-	customDBPath := filepath.Join(dstDir, "custom", "state.sqlite3")
 	bootPath := filepath.Join(dstDir, "bootstrap.toml")
-	bootContent := "[config_source]\ntype = \"file\"\npath = " + quoteTOMLString(customCfgPath) + "\n\n[db_resolver]\ntype = \"sqlite\"\ndsn = " + quoteTOMLString(customDBPath) + "\n"
+	bootContent := "[config_source]\ntype = \"file\"\npath = " + quoteTOMLString(customCfgPath) + "\n"
 	if err := os.WriteFile(bootPath, []byte(bootContent), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +92,7 @@ mode = "session"
 	}
 
 	bootPath := filepath.Join(dstDir, "bootstrap.toml")
-	bootContent := "[config_source]\ntype = \"file\"\npath = \"settings/agents.toml\"\n\n[db_resolver]\ntype = \"sqlite\"\ndsn = " + quoteTOMLString(filepath.Join(dstDir, "node.sqlite3")) + "\n"
+	bootContent := "[config_source]\ntype = \"file\"\npath = \"settings/agents.toml\"\n"
 	if err := os.WriteFile(bootPath, []byte(bootContent), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -239,9 +238,6 @@ package = "bazaar-contrib-agents"
 	}
 	if boot.ConfigSource.Type != "file" || boot.ConfigSource.Path != sidecarCfgPath {
 		t.Fatalf("expected bootstrap config_source -> %s, got %+v", sidecarCfgPath, boot.ConfigSource)
-	}
-	if boot.DBResolver.Type != "sqlite" || boot.DBResolver.DSN != nodeDBPath {
-		t.Fatalf("expected default sqlite db_resolver -> %s, got %+v", nodeDBPath, boot.DBResolver)
 	}
 	loadedCfg, err := (&config.FileStore{Path: boot.ConfigSource.Path}).Load()
 	if err != nil {

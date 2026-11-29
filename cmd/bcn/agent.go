@@ -906,11 +906,7 @@ func newAgentReviewCmd(env CLIEnv, resolveHome func() (string, error), bootstrap
 		if err != nil {
 			return nil, err
 		}
-		boot, err := bootstrap.Load(home, *bootstrapPath)
-		if err != nil {
-			return nil, err
-		}
-		return openStorageSQLite(ctx, boot.DBResolver.DSN)
+		return openStorageSQLite(ctx, filepath.Join(home, "node.sqlite3"))
 	}
 
 	resolveAgentID := func(ctx context.Context, selector string) (string, error) {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -63,7 +64,7 @@ func newRunCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {
 			ctx, cancelRun := context.WithCancel(sigCtx)
 			defer cancelRun()
 
-			db, err := openBCNSQLite(ctx, boot.DBResolver.DSN)
+			db, err := openBCNSQLite(ctx, filepath.Join(home, "node.sqlite3"))
 			if err != nil {
 				return err
 			}

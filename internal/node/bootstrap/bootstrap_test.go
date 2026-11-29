@@ -12,36 +12,28 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/node/config"
 )
 
-func TestBootstrapFileAndSQLiteCompatAndPluginRejection(t *testing.T) {
+func TestBootstrapFileCompatAndRemovedSectionsRejected(t *testing.T) {
 	home := t.TempDir()
 	bootPath := filepath.Join(home, "bootstrap.toml")
 
-	// Existing local file + sqlite bootstrap.toml (e.g. written by bcn-migrate) continues to load cleanly.
+	// Existing local file bootstrap.toml (e.g. written by bcn-migrate) continues to load cleanly.
 	cfgPath := filepath.Join(home, "config.04.toml")
-	dbPath := filepath.Join(home, "custom.sqlite3")
 	if err := os.WriteFile(bootPath, []byte(`
 [config_source]
 type = "file"
 path = "`+filepath.ToSlash(cfgPath)+`"
-
-[db_resolver]
-type = "sqlite"
-dsn = "`+filepath.ToSlash(dbPath)+`"
 `), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	loaded, err := bootstrap.Load(home, "")
 	if err != nil {
-		t.Fatalf("Load file+sqlite bootstrap: %v", err)
+		t.Fatalf("Load file bootstrap: %v", err)
 	}
 	if loaded.ConfigSource.Type != "file" || loaded.ConfigSource.Path != filepath.ToSlash(cfgPath) {
 		t.Fatalf("unexpected config_source: %+v", loaded.ConfigSource)
 	}
-	if loaded.DBResolver.Type != "sqlite" || loaded.DBResolver.DSN != filepath.ToSlash(dbPath) {
-		t.Fatalf("unexpected db_resolver: %+v", loaded.DBResolver)
-	}
 
-	// Removed plugin config_source / db_resolver and non-SQLite CLI drivers must fail fast with Go SDK guidance.
+	// Removed plugin config_source and [db_resolver] sections must fail fast with Go SDK guidance.
 	for _, tc := range []struct {
 		name    string
 		doc     string
@@ -51,6 +43,11 @@ dsn = "`+filepath.ToSlash(dbPath)+`"
 			name:    "plugin_config_source",
 			doc:     "[config_source]\ntype = \"plugin\"\nplugin = \"my-cfg\"\n",
 			wantSub: "bcn.WithConfigSource",
+		},
+		{
+			name:    "sqlite_db_resolver_rejected",
+			doc:     "[db_resolver]\ntype = \"sqlite\"\ndsn = \"custom.sqlite3\"\n",
+			wantSub: "bcn.WithDBSource",
 		},
 		{
 			name:    "plugin_db_resolver",

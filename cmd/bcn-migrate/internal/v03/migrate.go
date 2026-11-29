@@ -42,7 +42,6 @@ type Options struct {
 	ToDir            string
 	SourceDBPath     string            // optional explicit source sqlite3 path (defaults to sqlite.name from config.toml or <FromDir>/bcn.sqlite3)
 	EnvFile          string            // optional 0.3 .env / runtime.env file; when non-empty, expands *_env credentials into 0.4 config.toml (otherwise *_env options are preserved)
-	TargetDBPath     string            // optional explicit destination sqlite3 path (defaults to <ToDir>/node.sqlite3)
 	TargetConfigPath string            // optional explicit destination config.toml path (e.g. from bootstrap.toml)
 	BootstrapPath    string            // optional explicit destination bootstrap.toml path (defaults to <ToDir>/bootstrap.toml)
 	AgentID          string            // optional owning agent ID for v0.2 databases when multiple agents are configured
@@ -225,10 +224,7 @@ func migrateDatabase(
 	report *Report,
 	reviewReplies map[string]string,
 ) error {
-	dstDSN := strings.TrimSpace(opts.TargetDBPath)
-	if dstDSN == "" {
-		dstDSN = filepath.Join(toDir, "node.sqlite3")
-	}
+	dstDSN := filepath.Join(toDir, "node.sqlite3")
 	// Refuse any SQLite destination that aliases the migration source (including symlink aliases)
 	// BEFORE opening read-write or running migrations, preserving guaranteed 0.3 rollback safety.
 	if err := ensureDistinctSQLiteTarget(srcDBPath, dstDSN); err != nil {

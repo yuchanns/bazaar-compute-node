@@ -33,7 +33,6 @@ type Bootstrap struct {
 	LogLevel     string          `toml:"log_level"`
 	Logging      LoggingConfig   `toml:"logging"`
 	ConfigSource ComponentConfig `toml:"config_source"`
-	DBResolver   ComponentConfig `toml:"db_resolver"`
 }
 
 // LoggingConfig configures CLI rotating local log files (daily + size-capped).
@@ -126,16 +125,13 @@ func ParseByteSize(raw string) (int64, error) {
 	return int64(bytes), nil
 }
 
-// ComponentConfig configures local file config.toml or SQLite database path in bootstrap.toml.
+// ComponentConfig configures the local file config.toml path in bootstrap.toml.
 type ComponentConfig struct {
-	Type    string         `toml:"type"`
-	Plugin  string         `toml:"plugin,omitempty"`
-	DSN     string         `toml:"dsn,omitempty"`
-	Path    string         `toml:"path,omitempty"`
-	Options map[string]any `toml:"options,omitempty"`
+	Type string `toml:"type"`
+	Path string `toml:"path,omitempty"`
 }
 
-// Default returns zero-config local defaults (file config.toml + sqlite node.sqlite3 + rotating logs under <home>/logs).
+// Default returns zero-config local defaults (file config.toml + rotating logs under <home>/logs).
 func Default(homeDir string) Bootstrap {
 	return Bootstrap{
 		LogLevel: "info",
@@ -150,16 +146,13 @@ func Default(homeDir string) Bootstrap {
 			Type: "file",
 			Path: filepath.Join(homeDir, "config.toml"),
 		},
-		DBResolver: ComponentConfig{
-			Type: "sqlite",
-			DSN:  filepath.Join(homeDir, "node.sqlite3"),
-		},
 	}
 }
 
 // Load reads <home>/bootstrap.toml if present, falling back to zero-config local defaults.
-// Standalone CLI bootstrap supports local file config.toml and SQLite only; custom config
-// sources, external databases, and dynamic routing are configured via the Go SDK (package bcn).
+// Standalone CLI bootstrap supports local file config.toml and logging only (SQLite always
+// lives at <home>/node.sqlite3); custom config sources, external databases, and dynamic routing
+// are configured via the Go SDK (package bcn).
 func Load(homeDir, overridePath string) (Bootstrap, error) {
 	def := Default(homeDir)
 	p := strings.TrimSpace(overridePath)
@@ -244,20 +237,8 @@ func Load(homeDir, overridePath string) (Bootstrap, error) {
 		return Bootstrap{}, fmt.Errorf("bootstrap: unsupported config_source type %q (standalone CLI supports \"file\"; use Go SDK bcn.WithConfigSource for custom sources)", cfg.ConfigSource.Type)
 	}
 
-	cfg.DBResolver.Type = strings.ToLower(strings.TrimSpace(cfg.DBResolver.Type))
-	if cfg.DBResolver.Type == "" {
-		cfg.DBResolver.Type = "sqlite"
-	}
-	switch cfg.DBResolver.Type {
-	case "sqlite", "sqlite3":
-		cfg.DBResolver.Type = "sqlite"
-		if strings.TrimSpace(cfg.DBResolver.DSN) == "" {
-			cfg.DBResolver.DSN = def.DBResolver.DSN
-		}
-	case "plugin":
-		return Bootstrap{}, errors.New(`bootstrap: db_resolver type "plugin" is no longer supported; embed bazaar-compute-node as a Go SDK via bcn.WithDBSource instead`)
-	default:
-		return Bootstrap{}, fmt.Errorf("bootstrap: unsupported db_resolver type %q (standalone CLI supports \"sqlite\"; use Go SDK bcn.WithDBSource for custom databases or dynamic routing)", cfg.DBResolver.Type)
+	if md.IsDefined("db_resolver") {
+		return Bootstrap{}, errors.New(`bootstrap: [db_resolver] is not supported in standalone CLI (SQLite is always stored at <home>/node.sqlite3); embed bazaar-compute-node as a Go SDK via bcn.WithDBSource for custom databases`)
 	}
 
 	return cfg, nil
