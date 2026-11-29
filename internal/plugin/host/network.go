@@ -54,6 +54,7 @@ func RegisterHTTPModule(loop *luatask.Loop, ctx context.Context, guard *NetworkG
 				Body             string
 				TimeoutMs        int64
 				MaxResponseBytes int64
+				AllowRedirects   *bool
 			}
 			var optsTbl *moelua.Table
 			first := luatask.Arg(args, 0)
@@ -127,6 +128,13 @@ func RegisterHTTPModule(loop *luatask.Loop, ctx context.Context, guard *NetworkG
 				} else if !mbv.IsNil() {
 					return 0, errors.New("bazaar.http.request: maxResponseBytes must be a number")
 				}
+				if arv := optsTbl.GetString("allowRedirects"); !arv.IsNil() {
+					if !arv.IsBool() {
+						return 0, errors.New("bazaar.http.request: allowRedirects must be a boolean")
+					}
+					b := arv.IsTrue()
+					spec.AllowRedirects = &b
+				}
 			}
 			if strings.TrimSpace(spec.URL) == "" {
 				return 0, errors.New("bazaar.http.request: url is required")
@@ -176,6 +184,11 @@ func RegisterHTTPModule(loop *luatask.Loop, ctx context.Context, guard *NetworkG
 				}
 
 				client := guard.NewHTTPClient(timeout)
+				if spec.AllowRedirects != nil && !*spec.AllowRedirects {
+					client.CheckRedirect = func(*http.Request, []*http.Request) error {
+						return http.ErrUseLastResponse
+					}
+				}
 				resp, err := client.Do(httpReq)
 				if err != nil {
 					luatask.ResolveErr(resolve, fmt.Errorf("bazaar.http.request: %w", err))

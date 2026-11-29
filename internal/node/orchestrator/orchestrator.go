@@ -1028,7 +1028,7 @@ func (o *Orchestrator) handleChannelEvent(ar *agentRuntime, slot *channelSlot, e
 				}
 				if strings.TrimSpace(replyText) != "" {
 					ar.wg.Go(func() {
-						o.sendReviewReplyWithRetry(ctx, ar, slot, rec.Conversation.DeliveryTarget(), rec.Message.ProviderMsgID, replyText)
+						o.sendReviewReplyWithRetry(ctx, ar, slot, rec.Conversation.DeliveryTarget(), rec.Conversation.Kind, rec.Message.ProviderMsgID, replyText)
 					})
 				}
 			}
@@ -1130,7 +1130,7 @@ func (o *Orchestrator) materializeAttachments(ctx context.Context, ar *agentRunt
 	}
 }
 
-func (o *Orchestrator) sendReviewReplyWithRetry(ctx context.Context, ar *agentRuntime, slot *channelSlot, target, replyToID, body string) {
+func (o *Orchestrator) sendReviewReplyWithRetry(ctx context.Context, ar *agentRuntime, slot *channelSlot, target, targetKind, replyToID, body string) {
 	delay := 500 * time.Millisecond
 	for attempt := 0; attempt < defaultReviewReplyAttempts; attempt++ {
 		if ctx.Err() != nil {
@@ -1143,12 +1143,18 @@ func (o *Orchestrator) sendReviewReplyWithRetry(ctx context.Context, ar *agentRu
 		if ad == nil || stopping {
 			return
 		}
+		meta := storage.RouteMetaToAnyMap(storage.RouteMetaFromContext(ctx))
+		if meta == nil {
+			meta = make(map[string]any, 1)
+		}
+		meta["reviewReply"] = true
 		sctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		_, err := ad.Send(sctx, channel.SendRequest{
-			Target:    target,
-			Body:      body,
-			ReplyToID: replyToID,
-			Meta:      storage.RouteMetaToAnyMap(storage.RouteMetaFromContext(ctx)),
+			Target:     target,
+			TargetKind: targetKind,
+			Body:       body,
+			ReplyToID:  replyToID,
+			Meta:       meta,
 		})
 		cancel()
 		if err == nil {

@@ -633,8 +633,15 @@ func TestEndToEndReviewApprovalNoticeBCCSendAndUsage(t *testing.T) {
 	waitUntil(t, 4*time.Second, func() bool {
 		return len(chSrv.sentList()) >= 1
 	}, "review reply sent to unapproved DM")
-	if got := chSrv.sentList()[0]["body"]; got != "Pending approval, hang tight!" {
+	sent0 := chSrv.sentList()[0]
+	if got := sent0["body"]; got != "Pending approval, hang tight!" {
 		t.Fatalf("unexpected review reply: %v", got)
+	}
+	if got := sent0["targetKind"]; got != "dm" {
+		t.Fatalf("expected review reply targetKind=dm, got %v", got)
+	}
+	if meta, _ := sent0["meta"].(map[string]any); meta["reviewReply"] != true {
+		t.Fatalf("expected review reply meta.reviewReply=true, got %+v", sent0["meta"])
 	}
 	if len(harnSrv.turnList()) != 0 {
 		t.Fatalf("expected 0 harness turns for unapproved conversation, got %d", len(harnSrv.turnList()))

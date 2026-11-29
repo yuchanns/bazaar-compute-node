@@ -1,7 +1,13 @@
 package host_test
 
 import (
+	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/md5"
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -579,5 +586,184 @@ tag = "string"
 	res := raw.(map[string]any)
 	if res["getStr"] != "9007199254740993" || res["queryStr"] != "9007199254740993" || res["exactEq"] != true {
 		t.Fatalf("64-bit integer lost precision across MemoryCollectionStore round-trip: %+v", res)
+	}
+}
+
+func TestAttachmentsDecryptReadChunkHashAndNoRedirect(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	key := []byte("0123456789abcdef0123456789abcdef") // 32 bytes (AES-256)
+	iv := key[:16]
+	plaintext := bytes.Repeat([]byte("Encrypted photo bytes for 32-byte PKCS7 padding. "), 200)
+	padLen := 32 - (len(plaintext) % 32)
+	padded := append(append([]byte(nil), plaintext...), bytes.Repeat([]byte{byte(padLen)}, padLen)...)
+	ciphertext := make([]byte, len(padded))
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cipher.NewCBCEncrypter(block, iv).CryptBlocks(ciphertext, padded)
+
+	wantSHA := sha256.Sum256(plaintext)
+	wantMD5 := md5.Sum(plaintext)
+
+	var sawRedirectTarget atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/encrypted":
+			w.Header().Set("Content-Disposition", `attachment; filename="%E6%B5%8B%E8%AF%95.jpg"`)
+			w.Header().Set("Content-Type", "application/octet-stream")
+			// Stream in uneven chunks to exercise streaming CBC holdback.
+			for off := 0; off < len(ciphertext); off += 777 {
+				end := min(off+777, len(ciphertext))
+				_, _ = w.Write(ciphertext[off:end])
+				if fl, ok := w.(http.Flusher); ok {
+					fl.Flush()
+				}
+			}
+		case "/bad-pad":
+			bad := append([]byte(nil), ciphertext...)
+			bad[len(bad)-1] ^= 0xff
+			_, _ = w.Write(bad)
+		case "/redirect":
+			http.Redirect(w, r, "/secret-sink", http.StatusFound)
+		case "/secret-sink":
+			sawRedirectTarget.Store(true)
+			_, _ = w.Write([]byte("leaked"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	attStore, err := host.NewDiskAttachmentStore(filepath.Join(t.TempDir(), "att"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	inst := startInlinePlugin(
+		t,
+		`
+id = "att-wecom-prim"
+name = "AttWeComPrim"
+kind = "channel"
+version = "0.4.0"
+api_version = 1
+min_host_version = "0.4.0"
+main = "index.lua"
+[permissions]
+network = ["example.com"]
+attachments = true
+`,
+		`
+			local attachments = require("bazaar.attachments")
+			local http = require("bazaar.http")
+			local crypto = require("bazaar.crypto")
+			local M = {}
+			function M.exercise(baseUrl, keyBytes, ivBytes)
+				local meta = attachments.download({
+					url = baseUrl .. "/encrypted",
+					decrypt = {
+						algorithm = "aes-cbc",
+						key = keyBytes,
+						iv = ivBytes,
+						paddingBlockSize = 32,
+					},
+				})
+				local md5Hex = attachments.hash(meta.attachmentId, "md5")
+				local shaHex = attachments.hash(meta.attachmentId, "sha256")
+				local parts = {}
+				local offset = 0
+				while true do
+					local chunk = attachments.readChunk(meta.attachmentId, offset, 1024)
+					if not chunk then
+						break
+					end
+					parts[#parts + 1] = chunk
+					offset = offset + #chunk
+				end
+				local joined = table.concat(parts)
+
+				local badOk = pcall(attachments.download, {
+					url = baseUrl .. "/bad-pad",
+					decrypt = {
+						algorithm = "aes-cbc",
+						key = keyBytes,
+						iv = ivBytes,
+						paddingBlockSize = 32,
+					},
+				})
+				local dlRedirOk = pcall(attachments.download, {
+					url = baseUrl .. "/redirect",
+					headers = { Cookie = "sid=secret" },
+					allowRedirects = false,
+				})
+				local httpRedir = http.request({
+					url = baseUrl .. "/redirect",
+					headers = { Cookie = "sid=secret" },
+					allowRedirects = false,
+				})
+				local enc32 = crypto.aesCbcEncrypt(keyBytes, ivBytes, "hello-32", 32)
+				local dec32 = crypto.aesCbcDecrypt(keyBytes, ivBytes, enc32, 32)
+				return {
+					filename = meta.filename,
+					contentType = meta.contentType,
+					size = meta.size,
+					sha256 = meta.sha256,
+					hashSha256 = shaHex,
+					hashMd5 = md5Hex,
+					cryptoMd5 = crypto.md5(joined),
+					chunkCount = #parts,
+					joinedLen = #joined,
+					badOk = badOk,
+					dlRedirOk = dlRedirOk,
+					httpRedirStatus = httpRedir.status,
+					dec32 = dec32,
+				}
+			end
+			function M.connect() end
+			function M.send() return { status = "sent" } end
+			function M.disconnect() end
+			return M
+		`,
+		plugin.PermissionOverrides{
+			Network:      []string{"127.0.0.1"},
+			PrivateHosts: []string{"127.0.0.1"},
+		},
+		plugin.InstanceConfig{InstanceID: "att-wecom-prim-1", AttachmentStore: attStore},
+	)
+
+	raw, err := inst.Call(ctx, "exercise", srv.URL, string(key), string(iv))
+	if err != nil {
+		t.Fatalf("exercise failed: %v", err)
+	}
+	res := raw.(map[string]any)
+	if res["filename"] != "测试.jpg" {
+		t.Fatalf("expected unescaped filename 测试.jpg, got %v", res["filename"])
+	}
+	if res["contentType"] != "image/jpeg" {
+		t.Fatalf("expected guessed plaintext image/jpeg contentType, got %v", res["contentType"])
+	}
+	if res["sha256"] != hex.EncodeToString(wantSHA[:]) || res["hashSha256"] != hex.EncodeToString(wantSHA[:]) {
+		t.Fatalf("sha256 mismatch: %+v", res)
+	}
+	if res["hashMd5"] != hex.EncodeToString(wantMD5[:]) || res["cryptoMd5"] != hex.EncodeToString(wantMD5[:]) {
+		t.Fatalf("md5 mismatch: %+v", res)
+	}
+	if res["badOk"] != false {
+		t.Fatalf("expected invalid padding download to fail")
+	}
+	if res["dlRedirOk"] != false {
+		t.Fatalf("expected allowRedirects=false attachment download to fail on 302")
+	}
+	if res["httpRedirStatus"] != int64(302) && res["httpRedirStatus"] != float64(302) {
+		t.Fatalf("expected allowRedirects=false http status 302, got %v", res["httpRedirStatus"])
+	}
+	if sawRedirectTarget.Load() {
+		t.Fatalf("allowRedirects=false leaked request to redirect target")
+	}
+	if res["dec32"] != "hello-32" {
+		t.Fatalf("expected 32-byte padded AES-CBC round-trip hello-32, got %v", res["dec32"])
 	}
 }

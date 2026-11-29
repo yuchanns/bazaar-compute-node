@@ -8,6 +8,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hmac"
+	"crypto/md5"
 	"crypto/rand"
 	"crypto/sha1"
 	"crypto/sha256"
@@ -197,10 +198,18 @@ func NewSecretsNamespace(secrets map[string]string, redactor *Redactor) map[stri
 	}
 }
 
-// NewCryptoNamespace exposes host.crypto primitives (SHA-256, HMAC-SHA1/256, AES-GCM/CBC, Base64, Hex, randomBytes).
+// NewCryptoNamespace exposes host.crypto primitives (MD5, SHA-256, HMAC-SHA1/256, AES-GCM/CBC, Base64, Hex, randomBytes).
 // Binary payloads use Lua's native 8-bit binary-safe strings.
 func NewCryptoNamespace(_ *moelua.State) map[string]any {
 	return map[string]any{
+		"md5": moelua.GoFunc1(func(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
+			data, err := luatask.ArgBytes(s, args, 0)
+			if err != nil {
+				return moelua.Nil(), err
+			}
+			sum := md5.Sum(data)
+			return s.TryString(hex.EncodeToString(sum[:]))
+		}),
 		"sha256": moelua.GoFunc1(func(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 			data, err := luatask.ArgBytes(s, args, 0)
 			if err != nil {
@@ -313,6 +322,14 @@ func NewCryptoNamespace(_ *moelua.State) map[string]any {
 			if err != nil {
 				return moelua.Nil(), err
 			}
+			padBlockSize := aes.BlockSize
+			if v := luatask.Arg(args, 3); !v.IsNil() {
+				n, nerr := luatask.ArgNumber(args, 3)
+				if nerr != nil || (n != 16 && n != 32) {
+					return moelua.Nil(), errors.New("host.crypto.aesCbcEncrypt: padBlockSize must be 16 or 32")
+				}
+				padBlockSize = int(n)
+			}
 			block, err := aes.NewCipher(key)
 			if err != nil {
 				return moelua.Nil(), err
@@ -320,7 +337,7 @@ func NewCryptoNamespace(_ *moelua.State) map[string]any {
 			if len(iv) != aes.BlockSize {
 				return moelua.Nil(), errors.New("host.crypto.aesCbcEncrypt: iv must be 16 bytes")
 			}
-			padded := pkcs7Pad(plaintext, aes.BlockSize)
+			padded := pkcs7Pad(plaintext, padBlockSize)
 			out := make([]byte, len(padded))
 			cipher.NewCBCEncrypter(block, iv).CryptBlocks(out, padded)
 			return s.TryString(string(out))
@@ -338,6 +355,14 @@ func NewCryptoNamespace(_ *moelua.State) map[string]any {
 			if err != nil {
 				return moelua.Nil(), err
 			}
+			padBlockSize := aes.BlockSize
+			if v := luatask.Arg(args, 3); !v.IsNil() {
+				n, nerr := luatask.ArgNumber(args, 3)
+				if nerr != nil || (n != 16 && n != 32) {
+					return moelua.Nil(), errors.New("host.crypto.aesCbcDecrypt: padBlockSize must be 16 or 32")
+				}
+				padBlockSize = int(n)
+			}
 			block, err := aes.NewCipher(key)
 			if err != nil {
 				return moelua.Nil(), err
@@ -347,7 +372,7 @@ func NewCryptoNamespace(_ *moelua.State) map[string]any {
 			}
 			out := make([]byte, len(ciphertext))
 			cipher.NewCBCDecrypter(block, iv).CryptBlocks(out, ciphertext)
-			unpadded, err := pkcs7Unpad(out, aes.BlockSize)
+			unpadded, err := pkcs7Unpad(out, padBlockSize)
 			if err != nil {
 				return moelua.Nil(), err
 			}
@@ -418,7 +443,7 @@ func pkcs7Pad(src []byte, blockSize int) []byte {
 }
 
 func pkcs7Unpad(src []byte, blockSize int) ([]byte, error) {
-	if len(src) == 0 || len(src)%blockSize != 0 {
+	if len(src) == 0 || len(src)%aes.BlockSize != 0 {
 		return nil, errors.New("invalid PKCS#7 padding")
 	}
 	pad := int(src[len(src)-1])

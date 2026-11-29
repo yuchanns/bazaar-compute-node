@@ -3169,6 +3169,12 @@ func isThreadProviderKey(providerKey string) bool {
 			return true
 		}
 	}
+	if strings.HasPrefix(key, "wecom:") {
+		parts := strings.Split(key, ":")
+		if len(parts) == 6 && parts[1] != "" && parts[2] == "topic" && parts[3] != "" && parts[4] == "post" && parts[5] != "" {
+			return true
+		}
+	}
 	return false
 }
 
