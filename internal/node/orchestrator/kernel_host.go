@@ -429,25 +429,6 @@ func (h *bcnHostService) Dispatch(actor *spnrt.Actor, msg *spnrt.Message) error 
 		h.reply(actor, source, session, scrubToken(asString(argAt(args, 0)), asString(argAt(args, 1))))
 		return nil
 
-	case "get_idle_timeout":
-		agentID := asString(argAt(args, 0))
-		sec := 0
-		if ar := h.kernel.orch.lookupAgent(agentID); ar != nil {
-			ar.mu.Lock()
-			sec = ar.cfg.IdleTimeoutSeconds
-			ar.mu.Unlock()
-		}
-		h.reply(actor, source, session, sec)
-		return nil
-
-	case "get_steer_debounce_ms":
-		h.reply(actor, source, session, h.kernel.orch.steerDebounce().Milliseconds())
-		return nil
-
-	case "get_turn_timeout_ms":
-		h.reply(actor, source, session, h.kernel.orch.turnTimeout().Milliseconds())
-		return nil
-
 	case "is_slot_stopping":
 		slot := h.kernel.lookupSlot(asUint64(argAt(args, 1)))
 		stopping := slot == nil || slot.stopping.Load() || slot.adapter == nil
@@ -1122,6 +1103,19 @@ func (o *Orchestrator) supervisorSend(cmd string, args ...any) {
 	sendArgs = append(sendArgs, cmd)
 	sendArgs = append(sendArgs, args...)
 	_ = o.spaceNet.Send(kernelSupervisorName, sendArgs...)
+}
+
+func (o *Orchestrator) updateAgentActorConfig(ctx context.Context, agentID string, idleTimeoutSec int) {
+	if o == nil || o.spaceNet == nil || strings.TrimSpace(agentID) == "" {
+		return
+	}
+	uctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_, _ = o.supervisorCall(uctx, "update_agent_config", agentID, map[string]any{
+		"idleTimeoutSec":  idleTimeoutSec,
+		"steerDebounceMs": o.steerDebounce().Milliseconds(),
+		"turnTimeoutMs":   o.turnTimeout().Milliseconds(),
+	})
 }
 
 func (o *Orchestrator) wakeActor(ctx context.Context, agentID, actorID, scopeID string, item wakeupItem) bool {

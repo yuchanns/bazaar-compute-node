@@ -772,6 +772,7 @@ func (o *Orchestrator) reconcileAgentRuntime(ctx context.Context, ar *agentRunti
 	ar.failedChannels = failedChannels
 	ar.cfg = ac
 	ar.mu.Unlock()
+	o.updateAgentActorConfig(ctx, ar.id, ac.IdleTimeoutSeconds)
 	for _, dn := range dupNotices {
 		dupErr := fmt.Sprintf("duplicate bot identity %q already connected on channel %q", dn.identityID, dn.duplicateID)
 		o.logger.Warn("duplicate channel bot identity detected for agent",

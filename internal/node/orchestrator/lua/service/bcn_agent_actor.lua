@@ -10,6 +10,9 @@ local spawn_id = tonumber(...)
 local agent_id = ""
 local actor_id = ""
 local scope_id = ""
+local idle_timeout_sec = 0
+local steer_debounce_ms = 3000
+local turn_timeout_ms = 0
 
 local stopped = false
 local loop_started = false
@@ -243,7 +246,7 @@ local function arm_steer_debounce(my_seq)
 	if my_seq ~= debounce_seq or stopped or not in_turn or #mid_pending == 0 then
 		return
 	end
-	local delay_ms = host_call("get_steer_debounce_ms")
+	local delay_ms = steer_debounce_ms
 	if not delay_ms or delay_ms <= 0 then
 		delay_ms = 3000
 	end
@@ -489,7 +492,7 @@ local function execute_turn(batch)
 				end)
 			end
 
-			local turn_timeout_ms = host_call("get_turn_timeout_ms")
+			local active_turn_timeout_ms = turn_timeout_ms
 			local turn_deadline_ms = 0
 			local turn_tid = nil
 			local function arm_turn_timeout(delay_ms)
@@ -532,9 +535,9 @@ local function execute_turn(batch)
 					end
 				end)
 			end
-			if not cur.finished and not stopped and turn_timeout_ms and turn_timeout_ms > 0 then
-				turn_deadline_ms = (host_call("now_ms") or 0) + turn_timeout_ms
-				arm_turn_timeout(turn_timeout_ms)
+			if not cur.finished and not stopped and active_turn_timeout_ms and active_turn_timeout_ms > 0 then
+				turn_deadline_ms = (host_call("now_ms") or 0) + active_turn_timeout_ms
+				arm_turn_timeout(active_turn_timeout_ms)
 			end
 
 			local start_reconcile_used = false
@@ -782,7 +785,7 @@ local function run_loop()
 	while not stopped do
 		if #pending == 0 then
 			if binding then
-				local idle_sec = host_call("get_idle_timeout", agent_id)
+				local idle_sec = idle_timeout_sec
 				if stopped then
 					break
 				end
@@ -877,7 +880,7 @@ local function run_loop()
 				mid_pending = {}
 			end
 
-			local idle_sec = host_call("get_idle_timeout", agent_id)
+			local idle_sec = idle_timeout_sec
 			working_since_ms = 0
 			working_on = ""
 			if idle_sec and idle_sec > 0 then
@@ -911,16 +914,48 @@ end
 
 local CMD = {}
 
-function CMD.init(a_id, act_id, sc_id)
+local function apply_actor_config(cfg)
+	if type(cfg) ~= "table" then
+		return
+	end
+	if type(cfg.idleTimeoutSec) == "number" then
+		local prev = idle_timeout_sec
+		idle_timeout_sec = cfg.idleTimeoutSec
+		if prev ~= idle_timeout_sec then
+			if idle_timeout_sec > 0 then
+				idle_remaining_ms = idle_timeout_sec * 1000
+			else
+				idle_remaining_ms = 0
+			end
+			if loop_started and (not stopped) and (not in_turn) and binding then
+				cancel_idle_timer()
+				wake_loop()
+			end
+		end
+	end
+	if type(cfg.steerDebounceMs) == "number" and cfg.steerDebounceMs > 0 then
+		steer_debounce_ms = cfg.steerDebounceMs
+	end
+	if type(cfg.turnTimeoutMs) == "number" then
+		turn_timeout_ms = cfg.turnTimeoutMs
+	end
+end
+
+function CMD.init(a_id, act_id, sc_id, cfg)
 	agent_id = a_id or ""
 	actor_id = act_id or ""
 	scope_id = sc_id or ""
-	local idle_sec = host_call("get_idle_timeout", agent_id)
-	if idle_sec and idle_sec > 0 then
-		idle_remaining_ms = idle_sec * 1000
+	apply_actor_config(cfg)
+	if idle_timeout_sec and idle_timeout_sec > 0 then
+		idle_remaining_ms = idle_timeout_sec * 1000
 	end
 	loop_started = true
 	spacenet.fork(run_loop)
+	return true
+end
+
+function CMD.update_config(cfg)
+	apply_actor_config(cfg)
 	return true
 end
 
