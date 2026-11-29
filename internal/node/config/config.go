@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -227,6 +226,13 @@ func ParseTOML(raw []byte) (Config, error) {
 		return Default(), nil
 	}
 	if _, err := toml.Decode(string(raw), &cfg); err != nil {
+		// Detect legacy 0.3 config.toml (`version = "5"` string) and provide an actionable migration hint.
+		var rawDoc map[string]any
+		if _, rawErr := toml.Decode(string(raw), &rawDoc); rawErr == nil {
+			if vs, ok := rawDoc["version"].(string); ok && strings.TrimSpace(vs) != "" {
+				return Config{}, fmt.Errorf("config: detected legacy 0.3 config.toml (version = %q); run `bcn-migrate` to upgrade your configuration before starting bcn 0.4", vs)
+			}
+		}
 		return Config{}, fmt.Errorf("config: decode toml: %w", err)
 	}
 	cfg, err := Migrate(cfg)
@@ -270,22 +276,31 @@ func MaskSecrets(opts map[string]any, writeOnlyFields []string) map[string]any {
 	return out
 }
 
-// MergePreservingSecrets merges incoming options over existing options, preserving existing
-// writeOnly fields when the incoming value is empty or "***".
+// MergePreservingSecrets builds the updated options map from incoming, deleting keys omitted
+// from incoming (so `--unset` works online) while preserving existing writeOnly secret values
+// whenever incoming carries an empty string or masked "***" placeholder for that secret key.
 func MergePreservingSecrets(existing, incoming map[string]any, writeOnlyFields []string) map[string]any {
+	if len(incoming) == 0 {
+		return nil
+	}
 	secretSet := make(map[string]struct{}, len(writeOnlyFields))
 	for _, f := range writeOnlyFields {
 		secretSet[f] = struct{}{}
 	}
-	out := make(map[string]any, len(existing)+len(incoming))
-	maps.Copy(out, existing)
+	out := make(map[string]any, len(incoming))
 	for k, v := range incoming {
 		if _, isSec := secretSet[k]; isSec {
 			if s, ok := v.(string); ok && (s == "" || s == "***") {
+				if prev, exists := existing[k]; exists {
+					out[k] = prev
+				}
 				continue
 			}
 		}
 		out[k] = v
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
 }

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/yuchanns/bazaar-compute-node/internal/node/config"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/conversation"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/ipc"
 )
@@ -37,13 +38,14 @@ type SubcommandHandler func(ctx context.Context, client *Client, args []string, 
 // CLIOptions configures RunCLI.
 type CLIOptions struct {
 	WorkDir string
+	Mode    string
 	Extra   map[string]SubcommandHandler
 }
 
 // RunCLI executes the embedded `bcc` CLI command family and returns a process exit code.
 func RunCLI(ctx context.Context, client *Client, args []string, stdin io.Reader, stdout, stderr io.Writer, opts CLIOptions) int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
-		printRootHelp(stdout, opts.Extra)
+		printRootHelp(stdout, opts.Mode, opts.Extra)
 		return 0
 	}
 	resource := args[0]
@@ -51,6 +53,10 @@ func RunCLI(ctx context.Context, client *Client, args []string, stdin io.Reader,
 
 	switch resource {
 	case "inbox":
+		if strings.EqualFold(strings.TrimSpace(opts.Mode), config.ModeSession) {
+			fmt.Fprintf(stderr, "Error: unsupported command resource: %s\nCode: UNKNOWN_RESOURCE\n", resource)
+			return 2
+		}
 		return runInbox(ctx, client, rest, stdout, stderr)
 	case "message":
 		return runMessage(ctx, client, rest, stdin, stdout, stderr, opts.WorkDir)
@@ -67,19 +73,35 @@ func RunCLI(ctx context.Context, client *Client, args []string, stdin io.Reader,
 	}
 }
 
-func printRootHelp(w io.Writer, extra map[string]SubcommandHandler) {
+func printRootHelp(w io.Writer, mode string, extra map[string]SubcommandHandler) {
 	fmt.Fprintln(w, "Usage: bcc <resource> <command> [options]")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Resources:")
-	fmt.Fprintln(w, "  inbox      Inbox target summary operations (check)")
+	if !strings.EqualFold(strings.TrimSpace(mode), config.ModeSession) {
+		fmt.Fprintln(w, "  inbox      Inbox target summary operations (check)")
+	}
 	fmt.Fprintln(w, "  message    Message operations (check, read, send, search)")
 	fmt.Fprintln(w, "  thread     Thread attention operations (unfollow)")
 	if _, ok := extra["reminder"]; ok {
 		fmt.Fprintln(w, "  reminder   Reminder operations (schedule, list, snooze, update, cancel)")
 	}
 	if _, ok := extra["node"]; ok {
-		fmt.Fprintln(w, "  node       Node operations (upgrade)")
+		fmt.Fprintln(w, "  node       Node operations (version)")
 	}
+}
+
+func parseNoExtraArgs(fs *flag.FlagSet, args []string, stderr io.Writer) int {
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "Error: unexpected arguments: %s\nCode: INVALID_COMMAND\n", strings.Join(fs.Args(), " "))
+		return 2
+	}
+	return -1
 }
 
 func runInbox(ctx context.Context, client *Client, args []string, stdout, stderr io.Writer) int {
@@ -90,6 +112,11 @@ func runInbox(ctx context.Context, client *Client, args []string, stdout, stderr
 	if args[0] != "check" {
 		fmt.Fprintf(stderr, "Error: unsupported inbox command: %s\nCode: UNKNOWN_COMMAND\n", args[0])
 		return 2
+	}
+	fs := flag.NewFlagSet("bcc inbox check", flag.ContinueOnError)
+	fs.SetOutput(stdout)
+	if rc := parseNoExtraArgs(fs, args[1:], stderr); rc >= 0 {
+		return rc
 	}
 	var res InboxCheckResult
 	if err := client.Call(ctx, MethodInboxCheck, map[string]any{}, &res); err != nil {
@@ -112,11 +139,8 @@ func runThread(ctx context.Context, client *Client, args []string, stdout, stder
 	fs := flag.NewFlagSet("bcc thread unfollow", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	target := fs.String("target", "", "Group/thread target to unfollow.")
-	if err := fs.Parse(args[1:]); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
-		return 2
+	if rc := parseNoExtraArgs(fs, args[1:], stderr); rc >= 0 {
+		return rc
 	}
 	if strings.TrimSpace(*target) == "" {
 		fmt.Fprintln(stderr, FormatError(&ipc.RPCError{Code: "TARGET_REQUIRED", Message: "--target is required"}))
@@ -138,6 +162,11 @@ func runMessage(ctx context.Context, client *Client, args []string, stdin io.Rea
 	}
 	switch args[0] {
 	case "check":
+		fs := flag.NewFlagSet("bcc message check", flag.ContinueOnError)
+		fs.SetOutput(stdout)
+		if rc := parseNoExtraArgs(fs, args[1:], stderr); rc >= 0 {
+			return rc
+		}
 		var res conversation.CheckResult
 		if err := client.Call(ctx, MethodMessageCheck, map[string]any{}, &res); err != nil {
 			fmt.Fprintln(stderr, FormatError(err))
@@ -152,11 +181,8 @@ func runMessage(ctx context.Context, client *Client, args []string, stdin io.Rea
 		target := fs.String("target", "", "DM/thread target to read.")
 		around := fs.String("around", "", "Center history window around this local message id.")
 		limit := fs.Int("limit", 100, "Maximum number of history messages to return.")
-		if err := fs.Parse(args[1:]); err != nil {
-			if errors.Is(err, flag.ErrHelp) {
-				return 0
-			}
-			return 2
+		if rc := parseNoExtraArgs(fs, args[1:], stderr); rc >= 0 {
+			return rc
 		}
 		if strings.TrimSpace(*target) == "" {
 			fmt.Fprintln(stderr, FormatError(&ipc.RPCError{Code: "TARGET_REQUIRED", Message: "--target is required"}))
@@ -186,11 +212,8 @@ func runMessage(ctx context.Context, client *Client, args []string, stdin io.Rea
 		sendDraft := fs.Bool("send-draft", false, "Send this target's active draft unchanged after rechecking freshness.")
 		var attachments stringListFlag
 		fs.Var(&attachments, "attachment", "Workspace file to attach; repeatable.")
-		if err := fs.Parse(args[1:]); err != nil {
-			if errors.Is(err, flag.ErrHelp) {
-				return 0
-			}
-			return 2
+		if rc := parseNoExtraArgs(fs, args[1:], stderr); rc >= 0 {
+			return rc
 		}
 		if strings.TrimSpace(*target) == "" {
 			fmt.Fprintln(stderr, FormatError(&ipc.RPCError{Code: "TARGET_REQUIRED", Message: "--target is required"}))
@@ -254,11 +277,8 @@ func runMessage(ctx context.Context, client *Client, args []string, stdin io.Rea
 		sortBy := fs.String("sort", "time", "Sort order: time or relevance.")
 		limit := fs.Int("limit", 20, "Maximum results to return (1-50).")
 		offset := fs.Int("offset", 0, "Result pagination offset.")
-		if err := fs.Parse(args[1:]); err != nil {
-			if errors.Is(err, flag.ErrHelp) {
-				return 0
-			}
-			return 2
+		if rc := parseNoExtraArgs(fs, args[1:], stderr); rc >= 0 {
+			return rc
 		}
 		var afterMs, beforeMs *int64
 		if strings.TrimSpace(*afterStr) != "" {
@@ -309,7 +329,8 @@ func (s *stringListFlag) Set(v string) error {
 }
 
 // parseSearchBound parses an ISO 8601 date (YYYY-MM-DD -> local start or end of day)
-// or full ISO 8601 / RFC 3339 datetime into Unix milliseconds (matching 0.3 message.py:93-109).
+// or full ISO 8601 / RFC 3339 datetime (with or without seconds, Z/±HH:MM/±HHMM offset,
+// comma fractions, or naive local time) into Unix milliseconds (matching 0.3 message.py:93-109).
 func parseSearchBound(raw string, endOfDay bool) (int64, error) {
 	s := strings.TrimSpace(raw)
 	if len(s) == 10 && s[4] == '-' && s[7] == '-' {
@@ -322,24 +343,34 @@ func parseSearchBound(raw string, endOfDay bool) (int64, error) {
 		}
 		return d.UnixMilli(), nil
 	}
+	norm := strings.Replace(strings.ReplaceAll(s, ",", "."), "t", "T", 1)
 	for _, layout := range []string{
 		time.RFC3339Nano,
 		time.RFC3339,
+		"2006-01-02T15:04:05.999999999-0700",
+		"2006-01-02T15:04:05-0700",
+		"2006-01-02T15:04Z07:00",
+		"2006-01-02T15:04-0700",
+		"2006-01-02 15:04:05.999999999Z07:00",
+		"2006-01-02 15:04:05Z07:00",
+		"2006-01-02 15:04Z07:00",
+		"2006-01-02 15:04-0700",
+		"20060102T150405Z07:00",
+		"20060102T150405-0700",
+	} {
+		if t, err := time.Parse(layout, norm); err == nil {
+			return t.UnixMilli(), nil
+		}
+	}
+	for _, layout := range []string{
 		"2006-01-02T15:04:05.999999999",
 		"2006-01-02T15:04:05",
+		"2006-01-02T15:04",
 		"2006-01-02 15:04:05.999999999",
 		"2006-01-02 15:04:05",
+		"2006-01-02 15:04",
 	} {
-		var (
-			t   time.Time
-			err error
-		)
-		if layout == time.RFC3339Nano || layout == time.RFC3339 {
-			t, err = time.Parse(layout, s)
-		} else {
-			t, err = time.ParseInLocation(layout, s, time.Local)
-		}
-		if err == nil {
+		if t, err := time.ParseInLocation(layout, norm, time.Local); err == nil {
 			return t.UnixMilli(), nil
 		}
 	}

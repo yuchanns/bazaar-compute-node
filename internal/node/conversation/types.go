@@ -21,9 +21,10 @@ const (
 	KindGroup  = "group"
 	KindThread = "thread"
 
-	SenderHuman  = "human"
-	SenderAgent  = "agent"
-	SenderSystem = "system"
+	SenderHuman   = "human"
+	SenderAgent   = "agent"
+	SenderSystem  = "system"
+	SenderUnknown = "unknown"
 )
 
 // NormalizeReviewStatus maps CLI/user spellings ("rejected" -> "denied") to canonical review states.

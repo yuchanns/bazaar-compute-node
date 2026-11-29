@@ -55,6 +55,11 @@ func (s *Store) RecordInbound(
 		}
 		openingReview = norm
 	}
+	if ev.Meta != nil {
+		if rawRev, ok := ev.Meta["review"].(string); ok && strings.EqualFold(strings.TrimSpace(rawRev), ReviewApproved) {
+			openingReview = ReviewApproved
+		}
+	}
 
 	kind := normalizeInboundKind(ev)
 	senderType := normalizeSenderType(ev.SenderType)
@@ -359,8 +364,13 @@ func (s *Store) RecordInbound(
 		conv.ReviewStatus == ReviewApproved &&
 		(conv.Kind == KindDM || conv.Following || ev.MentionsAgent)
 
-	meta := map[string]any{
-		"notification_requested": notificationRequested,
+	meta := make(map[string]any, len(ev.Meta)+2)
+	for k, v := range ev.Meta {
+		meta[k] = v
+	}
+	meta["notification_requested"] = notificationRequested
+	if _, hasSenderKind := meta["sender_kind"]; !hasSenderKind {
+		meta["sender_kind"] = senderType
 	}
 
 	seq, err := s.nextSeqTx(ctx, db, tx, conv.ID)
@@ -526,9 +536,11 @@ func (s *Store) RecordSystemMessageWithTx(
 		AgentID:         conv.AgentID,
 		Seq:             seq,
 		Target:          conv.Target,
+		SenderID:        "system",
+		SenderHandle:    "system",
 		SenderType:      SenderSystem,
 		Body:            body,
-		NotifiesRuntime: true,
+		NotifiesRuntime: conv.ReviewStatus == ReviewApproved,
 		IsOutbound:      false,
 		Metadata:        meta,
 		CreatedAt:       nowMs,
@@ -660,7 +672,9 @@ func (s *Store) setReviewStatusLocked(
 	}
 
 	activated := 0
-	if prev != ReviewApproved && norm == ReviewApproved {
+	// 0.3 parity (collaboration/service.py:119): activate pending inbound messages only on
+	// PENDING -> APPROVED (not direct DENIED -> APPROVED without a reopening message).
+	if prev == ReviewPending && norm == ReviewApproved {
 		activated, err = s.activatePendingInboundTx(ctx, db, tx, *conv)
 		if err != nil {
 			return nil, false, 0, nil, err
@@ -765,7 +779,7 @@ func (s *Store) activatePendingInboundTx(ctx context.Context, db *storage.DB, tx
 			return 0, scanErr
 		}
 		req, _ := m.Metadata["notification_requested"].(bool)
-		if req && (conv.Kind == KindDM || conv.Following || m.MentionsAgent) {
+		if req && (m.SenderType == SenderSystem || conv.Kind == KindDM || conv.Following || m.MentionsAgent) {
 			ids = append(ids, m.ID)
 		}
 	}
@@ -992,7 +1006,7 @@ func normalizeSenderType(raw string) string {
 	case SenderSystem:
 		return SenderSystem
 	default:
-		return SenderHuman
+		return SenderUnknown
 	}
 }
 

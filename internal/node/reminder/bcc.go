@@ -87,7 +87,7 @@ func RegisterIPC(srv *ipc.Server, store *Store) {
 		return &ipc.RPCError{Code: "REMINDER_FAILED", Message: err.Error()}
 	}
 
-	srv.Register(MethodSchedule, func(ctx context.Context, claims ipc.SessionClaims, raw json.RawMessage) (any, error) {
+	srv.RegisterNoTimeout(MethodSchedule, func(ctx context.Context, claims ipc.SessionClaims, raw json.RawMessage) (any, error) {
 		var p ScheduleParams
 		if len(raw) > 0 {
 			if err := json.Unmarshal(raw, &p); err != nil {
@@ -110,7 +110,7 @@ func RegisterIPC(srv *ipc.Server, store *Store) {
 		return SingleResult{Reminder: *r}, nil
 	})
 
-	srv.Register(MethodList, func(ctx context.Context, claims ipc.SessionClaims, raw json.RawMessage) (any, error) {
+	srv.RegisterNoTimeout(MethodList, func(ctx context.Context, claims ipc.SessionClaims, raw json.RawMessage) (any, error) {
 		var p ListParams
 		if len(raw) > 0 {
 			if err := json.Unmarshal(raw, &p); err != nil {
@@ -133,7 +133,7 @@ func RegisterIPC(srv *ipc.Server, store *Store) {
 		return ListResult{Reminders: list}, nil
 	})
 
-	srv.Register(MethodSnooze, func(ctx context.Context, claims ipc.SessionClaims, raw json.RawMessage) (any, error) {
+	srv.RegisterNoTimeout(MethodSnooze, func(ctx context.Context, claims ipc.SessionClaims, raw json.RawMessage) (any, error) {
 		var p SnoozeParams
 		if len(raw) > 0 {
 			if err := json.Unmarshal(raw, &p); err != nil {
@@ -152,7 +152,7 @@ func RegisterIPC(srv *ipc.Server, store *Store) {
 		return SingleResult{Reminder: *r}, nil
 	})
 
-	srv.Register(MethodUpdate, func(ctx context.Context, claims ipc.SessionClaims, raw json.RawMessage) (any, error) {
+	srv.RegisterNoTimeout(MethodUpdate, func(ctx context.Context, claims ipc.SessionClaims, raw json.RawMessage) (any, error) {
 		var p UpdateParams
 		if len(raw) > 0 {
 			if err := json.Unmarshal(raw, &p); err != nil {
@@ -174,7 +174,7 @@ func RegisterIPC(srv *ipc.Server, store *Store) {
 		return SingleResult{Reminder: *r}, nil
 	})
 
-	srv.Register(MethodCancel, func(ctx context.Context, claims ipc.SessionClaims, raw json.RawMessage) (any, error) {
+	srv.RegisterNoTimeout(MethodCancel, func(ctx context.Context, claims ipc.SessionClaims, raw json.RawMessage) (any, error) {
 		var p CancelParams
 		if len(raw) > 0 {
 			if err := json.Unmarshal(raw, &p); err != nil {
@@ -199,9 +199,9 @@ func FormatScheduled(r Reminder) string {
 	if r.RepeatRule != "" {
 		cadence = r.RepeatRule
 	}
-	quotedTitle, _ := json.Marshal(r.Title)
+	quotedTitle := bcc.QuoteJSONString(r.Title)
 	return fmt.Sprintf("Reminder scheduled: #%s (%s) %s\nNext: %s",
-		r.ID, cadence, string(quotedTitle), FormatUTCTimestamp(r.FireAt))
+		r.ID, cadence, quotedTitle, FormatUTCTimestamp(r.FireAt))
 }
 
 // FormatList renders `bcc reminder list` output matching 0.3 reminder_list.tpl.
@@ -226,9 +226,9 @@ func FormatList(reminders []Reminder) string {
 		default:
 			continue
 		}
-		quotedTitle, _ := json.Marshal(r.Title)
+		quotedTitle := bcc.QuoteJSONString(r.Title)
 		lines = append(lines, fmt.Sprintf("#%s [%s] (%s) %s %s anchor=%s",
-			r.ID, r.Status, cadence, tsField, string(quotedTitle), r.AnchorMessageID))
+			r.ID, r.Status, cadence, tsField, quotedTitle, r.AnchorMessageID))
 	}
 	if len(lines) == 0 {
 		return "No reminders."
@@ -242,6 +242,20 @@ func FormatMutation(verb string, r Reminder, includeNext bool) string {
 		return fmt.Sprintf("Reminder %s: #%s\nNext: %s", verb, r.ID, FormatUTCTimestamp(r.FireAt))
 	}
 	return fmt.Sprintf("Reminder %s: #%s", verb, r.ID)
+}
+
+func parseReminderFlags(fs *flag.FlagSet, args []string, stderr io.Writer) (exitCode int, ok bool) {
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0, false
+		}
+		return 2, false
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected argument: %s\n", fs.Arg(0))
+		return 2, false
+	}
+	return 0, true
 }
 
 // CLISubcommand returns the `bcc reminder` handler pluggable into bcc.CLIOptions.Extra["reminder"].
@@ -261,11 +275,8 @@ func CLISubcommand() bcc.SubcommandHandler {
 			fireAt := fs.String("fire-at", "", "Absolute ISO-8601 timestamp with offset.")
 			repeat := fs.String("repeat", "", "Recurrence rule: every:15m | daily@09:00 | weekly:mon,fri@09:00.")
 			tz := fs.String("tz", "", "IANA timezone for calendar recurrence.")
-			if err := fs.Parse(args[1:]); err != nil {
-				if errors.Is(err, flag.ErrHelp) {
-					return 0
-				}
-				return 2
+			if code, ok := parseReminderFlags(fs, args[1:], stderr); !ok {
+				return code
 			}
 			var delayPtr *int
 			fs.Visit(func(f *flag.Flag) {
@@ -294,11 +305,8 @@ func CLISubcommand() bcc.SubcommandHandler {
 			fs.SetOutput(stderr)
 			all := fs.Bool("all", false, "Include canceled reminders.")
 			status := fs.String("status", "", "Comma-separated statuses (scheduled,fired,canceled).")
-			if err := fs.Parse(args[1:]); err != nil {
-				if errors.Is(err, flag.ErrHelp) {
-					return 0
-				}
-				return 2
+			if code, ok := parseReminderFlags(fs, args[1:], stderr); !ok {
+				return code
 			}
 			var res ListResult
 			if err := client.Call(ctx, MethodList, ListParams{
@@ -316,11 +324,8 @@ func CLISubcommand() bcc.SubcommandHandler {
 			fs.SetOutput(stderr)
 			id := fs.String("id", "", "Reminder id (full UUID).")
 			by := fs.String("by", "", "Snooze duration, e.g. 30m, 2h, 1d.")
-			if err := fs.Parse(args[1:]); err != nil {
-				if errors.Is(err, flag.ErrHelp) {
-					return 0
-				}
-				return 2
+			if code, ok := parseReminderFlags(fs, args[1:], stderr); !ok {
+				return code
 			}
 			var res SingleResult
 			if err := client.Call(ctx, MethodSnooze, SnoozeParams{
@@ -342,11 +347,8 @@ func CLISubcommand() bcc.SubcommandHandler {
 			cadence := fs.String("cadence", "", "New recurrence rule.")
 			repeatAlias := fs.String("repeat", "", "Alias for --cadence.")
 			title := fs.String("title", "", "New reminder title.")
-			if err := fs.Parse(args[1:]); err != nil {
-				if errors.Is(err, flag.ErrHelp) {
-					return 0
-				}
-				return 2
+			if code, ok := parseReminderFlags(fs, args[1:], stderr); !ok {
+				return code
 			}
 			params := UpdateParams{ReminderID: *id}
 			var sawCadence, sawRepeat bool
@@ -373,7 +375,7 @@ func CLISubcommand() bcc.SubcommandHandler {
 			})
 			if sawCadence && sawRepeat {
 				fmt.Fprintln(stderr, bcc.FormatError(&ipc.RPCError{
-					Code:    "INVALID_UPDATE",
+					Code:    "REMINDER_UPDATE_FAILED",
 					Message: "--cadence and --repeat cannot be combined",
 				}))
 				return 1
@@ -390,11 +392,8 @@ func CLISubcommand() bcc.SubcommandHandler {
 			fs := flag.NewFlagSet("bcc reminder cancel", flag.ContinueOnError)
 			fs.SetOutput(stderr)
 			id := fs.String("id", "", "Reminder id (full UUID).")
-			if err := fs.Parse(args[1:]); err != nil {
-				if errors.Is(err, flag.ErrHelp) {
-					return 0
-				}
-				return 2
+			if code, ok := parseReminderFlags(fs, args[1:], stderr); !ok {
+				return code
 			}
 			var res SingleResult
 			if err := client.Call(ctx, MethodCancel, CancelParams{

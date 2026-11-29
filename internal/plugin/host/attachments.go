@@ -357,6 +357,28 @@ func (s *DiskAttachmentStore) Stat(id string) (AttachmentMeta, error) {
 	return meta, nil
 }
 
+// Delete removes attachment id and its metadata from disk and memory.
+func (s *DiskAttachmentStore) Delete(id string) error {
+	if !isSafeAttachmentID(id) {
+		return nil
+	}
+	s.mu.Lock()
+	delete(s.meta, id)
+	s.mu.Unlock()
+	errBin := os.Remove(filepath.Join(s.Dir, id+".bin"))
+	if errors.Is(errBin, os.ErrNotExist) {
+		errBin = nil
+	}
+	errMeta := os.Remove(filepath.Join(s.Dir, id+".meta.json"))
+	if errors.Is(errMeta, os.ErrNotExist) {
+		errMeta = nil
+	}
+	if errBin != nil {
+		return errBin
+	}
+	return errMeta
+}
+
 func (s *DiskAttachmentStore) writeMetaFile(meta AttachmentMeta) error {
 	raw, err := json.Marshal(meta)
 	if err != nil {
@@ -499,13 +521,18 @@ func (b *AttachmentBridge) luaDownloadStart(s *moelua.State, args []moelua.Value
 	callCtx := b.loop.CurrentCallContext()
 	opID, resolve := b.loop.NewAsyncOp()
 	go func() {
-		client := b.guard.NewHTTPClient(timeout)
+		client := b.guard.NewHTTPClient(0)
 		if reqSpec.AllowRedirects != nil && !*reqSpec.AllowRedirects {
 			client.CheckRedirect = func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			}
 		}
-		httpReq, err := http.NewRequestWithContext(callCtx, http.MethodGet, reqSpec.URL, nil)
+		dlCtx, dlCancel := context.WithCancel(callCtx)
+		defer dlCancel()
+		idleTimer := time.AfterFunc(timeout, dlCancel)
+		defer idleTimer.Stop()
+
+		httpReq, err := http.NewRequestWithContext(dlCtx, http.MethodGet, reqSpec.URL, nil)
 		if err != nil {
 			luatask.ResolveErr(resolve, err)
 			return
@@ -527,8 +554,11 @@ func (b *AttachmentBridge) luaDownloadStart(s *moelua.State, args []moelua.Value
 			luatask.ResolveErr(resolve, fmt.Errorf("host.attachments.download: HTTP %d", resp.StatusCode))
 			return
 		}
+		// Reset inactivity deadline once headers arrive, and on every body read chunk so
+		// large healthy transfers succeed while stalled streams time out cleanly (0.3 parity).
+		idleTimer.Reset(timeout)
 		filename := strings.TrimSpace(reqSpec.Filename)
-		if filename == "" {
+		if filename == "" || filepath.Ext(filename) == "" {
 			if cd := resp.Header.Get("Content-Disposition"); cd != "" {
 				if _, params, parseErr := mime.ParseMediaType(cd); parseErr == nil {
 					if fn := strings.TrimSpace(params["filename"]); fn != "" {
@@ -539,7 +569,9 @@ func (b *AttachmentBridge) luaDownloadStart(s *moelua.State, args []moelua.Value
 						}
 						fn = strings.ReplaceAll(fn, "\\", "/")
 						if base := filepath.Base(fn); base != "" && base != "." && base != ".." && base != "/" {
-							filename = base
+							if filename == "" || filepath.Ext(base) != "" {
+								filename = base
+							}
 						}
 					}
 				}
@@ -572,18 +604,18 @@ func (b *AttachmentBridge) luaDownloadStart(s *moelua.State, args []moelua.Value
 				contentType = guessed
 			}
 		}
-		var bodyReader io.Reader = resp.Body
+		var bodyReader io.Reader = &idleResetReader{r: resp.Body, timer: idleTimer, timeout: timeout}
 		if reqSpec.Decrypt != nil {
 			padSize := reqSpec.Decrypt.PaddingBlockSize
 			cipherCap := limit + int64(padSize)*2 + aes.BlockSize
-			dec, decErr := newAESCBCDecryptReader(io.LimitReader(resp.Body, cipherCap), reqSpec.Decrypt.Key, reqSpec.Decrypt.IV, padSize)
+			dec, decErr := newAESCBCDecryptReader(io.LimitReader(bodyReader, cipherCap), reqSpec.Decrypt.Key, reqSpec.Decrypt.IV, padSize)
 			if decErr != nil {
 				luatask.ResolveErr(resolve, fmt.Errorf("host.attachments.download: %w", decErr))
 				return
 			}
 			bodyReader = dec
 		}
-		meta, err := b.store.PutStream(callCtx, filename, contentType, bodyReader, limit)
+		meta, err := b.store.PutStream(dlCtx, filename, contentType, bodyReader, limit)
 		if err != nil {
 			luatask.ResolveErr(resolve, err)
 			return
@@ -593,6 +625,20 @@ func (b *AttachmentBridge) luaDownloadStart(s *moelua.State, args []moelua.Value
 		})
 	}()
 	return opID, nil
+}
+
+type idleResetReader struct {
+	r       io.Reader
+	timer   *time.Timer
+	timeout time.Duration
+}
+
+func (ir *idleResetReader) Read(p []byte) (int, error) {
+	n, err := ir.r.Read(p)
+	if n > 0 && ir.timer != nil {
+		ir.timer.Reset(ir.timeout)
+	}
+	return n, err
 }
 
 var quoteEscaper = strings.NewReplacer("\\", "\\\\", `"`, "\\\"")

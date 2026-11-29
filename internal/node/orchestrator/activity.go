@@ -81,11 +81,12 @@ type ChannelStatus struct {
 type RuntimeStatus struct {
 	ID            string                 `json:"id"`
 	PluginID      string                 `json:"pluginId"`
-	State         string                 `json:"state"` // running | banned | stopped
+	State         string                 `json:"state"` // running | banned | failed | stopped
 	InUse         bool                   `json:"inUse"`
 	BannedUntilMs *int64                 `json:"bannedUntilMs,omitempty"`
 	Quota         *harness.QuotaSnapshot `json:"quota,omitempty"`
 	QuotaError    string                 `json:"quotaError,omitempty"`
+	Error         string                 `json:"error,omitempty"`
 }
 
 // BridgeStatus summarizes a configured bridge plugin's live state.
@@ -594,16 +595,17 @@ func (q *QuotaWatcher) refresh(ctx context.Context, filterAgentID string, onlyMi
 		return
 	}
 	type target struct {
-		agentID   string
-		harnessID string
-		pluginID  string
-		adapter   *harness.Adapter
+		agentID      string
+		harnessID    string
+		pluginID     string
+		workspaceDir string
+		adapter      *harness.Adapter
 	}
 	var targets []target
 	q.orch.mu.RLock()
 	for _, ar := range q.orch.agents {
 		ar.mu.Lock()
-		match := filterAgentID == "" || ar.id == filterAgentID || ar.cfg.Name == filterAgentID
+		match := filterAgentID == "" || ar.id == filterAgentID || strings.EqualFold(ar.cfg.Name, filterAgentID)
 		if match {
 			for _, slot := range ar.harnesses {
 				if slot.adapter != nil && slot.adapter.HasCapability("quota") {
@@ -616,10 +618,11 @@ func (q *QuotaWatcher) refresh(ctx context.Context, filterAgentID string, onlyMi
 						}
 					}
 					targets = append(targets, target{
-						agentID:   ar.id,
-						harnessID: slot.cfg.ID,
-						pluginID:  slot.cfg.PluginID,
-						adapter:   slot.adapter,
+						agentID:      ar.id,
+						harnessID:    slot.cfg.ID,
+						pluginID:     slot.cfg.PluginID,
+						workspaceDir: ar.workspaceDir,
+						adapter:      slot.adapter,
 					})
 				}
 			}
@@ -639,7 +642,7 @@ func (q *QuotaWatcher) refresh(ctx context.Context, filterAgentID string, onlyMi
 		wg.Go(func() {
 			rctx, cancel := context.WithTimeout(ctx, perSlotTimeout)
 			defer cancel()
-			snap, err := t.adapter.ReadQuota(rctx)
+			snap, err := t.adapter.ReadQuota(rctx, t.workspaceDir)
 			var errMsg string
 			if err != nil {
 				errMsg = err.Error()
@@ -758,12 +761,16 @@ func (o *Orchestrator) SnapshotActivity(ctx context.Context, refreshQuota bool) 
 			}
 			link := linksCopy[channelLinkKey{agentID: ar.id, channelID: ccfg.ID}]
 			state := "stopped"
+			errText := link.lastError
 			if cs, ok := ar.channels[ccfg.ID]; ok && cs != nil && !cs.stopping.Load() && !cs.draining.Load() {
 				if link.failures > 0 && !link.connected {
 					state = "reconnecting"
 				} else {
 					state = "running"
 				}
+			} else if ferr := ar.failedChannels[ccfg.ID]; ferr != "" {
+				state = "failed"
+				errText = ferr
 			}
 			cs := ChannelStatus{
 				ID:       ccfg.ID,
@@ -771,7 +778,7 @@ func (o *Orchestrator) SnapshotActivity(ctx context.Context, refreshQuota bool) 
 				State:    state,
 				Identity: link.identity,
 				Failures: link.failures,
-				Error:    link.lastError,
+				Error:    errText,
 			}
 			if link.connectedAtMs > 0 {
 				cs.ConnectedAtMs = new(link.connectedAtMs)
@@ -782,8 +789,31 @@ func (o *Orchestrator) SnapshotActivity(ctx context.Context, refreshQuota bool) 
 			channels = append(channels, cs)
 		}
 
-		runtimes := make([]RuntimeStatus, 0, len(ar.harnesses))
+		activeHarnesses := make(map[string]*harnessSlot, len(ar.harnesses))
 		for _, slot := range ar.harnesses {
+			activeHarnesses[slot.cfg.ID] = slot
+		}
+		runtimes := make([]RuntimeStatus, 0, len(cfg.Harnesses))
+		for _, hcfg := range cfg.Harnesses {
+			if !hcfg.IsEnabled() {
+				continue
+			}
+			slot, ok := activeHarnesses[hcfg.ID]
+			if !ok {
+				state := "stopped"
+				errText := ""
+				if ferr := ar.failedHarnesses[hcfg.ID]; ferr != "" {
+					state = "failed"
+					errText = ferr
+				}
+				runtimes = append(runtimes, RuntimeStatus{
+					ID:       hcfg.ID,
+					PluginID: hcfg.PluginID,
+					State:    state,
+					Error:    errText,
+				})
+				continue
+			}
 			state := "running"
 			var bannedPtr *int64
 			if now.Before(slot.bannedUntil) {
@@ -851,7 +881,7 @@ func (o *Orchestrator) SnapshotQuotas(ctx context.Context, agentFilter string, r
 	activities := o.SnapshotActivity(ctx, false)
 	out := make([]AgentQuotaReport, 0, len(activities))
 	for _, a := range activities {
-		if agentFilter != "" && a.ID != agentFilter && a.Name != agentFilter {
+		if agentFilter != "" && a.ID != agentFilter && !strings.EqualFold(a.Name, agentFilter) {
 			continue
 		}
 		out = append(out, AgentQuotaReport{
@@ -876,7 +906,7 @@ func (o *Orchestrator) InspectAgentHarnesses(ctx context.Context, agentFilter st
 	for _, ar := range o.agents {
 		ar.mu.Lock()
 		agentName := ar.cfg.Name
-		if agentFilter == "" || ar.id == agentFilter || agentName == agentFilter {
+		if agentFilter == "" || ar.id == agentFilter || strings.EqualFold(agentName, agentFilter) {
 			for _, slot := range ar.harnesses {
 				jobs = append(jobs, job{
 					agentID:   ar.id,
@@ -920,6 +950,7 @@ func (o *Orchestrator) inspectSlot(ctx context.Context, ar *agentRuntime, slot *
 		return res
 	}
 	ad := slot.adapter
+	wsDir := ar.workspaceDir
 	ar.mu.Unlock()
 
 	if ad == nil {
@@ -927,7 +958,7 @@ func (o *Orchestrator) inspectSlot(ctx context.Context, ar *agentRuntime, slot *
 	}
 	ictx, cancel := context.WithTimeout(ctx, slotCallTimeout(ctx, defaultSlotCallTimeout))
 	defer cancel()
-	res, err := ad.Inspect(ictx)
+	res, err := ad.Inspect(ictx, wsDir)
 	if err != nil && res.Error == "" {
 		res.Error = err.Error()
 	}

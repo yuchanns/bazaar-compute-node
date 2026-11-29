@@ -52,8 +52,12 @@ func newRunCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {
 			slog.SetDefault(nodeLogger)
 			defer slog.SetDefault(prevDefaultLogger)
 
-			ctx, stopSig := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
-			defer stopSig()
+			ctx, cancelRun := context.WithCancel(cmd.Context())
+			defer cancelRun()
+
+			sigCh := make(chan os.Signal, 2)
+			signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+			defer signal.Stop(sigCh)
 
 			db, err := cmdsqlite.OpenBCN(ctx, filepath.Join(home, "node.sqlite3"))
 			if err != nil {
@@ -61,6 +65,20 @@ func newRunCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {
 			}
 
 			diskPlugins := newDiskPluginSource(home, HostVersion)
+			if issues, recErr := diskPlugins.store.Reconcile(ctx); recErr != nil {
+				nodeLogger.Warn("plugin store reconcile failed",
+					slog.String("source", "cli"),
+					slog.String("error", recErr.Error()),
+				)
+			} else {
+				for _, issue := range issues {
+					nodeLogger.Warn("plugin integrity issue detected at startup",
+						slog.String("source", "cli"),
+						slog.String("plugin_id", issue.PluginID),
+						slog.String("reason", issue.Reason),
+					)
+				}
+			}
 
 			node, err := bcn.New(
 				bcn.WithHomeDir(home),
@@ -84,11 +102,23 @@ func newRunCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command {
 
 			ui := newCLIUI(env, cmd.OutOrStdout())
 			printRunSummary(ui, home, logCfg.Dir, node)
-			<-ctx.Done()
+
+			var gotSig os.Signal
+			select {
+			case gotSig = <-sigCh:
+				cancelRun()
+			case <-node.ShutdownChan():
+				cancelRun()
+			case <-ctx.Done():
+			}
 
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			_ = node.Stop(shutdownCtx)
+			// 0.3 parity (run_cases.py:57): SIGTERM and graceful RPC shutdown exit 0; SIGINT exits non-zero.
+			if gotSig == os.Interrupt {
+				return &exitCodeError{code: 130}
+			}
 			return nil
 		},
 	}

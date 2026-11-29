@@ -191,6 +191,7 @@ type ResolvedSource struct {
 	Source         string
 	DownloadURL    string
 	AssetName      string
+	TagName        string
 	ExpectedSHA256 string
 	Cleanup        func()
 }
@@ -639,11 +640,14 @@ func (c *CatalogClient) resolveWithOptions(ctx context.Context, ref, assetName s
 		}
 	}
 
-	// 3. Direct HTTP(S) archive URL.
+	// 3. Direct HTTPS archive URL (reject plaintext http:// except loopback test hosts).
 	if strings.HasPrefix(ref, "https://") || strings.HasPrefix(ref, "http://") {
 		u, err := url.Parse(ref)
 		if err != nil || u.Host == "" {
 			return nil, fmt.Errorf("plugin: invalid URL %q", ref)
+		}
+		if u.Scheme == "http" && !isLoopbackHost(u.Hostname()) {
+			return nil, fmt.Errorf("plugin: refusing insecure http:// archive URL %q (use https://)", ref)
 		}
 		archivePath, cleanup, err := c.downloadToStaging(ctx, ref)
 		if err != nil {
@@ -1123,6 +1127,7 @@ func (c *CatalogClient) resolveGitHubRelease(ctx context.Context, repo, tag, ass
 		ArchivePath:    archivePath,
 		Source:         "github:" + strings.ToLower(repo),
 		AssetName:      selected.Name,
+		TagName:        strings.TrimSpace(rel.TagName),
 		ExpectedSHA256: expectedSHA,
 		Cleanup:        cleanup,
 	}, nil
@@ -1252,7 +1257,7 @@ func (c *CatalogClient) downloadBytes(ctx context.Context, targetURL string) ([]
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "bazaar-compute-node")
-	resp, err := c.httpClient().Do(req)
+	resp, err := c.downloadHTTPClient().Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("plugin: download %s: %w", targetURL, err)
 	}
@@ -1288,7 +1293,7 @@ func (c *CatalogClient) downloadToStaging(ctx context.Context, targetURL string)
 		return "", nil, err
 	}
 	req.Header.Set("User-Agent", "bazaar-compute-node")
-	resp, err := c.httpClient().Do(req)
+	resp, err := c.downloadHTTPClient().Do(req)
 	if err != nil {
 		return "", nil, fmt.Errorf("plugin: download %s: %w", targetURL, err)
 	}
@@ -1329,4 +1334,31 @@ func (c *CatalogClient) httpClient() *http.Client {
 		return c.HTTPClient
 	}
 	return &http.Client{Timeout: 30 * time.Second}
+}
+
+// downloadHTTPClient avoids imposing a short whole-body Timeout on archive downloads while
+// refusing HTTPS -> HTTP downgrade redirects.
+func (c *CatalogClient) downloadHTTPClient() *http.Client {
+	base := c.httpClient()
+	cp := *base
+	cp.Timeout = 0
+	origRedirect := base.CheckRedirect
+	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("plugin: stopped after 10 redirects")
+		}
+		if len(via) > 0 && via[0].URL != nil && strings.EqualFold(via[0].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+			return fmt.Errorf("plugin: refusing HTTPS to %s redirect to %s", req.URL.Scheme, req.URL.Host)
+		}
+		if origRedirect != nil {
+			return origRedirect(req, via)
+		}
+		return nil
+	}
+	return &cp
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	return h == "localhost" || h == "127.0.0.1" || h == "::1"
 }

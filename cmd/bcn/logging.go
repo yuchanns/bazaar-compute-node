@@ -279,7 +279,7 @@ func isRotatedArchiveName(name, prefix, ext string) bool {
 }
 
 func newRetentionCleaner(retentionDays int) func(filename string, maxBackups int, matches []os.FileInfo) {
-	return func(filename string, _ int, matches []os.FileInfo) {
+	return func(filename string, maxBackups int, matches []os.FileInfo) {
 		if retentionDays <= 0 || len(matches) == 0 {
 			return
 		}
@@ -305,8 +305,18 @@ func newRetentionCleaner(retentionDays int) func(filename string, maxBackups int
 		cutoff := localDay.AddDate(0, 0, -(retentionDays - 1))
 
 		// archives preserves phuslu/log's oldest-first order; never prune the newest active archive.
+		// Prune by retentionDays age cutoff first, then enforce maxBackups count cap so
+		// high-volume same-day log bursts cannot fill disk unboundedly.
+		var kept []os.FileInfo
 		for _, info := range archives[:len(archives)-1] {
 			if info.ModTime().Before(cutoff) {
+				_ = os.Remove(filepath.Join(dir, info.Name()))
+				continue
+			}
+			kept = append(kept, info)
+		}
+		if maxBackups > 0 && len(kept) > maxBackups {
+			for _, info := range kept[:len(kept)-maxBackups] {
 				_ = os.Remove(filepath.Join(dir, info.Name()))
 			}
 		}

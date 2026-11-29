@@ -67,9 +67,9 @@ func newPluginCmd(env CLIEnv, resolveHome func() (string, error)) *cobra.Command
 		newPluginInstallCmd(env, getStore),
 		newPluginUpdateCmd(env, getStore),
 		newPluginApproveCmd(env, getStoreOnly),
-		newPluginEnableCmd(env, getStoreOnly, true),
-		newPluginEnableCmd(env, getStoreOnly, false),
-		newPluginRemoveCmd(env, getStoreOnly),
+		newPluginEnableCmd(env, resolveHome, &configPath, getStoreOnly, true),
+		newPluginEnableCmd(env, resolveHome, &configPath, getStoreOnly, false),
+		newPluginRemoveCmd(env, resolveHome, &configPath, getStoreOnly),
 	)
 	return pluginCmd
 }
@@ -403,15 +403,17 @@ func newPluginUpdateCmd(env CLIEnv, getStore func(context.Context) (*plugin.Pack
 
 			ui := newCLIUI(env, cmd.OutOrStdout())
 			res, err := store.Install(cmd.Context(), plugin.InstallOptions{
-				ArchivePath:    resolved.ArchivePath,
-				Source:         resolved.Source,
-				DownloadURL:    resolved.DownloadURL,
-				AssetName:      resolved.AssetName,
-				ExpectedID:     id,
-				ExpectedSHA256: resolved.ExpectedSHA256,
-				ApproveHash:    approveHash,
-				PendingOnly:    pendingOnly,
-				Approver:       makeCLIApprover(env, ui, cmd.ErrOrStderr()),
+				ArchivePath:        resolved.ArchivePath,
+				Source:             resolved.Source,
+				DownloadURL:        resolved.DownloadURL,
+				AssetName:          resolved.AssetName,
+				ExpectedID:         id,
+				ExpectedSHA256:     resolved.ExpectedSHA256,
+				ExpectedReleaseTag: resolved.TagName,
+				RequireUpgrade:     len(args) == 1,
+				ApproveHash:        approveHash,
+				PendingOnly:        pendingOnly,
+				Approver:           makeCLIApprover(env, ui, cmd.ErrOrStderr()),
 			})
 			if err != nil {
 				return err
@@ -458,18 +460,52 @@ func newPluginApproveCmd(env CLIEnv, getStore func() (*plugin.PackageStore, erro
 	return cmd
 }
 
-func newPluginEnableCmd(env CLIEnv, getStore func() (*plugin.PackageStore, error), enable bool) *cobra.Command {
+func pluginReferencesInConfig(ctx context.Context, home, configPath, pluginID string) []string {
+	cfg, err := loadConfiguredConfig(ctx, home, configPath)
+	if err != nil {
+		return nil
+	}
+	var refs []string
+	for _, a := range cfg.Agents {
+		for _, c := range a.Channels {
+			if c.IsEnabled() && c.PluginID == pluginID {
+				refs = append(refs, fmt.Sprintf("agent %q channel %q", a.Name, c.ID))
+			}
+		}
+		for _, h := range a.Harnesses {
+			if h.IsEnabled() && h.PluginID == pluginID {
+				refs = append(refs, fmt.Sprintf("agent %q harness %q", a.Name, h.ID))
+			}
+		}
+	}
+	for _, b := range cfg.Bridges {
+		if b.IsEnabled() && b.PluginID == pluginID {
+			refs = append(refs, fmt.Sprintf("bridge %q", b.ID))
+		}
+	}
+	return refs
+}
+
+func newPluginEnableCmd(env CLIEnv, resolveHome func() (string, error), configPath *string, getStore func() (*plugin.PackageStore, error), enable bool) *cobra.Command {
 	use := "enable <id>"
 	short := "Enable an installed plugin"
 	if !enable {
 		use = "disable <id>"
 		short = "Disable an installed plugin"
 	}
-	return &cobra.Command{
+	var force bool
+	cmd := &cobra.Command{
 		Use:   use,
 		Short: short,
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if !enable && !force {
+				if home, herr := resolveHome(); herr == nil {
+					if refs := pluginReferencesInConfig(cmd.Context(), home, *configPath, args[0]); len(refs) > 0 {
+						return fmt.Errorf("plugin %q is still referenced by %s (reconfigure first or pass --force)", args[0], strings.Join(refs, ", "))
+					}
+				}
+			}
 			store, err := getStore()
 			if err != nil {
 				return err
@@ -486,14 +522,26 @@ func newPluginEnableCmd(env CLIEnv, getStore func() (*plugin.PackageStore, error
 			return nil
 		},
 	}
+	if !enable {
+		cmd.Flags().BoolVar(&force, "force", false, "Disable even if referenced in config.toml")
+	}
+	return cmd
 }
 
-func newPluginRemoveCmd(env CLIEnv, getStore func() (*plugin.PackageStore, error)) *cobra.Command {
-	return &cobra.Command{
+func newPluginRemoveCmd(env CLIEnv, resolveHome func() (string, error), configPath *string, getStore func() (*plugin.PackageStore, error)) *cobra.Command {
+	var force bool
+	cmd := &cobra.Command{
 		Use:   "remove <id>",
 		Short: "Remove an installed plugin",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if !force {
+				if home, herr := resolveHome(); herr == nil {
+					if refs := pluginReferencesInConfig(cmd.Context(), home, *configPath, args[0]); len(refs) > 0 {
+						return fmt.Errorf("plugin %q is still referenced by %s (reconfigure first or pass --force)", args[0], strings.Join(refs, ", "))
+					}
+				}
+			}
 			store, err := getStore()
 			if err != nil {
 				return err
@@ -506,6 +554,8 @@ func newPluginRemoveCmd(env CLIEnv, getStore func() (*plugin.PackageStore, error
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&force, "force", false, "Remove even if referenced in config.toml")
+	return cmd
 }
 
 func makeCLIApprover(env CLIEnv, ui *cliUI, errOut io.Writer) plugin.ApproverFunc {

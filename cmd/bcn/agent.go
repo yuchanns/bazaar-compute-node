@@ -221,8 +221,15 @@ func summarizeAgentIssues(act orchestrator.AgentActivity) string {
 		}
 	}
 	for _, rt := range act.Runtimes {
-		if rt.State == "banned" {
+		switch rt.State {
+		case "banned":
 			parts = append(parts, fmt.Sprintf("harness %s banned", rt.ID))
+		case "failed":
+			if rt.Error != "" {
+				parts = append(parts, fmt.Sprintf("harness %s: %s", rt.ID, rt.Error))
+			} else {
+				parts = append(parts, fmt.Sprintf("harness %s failed", rt.ID))
+			}
 		}
 	}
 	return strings.Join(parts, "; ")
@@ -299,7 +306,7 @@ func newAgentQuotaCmd(env CLIEnv, resolveHome func() (string, error), configPath
 							continue
 						}
 						qctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
-						snap, qErr := ad.ReadQuota(qctx)
+						snap, qErr := ad.ReadQuota(qctx, wsDir)
 						cancel()
 						_ = ad.Stop()
 						rt.Quota = snap
@@ -470,9 +477,13 @@ func newAgentInspectCmd(env CLIEnv, resolveHome func() (string, error), configPa
 							continue
 						}
 						ictx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
-						res, _ := ad.Inspect(ictx)
+						res, inspectErr := ad.Inspect(ictx, wsDir)
 						cancel()
 						_ = ad.Stop()
+						if inspectErr != nil && res.Error == "" {
+							res.Available = false
+							res.Error = inspectErr.Error()
+						}
 						rep.Result = res
 						reports = append(reports, rep)
 					}

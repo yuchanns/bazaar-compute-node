@@ -1,6 +1,7 @@
 package bcc
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,16 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/node/conversation"
 	"github.com/yuchanns/bazaar-compute-node/internal/node/ipc"
 )
+
+// QuoteJSONString formats s as a JSON string literal without HTML-escaping `<`, `>`, or `&`
+// (matching Python's json.dumps in 0.3 templates).
+func QuoteJSONString(s string) string {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(s)
+	return strings.TrimSuffix(buf.String(), "\n")
+}
 
 // FormatMessageTime formats a millisecond Unix timestamp in local time matching 0.3 `YYYY-MM-DD HH:MM:SS`.
 func FormatMessageTime(ms int64) string {
@@ -102,8 +113,8 @@ func FormatCheckMessage(m conversation.Message) string {
 	} else if sysKind == "handoff" {
 		srcTarget, _ := m.Metadata["system_message_source_target"].(string)
 		srcMsgID, _ := m.Metadata["system_message_source_message_id"].(string)
-		quotedTarget, _ := json.Marshal(srcTarget)
-		quotedMsg, _ := json.Marshal(srcMsgID)
+		quotedTarget := QuoteJSONString(srcTarget)
+		quotedMsg := QuoteJSONString(srcMsgID)
 		fmt.Fprintf(&b, "\nTo understand why this message was sent, inspect the source context:\n  bcc message read --target %s --around %s", quotedTarget, quotedMsg)
 		b.WriteString("\nIf you have no objection to why the message was sent, do not announce or explain the handoff, and do not repeat or respond to the referenced message; it has already been delivered. Continue only work already in progress in this conversation that is independent of that message; if there is none, stop.")
 		b.WriteString("\nMention the handoff only when its reason is unclear, conflicts with the current conversation, or requires a decision.")
@@ -199,7 +210,7 @@ func FormatFreshnessHold(h *conversation.FreshnessHold) string {
 	if h.NewerTotal > shown {
 		olderNote = "Older unreviewed messages are omitted."
 	}
-	quotedTarget, _ := json.Marshal(h.Target)
+	quotedTarget := QuoteJSONString(h.Target)
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "Unreviewed synced context for this target: %d %s.\n", h.NewerTotal, noun)

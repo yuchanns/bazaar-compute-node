@@ -47,8 +47,8 @@ func RequiredExports(m *Manifest) []string {
 		req = append(req, "connect", "send", "disconnect")
 		for _, c := range m.Capabilities {
 			switch c {
-			case "typing":
-				req = append(req, "setTyping")
+			case "turn_events":
+				req = append(req, "onTurnEvent")
 			case "interactive_prompt":
 				req = append(req, "promptInteraction")
 			case "dm_resolve":
@@ -73,6 +73,8 @@ func RequiredExports(m *Manifest) []string {
 				req = append(req, "hasBackgroundJob")
 			case "quota":
 				req = append(req, "readQuota")
+			case "reconcile":
+				req = append(req, "reconcileSession")
 			}
 		}
 	case KindBridge:

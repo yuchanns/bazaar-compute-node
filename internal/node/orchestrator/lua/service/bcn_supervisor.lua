@@ -156,6 +156,7 @@ function CMD.snapshot_agent(agent_id)
 	local in_use_slots = {}
 	local earliest_since = 0
 	local earliest_conv = ""
+	local any_busy = false
 
 	if by_agent then
 		local handles = {}
@@ -170,6 +171,9 @@ function CMD.snapshot_agent(agent_id)
 				end
 				if snap.activeTurnId and snap.activeTurnId ~= "" then
 					turns[#turns + 1] = snap.activeTurnId
+				end
+				if snap.busy then
+					any_busy = true
 				end
 				if snap.workingSinceMs and snap.workingSinceMs > 0 then
 					if earliest_since == 0 or snap.workingSinceMs < earliest_since then
@@ -190,6 +194,7 @@ function CMD.snapshot_agent(agent_id)
 		inUseSlots = in_use_list,
 		workingSinceMs = earliest_since,
 		workingOn = earliest_conv,
+		busy = any_busy,
 	}
 end
 

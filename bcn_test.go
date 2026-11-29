@@ -131,7 +131,7 @@ func TestSDKMultiTenantEmbeddedChannelAndZeroExecHarness(t *testing.T) {
 			Name:         "In-Process App Channel",
 			Kind:         bcn.KindChannel,
 			Version:      "0.4.0",
-			Capabilities: []string{"typing"},
+			Capabilities: []string{"turn_events"},
 			Collections:  map[string]map[string]string{"sent_log": {"body": "string"}},
 			Files: map[string][]byte{
 				"index.lua": []byte(`
@@ -155,9 +155,9 @@ function M.connect(_ctx, _opts, emit)
 	return {}
 end
 
-function M.setTyping(target, active, _meta)
-	if active then
-		kv.set("last_typing", target)
+function M.onTurnEvent(ev)
+	if ev and ev.type == "turn_started" then
+		kv.set("last_typing", ev.target)
 	end
 	return {}
 end
@@ -502,12 +502,9 @@ return M
 			return dbSrc.dbs[tenant].SQL.QueryRowContext(ctx, `SELECT body FROM plugin_docs WHERE collection = 'sent_log' AND doc_id = 'latest'`).Scan(&docBody) == nil && strings.Contains(docBody, wantBody)
 		})
 		var typingVal string
-		if err := dbSrc.dbs[tenant].SQL.QueryRowContext(ctx, `SELECT v FROM plugin_kv WHERE k = 'last_typing'`).Scan(&typingVal); err != nil {
-			t.Fatalf("query tenant %s plugin_kv last_typing: %v", tenant, err)
-		}
-		if typingVal != "dm:shared-user" {
-			t.Fatalf("tenant %s plugin_kv last_typing = %q, want dm:shared-user", tenant, typingVal)
-		}
+		waitUntil(t, 5*time.Second, fmt.Sprintf("tenant %s plugin_kv last_typing", tenant), func() bool {
+			return dbSrc.dbs[tenant].SQL.QueryRowContext(ctx, `SELECT v FROM plugin_kv WHERE k = 'last_typing'`).Scan(&typingVal) == nil && typingVal == "dm:shared-user"
+		})
 	}
 
 	// Verify runtime error feedback (reportTurnError) ALSO attaches RouteMeta so channel send() can use bazaar.kv.

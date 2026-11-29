@@ -253,16 +253,21 @@ type unixProcRow struct {
 	pid  int
 	pgid int
 	stat string
+	args string
 }
 
 func listUnixProcessChildren(ctx context.Context) map[int][]unixProcRow {
-	out, err := exec.CommandContext(ctx, "ps", "-eo", "pid=,ppid=,pgid=,stat=").Output()
+	out, err := exec.CommandContext(ctx, "ps", "-eo", "pid=,ppid=,pgid=,stat=,args=").Output()
 	if err != nil {
 		return nil
 	}
 	childrenByPPID := make(map[int][]unixProcRow)
 	for line := range strings.SplitSeq(string(out), "\n") {
-		fields := strings.Fields(line)
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		fields := strings.Fields(trimmed)
 		if len(fields) < 4 {
 			continue
 		}
@@ -272,19 +277,30 @@ func listUnixProcessChildren(ctx context.Context) map[int][]unixProcRow {
 		if err1 != nil || err2 != nil || err3 != nil || pid <= 0 {
 			continue
 		}
+		cmdArgs := ""
+		if len(fields) > 4 {
+			cmdArgs = strings.Join(fields[4:], " ")
+		}
 		childrenByPPID[ppid] = append(childrenByPPID[ppid], unixProcRow{
 			pid:  pid,
 			pgid: pgid,
 			stat: fields[3],
+			args: cmdArgs,
 		})
 	}
 	return childrenByPPID
 }
 
-// hasDetachedChildren reports whether any live non-zombie descendant of rootPID is running
-// in a separate process group (pgid != rootPID), such as background shell commands spawned
-// by a harness worker.
-func hasDetachedChildren(ctx context.Context, rootPID int) bool {
+func isUnixACPWorker(args string) bool {
+	fields := strings.Fields(args)
+	return len(fields) >= 3 && fields[1] == "acp" && fields[2] == "--worker"
+}
+
+// hasDetachedChildren reports whether any live non-zombie direct child of rootPID (or direct
+// child of an `acp --worker` child, matching 0.3 contrib-antigravity/transport.py:39-58) is
+// running in a separate process group (pgid != rootPID). Limiting traversal to direct worker
+// children prevents detached grandchildren spawned by stdio MCP servers from blocking idle_timeout.
+func hasDetachedChildren(ctx context.Context, rootPID int, _ []string) bool {
 	if rootPID <= 0 {
 		return false
 	}
@@ -294,20 +310,26 @@ func hasDetachedChildren(ctx context.Context, rootPID int) bool {
 	if len(childrenByPPID) == 0 {
 		return false
 	}
-	queue := []int{rootPID}
-	visited := map[int]bool{rootPID: true}
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		for _, ch := range childrenByPPID[cur] {
-			if visited[ch.pid] {
-				continue
+	direct := childrenByPPID[rootPID]
+	var workers []unixProcRow
+	for _, ch := range direct {
+		if !strings.ContainsRune(ch.stat, 'Z') && isUnixACPWorker(ch.args) {
+			workers = append(workers, ch)
+		}
+	}
+	if len(workers) > 0 {
+		for _, w := range workers {
+			for _, child := range childrenByPPID[w.pid] {
+				if !strings.ContainsRune(child.stat, 'Z') && child.pgid != rootPID {
+					return true
+				}
 			}
-			visited[ch.pid] = true
-			if !strings.ContainsRune(ch.stat, 'Z') && ch.pgid != rootPID {
-				return true
-			}
-			queue = append(queue, ch.pid)
+		}
+		return false
+	}
+	for _, ch := range direct {
+		if !strings.ContainsRune(ch.stat, 'Z') && ch.pgid != rootPID {
+			return true
 		}
 	}
 	return false

@@ -23,8 +23,9 @@ import (
 //go:embed lua/bootstrap.lua
 var bootstrapLuaSrc string
 
-// DefaultMemoryLimit is the default per-instance moelua Arena memory budget (32 MiB).
-const DefaultMemoryLimit int64 = 32 << 20
+// DefaultMemoryLimit is the default per-instance moelua Arena memory budget (64 MiB),
+// providing sufficient headroom to decode up to 16 MiB host JSON/ACP payloads into Lua tables.
+const DefaultMemoryLimit int64 = 64 << 20
 
 // DefaultLoadTimeout bounds top-level module evaluation during startup so an
 // allocation-free infinite loop cannot stall the host indefinitely.

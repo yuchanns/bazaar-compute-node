@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -2503,25 +2504,52 @@ func newPluginResolver(explicit map[string]string, installed []InstalledPlugin) 
 	return r
 }
 
+var officialLegacyPluginIDs = map[string]map[string]string{
+	"channel": {
+		"telegram":    "channel-telegram",
+		"lark":        "channel-lark",
+		"feishu":      "channel-lark",
+		"wecom":       "channel-wecom",
+		"wecom-aibot": "channel-wecom",
+		"wecom_aibot": "channel-wecom",
+	},
+	"harness": {
+		"antigravity": "harness-antigravity",
+		"codex":       "harness-codex",
+		"claudecode":  "harness-claudecode",
+		"claude-code": "harness-claudecode",
+		"claude_code": "harness-claudecode",
+		"claude":      "harness-claudecode",
+	},
+	"bridge": {
+		"starlink": "bridge-starlink",
+	},
+}
+
 func (r *pluginResolver) resolve(slotKind, rawKind string) string {
 	rawKind = strings.TrimSpace(rawKind)
 	if rawKind == "" {
 		return ""
 	}
-	if r == nil {
-		return rawKind
-	}
-	if mapped, ok := r.explicit[rawKind]; ok && strings.TrimSpace(mapped) != "" {
-		return strings.TrimSpace(mapped)
-	}
 	low := strings.ToLower(rawKind)
-	if p, ok := r.installed[low]; ok {
-		return p.ID
-	}
-	if slotKind != "" {
-		prefixed := strings.ToLower(slotKind) + "-" + low
-		if p, ok := r.installed[prefixed]; ok {
+	slot := strings.ToLower(strings.TrimSpace(slotKind))
+	if r != nil {
+		if mapped, ok := r.explicit[rawKind]; ok && strings.TrimSpace(mapped) != "" {
+			return strings.TrimSpace(mapped)
+		}
+		if p, ok := r.installed[low]; ok {
 			return p.ID
+		}
+		if slot != "" {
+			prefixed := slot + "-" + low
+			if p, ok := r.installed[prefixed]; ok {
+				return p.ID
+			}
+		}
+	}
+	if bySlot, ok := officialLegacyPluginIDs[slot]; ok {
+		if officialID, ok := bySlot[low]; ok {
+			return officialID
 		}
 	}
 	return rawKind
@@ -2575,8 +2603,34 @@ func detectLegacySQLitePath(fromAbs string, doc map[string]any) string {
 			}
 		}
 	}
+	// v0.2 fallback: [node].database_name or top-level database_name.
+	for _, name := range []string{
+		func() string {
+			if nodeMap, ok := doc["node"].(map[string]any); ok {
+				return stringField(nodeMap, "database_name")
+			}
+			return ""
+		}(),
+		stringField(doc, "database_name"),
+	} {
+		if name == "" {
+			continue
+		}
+		cand := name
+		if !filepath.IsAbs(cand) {
+			cand = filepath.Join(fromAbs, filepath.Clean(cand))
+		}
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+			return cand
+		}
+	}
 	return ""
 }
+
+var (
+	migratePSAssignRe = regexp.MustCompile(`(?i)^\$(?:\{env:([^}]+)\}|env:([A-Za-z_][A-Za-z0-9_]*))\s*=\s*(.+)$`)
+	migratePSBlockRe  = regexp.MustCompile(`(?s)<#.*?#>`)
+)
 
 func loadEnvLookup(envFile string) (func(string) (string, bool), error) {
 	fileVars := make(map[string]string)
@@ -2585,23 +2639,46 @@ func loadEnvLookup(envFile string) (func(string) (string, bool), error) {
 		if err != nil {
 			return nil, fmt.Errorf("migrate-v03: read env file %s: %w", p, err)
 		}
-		for line := range strings.SplitSeq(string(raw), "\n") {
-			s := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
-			if s == "" || strings.HasPrefix(s, "#") {
-				continue
+		text := strings.TrimPrefix(string(raw), "\uFEFF")
+		if strings.EqualFold(filepath.Ext(p), ".ps1") {
+			cleaned := migratePSBlockRe.ReplaceAllString(text, "")
+			for line := range strings.SplitSeq(cleaned, "\n") {
+				s := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+				if s == "" || strings.HasPrefix(s, "#") {
+					continue
+				}
+				m := migratePSAssignRe.FindStringSubmatch(s)
+				if m == nil {
+					continue
+				}
+				k := strings.TrimSpace(m[1])
+				if k == "" {
+					k = strings.TrimSpace(m[2])
+				}
+				if k == "" {
+					continue
+				}
+				fileVars[k] = parsePowerShellEnvVal(strings.TrimSpace(m[3]))
 			}
-			if strings.HasPrefix(s, "export") && len(s) > len("export") && (s[6] == ' ' || s[6] == '\t') {
-				s = strings.TrimSpace(s[6:])
+		} else {
+			for line := range strings.SplitSeq(text, "\n") {
+				s := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+				if s == "" || strings.HasPrefix(s, "#") {
+					continue
+				}
+				if strings.HasPrefix(s, "export") && len(s) > len("export") && (s[6] == ' ' || s[6] == '\t') {
+					s = strings.TrimSpace(s[6:])
+				}
+				k, v, ok := strings.Cut(s, "=")
+				if !ok {
+					continue
+				}
+				k = strings.TrimSpace(k)
+				if k == "" {
+					continue
+				}
+				fileVars[k] = parseEnvValue(strings.TrimLeft(v, " \t"))
 			}
-			k, v, ok := strings.Cut(s, "=")
-			if !ok {
-				continue
-			}
-			k = strings.TrimSpace(k)
-			if k == "" {
-				continue
-			}
-			fileVars[k] = parseEnvValue(strings.TrimSpace(v))
 		}
 	}
 	return func(key string) (string, bool) {
@@ -2612,37 +2689,97 @@ func loadEnvLookup(envFile string) (func(string) (string, bool), error) {
 	}, nil
 }
 
-func parseEnvValue(v string) string {
+func parsePowerShellEnvVal(v string) string {
 	if len(v) >= 2 && v[0] == '\'' && v[len(v)-1] == '\'' {
-		return v[1 : len(v)-1]
+		return strings.ReplaceAll(v[1:len(v)-1], "''", "'")
 	}
 	if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
 		inner := v[1 : len(v)-1]
-		var b strings.Builder
-		b.Grow(len(inner))
-		for i := 0; i < len(inner); i++ {
-			if inner[i] == '\\' && i+1 < len(inner) {
-				i++
-				switch inner[i] {
-				case 'n':
-					b.WriteByte('\n')
-				case 'r':
-					b.WriteByte('\r')
-				case 't':
-					b.WriteByte('\t')
-				case '"', '\\':
-					b.WriteByte(inner[i])
-				default:
-					b.WriteByte('\\')
-					b.WriteByte(inner[i])
-				}
-				continue
-			}
-			b.WriteByte(inner[i])
-		}
-		return b.String()
+		r := strings.NewReplacer("`\"", "\"", "``", "`", "`n", "\n", "`r", "\r", "`t", "\t", "`$", "$")
+		return r.Replace(inner)
+	}
+	if idx := strings.Index(v, " #"); idx >= 0 {
+		v = strings.TrimSpace(v[:idx])
 	}
 	return v
+}
+
+func parseEnvValue(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	const (
+		stUnquoted = iota
+		stSingle
+		stDouble
+	)
+	st := stUnquoted
+	n := len(raw)
+	for i := 0; i < n; i++ {
+		ch := raw[i]
+		switch st {
+		case stUnquoted:
+			switch ch {
+			case '\'':
+				st = stSingle
+			case '"':
+				st = stDouble
+			case '\\':
+				if i+1 < n {
+					i++
+					b.WriteByte(raw[i])
+				} else {
+					b.WriteByte('\\')
+				}
+			case '#':
+				if i == 0 || raw[i-1] == ' ' || raw[i-1] == '\t' {
+					return strings.TrimRight(b.String(), " \t")
+				}
+				b.WriteByte(ch)
+			default:
+				b.WriteByte(ch)
+			}
+		case stSingle:
+			if ch == '\'' {
+				st = stUnquoted
+			} else {
+				b.WriteByte(ch)
+			}
+		case stDouble:
+			switch ch {
+			case '"':
+				st = stUnquoted
+			case '\\':
+				if i+1 < n {
+					next := raw[i+1]
+					switch next {
+					case '"', '\\', '$', '`':
+						b.WriteByte(next)
+						i++
+					case 'n':
+						b.WriteByte('\n')
+						i++
+					case 't':
+						b.WriteByte('\t')
+						i++
+					case 'r':
+						b.WriteByte('\r')
+						i++
+					default:
+						b.WriteByte('\\')
+					}
+				} else {
+					b.WriteByte('\\')
+				}
+			default:
+				b.WriteByte(ch)
+			}
+		}
+	}
+	res := b.String()
+	if st == stUnquoted && n > 0 && raw[n-1] != '\'' && raw[n-1] != '"' {
+		res = strings.TrimRight(res, " \t")
+	}
+	return res
 }
 
 // extractLegacyBridges extracts 0.3 bridge contribs (such as starlink) and top-level [[bridges]].
@@ -2686,6 +2823,14 @@ func extractLegacyBridges(doc map[string]any, resolver *pluginResolver, lookupEn
 				cfgMap = map[string]any{}
 			}
 			addBridge(entry, cfgMap)
+		}
+	}
+	// v0.2 fallback: [node.server] table.
+	if len(out) == 0 {
+		if nodeMap, ok := doc["node"].(map[string]any); ok {
+			if srvMap, ok := nodeMap["server"].(map[string]any); ok && len(srvMap) > 0 {
+				addBridge("starlink", srvMap)
+			}
 		}
 	}
 	return out
@@ -2752,7 +2897,13 @@ func extractLegacyAgents(doc map[string]any, resolver *pluginResolver, lookupEnv
 			sandbox = config.SandboxWorkspaceWrite
 		}
 		// Strict 0.3 parity: default idle_timeout is 0 (disabled).
+		// Check v0.2 nested [runtime].idle_timeout as fallback when top-level idle_timeout is absent.
 		idleSec := intField(m, "idle_timeout", 0)
+		if _, hasTopIdle := m["idle_timeout"]; !hasTopIdle {
+			if rtMap, ok := m["runtime"].(map[string]any); ok {
+				idleSec = intField(rtMap, "idle_timeout", 0)
+			}
+		}
 		reviewReply := reviewReplies[id]
 		if revMap, ok := m["review"].(map[string]any); ok {
 			if r := stringField(revMap, "reply"); r != "" {
@@ -2790,6 +2941,9 @@ func extractLegacyAgents(doc map[string]any, resolver *pluginResolver, lookupEnv
 // or the 0.3 nested `session.config.sandbox.policy` structure (and `sandbox.policy` / `session.sandbox.policy`).
 func extractLegacySandboxPolicy(m map[string]any) string {
 	if s := stringField(m, "sandbox"); s != "" {
+		return s
+	}
+	if s := stringField(m, "sandbox_mode"); s != "" {
 		return s
 	}
 	if sb, ok := m["sandbox"].(map[string]any); ok {

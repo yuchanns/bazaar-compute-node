@@ -30,16 +30,73 @@ type OpenSessionInput struct {
 	RedactSecrets []string `json:"-"`
 }
 
-// OpenSessionResult identifies the active runtime session created by the harness plugin.
+// ErrReconcileUnsupported is returned by ReconcileSession when the harness plugin does not
+// declare the "reconcile" capability.
+var ErrReconcileUnsupported = errors.New("harness: reconcile capability not supported")
+
+// SessionFailureError carries a structured harness failure (reason, message, reconcile flag)
+// returned by openSession, startTurn, or reconcileSession (0.3 HarnessFailure parity).
+type SessionFailureError struct {
+	SessionID string
+	Reason    string
+	Message   string
+	Reconcile bool
+}
+
+func (e *SessionFailureError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Message != "" {
+		return e.Message
+	}
+	if e.Reason != "" {
+		return e.Reason
+	}
+	return "harness operation failed"
+}
+
+// OpenSessionResult identifies the active runtime session created by the harness plugin,
+// or carries a structured failure outcome (status="failed") when openSession fails gracefully.
 type OpenSessionResult struct {
+	Status            string `json:"status,omitempty"` // confirmed | failed
 	SessionID         string `json:"sessionId"`
 	ProviderSessionID string `json:"providerSessionId,omitempty"`
 	ProviderThreadID  string `json:"providerThreadId,omitempty"`
 	Model             string `json:"model,omitempty"`
+	FailureReason     string `json:"failureReason,omitempty"`
+	Error             string `json:"error,omitempty"`
+	Reconcile         bool   `json:"reconcile,omitempty"`
 }
 
 // ResolvedProviderThreadID returns whichever provider thread/session ID was reported.
 func (r OpenSessionResult) ResolvedProviderThreadID() string {
+	if s := strings.TrimSpace(r.ProviderThreadID); s != "" {
+		return s
+	}
+	return strings.TrimSpace(r.ProviderSessionID)
+}
+
+// ReconcileSessionInput supplies optional active turn correlation when reconciling a session.
+type ReconcileSessionInput struct {
+	TurnID string `json:"turnId,omitempty"`
+}
+
+// ReconcileSessionResult reports whether a harness session was confirmed (optionally re-attaching
+// an in-progress turn) or failed reconciliation (0.3 Harness.reconcile_session parity).
+type ReconcileSessionResult struct {
+	Status            string `json:"status"` // confirmed | failed
+	SessionID         string `json:"sessionId,omitempty"`
+	ProviderSessionID string `json:"providerSessionId,omitempty"`
+	ProviderThreadID  string `json:"providerThreadId,omitempty"`
+	RecoveredTurn     bool   `json:"recoveredTurn,omitempty"`
+	FailureReason     string `json:"failureReason,omitempty"`
+	Error             string `json:"error,omitempty"`
+	Reconcile         bool   `json:"reconcile,omitempty"`
+}
+
+// ResolvedProviderThreadID returns whichever provider thread/session ID was reported.
+func (r ReconcileSessionResult) ResolvedProviderThreadID() string {
 	if s := strings.TrimSpace(r.ProviderThreadID); s != "" {
 		return s
 	}
@@ -79,6 +136,7 @@ type Event struct {
 	AllowedScopes     []string       `json:"allowedScopes,omitempty"`
 	Details           map[string]any `json:"details,omitempty"`
 	Error             string         `json:"error,omitempty"`
+	Code              string         `json:"code,omitempty"`
 	FailureReason     string         `json:"failureReason,omitempty"` // timeout | connection_lost | interrupted | unavailable | state_mismatch | protocol | execution | internal
 	Reconcile         bool           `json:"reconcile,omitempty"`
 	Usage             map[string]any `json:"usage,omitempty"`
@@ -330,6 +388,7 @@ type Adapter struct {
 	mu          sync.Mutex
 	sessions    map[string]*sessionStream
 	reconcileBy map[string]bool
+	lastFailBy  map[string]SessionFailureError
 }
 
 // NewAdapter wraps an already-started harness *plugin.Instance.
@@ -347,6 +406,7 @@ func NewAdapter(instanceID string, inst *plugin.Instance, options map[string]any
 		options:     options,
 		sessions:    make(map[string]*sessionStream),
 		reconcileBy: make(map[string]bool),
+		lastFailBy:  make(map[string]SessionFailureError),
 	}, nil
 }
 
@@ -368,6 +428,19 @@ func (a *Adapter) ConsumeReconcile(sessionID string) bool {
 	return v
 }
 
+// ConsumeFailure atomically reads and clears the most recent turn_failed classification
+// observed synchronously on the plugin callback path for sessionID.
+func (a *Adapter) ConsumeFailure(sessionID string) (SessionFailureError, bool) {
+	if a == nil || sessionID == "" {
+		return SessionFailureError{}, false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	f, ok := a.lastFailBy[sessionID]
+	delete(a.lastFailBy, sessionID)
+	return f, ok
+}
+
 // ProviderThreadID returns the latest provider-side thread/session ID observed for sessionID.
 func (a *Adapter) ProviderThreadID(sessionID string) string {
 	if a == nil || sessionID == "" {
@@ -382,11 +455,16 @@ func (a *Adapter) ProviderThreadID(sessionID string) string {
 }
 
 // Inspect queries availability/version/models/skills/MCP servers without opening a session.
-func (a *Adapter) Inspect(ctx context.Context) (InspectResult, error) {
+// When workspace is non-empty, it is forwarded in the Lua context table as ctx.workspace.
+func (a *Adapter) Inspect(ctx context.Context, workspace string) (InspectResult, error) {
 	if !a.HasCapability("inspect") {
 		return InspectResult{Available: true}, nil
 	}
-	raw, err := a.inst.Call(ctx, "inspect", map[string]any{"instanceId": a.InstanceID}, a.options)
+	luaCtx := map[string]any{"instanceId": a.InstanceID}
+	if ws := strings.TrimSpace(workspace); ws != "" {
+		luaCtx["workspace"] = ws
+	}
+	raw, err := a.inst.Call(ctx, "inspect", luaCtx, a.options)
 	if err != nil {
 		msg := a.inst.Redact(err.Error())
 		return InspectResult{Available: false, Error: msg}, errors.New(msg)
@@ -403,11 +481,16 @@ func (a *Adapter) Inspect(ctx context.Context) (InspectResult, error) {
 }
 
 // ReadQuota reads account quota windows when supported.
-func (a *Adapter) ReadQuota(ctx context.Context) (*QuotaSnapshot, error) {
+// When workspace is non-empty, it is forwarded in the Lua context table as ctx.workspace.
+func (a *Adapter) ReadQuota(ctx context.Context, workspace string) (*QuotaSnapshot, error) {
 	if !a.HasCapability("quota") {
 		return nil, nil
 	}
-	raw, err := a.inst.Call(ctx, "readQuota", map[string]any{"instanceId": a.InstanceID}, a.options)
+	luaCtx := map[string]any{"instanceId": a.InstanceID}
+	if ws := strings.TrimSpace(workspace); ws != "" {
+		luaCtx["workspace"] = ws
+	}
+	raw, err := a.inst.Call(ctx, "readQuota", luaCtx, a.options)
 	if err != nil {
 		return nil, errors.New(a.inst.Redact(err.Error()))
 	}
@@ -451,14 +534,24 @@ func (a *Adapter) OpenSession(ctx context.Context, input OpenSessionInput, onEve
 			ss.providerT = pt
 			a.mu.Unlock()
 		}
-		if ev.Type == "session_expired" || (ev.Type == "turn_failed" && ev.Reconcile) {
+		if ev.Type == "session_expired" || ev.Type == "turn_failed" {
 			a.mu.Lock()
 			sid := ev.SessionID
 			if sid == "" || (sid == input.SessionID && resolvedSID != "") {
 				sid = resolvedSID
 			}
 			if sid != "" {
-				a.reconcileBy[sid] = true
+				if ev.Type == "session_expired" || ev.Reconcile {
+					a.reconcileBy[sid] = true
+				}
+				if ev.Type == "turn_failed" {
+					a.lastFailBy[sid] = SessionFailureError{
+						SessionID: sid,
+						Reason:    ev.FailureReason,
+						Message:   ev.Error,
+						Reconcile: ev.Reconcile,
+					}
+				}
 			}
 			a.mu.Unlock()
 		}
@@ -477,6 +570,44 @@ func (a *Adapter) OpenSession(ctx context.Context, input OpenSessionInput, onEve
 	if res.SessionID == "" {
 		res.SessionID = input.SessionID
 	}
+	if res.Error != "" {
+		res.Error = a.redactString(res.Error, secrets)
+	}
+
+	if strings.EqualFold(strings.TrimSpace(res.Status), "failed") {
+		failErr := &SessionFailureError{
+			SessionID: res.SessionID,
+			Reason:    strings.TrimSpace(res.FailureReason),
+			Message:   strings.TrimSpace(res.Error),
+			Reconcile: res.Reconcile,
+		}
+		if failErr.Reason == "" {
+			failErr.Reason = "unavailable"
+		}
+		if !res.Reconcile {
+			ss.abort()
+			<-ss.done
+			return res, failErr
+		}
+		a.mu.Lock()
+		if pt := res.ResolvedProviderThreadID(); pt != "" {
+			ss.providerT = pt
+		}
+		if res.SessionID != resolvedSID {
+			if a.reconcileBy[resolvedSID] {
+				a.reconcileBy[res.SessionID] = true
+				delete(a.reconcileBy, resolvedSID)
+			}
+			resolvedSID = res.SessionID
+		}
+		prev := a.sessions[res.SessionID]
+		a.sessions[res.SessionID] = ss
+		a.mu.Unlock()
+		if prev != nil {
+			prev.abort()
+		}
+		return res, failErr
+	}
 
 	a.mu.Lock()
 	if pt := res.ResolvedProviderThreadID(); pt != "" {
@@ -490,6 +621,11 @@ func (a *Adapter) OpenSession(ctx context.Context, input OpenSessionInput, onEve
 			a.reconcileBy[res.SessionID] = true
 			delete(a.reconcileBy, resolvedSID)
 		}
+		if f, ok := a.lastFailBy[resolvedSID]; ok {
+			f.SessionID = res.SessionID
+			a.lastFailBy[res.SessionID] = f
+			delete(a.lastFailBy, resolvedSID)
+		}
 		resolvedSID = res.SessionID
 	}
 	prev := a.sessions[res.SessionID]
@@ -502,10 +638,66 @@ func (a *Adapter) OpenSession(ctx context.Context, input OpenSessionInput, onEve
 	return res, nil
 }
 
+// ReconcileSession reconciles a potentially disconnected or recovering session, optionally
+// re-attaching an in-flight turn (0.3 Harness.reconcile_session parity).
+func (a *Adapter) ReconcileSession(ctx context.Context, sessionID string, input ReconcileSessionInput) (ReconcileSessionResult, error) {
+	if !a.HasCapability("reconcile") {
+		return ReconcileSessionResult{}, ErrReconcileUnsupported
+	}
+	a.mu.Lock()
+	var secrets []string
+	if ss := a.sessions[sessionID]; ss != nil {
+		secrets = ss.secrets
+	}
+	a.mu.Unlock()
+
+	raw, err := a.inst.Call(ctx, "reconcileSession", sessionID, structToMap(input))
+	if err != nil {
+		return ReconcileSessionResult{}, errors.New(a.redactString(err.Error(), secrets))
+	}
+	var res ReconcileSessionResult
+	if err := decodeAny(raw, &res); err != nil {
+		return ReconcileSessionResult{}, fmt.Errorf("harness: decode reconcileSession result: %w", err)
+	}
+	if res.Error != "" {
+		res.Error = a.redactString(res.Error, secrets)
+	}
+	res.Status = strings.ToLower(strings.TrimSpace(res.Status))
+	if res.Status == "" {
+		if res.Error != "" || res.FailureReason != "" {
+			res.Status = "failed"
+		} else {
+			res.Status = "confirmed"
+		}
+	}
+	if res.Status == "confirmed" {
+		if res.SessionID != "" && res.SessionID != sessionID {
+			return ReconcileSessionResult{}, fmt.Errorf("harness: reconcileSession returned mismatched session %q (expected %q)", res.SessionID, sessionID)
+		}
+		if res.SessionID == "" {
+			res.SessionID = sessionID
+		}
+		a.mu.Lock()
+		delete(a.reconcileBy, sessionID)
+		delete(a.lastFailBy, sessionID)
+		if ss := a.sessions[sessionID]; ss != nil {
+			if pt := res.ResolvedProviderThreadID(); pt != "" {
+				ss.providerT = pt
+			} else if ss.providerT != "" {
+				res.ProviderThreadID = ss.providerT
+				res.ProviderSessionID = ss.providerT
+			}
+		}
+		a.mu.Unlock()
+	}
+	return res, nil
+}
+
 // StartTurn executes a turn inside sessionID.
 func (a *Adapter) StartTurn(ctx context.Context, sessionID string, input TurnInput) (any, error) {
 	a.mu.Lock()
 	delete(a.reconcileBy, sessionID)
+	delete(a.lastFailBy, sessionID)
 	var secrets []string
 	if ss := a.sessions[sessionID]; ss != nil {
 		secrets = ss.secrets
@@ -514,7 +706,35 @@ func (a *Adapter) StartTurn(ctx context.Context, sessionID string, input TurnInp
 
 	res, err := a.inst.Call(ctx, "startTurn", sessionID, structToMap(input))
 	if err != nil {
-		return nil, errors.New(a.redactString(err.Error(), secrets))
+		msg := a.redactString(err.Error(), secrets)
+		if f, ok := a.ConsumeFailure(sessionID); ok && f.Reason != "" {
+			if f.Message == "" {
+				f.Message = msg
+			}
+			return nil, &f
+		}
+		return nil, errors.New(msg)
+	}
+	if m, ok := res.(map[string]any); ok {
+		status, _ := m["status"].(string)
+		if strings.EqualFold(strings.TrimSpace(status), "failed") {
+			var sf struct {
+				FailureReason string `json:"failureReason"`
+				Error         string `json:"error"`
+				Reconcile     bool   `json:"reconcile"`
+			}
+			_ = decodeAny(m, &sf)
+			reason := strings.TrimSpace(sf.FailureReason)
+			if reason == "" {
+				reason = "execution"
+			}
+			return res, &SessionFailureError{
+				SessionID: sessionID,
+				Reason:    reason,
+				Message:   a.redactString(strings.TrimSpace(sf.Error), secrets),
+				Reconcile: sf.Reconcile,
+			}
+		}
 	}
 	return res, nil
 }
@@ -565,12 +785,12 @@ func (a *Adapter) CancelTurn(ctx context.Context, sessionID, turnID string) erro
 	return nil
 }
 
-// RespondApproval returns an approval decision to the harness plugin.
-func (a *Adapter) RespondApproval(ctx context.Context, sessionID, requestID, decision string) error {
+// RespondApproval returns an approval decision and optional human-readable reason to the harness plugin.
+func (a *Adapter) RespondApproval(ctx context.Context, sessionID, requestID, decision, reason string) error {
 	if !a.HasCapability("approval") {
 		return errors.New("harness: approval capability not supported")
 	}
-	_, err := a.inst.Call(ctx, "respondApproval", sessionID, requestID, decision)
+	_, err := a.inst.Call(ctx, "respondApproval", sessionID, requestID, decision, reason)
 	if err != nil {
 		return errors.New(a.inst.Redact(err.Error()))
 	}
@@ -599,6 +819,7 @@ func (a *Adapter) CloseSession(ctx context.Context, sessionID string) error {
 	ss := a.sessions[sessionID]
 	delete(a.sessions, sessionID)
 	delete(a.reconcileBy, sessionID)
+	delete(a.lastFailBy, sessionID)
 	a.mu.Unlock()
 
 	if ss != nil {
@@ -621,6 +842,7 @@ func (a *Adapter) Stop() error {
 		delete(a.sessions, id)
 	}
 	clear(a.reconcileBy)
+	clear(a.lastFailBy)
 	a.mu.Unlock()
 
 	for _, ss := range streams {

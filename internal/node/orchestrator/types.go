@@ -24,14 +24,16 @@ import (
 )
 
 const (
-	defaultHarnessBanDuration     = time.Hour
-	defaultSteerDebounce          = 3 * time.Second
-	defaultApprovalTimeout        = 600 * time.Second // 0.3 parity (10 minutes)
-	defaultOpenSessionRetries     = 3
-	defaultOpenSessionTimeout     = 600 * time.Second
-	defaultBackgroundCheckTimeout = 30 * time.Second
-	defaultReviewReplyAttempts    = 3
-	defaultHotReloadDrainTimeout  = 30 * time.Second
+	defaultHarnessBanDuration      = time.Hour
+	defaultSteerDebounce           = 3 * time.Second
+	defaultApprovalTimeout         = 600 * time.Second // 0.3 parity (10 minutes)
+	defaultOpenSessionRetries      = 3
+	defaultOpenSessionTimeout      = 600 * time.Second
+	defaultBackgroundCheckTimeout  = 600 * time.Second // 0.3 parity (loop.py:776)
+	defaultCloseSessionTimeout     = 600 * time.Second // 0.3 parity (loop.py:736)
+	defaultReconcileSessionTimeout = 60 * time.Second  // 0.3 parity (loop.py:828)
+	defaultNodeHealthInterval      = 60 * time.Second  // 0.3 parity (60s node.health heartbeat)
+	defaultHotReloadDrainTimeout   = 30 * time.Second
 )
 
 // Options configures a Node Orchestrator instance.
@@ -98,7 +100,11 @@ type Orchestrator struct {
 
 	saveMu   sync.Mutex
 	reloadMu sync.Mutex
-	attMatMu sync.Mutex
+
+	healthWg     sync.WaitGroup
+	stopping     atomic.Bool
+	shutdownOnce sync.Once
+	shutdownCh   chan struct{}
 
 	sendMu        sync.Mutex
 	sendAccepting bool
@@ -116,12 +122,13 @@ type bridgeSlot struct {
 }
 
 type channelSlot struct {
-	gen      uint64
-	cfg      config.PluginConfig
-	adapter  *channel.Adapter
-	identity *channel.Identity
-	draining atomic.Bool
-	stopping atomic.Bool
+	gen        uint64
+	cfg        config.PluginConfig
+	adapter    *channel.Adapter
+	identity   *channel.Identity
+	turnEvents *turnEventDispatcher
+	draining   atomic.Bool
+	stopping   atomic.Bool
 }
 
 type harnessSlot struct {
@@ -192,10 +199,12 @@ type agentRuntime struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	mu        sync.Mutex
-	cfg       config.AgentConfig
-	channels  map[string]*channelSlot
-	harnesses []*harnessSlot
-	notified  map[string]int64 // conversationID -> highest seq queued to actor
-	published atomic.Bool
+	mu              sync.Mutex
+	cfg             config.AgentConfig
+	channels        map[string]*channelSlot
+	failedChannels  map[string]string
+	harnesses       []*harnessSlot
+	failedHarnesses map[string]string
+	notified        map[string]int64 // conversationID -> highest seq queued to actor
+	published       atomic.Bool
 }

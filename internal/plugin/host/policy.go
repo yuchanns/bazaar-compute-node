@@ -295,6 +295,17 @@ func (g *NetworkGuard) checkResolvedIP(hostname string, ip netip.Addr) error {
 	return fmt.Errorf("host: connection to private/restricted IP %s (%s) is blocked", ip.String(), hostname)
 }
 
+var restrictedIPPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),      // "This" network (RFC 1122)
+	netip.MustParsePrefix("100.64.0.0/10"),  // Carrier-grade NAT (RFC 6598)
+	netip.MustParsePrefix("198.18.0.0/15"),  // Benchmarking (RFC 2544)
+	netip.MustParsePrefix("240.0.0.0/4"),    // Reserved / future use (RFC 1112)
+	netip.MustParsePrefix("64:ff9b::/96"),   // NAT64 well-known prefix (RFC 6052)
+	netip.MustParsePrefix("64:ff9b:1::/48"), // NAT64 local-use prefix (RFC 8215)
+	netip.MustParsePrefix("2002::/16"),      // 6to4 (RFC 3056)
+	netip.MustParsePrefix("::/96"),          // Deprecated IPv4-compatible IPv6 (RFC 4291)
+}
+
 func isRestrictedIP(ip netip.Addr) bool {
 	ip = ip.Unmap()
 	if !ip.IsValid() {
@@ -303,10 +314,10 @@ func isRestrictedIP(ip netip.Addr) bool {
 	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
 		return true
 	}
-	// Carrier-grade NAT 100.64.0.0/10.
-	cgnat := netip.MustParsePrefix("100.64.0.0/10")
-	if cgnat.Contains(ip) {
-		return true
+	for _, pfx := range restrictedIPPrefixes {
+		if pfx.Contains(ip) {
+			return true
+		}
 	}
 	return false
 }

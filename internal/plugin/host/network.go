@@ -26,7 +26,7 @@ const (
 	defaultHTTPTimeout                = 60 * time.Second
 	maxHTTPTimeout                    = 10 * time.Minute
 	defaultWSDialTimeout              = 30 * time.Second
-	wsFrameBufferCap                  = 32
+	wsFrameBufferCap                  = 256
 	wsMetaName                        = "__bazaar_ws"
 )
 
@@ -807,7 +807,7 @@ func (c *wsConn) pingLoop() {
 		err := c.conn.Ping(pctx)
 		cancel()
 		if err != nil {
-			c.closeLocal(websocket.StatusGoingAway, "heartbeat ping failed")
+			c.closeLocalError(websocket.StatusGoingAway, "heartbeat ping failed")
 			return
 		}
 	}
@@ -829,7 +829,7 @@ func (c *wsConn) readLoop() {
 			isNormal := code == int(websocket.StatusNormalClosure) || code == int(websocket.StatusGoingAway) || errors.Is(c.ctx.Err(), context.Canceled)
 			c.mu.Lock()
 			if c.closeKind == "" {
-				if isNormal || code >= 1000 {
+				if isNormal {
 					c.closeKind = "closed"
 					if code > 0 {
 						c.closeCode = code
@@ -872,6 +872,27 @@ func (c *wsConn) closeImmediate(code websocket.StatusCode, reason string) {
 	c.closed = true
 	if c.closeKind == "" {
 		c.closeKind = "closed"
+		c.closeCode = int(code)
+		c.closeReason = reason
+	}
+	c.mu.Unlock()
+	if already {
+		return
+	}
+	if c.cancel != nil {
+		c.cancel()
+	}
+	if c.conn != nil {
+		_ = c.conn.CloseNow()
+	}
+}
+
+func (c *wsConn) closeLocalError(code websocket.StatusCode, reason string) {
+	c.mu.Lock()
+	already := c.closed
+	c.closed = true
+	if c.closeKind == "" {
+		c.closeKind = "error"
 		c.closeCode = int(code)
 		c.closeReason = reason
 	}

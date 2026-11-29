@@ -1,0 +1,446 @@
+package conversation_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/yuchanns/bazaar-compute-node/internal/node/channel"
+	"github.com/yuchanns/bazaar-compute-node/internal/node/conversation"
+)
+
+// Ported from 0.3 contrib/messages/tests/installed_smoke.py:394-451 (I01):
+// Per-part immediate persistence via OnDelivery while conv:<id> is NOT held across network I/O,
+// allowing a human quoted reply to chunk 1 to persist and link reply_to_message_id while chunk 2
+// is still blocked in flight, with all parts sharing a single outbound_send_id == outcome.MessageID.
+func TestSendPerPartImmediatePersistenceAndMidSendQuotedReply03Parity(t *testing.T) {
+	ctx := t.Context()
+	st, _ := newTestStore(t)
+
+	wsDir := t.TempDir()
+	attPath := filepath.Join(wsDir, "poster-brief.txt")
+	if err := os.WriteFile(attPath, []byte("release time: 15:00"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rec, err := st.RecordInbound(ctx, "ag-1", "ch-1", "bot1", channel.InboundEvent{
+		ConversationKey: "dm:hanchin",
+		Kind:            conversation.KindDM,
+		ProviderMsgID:   "in-1",
+		SenderID:        "u1",
+		SenderHandle:    "hanchin",
+		SenderType:      conversation.SenderHuman,
+		Body:            "send the full report",
+	}, conversation.ReviewApproved)
+	if err != nil {
+		t.Fatalf("RecordInbound: %v", err)
+	}
+	if _, err := st.CheckMessages(ctx, "ag-1", rec.Conversation.ID); err != nil {
+		t.Fatalf("CheckMessages: %v", err)
+	}
+
+	chunk1Delivered := make(chan struct{})
+	allowChunk2 := make(chan struct{})
+
+	tr := &fakeTransport{
+		sendFn: func(_ context.Context, _ string, req channel.SendRequest) (channel.SendResult, error) {
+			if req.OnDelivery == nil {
+				t.Error("expected non-nil OnDelivery callback")
+			}
+			// Chunk 1 delivered immediately.
+			req.OnDelivery(channel.DeliveredPart{
+				Index:         0,
+				ID:            "prov-part-1",
+				ProviderMsgID: "prov-part-1",
+				Status:        conversation.DeliverySent,
+				Body:          "Part one: summary. ",
+			})
+			close(chunk1Delivered)
+
+			// Block before chunk 2 so a human can quote chunk 1 while SendMessage is still in flight!
+			<-allowChunk2
+
+			req.OnDelivery(channel.DeliveredPart{
+				Index:         1,
+				ID:            "prov-part-2",
+				ProviderMsgID: "prov-part-2",
+				Status:        conversation.DeliverySent,
+				Body:          "Part two: details. ",
+			})
+			req.OnDelivery(channel.DeliveredPart{
+				Index:           2,
+				ID:              "prov-part-3",
+				ProviderMsgID:   "prov-part-3",
+				Status:          conversation.DeliverySent,
+				Body:            "Part three: attachment.",
+				AttachmentPaths: req.AttachmentPaths,
+			})
+			return channel.SendResult{
+				Status: conversation.DeliverySent,
+				IDs:    []string{"prov-part-1", "prov-part-2", "prov-part-3"},
+			}, nil
+		},
+	}
+
+	fullReport := "Part one: summary. Part two: details. Part three: attachment."
+	type sendRes struct {
+		outcome *conversation.SendOutcome
+		err     error
+	}
+	doneCh := make(chan sendRes, 1)
+	go func() {
+		out, serr := st.SendMessage(ctx, conversation.SendInput{
+			AgentID:         "ag-1",
+			AgentName:       "Cloud",
+			WorkspaceDir:    wsDir,
+			RawTarget:       rec.Conversation.Target,
+			Body:            fullReport,
+			AttachmentPaths: []string{attPath},
+		}, tr)
+		doneCh <- sendRes{outcome: out, err: serr}
+	}()
+
+	select {
+	case <-chunk1Delivered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for chunk 1 delivery")
+	}
+
+	// While chunk 2 is STILL blocked in flight, inject a human quoted reply referencing prov-part-1.
+	// This MUST NOT deadlock on conv:<id> AND must resolve reply_to_message_id to chunk 1's local ID!
+	quoteDone := make(chan *conversation.RecordInboundResult, 1)
+	quoteErr := make(chan error, 1)
+	go func() {
+		qrec, qerr := st.RecordInbound(ctx, "ag-1", "ch-1", "bot1", channel.InboundEvent{
+			ConversationKey: "dm:hanchin",
+			Kind:            conversation.KindDM,
+			ProviderMsgID:   "in-quote-part1",
+			ReplyToID:       "prov-part-1",
+			SenderID:        "u1",
+			SenderHandle:    "hanchin",
+			SenderType:      conversation.SenderHuman,
+			Body:            "quoting part 1 mid-send!",
+		}, conversation.ReviewApproved)
+		if qerr != nil {
+			quoteErr <- qerr
+			return
+		}
+		quoteDone <- qrec
+	}()
+
+	var quoted *conversation.RecordInboundResult
+	select {
+	case err := <-quoteErr:
+		t.Fatalf("mid-send RecordInbound failed: %v", err)
+	case quoted = <-quoteDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("DEADLOCK: conv:<id> was held across transport.Send, blocking mid-send inbound reply")
+	}
+
+	close(allowChunk2)
+
+	var sr sendRes
+	select {
+	case sr = <-doneCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for SendMessage completion")
+	}
+	if sr.err != nil {
+		t.Fatalf("SendMessage failed: %v", sr.err)
+	}
+	if sr.outcome == nil || sr.outcome.Status != conversation.DeliverySent || sr.outcome.MessageID == "" {
+		t.Fatalf("unexpected SendOutcome: %+v", sr.outcome)
+	}
+
+	readRes, err := st.ReadHistory(ctx, "ag-1", "", rec.Conversation.Target, "", 20, conversation.ReviewApproved)
+	if err != nil {
+		t.Fatalf("ReadHistory: %v", err)
+	}
+	var parts []conversation.Message
+	for _, m := range readRes.Messages {
+		if m.IsOutbound {
+			parts = append(parts, m)
+		}
+	}
+	if len(parts) != 3 {
+		t.Fatalf("expected 3 persisted outbound part rows, got %d: %+v", len(parts), parts)
+	}
+
+	// Verify 0.3 assertions:
+	// 1. Mid-send quoted reply links directly to chunk 1's local message ID.
+	if quoted.Message.ReplyToID != parts[0].ID {
+		t.Fatalf("expected quoted reply_to_message_id=%q (chunk 1), got %q", parts[0].ID, quoted.Message.ReplyToID)
+	}
+	// 2. All 3 parts share one unified outbound_send_id == sr.outcome.MessageID and have distinct IDs.
+	seenIDs := make(map[string]bool)
+	sendIDs := make(map[string]bool)
+	var concat strings.Builder
+	for _, p := range parts {
+		if seenIDs[p.ID] {
+			t.Fatalf("duplicate local message ID across parts: %q", p.ID)
+		}
+		seenIDs[p.ID] = true
+		sid, _ := p.Metadata["outbound_send_id"].(string)
+		sendIDs[sid] = true
+		concat.WriteString(p.Body)
+	}
+	if len(sendIDs) != 1 || !sendIDs[sr.outcome.MessageID] {
+		t.Fatalf("expected all parts to share outbound_send_id=%q, got %v", sr.outcome.MessageID, sendIDs)
+	}
+	if concat.String() != fullReport {
+		t.Fatalf("part bodies concatenation mismatch: got %q, want %q", concat.String(), fullReport)
+	}
+	// 3. Attachment persisted on part 3 only.
+	if len(parts[0].Attachments) != 0 || len(parts[1].Attachments) != 0 || len(parts[2].Attachments) != 1 {
+		t.Fatalf("expected attachment only on part 3, got counts [%d, %d, %d]",
+			len(parts[0].Attachments), len(parts[1].Attachments), len(parts[2].Attachments))
+	}
+}
+
+// Ported from 0.3 contrib/messages/tests/installed_smoke.py:541-572 + I03 (_reached_the_peer):
+// 1) Partial delivery persists delivered part as delivery_state="sent" with metadata.outbound_delivery.state="partial",
+//    keeping it visible in history/search/reply-linking, while preserving the draft and returning SEND_PARTIAL.
+// 2) Failed pre-peer delivery writes ZERO rows to messages table and preserves draft.
+func TestPartialReceiptAndPrePeerFailure03Parity(t *testing.T) {
+	ctx := t.Context()
+	st, _ := newTestStore(t)
+
+	rec, err := st.RecordInbound(ctx, "ag-1", "ch-1", "bot1", channel.InboundEvent{
+		ConversationKey: "dm:partial",
+		Kind:            conversation.KindDM,
+		ProviderMsgID:   "in-p1",
+		SenderID:        "u1",
+		SenderHandle:    "alice",
+		SenderType:      conversation.SenderHuman,
+		Body:            "send update",
+	}, conversation.ReviewApproved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CheckMessages(ctx, "ag-1", rec.Conversation.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Pre-peer failure: nothing delivered -> ZERO outbound rows in messages, draft saved.
+	failTr := &fakeTransport{
+		sendFn: func(_ context.Context, _ string, _ channel.SendRequest) (channel.SendResult, error) {
+			return channel.SendResult{Status: "failed", Error: "network refused"}, errors.New("network refused")
+		},
+	}
+	_, err = st.SendMessage(ctx, conversation.SendInput{
+		AgentID:   "ag-1",
+		AgentName: "Cloud",
+		RawTarget: rec.Conversation.Target,
+		Body:      "never left the node",
+	}, failTr)
+	var cmdErr *conversation.CommandError
+	if !errors.As(err, &cmdErr) || cmdErr.Code != "SEND_FAILED" {
+		t.Fatalf("expected SEND_FAILED, got %v", err)
+	}
+	readAfterFail, err := st.ReadHistory(ctx, "ag-1", "", rec.Conversation.Target, "", 20, conversation.ReviewApproved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range readAfterFail.Messages {
+		if m.IsOutbound {
+			t.Fatalf("failed pre-peer send must NOT pollute messages history, found %+v", m)
+		}
+	}
+
+	// 2. Partial delivery: part 1 reaches peer via OnDelivery, part 2 fails.
+	partialTr := &fakeTransport{
+		sendFn: func(_ context.Context, _ string, req channel.SendRequest) (channel.SendResult, error) {
+			if req.OnDelivery != nil {
+				req.OnDelivery(channel.DeliveredPart{
+					Index:         0,
+					ID:            "prov-partial-1",
+					ProviderMsgID: "prov-partial-1",
+					Status:        conversation.DeliverySent,
+					Body:          "Confirmed poster date and time",
+				})
+			}
+			return channel.SendResult{Status: "partial", IDs: []string{"prov-partial-1"}, Error: "chunk 2 failed"},
+				&channel.SendOutcomeError{Status: "partial", Message: "chunk 2 failed"}
+		},
+	}
+	_, err = st.SendMessage(ctx, conversation.SendInput{
+		AgentID:   "ag-1",
+		AgentName: "Cloud",
+		RawTarget: rec.Conversation.Target,
+		Body:      "Confirmed poster date and time + second chunk",
+	}, partialTr)
+	cmdErr = nil
+	if !errors.As(err, &cmdErr) || cmdErr.Code != "SEND_PARTIAL" {
+		t.Fatalf("expected SEND_PARTIAL, got %v", err)
+	}
+
+	readAfterPartial, err := st.ReadHistory(ctx, "ag-1", "", rec.Conversation.Target, "", 20, conversation.ReviewApproved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var accepted *conversation.Message
+	for i := range readAfterPartial.Messages {
+		if readAfterPartial.Messages[i].IsOutbound {
+			accepted = &readAfterPartial.Messages[i]
+			break
+		}
+	}
+	if accepted == nil {
+		t.Fatalf("delivered part 1 vanished from ReadHistory after SEND_PARTIAL: %+v", readAfterPartial.Messages)
+	}
+	if accepted.DeliveryState != conversation.DeliverySent {
+		t.Fatalf("expected delivered part DeliveryState=sent, got %q", accepted.DeliveryState)
+	}
+	od, _ := accepted.Metadata["outbound_delivery"].(map[string]any)
+	if od == nil || od["state"] != conversation.DeliveryPartial {
+		t.Fatalf("expected metadata.outbound_delivery.state=partial, got %#v", accepted.Metadata)
+	}
+
+	// Verify delivered part is also searchable!
+	searchRes, err := st.SearchMessages(ctx, conversation.SearchRequest{
+		AgentID: "ag-1",
+		Query:   "Confirmed poster",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(searchRes.Hits) != 1 || searchRes.Hits[0].MessageID != accepted.ID {
+		t.Fatalf("expected delivered partial chunk to be searchable, got %+v", searchRes.Hits)
+	}
+}
+
+// Ported from 0.3 collaboration/tests/installed_smoke.py:322-327 + service.py:119:
+// 1) ev.Meta["review"] == "approved" auto-approves the conversation on inbound.
+// 2) Direct DENIED -> APPROVED does NOT reactivate old denied messages; only PENDING -> APPROVED does.
+func TestTrustedInboundReviewAndDeniedToApprovedNoReactivation03Parity(t *testing.T) {
+	ctx := t.Context()
+	st, _ := newTestStore(t)
+
+	// 1. Channel-trusted metadata.review == "approved" overrides ReviewPending.
+	trustedRec, err := st.RecordInbound(ctx, "ag-1", "wecom-1", "bot1", channel.InboundEvent{
+		ConversationKey: "wecom:topic:bot-created",
+		Kind:            conversation.KindGroup,
+		ProviderMsgID:   "wc-1",
+		SenderID:        "u1",
+		SenderHandle:    "alice",
+		SenderType:      conversation.SenderHuman,
+		Body:            "reply on bot-created topic",
+		MentionsAgent:   true,
+		Meta:            map[string]any{"review": "approved"},
+	}, conversation.ReviewPending)
+	if err != nil {
+		t.Fatalf("RecordInbound trusted: %v", err)
+	}
+	if trustedRec.Conversation.ReviewStatus != conversation.ReviewApproved {
+		t.Fatalf("expected auto-approved from meta.review=approved, got %q", trustedRec.Conversation.ReviewStatus)
+	}
+	if !trustedRec.NotifiesRuntime {
+		t.Fatal("expected trusted inbound to notify runtime immediately")
+	}
+
+	// 2. Denied -> Approved directly must NOT reactivate old denied messages.
+	pendRec, err := st.RecordInbound(ctx, "ag-1", "tg-1", "bot1", channel.InboundEvent{
+		ConversationKey: "dm:stranger",
+		Kind:            conversation.KindDM,
+		ProviderMsgID:   "s-1",
+		SenderID:        "u2",
+		SenderHandle:    "stranger",
+		SenderType:      conversation.SenderHuman,
+		Body:            "spam before denial",
+	}, conversation.ReviewPending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := st.SetReviewStatus(ctx, "ag-1", pendRec.Conversation.ID, conversation.ReviewDenied); err != nil {
+		t.Fatal(err)
+	}
+	_, changed, activated, err := st.SetReviewStatus(ctx, "ag-1", pendRec.Conversation.ID, conversation.ReviewApproved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed {
+		t.Fatal("expected DENIED -> APPROVED transition to mark changed=true")
+	}
+	if activated != 0 {
+		t.Fatalf("direct DENIED -> APPROVED must NOT reactivate old denied messages, activated=%d", activated)
+	}
+	chk, err := st.CheckMessages(ctx, "ag-1", pendRec.Conversation.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(chk.Messages) != 0 {
+		t.Fatalf("expected 0 unread messages after direct DENIED -> APPROVED, got %d", len(chk.Messages))
+	}
+}
+
+// Ported from 0.3 messages/node/service.py:938-943:
+// Multi-target broadcast executes transports concurrently rather than sequentially.
+func TestMultiTargetBroadcastRunsConcurrently03Parity(t *testing.T) {
+	ctx := t.Context()
+	st, _ := newTestStore(t)
+
+	if _, err := st.RecordInbound(ctx, "ag-1", "ch-1", "bot1", channel.InboundEvent{
+		ConversationKey: "telegram:1:5001", Kind: conversation.KindDM, ProviderMsgID: "a1",
+		SenderID: "u1", SenderHandle: "shared_peer", SenderType: conversation.SenderHuman, Body: "hi on tg",
+	}, conversation.ReviewApproved); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RecordInbound(ctx, "ag-1", "ch-2", "bot2", channel.InboundEvent{
+		ConversationKey: "lark:1:5001", Kind: conversation.KindDM, ProviderMsgID: "b1",
+		SenderID: "u2", SenderHandle: "shared_peer", SenderType: conversation.SenderHuman, Body: "hi on lark",
+	}, conversation.ReviewApproved); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CheckMessages(ctx, "ag-1", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	bothArrived := make(chan struct{})
+	var once sync.Once
+
+	tr := &fakeTransport{
+		sendFn: func(_ context.Context, _ string, req channel.SendRequest) (channel.SendResult, error) {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			if cur >= 2 {
+				once.Do(func() { close(bothArrived) })
+			}
+			select {
+			case <-bothArrived:
+			case <-time.After(2 * time.Second):
+				t.Error("multi-target sends did not enter transport concurrently")
+			}
+			inFlight.Add(-1)
+			return channel.SendResult{Status: conversation.DeliverySent, IDs: []string{"ok-" + req.Target}}, nil
+		},
+	}
+
+	out, err := st.SendMessage(ctx, conversation.SendInput{
+		AgentID:   "ag-1",
+		AgentName: "Cloud",
+		RawTarget: "dm:@shared_peer",
+		Body:      "broadcast hello",
+	}, tr)
+	if err != nil {
+		t.Fatalf("broadcast SendMessage: %v", err)
+	}
+	if out == nil || out.Status != conversation.DeliverySent {
+		t.Fatalf("unexpected broadcast outcome: %+v", out)
+	}
+	if maxInFlight.Load() < 2 {
+		t.Fatalf("expected maxInFlight >= 2 for concurrent broadcast, got %d", maxInFlight.Load())
+	}
+}

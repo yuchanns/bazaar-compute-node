@@ -78,14 +78,14 @@ func ParseDuration(raw string) (int64, string, error) {
 	m := reDuration.FindStringSubmatch(raw)
 	if m == nil {
 		return 0, "", &conversation.CommandError{
-			Code:    "INVALID_DURATION",
+			Code:    "REMINDER_TIME_REQUIRED",
 			Message: "duration must match <positive-int><m|h|d>",
 		}
 	}
 	n, err := strconv.ParseInt(m[1], 10, 64)
 	if err != nil || n <= 0 {
 		return 0, "", &conversation.CommandError{
-			Code:    "INVALID_DURATION",
+			Code:    "REMINDER_TIME_REQUIRED",
 			Message: "duration count must be positive",
 		}
 	}
@@ -100,7 +100,7 @@ func ParseDuration(raw string) (int64, string, error) {
 	}
 	if n > math.MaxInt64/unitMs {
 		return 0, "", &conversation.CommandError{
-			Code:    "INVALID_DURATION",
+			Code:    "REMINDER_TIME_REQUIRED",
 			Message: "duration exceeds representable millisecond range",
 		}
 	}
@@ -113,7 +113,7 @@ func ParseRepeatRule(raw string) (Recurrence, error) {
 		n, err := strconv.ParseInt(m[1], 10, 64)
 		if err != nil || n <= 0 {
 			return Recurrence{}, &conversation.CommandError{
-				Code:    "INVALID_REPEAT_RULE",
+				Code:    "REMINDER_REPEAT_INVALID",
 				Message: "repeat interval must be positive",
 			}
 		}
@@ -128,7 +128,7 @@ func ParseRepeatRule(raw string) (Recurrence, error) {
 		}
 		if n > math.MaxInt64/unitMs {
 			return Recurrence{}, &conversation.CommandError{
-				Code:    "INVALID_REPEAT_RULE",
+				Code:    "REMINDER_REPEAT_INVALID",
 				Message: "repeat interval exceeds representable millisecond range",
 			}
 		}
@@ -162,7 +162,7 @@ func ParseRepeatRule(raw string) (Recurrence, error) {
 			num, ok := weekdayNumbers[name]
 			if !ok {
 				return Recurrence{}, &conversation.CommandError{
-					Code:    "INVALID_REPEAT_RULE",
+					Code:    "REMINDER_REPEAT_INVALID",
 					Message: "weekly repeat rule contains an invalid weekday",
 				}
 			}
@@ -195,7 +195,7 @@ func parseClockHM(hourStr, minStr string) (int, int, error) {
 	m, err2 := strconv.Atoi(minStr)
 	if err1 != nil || err2 != nil || h < 0 || h > 23 || m < 0 || m > 59 {
 		return 0, 0, &conversation.CommandError{
-			Code:    "INVALID_REPEAT_RULE",
+			Code:    "REMINDER_REPEAT_INVALID",
 			Message: "calendar repeat time is invalid",
 		}
 	}
@@ -210,30 +210,45 @@ func CanonicalTimezone(raw string) (string, *time.Location, error) {
 	}
 	if strings.EqualFold(name, "local") {
 		return "", nil, &conversation.CommandError{
-			Code:    "INVALID_TIMEZONE",
+			Code:    "REMINDER_TIMEZONE_INVALID",
 			Message: fmt.Sprintf("timezone is invalid: %s", raw),
 		}
 	}
 	loc, err := time.LoadLocation(name)
 	if err != nil {
 		return "", nil, &conversation.CommandError{
-			Code:    "INVALID_TIMEZONE",
+			Code:    "REMINDER_TIMEZONE_INVALID",
 			Message: fmt.Sprintf("timezone is invalid: %s", name),
 		}
 	}
 	return loc.String(), loc, nil
 }
 
-// ParseFireAt parses an ISO-8601 timestamp requiring "T" and an explicit UTC offset.
+// ParseFireAt parses an ISO-8601 timestamp requiring "T" (or "t") and an explicit UTC offset,
+// accepting minute-precision timestamps (e.g. `2026-12-01T09:00+08:00`), compact offsets (`+0800`),
+// and comma fractional seconds matching 0.3 Python datetime.fromisoformat parity.
 func ParseFireAt(raw string) (int64, error) {
-	if !strings.Contains(raw, "T") {
+	s := strings.TrimSpace(raw)
+	if !strings.ContainsAny(s, "Tt") {
 		return 0, &conversation.CommandError{
-			Code:    "INVALID_FIRE_AT",
+			Code:    "REMINDER_TIME_REQUIRED",
 			Message: "fire_at must be an ISO-8601 timestamp with an offset",
 		}
 	}
-	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
-		if t, err := time.Parse(layout, raw); err == nil {
+	norm := strings.Replace(strings.ReplaceAll(s, ",", "."), "t", "T", 1)
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02T15:04:05.999999999-0700",
+		"2006-01-02T15:04:05-0700",
+		"2006-01-02T15:04Z07:00",
+		"2006-01-02T15:04-0700",
+		"2006-01-02T15Z07:00",
+		"2006-01-02T15-0700",
+		"20060102T150405Z07:00",
+		"20060102T150405-0700",
+	} {
+		if t, err := time.Parse(layout, norm); err == nil {
 			return t.UTC().UnixMilli(), nil
 		}
 	}
@@ -252,19 +267,19 @@ func FormatUTCTimestamp(ms int64) string {
 func ResolveSchedule(evaluatedAtMs int64, delaySeconds *int, fireAt, repeatRule, timezone string) (Schedule, error) {
 	if delaySeconds != nil && fireAt != "" {
 		return Schedule{}, &conversation.CommandError{
-			Code:    "INVALID_SCHEDULE",
+			Code:    "REMINDER_TIME_CONFLICT",
 			Message: "delay_seconds and fire_at are mutually exclusive",
 		}
 	}
 	if delaySeconds == nil && fireAt == "" && repeatRule == "" {
 		return Schedule{}, &conversation.CommandError{
-			Code:    "INVALID_SCHEDULE",
+			Code:    "REMINDER_TIME_REQUIRED",
 			Message: "a reminder requires a fire time or repeat rule",
 		}
 	}
 	if delaySeconds != nil && *delaySeconds <= 0 {
 		return Schedule{}, &conversation.CommandError{
-			Code:    "INVALID_DELAY",
+			Code:    "REMINDER_TIME_REQUIRED",
 			Message: "delay_seconds must be positive",
 		}
 	}
@@ -292,7 +307,7 @@ func ResolveSchedule(evaluatedAtMs int64, delaySeconds *int, fireAt, repeatRule,
 		sec := int64(*delaySeconds)
 		if sec > math.MaxInt64/msPerSecond || evaluatedAtMs > math.MaxInt64-sec*msPerSecond {
 			return Schedule{}, &conversation.CommandError{
-				Code:    "INVALID_DELAY",
+				Code:    "REMINDER_TIME_REQUIRED",
 				Message: "delay_seconds exceeds representable timestamp range",
 			}
 		}
@@ -310,7 +325,7 @@ func ResolveSchedule(evaluatedAtMs int64, delaySeconds *int, fireAt, repeatRule,
 	}
 	if nextFireMs <= evaluatedAtMs {
 		return Schedule{}, &conversation.CommandError{
-			Code:    "INVALID_FIRE_AT",
+			Code:    "REMINDER_TIME_REQUIRED",
 			Message: "reminder fire time must be in the future",
 		}
 	}
@@ -343,14 +358,14 @@ func (r Recurrence) FirstAfter(timestampMs int64, loc *time.Location) (int64, er
 	if r.Kind == RecurrenceEvery {
 		if r.IntervalMs <= 0 || timestampMs > math.MaxInt64-r.IntervalMs {
 			return 0, &conversation.CommandError{
-				Code:    "INVALID_REPEAT_RULE",
+				Code:    "REMINDER_REPEAT_INVALID",
 				Message: "repeat interval exceeds representable timestamp range",
 			}
 		}
 		nextMs := timestampMs + r.IntervalMs
 		if nextMs <= timestampMs {
 			return 0, &conversation.CommandError{
-				Code:    "INVALID_REPEAT_RULE",
+				Code:    "REMINDER_REPEAT_INVALID",
 				Message: "repeat interval must advance reminder fire time",
 			}
 		}
@@ -426,14 +441,14 @@ func exactLocalFold0(year int, month time.Month, day, hour, minute int, loc *tim
 func ValidateTitle(title string) error {
 	if strings.TrimSpace(title) == "" {
 		return &conversation.CommandError{
-			Code:    "INVALID_TITLE",
+			Code:    "REMINDER_TITLE_REQUIRED",
 			Message: "title must be a non-empty string",
 		}
 	}
 	for _, r := range title {
 		if unicode.IsControl(r) {
 			return &conversation.CommandError{
-				Code:    "INVALID_TITLE",
+				Code:    "REMINDER_TITLE_REQUIRED",
 				Message: "title cannot contain control characters",
 			}
 		}

@@ -256,7 +256,7 @@ func TestBCCShimSubprocessE2E(t *testing.T) {
 	}
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if resp.Header.Get("X-BCN-Exit-Code") != "0" || strings.TrimSpace(string(body)) != "0.4.0" {
+	if resp.Header.Get("X-BCN-Exit-Code") != "0" || strings.TrimSpace(string(body)) != "This node is running bazaar-compute 0.4.0." {
 		t.Fatalf("comma-folded X-BCN-Arg-B64 failed: status=%d exit=%q body=%q", resp.StatusCode, resp.Header.Get("X-BCN-Exit-Code"), string(body))
 	}
 }
