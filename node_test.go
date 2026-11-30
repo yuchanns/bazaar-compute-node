@@ -65,7 +65,14 @@ type fixed struct{ db *sql.DB }
 
 func (f fixed) Resolve(context.Context, map[string]string) (*sql.DB, error) { return f.db, nil }
 
-func startNode(t *testing.T, source *memory) (string, *Node, func(fn func(*messages.Store))) {
+func startNode(t *testing.T, source *memory, options ...Option) (string, *Node, func(fn func(*messages.Store))) {
+	t.Helper()
+	socket, node, seed, _ := startNodeDB(t, source, options...)
+	return socket, node, seed
+}
+
+// startNodeDB is startNode that also hands back the node's database.
+func startNodeDB(t *testing.T, source *memory, options ...Option) (string, *Node, func(fn func(*messages.Store)), *sql.DB) {
 	t.Helper()
 	home, err := os.MkdirTemp("", "bcn")
 	if err != nil {
@@ -73,7 +80,7 @@ func startNode(t *testing.T, source *memory) (string, *Node, func(fn func(*messa
 	}
 	t.Cleanup(func() { os.RemoveAll(home) })
 	store, dialect := dbtest.Open(t, dbtest.Schemas{SQLite: v03SQLite, Postgres: v03Postgres, MySQL: v03MySQL})
-	node, err := New(WithHome(home), WithConfigSource(source), WithDatabase(fixed{store}, dialect))
+	node, err := New(append([]Option{WithHome(home), WithConfigSource(source), WithDatabase(fixed{store}, dialect)}, options...)...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +111,7 @@ func startNode(t *testing.T, source *memory) (string, *Node, func(fn func(*messa
 			t.Fatal(err)
 		}
 	}
-	return socket, node, seed
+	return socket, node, seed, store
 }
 
 func agentIDFor(t *testing.T, socket string) string {
@@ -135,7 +142,7 @@ var agentValues = map[string]any{
 
 func TestAgentsAreConfiguredThroughTheSocket(t *testing.T) {
 	source := &memory{}
-	socket, _, _ := startNode(t, source)
+	socket, _, _ := startNode(t, source, WithPlugin((&testChannel{prepared: map[string]map[any]any{}}).plugin("telegram")))
 
 	added, err := remote(socket, "agent-configuration", "add", agentValues)
 	if err != nil {
@@ -180,7 +187,7 @@ func TestAgentsAreConfiguredThroughTheSocket(t *testing.T) {
 }
 
 func TestContactsAreReviewedThroughTheSocket(t *testing.T) {
-	socket, _, seed := startNode(t, &memory{})
+	socket, _, seed := startNode(t, &memory{}, WithPlugin((&testChannel{prepared: map[string]map[any]any{}}).plugin("telegram")))
 	if _, err := remote(socket, "agent-configuration", "add", agentValues); err != nil {
 		t.Fatal(err)
 	}
@@ -221,7 +228,7 @@ func TestContactsAreReviewedThroughTheSocket(t *testing.T) {
 
 func TestRemoteKwargsIntegerOptionsAndEditRevision(t *testing.T) {
 	source := &memory{}
-	socket, _, seed := startNode(t, source)
+	socket, _, seed := startNode(t, source, WithPlugin((&testChannel{prepared: map[string]map[any]any{}}).plugin("telegram")))
 
 	const bigInt int64 = 9007199254740993 // 2^53 + 1: loses precision if decoded as float64
 	withInts := map[string]any{

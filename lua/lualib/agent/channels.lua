@@ -1,0 +1,719 @@
+-- One agent's channels: the plugin instances its configuration names, the messages
+-- they bring in, and every send, DM address and approval routed back to the one that
+-- speaks for a conversation. Translated from 0.3's agent channel_lifespan, loop.py's
+-- receive and accept, routing.py, and collaboration's record_inbound and
+-- answer_unreviewed.
+local bcn = require "bcn"
+local sender = require "agent.sender"
+
+local channels = {}
+
+-- handle is an address as bcn.caller() gives it: .plugins answers ":0000001a".
+local function handle(address)
+	if type(address) == "string" then
+		return tonumber(address:sub(2), 16)
+	end
+	return address
+end
+
+local function new_buffer()
+	return { head = 1, tail = 0 }
+end
+
+local function push_buffer(buf, msg)
+	local tail = buf.tail + 1
+	buf.tail = tail
+	buf[tail] = msg
+end
+
+local function scope_key(scope)
+	if type(scope) ~= "table" or next(scope) == nil then
+		return nil, ""
+	end
+	local keys, copy = {}, {}
+	for k, v in pairs(scope) do
+		local ks, vs = tostring(k), tostring(v)
+		keys[#keys + 1] = ks
+		copy[ks] = vs
+	end
+	table.sort(keys)
+	local parts = {}
+	for i = 1, #keys do
+		parts[i] = keys[i] .. "=" .. copy[keys[i]]
+	end
+	return copy, table.concat(parts, "\0")
+end
+
+local Channels = {}
+Channels.__index = Channels
+
+-- new(agent, db) is the channels of agent {id, name, workspace}; db(name, ...) runs a
+-- storage operation as the agent.
+function channels.new(agent, db)
+	return setmetatable({
+		agent = agent,
+		db = db,
+		connections = {}, -- key → connection
+		addresses = {}, -- instance address → connection
+		turns = {}, -- session_id → { turn_id → { key → target } }
+		ingress = setmetatable({}, { __mode = "v" }), -- thread_id → ingress queue
+		thread_scopes = {}, -- actor thread → scope table or false (default)
+		scopes = {}, -- canonical key → scope table
+		pending = 0,
+		-- wake(message, connection) is the ActorLoop's, once it runs
+		wake = function() end,
+	}, Channels)
+end
+
+function Channels:remember_scope(thread, scope)
+	local copy, key = scope_key(scope)
+	if thread ~= nil then
+		self.thread_scopes[thread] = copy or false
+	end
+	if copy ~= nil then
+		self.scopes[key] = copy
+	end
+end
+
+-- local_id is routing.py's: an id of the provider's, scoped to this agent.
+function Channels:local_id(kind, id)
+	return bcn.uuid.v5(bcn.uuid.url, "bcn:" .. self.agent.id .. ":" .. kind .. ":" .. id)
+end
+
+local function same(a, b)
+	if type(a) ~= "table" or type(b) ~= "table" then
+		return a == b
+	end
+	for k, v in pairs(a) do
+		if not same(v, b[k]) then
+			return false
+		end
+	end
+	for k in pairs(b) do
+		if a[k] == nil then
+			return false
+		end
+	end
+	return true
+end
+
+local function options(provider)
+	local out = {}
+	for k, v in pairs(provider) do
+		if k ~= "kind" then
+			out[k] = v
+		end
+	end
+	return out
+end
+
+-- apply runs the channels providers names, as 0.3's registry: each provider is
+-- <kind>:<position among its kind>; a changed one is replaced, a new order applies in
+-- place.
+function Channels:apply(providers)
+	local wanted, positions = {}, {}
+	for priority, provider in ipairs(providers) do
+		local position = positions[provider.kind] or 0
+		positions[provider.kind] = position + 1
+		local key = provider.kind .. ":" .. position
+		wanted[key] = { key = key, kind = provider.kind, options = options(provider), priority = priority - 1 }
+	end
+	for key, connection in pairs(self.connections) do
+		local entry = wanted[key]
+		if entry == nil or not same(entry.options, connection.options) then
+			self:retire(connection)
+		else
+			connection.priority = entry.priority
+		end
+	end
+	for key, entry in pairs(wanted) do
+		if self.connections[key] == nil then
+			self:connect(entry)
+		end
+	end
+end
+
+function Channels:instance(key)
+	return self.agent.id .. "/channel:" .. key
+end
+
+function Channels:connect(entry)
+	local connection = {
+		key = entry.key,
+		kind = entry.kind,
+		options = entry.options,
+		priority = entry.priority,
+		state = "starting",
+		buffered = new_buffer(),
+	}
+	connection.address = bcn.native(".plugins", "start", self:instance(entry.key), entry.kind, self.agent.id, self.agent.workspace)
+	self.addresses[handle(connection.address)] = connection
+	local ok, err = pcall(self.open, self, connection)
+	if not ok then
+		connection.state = "stopped"
+		connection.buffered = nil
+		self.addresses[handle(connection.address)] = nil
+		pcall(bcn.native, ".plugins", "stop", self:instance(entry.key))
+		error(err, 0)
+	end
+	self.connections[entry.key] = connection
+	self:flush_buffered(connection)
+end
+
+-- open connects the instance and checks its bot is not configured twice.
+function Channels:open(connection)
+	-- field_env options are filled in by the node; the instance never reads the environment
+	local options = bcn.native(".plugins", "options", self:instance(connection.key), connection.options or {})
+	connection.identity = bcn.call(connection.address, "connect",
+		{ agent_id = self.agent.id, agent_name = self.agent.name, workspace = self.agent.workspace }, options)
+	if type(connection.identity) ~= "table" or connection.identity.id == nil then
+		bcn.error("CHANNEL_ERROR", "channel " .. tostring(connection.kind) .. " returned no identity")
+	end
+	for _, member in pairs(self.connections) do
+		if member ~= connection and member.state == "running" and member.kind == connection.kind
+			and member.identity.id == connection.identity.id then
+			local first, second = member.priority + 1, connection.priority + 1
+			if first > second then
+				first, second = second, first
+			end
+			bcn.error("DUPLICATE_CHANNEL_IDENTITY", string.format(
+				"channel %s identity %s is configured twice (positions %d and %d)",
+				connection.kind, connection.identity.id, first, second))
+		end
+	end
+	connection.state = "running"
+end
+
+function Channels:retire(connection)
+	connection.state = "stopped"
+	connection.buffered = nil
+	self.connections[connection.key] = nil
+	self.addresses[handle(connection.address)] = nil
+	bcn.native(".plugins", "stop", self:instance(connection.key))
+end
+
+-- plugin is .plugins telling that an instance was replaced, or stopped when address
+-- is nil.
+function Channels:plugin(id, address)
+	for _, connection in pairs(self.connections) do
+		if self:instance(connection.key) == id then
+			self.addresses[handle(connection.address)] = nil
+			if address == nil then
+				connection.state = "stopped"
+				connection.buffered = nil
+				self.connections[connection.key] = nil
+				return
+			end
+			connection.address = address
+			connection.identity = nil
+			connection.state = "starting"
+			connection.buffered = new_buffer()
+			self.addresses[handle(address)] = connection
+			local ok, err = pcall(self.open, self, connection)
+			if not ok then
+				connection.state = "stopped"
+				connection.buffered = nil
+				self.connections[connection.key] = nil
+				self.addresses[handle(address)] = nil
+				pcall(bcn.native, ".plugins", "stop", id)
+				bcn.log.error("agent could not reopen channel %s: %s", id, tostring(err))
+				return
+			end
+			self:flush_buffered(connection)
+			return
+		end
+	end
+end
+
+function Channels:stop()
+	for _, connection in pairs(self.connections) do
+		self:retire(connection)
+	end
+end
+
+function Channels:sender_of(address)
+	return self.addresses[handle(address)]
+end
+
+-- running picks the connection of kind whose bot is identity, as routing.py's select.
+function Channels:select(kind, identity, allow_draining)
+	local matches = {}
+	for _, connection in pairs(self.connections) do
+		if (connection.state == "running" or allow_draining) and connection.kind == kind
+			and connection.identity and connection.identity.id == identity then
+			matches[#matches + 1] = connection
+		end
+	end
+	if #matches ~= 1 then
+		bcn.error("CHANNEL_UNAVAILABLE", "Channel is unavailable or ambiguous: " .. tostring(kind))
+	end
+	return matches[1]
+end
+
+function Channels:identity()
+	local best
+	for _, connection in pairs(self.connections) do
+		if connection.state == "running" and (best == nil or connection.priority < best.priority) then
+			best = connection
+		end
+	end
+	return best and best.identity
+end
+
+function Channels:backfill_provider_thread_id(provider_thread_id, channel, channel_identity)
+	local connection = self:select(channel, channel_identity, true)
+	return bcn.call(connection.address, "backfill_provider_thread_id", provider_thread_id, channel, channel_identity)
+end
+
+function Channels:dm_address(request)
+	local candidates = {}
+	if request.channel_identity ~= nil then
+		candidates[1] = self:select(request.channel, request.channel_identity, true)
+	else
+		for _, connection in pairs(self.connections) do
+			if connection.state == "running" then
+				candidates[#candidates + 1] = connection
+			end
+		end
+		table.sort(candidates, function(a, b)
+			return a.priority < b.priority
+		end)
+	end
+	for _, connection in ipairs(candidates) do
+		local address = bcn.call(connection.address, "dm_address", request)
+		if address ~= nil then
+			address.channel_session_id = self:local_id("channel-session", address.channel_session_id)
+			address.thread_id = self:local_id("bcn-session", address.thread_id)
+			address.channel_identity = connection.identity.id
+			return address
+		end
+	end
+	return nil
+end
+
+local function unavailable(request)
+	local message = request.channel_identity ~= nil
+		and string.format("%s bot %s is not up", request.channel, request.channel_identity)
+		or string.format("conversation %s has no channel here", tostring(request.actor_id))
+	return { kind = "channel_unavailable", message = message, phase = "prepare", delivery = "not_sent", retryable = false }
+end
+
+local Route = {}
+Route.__index = Route
+
+function Route:prepare(r)
+	local connection = self.connection
+	if connection == nil then
+		return nil, unavailable(r)
+	end
+	if connection.state == "drained" then
+		bcn.error("CHANNEL_STOPPING", "Channel is stopping and no longer accepts new sends")
+	end
+	return bcn.call(connection.address, "prepare_send", r)
+end
+
+function Route:part(send_id, index, attempt)
+	return bcn.call(self.connection.address, "send_part", send_id, index, attempt)
+end
+
+function Route:release(send_id)
+	if self.connection ~= nil and self.connection.state ~= "stopped" then
+		bcn.send(self.connection.address, "release", send_id)
+	end
+end
+
+-- route is the channel handle sender.send attempts the operations of request through:
+-- the connection speaking for the request's bot.
+function Channels:route(request)
+	local connection
+	for _, member in pairs(self.connections) do
+		if request.channel_identity ~= nil and member.state ~= "stopped" and member.kind == request.channel
+			and member.identity and member.identity.id == request.channel_identity then
+			connection = member
+		end
+	end
+	return setmetatable({ connection = connection }, Route)
+end
+
+-- send delivers request as 0.3's ChannelSender does, with policy when given.
+function Channels:send(request, policy, on_message)
+	return sender.send(self:route(request), request, policy, on_message)
+end
+
+function Channels:request_approval(request, timeout_ms)
+	for _, connection in pairs(self.connections) do
+		if connection.state == "running" and connection.kind == request.channel
+			and connection.identity.id == request.channel_identity then
+			return bcn.call(connection.address, "request_approval", request, timeout_ms)
+		end
+	end
+	return { request_id = request.approval.request_id, decision = "rejected", reason = "channel_unavailable" }
+end
+
+-- bind records which channel target a turn answers, for announce.
+function Channels:bind(session_id, turn_id, key, target)
+	local by_turn = self.turns[session_id]
+	if by_turn == nil then
+		by_turn = {}
+		self.turns[session_id] = by_turn
+	end
+	local targets = by_turn[turn_id]
+	if targets == nil then
+		targets = {}
+		by_turn[turn_id] = targets
+	end
+	targets[key] = target
+end
+
+function Channels:release_turn(session_id, turn_id)
+	local by_turn = self.turns[session_id]
+	if by_turn == nil then
+		return
+	end
+	by_turn[turn_id] = nil
+	if next(by_turn) == nil then
+		self.turns[session_id] = nil
+	end
+end
+
+-- announce is CHANNEL_TURN: a turn's progress, to each channel it answers.
+function Channels:announce(event)
+	local by_turn = self.turns[event.session_id]
+	local targets = by_turn and by_turn[event.turn_id]
+	if targets == nil then
+		return
+	end
+	for key, target in pairs(targets) do
+		local connection = self.connections[key]
+		if connection ~= nil and connection.state ~= "stopped" then
+			bcn.send(connection.address, "turn", target, event)
+		end
+	end
+end
+
+-- reviewed is CONTACT_REVIEWED, to every channel.
+function Channels:reviewed(event)
+	for _, connection in pairs(self.connections) do
+		bcn.send(connection.address, "reviewed", event)
+	end
+end
+
+local function basename(name)
+	return (name or ""):match("([^/\\]*)$")
+end
+
+-- inbound is a message a channel instance brought in: its ids are scoped to the agent
+-- and it is accepted on its conversation's queue, as loop.py's receive and dispatch.
+-- Messages arriving while connect is still resolving identity are buffered in arrival
+-- order until the connection is ready.
+function Channels:inbound(address, inbound)
+	local connection = self.addresses[handle(address)]
+	if connection == nil then
+		return
+	end
+	if connection.state == "starting" then
+		local buffered = connection.buffered
+		if buffered ~= nil then
+			push_buffer(buffered, inbound)
+		end
+		return
+	end
+	if connection.state ~= "running" then
+		return
+	end
+	if connection.buffered ~= nil then
+		push_buffer(connection.buffered, inbound)
+		return
+	end
+	self:dispatch_inbound(connection, inbound)
+end
+
+function Channels:flush_buffered(connection)
+	local buffered = connection.buffered
+	if buffered == nil or buffered.head > buffered.tail then
+		connection.buffered = nil
+		return
+	end
+	bcn.fork(function()
+		while connection.state == "running" and connection.buffered == buffered and buffered.head <= buffered.tail do
+			local head = buffered.head
+			local msg = buffered[head]
+			buffered[head] = nil
+			buffered.head = head + 1
+			self:dispatch_inbound(connection, msg)
+		end
+		if connection.buffered == buffered then
+			connection.buffered = nil
+		end
+	end)
+end
+
+function Channels:dispatch_inbound(connection, inbound)
+	inbound.channel_session_id = self:local_id("channel-session", inbound.channel_session_id)
+	inbound.thread_id = self:local_id("bcn-session", inbound.thread_id)
+	self.pending = self.pending + 1
+	local q = self.ingress[inbound.thread_id]
+	if q == nil then
+		q = bcn.newqueue()
+		self.ingress[inbound.thread_id] = q
+	end
+	q(function()
+		local ok, err = pcall(self.accept, self, inbound, connection)
+		self.pending = self.pending - 1
+		if not ok then
+			bcn.log.error("agent could not accept inbound message: %s", tostring(err))
+		end
+	end)
+end
+
+local function delivered(message)
+	return message ~= nil and (message.delivery_state == "queued" or message.delivery_state == "sent")
+end
+
+-- accept is loop.py's: record the message, keep a conversation not let in from
+-- reaching the runtime, fetch the attachments of one let in, then wake.
+function Channels:accept(inbound, connection)
+	local identity = connection.identity
+	local scope = inbound.channel_metadata
+	bcn.audit.publish("channel.received", {
+		agent_id = self.agent.id, channel = connection.kind, connection = connection.key,
+		target_kind = inbound.target.kind, thread_id = inbound.thread_id, message_id = inbound.id,
+		sender_id = inbound.sender.id,
+	}, inbound, inbound.occurred_at_ms)
+	local attachments = {}
+	for i, source in ipairs(inbound.attachments or {}) do
+		local name = basename(source.name)
+		attachments[i] = {
+			attachment_id = bcn.uuid.v7(),
+			name = name ~= "" and name or "attachment.bin",
+			kind = source.kind or "file",
+			state = (source.state or "ready") == "ready" and "downloading" or "failed",
+			media_type = source.media_type,
+			error = source.error,
+		}
+	end
+	local metadata = {}
+	for k, v in pairs(inbound.metadata or {}) do
+		metadata[k] = v
+	end
+	if metadata.sender_kind == nil then
+		metadata.sender_kind = inbound.sender.kind or "human"
+	end
+	if inbound.target.reply_to_message_id ~= nil then
+		metadata.provider_reply_to_message_id = inbound.target.reply_to_message_id
+	end
+	local message = {
+		direction = "inbound",
+		seq = 0,
+		message_id = inbound.id,
+		thread_id = inbound.thread_id,
+		channel_session_id = inbound.channel_session_id,
+		target = inbound.target.kind .. ":" .. inbound.channel_session_id,
+		body = inbound.body,
+		sender = { id = inbound.sender.id, name = inbound.sender.name, display_name = inbound.sender.display_name },
+		message_type = inbound.message_type or "text",
+		reply_to_message_id = inbound.reply_to_message_id,
+		provider_payload_ref = inbound.provider_payload_ref,
+		target_kind = inbound.target.kind,
+		target_presentation = inbound.target_presentation,
+		attachments = attachments,
+		channel = connection.kind,
+		channel_identity = identity.id,
+		provider_thread_id = inbound.target.thread_id,
+		provider_message_id = inbound.provider_message_id,
+		edit_version = inbound.edit_version,
+		provider_time_ms = inbound.occurred_at_ms,
+		received_at_ms = inbound.received_at_ms or bcn.now(),
+		mentions_agent = inbound.mentions_agent == true,
+		notifies_runtime = inbound.notifies_runtime ~= false,
+		metadata = metadata,
+	}
+	connection.received_at_ms = message.received_at_ms
+	local thread = bcn.actor.thread(message.thread_id)
+	local recorded = bcn.queue(thread)(function()
+		return self:record(scope, message)
+	end)
+	if recorded ~= nil then
+		self:remember_scope(thread, scope)
+	end
+	if recorded == nil or not recorded.message_created then
+		return
+	end
+	message = recorded.message
+	if recorded.channel_session.review ~= "approved" then
+		local changed = {}
+		for _, attachment in ipairs(message.attachments or {}) do
+			if attachment.state == "downloading" then
+				attachment.state = "failed"
+				attachment.error = "Attachment download requires an approved conversation."
+			end
+			changed[#changed + 1] = attachment
+		end
+		if #changed > 0 then
+			self.db(scope, "update_attachments", message.message_id, changed)
+		end
+		if inbound.notifies_runtime ~= false then
+			self:answer_unreviewed(scope, message, recorded.channel_session)
+		end
+		return
+	end
+	self:download(scope, message, inbound, connection)
+	if message.notifies_runtime then
+		self.wake(message, connection)
+	end
+end
+
+-- record is collaboration's record_inbound: skip quiet context already in readable
+-- history, resolve the provider's reply reference, and store.
+function Channels:record(scope, message)
+	local channel, thread, id = message.channel, message.provider_thread_id, message.provider_message_id
+	if not message.notifies_runtime then
+		if delivered(self.db(scope, "find_message", channel, thread, id, nil, "outbound")) then
+			-- quiet context can refer to a message already in readable history
+			return nil
+		end
+	end
+	local reference = message.metadata.provider_reply_to_message_id
+	if message.reply_to_message_id == nil and type(reference) == "string" then
+		local parent = self.db(scope, "find_message", channel, thread, reference, nil, "outbound")
+		if not delivered(parent) then
+			parent = self.db(scope, "find_message", channel, thread, reference, nil, "inbound")
+		end
+		if parent ~= nil then
+			message.reply_to_message_id = parent.message_id
+		end
+	end
+	local recorded = self.db(scope, "record_inbound", message, bcn.now(),
+		message.metadata.review == "approved" and "approved" or "pending")
+	if recorded.message_created then
+		local m, session = recorded.message, recorded.channel_session
+		local attachments = {}
+		for i, a in ipairs(m.attachments or {}) do
+			attachments[i] = { name = a.name, media_type = a.media_type, size_bytes = a.size_bytes }
+		end
+		self:publish("channel.inbound.persisted", "completed", {
+			channel = m.channel, channel_session_id = m.channel_session_id, thread_id = m.thread_id,
+			provider_thread_id = m.provider_thread_id, inbound_seq = m.seq,
+		}, {
+			notifies_runtime = m.notifies_runtime,
+			review = session.review,
+			channel_session_mapping = recorded.channel_session_created and "created" or "reused",
+			thread_mapping = recorded.thread_created and "created" or "reused",
+			-- the sanitizer drops any key called body, and rightly so for provider
+			-- payloads; the message text goes by its own name
+			text = m.body,
+			target = m.target,
+			target_kind = m.target_kind,
+			target_name = session.target_display_name,
+			message_type = m.message_type,
+			sender = m.sender and {
+				id = m.sender.id, name = m.sender.name, display_name = m.sender.display_name,
+				kind = m.metadata.sender_kind,
+			},
+			reply_to_message_id = m.reply_to_message_id,
+			attachments = bcn.json.array(attachments),
+		}, nil, nil, m.message_id)
+	end
+	return recorded
+end
+
+-- publish is collaboration's _publish: a runtime event in the shared audit shape.
+function Channels:publish(event_name, state, correlation, metadata, error_kind, error_message, message_id)
+	local at_ms = bcn.now()
+	correlation.node_id = self.agent.id
+	local payload = {
+		event_name = event_name, state = state, created_at_ms = at_ms,
+		correlation = correlation, metadata = metadata or {},
+	}
+	if error_kind == nil and error_message ~= nil then
+		payload.error_message = error_message
+	end
+	bcn.audit.publish(event_name, {
+		agent_id = self.agent.id, channel = correlation.channel, thread_id = correlation.thread_id,
+		message_id = message_id,
+	}, payload, at_ms, error_kind and { kind = error_kind, message = error_message })
+end
+
+-- answer_unreviewed says to a conversation not yet let in what the agent is set to
+-- say, if anything: the one word it gets, every time it writes.
+function Channels:answer_unreviewed(scope, message, session)
+	local reply = self.db(scope, "get_setting", "review.reply")
+	if not reply or reply == "" or message.provider_thread_id == nil then
+		return
+	end
+	local receipt = self:send {
+		actor_id = message.thread_id,
+		body = reply,
+		attachments = {},
+		target = { kind = message.target_kind, thread_id = message.provider_thread_id },
+		channel = message.channel,
+		channel_identity = message.channel_identity,
+	}
+	local sent = receipt.status == "confirmed" or receipt.status == "queued"
+	self:publish("channel.review.replied", sent and "completed" or "failed", {
+		channel = message.channel, channel_session_id = session.id, thread_id = message.thread_id,
+		inbound_seq = message.seq,
+	}, {
+		review = session.review,
+		delivery_state = receipt.status == "confirmed" and "sent" or receipt.status == "queued" and "queued" or "failed",
+	}, not sent and "provider_failed" or nil, receipt.error)
+end
+
+local function collect_downloads(self, scope, message_id, request, calls)
+	for call, answer in request:select() do
+		local attachment = calls[call]
+		local result, problem = answer and answer[1], answer and answer[2]
+		local update = {}
+		for k, v in pairs(attachment) do
+			update[k] = v
+		end
+		if type(result) == "table" and result.relative_path then
+			update.state = "ready"
+			update.relative_path = result.relative_path
+			update.size_bytes = result.size_bytes
+		else
+			update.state = "failed"
+			update.error = tostring(problem or "attachment download failed")
+		end
+		self.db(scope, "update_attachments", message_id, { update })
+		-- only what was stored counts, as loop.py keeps its list
+		for k, v in pairs(update) do
+			attachment[k] = v
+		end
+	end
+end
+
+-- download fetches each attachment still downloading through the channel that
+-- brought it, all at once, as loop.py does once the conversation is let in. A
+-- channel that fails one answers why and only that attachment fails; anything
+-- else drops the downloads still out, fails what is left and carries on.
+function Channels:download(scope, message, inbound, connection)
+	local attachments = message.attachments or {}
+	local request <close> = bcn.request()
+	local calls = {}
+	for i, attachment in ipairs(attachments) do
+		if attachment.state == "downloading" then
+			-- the channel answers where it saved the file, or nil and why it could not
+			calls[request:add(connection.address, "attachment", inbound.attachments[i].ref, {
+				attachment_id = attachment.attachment_id, name = attachment.name, media_type = attachment.media_type,
+			})] = attachment
+		end
+	end
+	if next(calls) == nil then
+		return
+	end
+	local ok, err = pcall(collect_downloads, self, scope, message.message_id, request, calls)
+	if not ok then
+		request:close()
+		for _, attachment in ipairs(attachments) do
+			if attachment.state == "downloading" then
+				attachment.state = "failed"
+				attachment.error = tostring(err)
+			end
+		end
+		self.db(scope, "update_attachments", message.message_id, attachments)
+		bcn.log.error("agent could not download inbound attachments: %s", tostring(err))
+	end
+end
+
+return channels

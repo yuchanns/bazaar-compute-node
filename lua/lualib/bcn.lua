@@ -44,6 +44,37 @@ function bcn.call(address, ...)
 	return spacenet.call(address, "lua", ...)
 end
 
+local Request = {}
+Request.__index = Request
+
+function Request:add(address, ...)
+	local call = table.pack(address, "lua", ...)
+	self.req:add(call)
+	self.active = true
+	return call
+end
+
+function Request:select()
+	return self.req:select()
+end
+
+function Request:close()
+	if self.active then
+		self.active = false
+		self.req:close()
+	end
+end
+
+Request.__close = Request.close
+
+-- bcn.request() gathers calls, in bcn.call's protocol, to make at once:
+-- add(address, ...) returns the call, select() then yields each call with its
+-- answer as it comes, a table of the returned values or false if the call failed.
+-- Closing it (or leaving its loop) drops the calls not answered yet.
+function bcn.request()
+	return setmetatable({ req = spacenet.request(), active = false }, Request)
+end
+
 function bcn.send(address, ...)
 	return spacenet.send(address, "lua", ...)
 end

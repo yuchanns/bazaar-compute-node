@@ -49,6 +49,10 @@ type Permissions struct {
 	Exec []string `toml:"exec" json:"exec,omitempty"`
 	// FSRead are paths outside the workspace a harness may read.
 	FSRead []string `toml:"fs_read" json:"fs_read,omitempty"`
+	// Env are option fields the user may configure as field_env, naming the
+	// environment variable the node reads the field's value from; the plugin itself
+	// never reads the environment.
+	Env []string `toml:"env" json:"env,omitempty"`
 	// Attachments lets a channel download and upload attachments.
 	Attachments bool `toml:"attachments" json:"attachments,omitempty"`
 	// HostAPI are the node services starlink may call, as service.method or service.*.
@@ -81,6 +85,11 @@ func ParseManifest(data []byte) (Manifest, error) {
 		return m, fmt.Errorf("plugin.toml: kind %q is not channel, harness or starlink", m.Kind)
 	case m.Main == "" || path.Clean(m.Main) != m.Main || path.IsAbs(m.Main) || m.Main == ".." || path.Ext(m.Main) != ".lua":
 		return m, fmt.Errorf("plugin.toml: main %q must be a .lua file in the package", m.Main)
+	}
+	for _, field := range m.Permissions.Env {
+		if _, ok := m.Options[field]; !ok {
+			return m, fmt.Errorf("plugin.toml: env %q is not one of its options", field)
+		}
 	}
 	return m, m.Permissions.allowedFor(m.Kind)
 }
@@ -122,7 +131,7 @@ func (p Permissions) normalized() Permissions {
 	}
 	return Permissions{
 		Network: sorted(p.Network), PrivateHosts: sorted(p.PrivateHosts), Exec: sorted(p.Exec),
-		FSRead: sorted(p.FSRead), Attachments: p.Attachments, HostAPI: sorted(p.HostAPI),
+		FSRead: sorted(p.FSRead), Env: sorted(p.Env), Attachments: p.Attachments, HostAPI: sorted(p.HostAPI),
 	}
 }
 
@@ -146,7 +155,7 @@ func (p Permissions) Added(next Permissions) Permissions {
 	}
 	return Permissions{
 		Network: missing(p.Network, next.Network), PrivateHosts: missing(p.PrivateHosts, next.PrivateHosts),
-		Exec: missing(p.Exec, next.Exec), FSRead: missing(p.FSRead, next.FSRead),
+		Exec: missing(p.Exec, next.Exec), FSRead: missing(p.FSRead, next.FSRead), Env: missing(p.Env, next.Env),
 		Attachments: next.Attachments && !p.Attachments,
 		HostAPI:     missing(p.HostAPI, next.HostAPI),
 	}.normalized()
@@ -155,7 +164,7 @@ func (p Permissions) Added(next Permissions) Permissions {
 // Empty reports whether p asks for nothing.
 func (p Permissions) Empty() bool {
 	return len(p.Network) == 0 && len(p.PrivateHosts) == 0 && len(p.Exec) == 0 && len(p.FSRead) == 0 &&
-		!p.Attachments && len(p.HostAPI) == 0
+		len(p.Env) == 0 && !p.Attachments && len(p.HostAPI) == 0
 }
 
 // Lines describes p for a person deciding whether to approve it.
@@ -167,6 +176,7 @@ func (p Permissions) Lines() []string {
 	}{
 		{"connect to", p.Network}, {"reach private addresses", p.PrivateHosts}, {"run", p.Exec},
 		{"read outside the workspace", p.FSRead}, {"call node services", p.HostAPI},
+		{"take from an environment variable you name the option", p.Env},
 	} {
 		for _, v := range item.list {
 			out = append(out, item.label+" "+v)

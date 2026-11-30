@@ -80,6 +80,15 @@ func (g grant) Exec(c bcn.Command) error {
 	return nil
 }
 
+// Env lets the node fill an option field from the environment variable the user
+// named, for the fields the plugin was approved for.
+func (g grant) Env(field string) error {
+	if !slices.Contains(g.approved.Env, field) {
+		return g.refuse("take %s from the environment", field)
+	}
+	return nil
+}
+
 // Read lets a harness read its workspace and the paths it was approved for.
 func (g grant) Read(path string) error {
 	roots := []string{g.workspace}

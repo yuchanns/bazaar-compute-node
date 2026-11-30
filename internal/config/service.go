@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 
 	"github.com/yuchanns/spacenet/runtime"
 	"github.com/yuchanns/spacenet/runtime/contrib"
@@ -16,18 +17,20 @@ import (
 // ServiceName is the native service that registers itself as .config.
 const ServiceName = "bcn_config"
 
-// Contrib provides .config over source, starting from the document New loaded.
-func Contrib(source Source, initial Config) *contrib.Contrib {
+// Contrib provides .config over source, starting from the document New loaded; each
+// agent's workspace is its id under workspaces.
+func Contrib(source Source, initial Config, workspaces string) *contrib.Contrib {
 	return contrib.New("config", contrib.WithService(ServiceName, func() runtime.ServiceHandler {
-		return &service{source: source, initial: initial}
+		return &service{source: source, initial: initial, workspaces: workspaces}
 	}))
 }
 
 type service struct {
-	source  Source
-	initial Config
-	node    *runtime.Node
-	handle  uint32
+	source     Source
+	initial    Config
+	workspaces string
+	node       *runtime.Node
+	handle     uint32
 }
 
 func (s *service) Init(actor *runtime.Actor, _ string) error {
@@ -50,11 +53,11 @@ func (s *service) Dispatch(_ *runtime.Actor, msg *runtime.Message) error {
 	}
 	switch args[0] {
 	case "agents":
-		s.reply(msg.Source, msg.Session, []any{AgentsToLua(s.initial.Agents), agentsJSON(s.initial.Agents)}, nil)
+		s.reply(msg.Source, msg.Session, []any{s.running(s.initial.Agents), s.runningJSON(s.initial.Agents)}, nil)
 	case "update":
 		go func(source uint32, session int32) {
 			agent, agents, err := s.update(args[1:])
-			s.reply(source, session, []any{AgentToLua(agent), AgentsToLua(agents), agentJSON(agent), agentsJSON(agents)}, err)
+			s.reply(source, session, []any{AgentToLua(agent), s.running(agents), agentJSON(agent), s.runningJSON(agents)}, err)
 		}(msg.Source, msg.Session)
 	}
 	return nil
@@ -239,10 +242,14 @@ func agentJSON(a Agent) string {
 	return string(data)
 }
 
-func agentsJSON(agents []Agent) map[string]any {
+func (s *service) runningJSON(agents []Agent) map[string]any {
 	out := make(map[string]any, len(agents))
 	for _, a := range agents {
-		out[a.ID] = agentJSON(a)
+		m := AgentToLua(a)
+		m["workspace"] = filepath.Join(s.workspaces, a.ID)
+		if data, err := json.Marshal(m); err == nil {
+			out[a.ID] = string(data)
+		}
 	}
 	return out
 }
@@ -271,6 +278,15 @@ func (s *service) reply(dest uint32, session int32, out []any, err error) {
 
 func (s *service) Signal(*runtime.Actor, int) {}
 func (s *service) Close(*runtime.Actor)       {}
+
+// running is the agents .supervisor runs, each with its workspace.
+func (s *service) running(agents []Agent) []any {
+	out := AgentsToLua(agents)
+	for i, a := range agents {
+		out[i].(map[string]any)["workspace"] = filepath.Join(s.workspaces, a.ID)
+	}
+	return out
+}
 
 // AgentToLua is an agent as a table with its configuration's names.
 func AgentToLua(a Agent) map[string]any {

@@ -85,6 +85,7 @@ func (denyModules) Dial(Endpoint) error       { return nil }
 func (denyModules) Exec(Command) error        { return nil }
 func (denyModules) Read(string) error         { return nil }
 func (denyModules) Call(string, string) error { return nil }
+func (denyModules) Env(string) error          { return nil }
 
 type handlerFunc func(ctx context.Context, command string, args []any) ([]any, error)
 
@@ -358,6 +359,7 @@ func (callGrant) Module(string) error { return nil }
 func (callGrant) Dial(Endpoint) error { return nil }
 func (callGrant) Exec(Command) error  { return nil }
 func (callGrant) Read(string) error   { return nil }
+func (callGrant) Env(string) error    { return nil }
 func (g callGrant) Call(service, method string) error {
 	if g[service+"."+method] || g[service+".*"] {
 		return nil
