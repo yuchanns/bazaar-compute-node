@@ -62,9 +62,9 @@
   `TextSearch`），SQL 一律用 `?` 占位符书写，经方言改写后执行。
 - 连接解析接口：`Resolve(metadata map[string]string) (*sql.DB, error)`；每个领域操作携带渠道元数据，
   写连接按解析结果分别独占。`cmd/bcn` 的实现忽略元数据，返回唯一的 SQLite 连接。
-- 渠道实例配置增加 `metadata`（字符串键值），在 Task 8 的配置中落地，Task 10 随渠道调用传给插件。
+- 渠道实例配置增加 `metadata`（字符串键值），在 Task 6 的配置中落地，Task 8 随渠道调用传给插件。
 - SDK 选项 `WithBackgroundMetadata(func(job string) []map[string]string)`，按架构计划「后台任务的元数据」
-  一节实现；三个任务分别在 Task 5（`unread.recover`、`attachments.reconcile`）与 Task 7
+  一节实现；三个任务分别在 Task 5（`unread.recover`、`attachments.reconcile`）与 Task 10
   （`reminder.frontier`）中接入。
 - `cmd/bcn` 实现 SQLite 方言与建表，注入 modernc SQLite 驱动，打开 bootstrap 配置中指定的库文件，
   默认 `node.sqlite3`。
@@ -89,25 +89,7 @@
   `uuid5(NAMESPACE_URL, "<id>:edit:<version>")`，seq 全局递增。
 - 验收：以 0.3 库文件副本为数据，对同一组输入比对 0.3 与 0.4 的读结果。
 
-### Task 6：`.ipc`、`bcc` 与消息命令
-
-- 0.3 来源：`legacy/contrib/sidecar`、sidecar-unix rc11、`legacy/contrib/agent/src/bazaar_contrib_agent/`
-  的 `bcc.py`、`wrapper.py`、`cli/`、`resources/bcc.*`，messages `node/dispatch.py`、`node/service.py`。
-- `.ipc`：Unix socket（Windows 为命名管道），0.3 sidecar 的按行 JSON 协议，按服务名路由。
-- `bcc`：每个 agent 工作区写入 `<workspace>/.bcn/bin/bcc`（Windows 为 `bcc.cmd` 与 `.ps1`），由 bcn
-  可执行文件提供 `bcc` 子命令实现，输出格式、错误码、`Next action` 照 0.3。
-- agent 服务中实现 message check / read / search / send、thread unfollow、inbox check，含草稿与
-  freshness 保留。
-- 验收：真实 `bcc` 进程对运行中的节点执行全部消息命令，输出与 0.3 一致。
-
-### Task 7：提醒
-
-- 0.3 来源：`legacy/contrib/reminder`。
-- `.reminder` 服务（frontier 与唤醒）、`.db` 中的提醒操作、agent 服务中的 schedule / list / snooze /
-  update / cancel 与触发后的系统消息，重复规则与时区照 0.3 `reminder_schedule.py`。
-- 验收：一次性与重复提醒的触发、snooze、update、cancel，节点重启后 frontier 恢复。
-
-### Task 8：配置、`.supervisor` 与审核
+### Task 6：配置、`.supervisor` 与审核
 
 - 0.3 来源：`legacy/contrib/config`、`legacy/contrib/agent`（`registry.py`、`command/`、`models.py`）、
   `legacy/contrib/collaboration`。
@@ -117,22 +99,42 @@
 - `bcn agent list / add / edit / remove / review list / approve / deny`；联系人审核与 `review.reply`。
 - 验收：配置变更后服务按差异启停；审核状态写入 `channel_sessions.review`。
 
-### Task 9：插件宿主与 `.io`
+### Task 7：插件宿主与 `.io`
 
 - 插件包格式（清单、权限、入口）、安装与批准命令、沙箱虚拟机按权限装配模板模块。
 - `.io`：子进程（按行读写、进程树终止，Windows 用 Job Object）、HTTP、WebSocket、工作区文件、附件流，
   时限由 `.timer` 取消 `context`。
 - 验收：测试插件在沙箱中使用各类 I/O，未授权模块不可用，插件服务退出后句柄全部关闭。
 
-### Task 10：渠道契约
+### Task 8：渠道契约与 telegram 插件
 
 - 0.3 来源：`legacy/contrib/channel`、agent `routing.py`。
 - 渠道插件导出的函数与 0.3 Channel 契约一一对应；入站消息字段照 0.3 `InboundMessage`；发送照 0.3
   `ChannelSender` 的重试策略（30 秒超时、3 次、250ms 到 4 秒退避）与回执聚合。
 - agent 服务中的渠道路由、turn 与渠道目标映射、审批转发。
 - 验收：在插件仓库以真实 Telegram 完成入站、发送、审批卡片的 E2E。
+- 本 Task 同时翻译 telegram 插件（0.3 来源：telegram rc7），渠道契约以它的真实 E2E 验收。
 
-### Task 11：运行时契约与 ActorLoop
+### Task 9：`.ipc`、`bcc` 与消息命令
+
+- 0.3 来源：`legacy/contrib/sidecar`、sidecar-unix rc11、`legacy/contrib/agent/src/bazaar_contrib_agent/`
+  的 `bcc.py`、`wrapper.py`、`cli/`、`resources/bcc.*`，messages `node/dispatch.py`、`node/service.py`。
+- `.ipc`：Unix socket（Windows 为命名管道），0.3 sidecar 的按行 JSON 协议，按服务名路由。
+- `bcc`：每个 agent 工作区写入 `<workspace>/.bcn/bin/bcc`（Windows 为 `bcc.cmd` 与 `.ps1`），由 bcn
+  可执行文件提供 `bcc` 子命令实现，输出格式、错误码、`Next action` 照 0.3。
+- agent 服务中实现 message check / read / search / send、thread unfollow、inbox check，含草稿与
+  freshness 保留。
+- 验收：真实 `bcc` 进程对运行中的节点执行全部消息命令，输出与 0.3 一致。
+- 渠道在 Task 8 已就绪，send 一次做完：物化后交给渠道插件发送，并按 0.3 写回投递结果。
+
+### Task 10：提醒
+
+- 0.3 来源：`legacy/contrib/reminder`。
+- `.reminder` 服务（frontier 与唤醒）、`.db` 中的提醒操作、agent 服务中的 schedule / list / snooze /
+  update / cancel 与触发后的系统消息，重复规则与时区照 0.3 `reminder_schedule.py`。
+- 验收：一次性与重复提醒的触发、snooze、update、cancel，节点重启后 frontier 恢复。
+
+### Task 11：运行时契约、ActorLoop 与 codex 插件
 
 - 0.3 来源：`legacy/contrib/harness`、agent `loop.py`、`activity.py`、`notice.py`、`instruction.py`、
   `events.py`、`states.py`。
@@ -140,6 +142,7 @@
 - agent 服务中翻译 ActorLoop：会话启停、steer、空闲超时、优先级与故障切换、恢复、inbox notice、
   `runtime_attempts` 记录、审批、activity。
 - 验收：在插件仓库以真实 codex 完成多轮对话、steer、审批、会话恢复的 E2E。
+- 本 Task 同时翻译 codex 插件（0.3 来源：codex rc9），运行时契约以它的真实 E2E 验收。
 
 ### Task 12：starlink
 
@@ -170,7 +173,7 @@
   （`version = "6"`），库文件名取 0.3 sqlite 的 `name`；0.4 读到 `"5"` 时报错并提示运行 `bcn-migrate`。
 - 验收：转换本机 0.3 配置的副本，0.4 以转换结果启动并打开原库文件。
 
-### Task 16：插件
+### Task 16：其余插件
 
-每个插件仓库一个 PR，按对应 0.3 contrib 翻译，顺序：telegram、lark、wecom、codex、claudecode、
-antigravity、starlink。每个插件以真实 E2E 在其仓库 CI 中验收。
+每个插件仓库一个 PR，按对应 0.3 contrib 翻译，顺序：lark、wecom、claudecode、antigravity。每个插件以真实 E2E 在其仓库
+CI 中验收。starlink 插件在 Task 12 中完成。
