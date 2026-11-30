@@ -62,12 +62,11 @@
   `TextSearch`），SQL 一律用 `?` 占位符书写，经方言改写后执行。
 - 连接解析接口：`Resolve(metadata map[string]string) (*sql.DB, error)`；每个领域操作携带渠道元数据，
   写连接按解析结果分别独占。`cmd/bcn` 的实现忽略元数据，返回唯一的 SQLite 连接。
-- 渠道实例配置增加 `metadata`（字符串键值），在 Task 6 的配置中落地，Task 8 随渠道调用传给插件。
+- 元数据由渠道随入站消息带上，Task 8 的渠道契约中落地，并随渠道调用传给插件。
 - SDK 选项 `WithBackgroundMetadata(func(job string) []map[string]string)`，按架构计划「后台任务的元数据」
   一节实现；三个任务分别在 Task 5（`unread.recover`、`attachments.reconcile`）与 Task 10
   （`reminder.frontier`）中接入。
-- `cmd/bcn` 实现 SQLite 方言与建表，注入 modernc SQLite 驱动，打开 bootstrap 配置中指定的库文件，
-  默认 `node.sqlite3`。
+- `cmd/bcn` 实现 SQLite 方言与建表，注入 modernc SQLite 驱动，打开固定的 `<home>/node.sqlite3`。
 - 连接参数照 0.3 sqlite：WAL、`synchronous = NORMAL`、`busy_timeout` 5000ms；读连接池最多空闲 2 个，
   空闲 60 秒回收。
 - `cmd/bcn` 建表采用 0.3 当前库的最终形态（`channel_sessions`、`threads`、`messages` 及 `message_search`、
@@ -89,12 +88,19 @@
   `uuid5(NAMESPACE_URL, "<id>:edit:<version>")`，seq 全局递增。
 - 验收：以 0.3 库文件副本为数据，对同一组输入比对 0.3 与 0.4 的读结果。
 
-### Task 6：配置、`.supervisor` 与审核
+### Task 6：配置、`.supervisor`、`.ipc` 与审核
 
 - 0.3 来源：`legacy/contrib/config`、`legacy/contrib/agent`（`registry.py`、`command/`、`models.py`）、
   `legacy/contrib/collaboration`。
-- bootstrap 配置（主目录、库文件名、日志）与业务配置（`version = "6"`，agents 及其渠道、运行时、
-  插件），文件读写带修订号的条件写入，照 config-filesystem。
+- 一份配置（`version = "6"`）：agents（id、name、mode、sandbox、idle_timeout、harness、channel，渠道与
+  运行时各项为 kind 加插件自己的选项）与 `[logging]`；校验照 0.3（id、name 不重复，每个 agent 至少一个
+  渠道和一个运行时）；工作区为 `<home>/workspaces/<id>`。
+- SDK 以 `bcn.WithConfigSource(source)` 接收配置源（`Load`、带修订号的 `Save`），配置从哪来由嵌入方实现；
+  `cmd/bcn` 的文件源读写 `<home>/config.toml`，修订号为内容的 sha256，写入经临时文件 rename 并加文件锁，
+  照 config-filesystem。
+- `.ipc` 的传输层与路由（Unix socket，Windows 为命名管道；0.3 sidecar 的按行 JSON 协议，`call` / `cancel`
+  帧与 `response` 帧；按服务名路由），供 `bcn agent` 连到运行中的节点；节点未运行时 `add` / `edit` /
+  `remove` 直接写配置，照 0.3。
 - `.supervisor`：按配置启停 agent 服务，处理配置变更与停机顺序。
 - `bcn agent list / add / edit / remove / review list / approve / deny`；联系人审核与 `review.reply`。
 - 验收：配置变更后服务按差异启停；审核状态写入 `channel_sessions.review`。
@@ -115,11 +121,11 @@
 - 验收：在插件仓库以真实 Telegram 完成入站、发送、审批卡片的 E2E。
 - 本 Task 同时翻译 telegram 插件（0.3 来源：telegram rc7），渠道契约以它的真实 E2E 验收。
 
-### Task 9：`.ipc`、`bcc` 与消息命令
+### Task 9：`bcc` 与消息命令
 
 - 0.3 来源：`legacy/contrib/sidecar`、sidecar-unix rc11、`legacy/contrib/agent/src/bazaar_contrib_agent/`
   的 `bcc.py`、`wrapper.py`、`cli/`、`resources/bcc.*`，messages `node/dispatch.py`、`node/service.py`。
-- `.ipc`：Unix socket（Windows 为命名管道），0.3 sidecar 的按行 JSON 协议，按服务名路由。
+- 在 Task 6 的 `.ipc` 上接入 `messages`、`reminder` 两个服务名，按 `agent_id` 转给 agent 服务。
 - `bcc`：每个 agent 工作区写入 `<workspace>/.bcn/bin/bcc`（Windows 为 `bcc.cmd` 与 `.ps1`），由 bcn
   可执行文件提供 `bcc` 子命令实现，输出格式、错误码、`Next action` 照 0.3。
 - agent 服务中实现 message check / read / search / send、thread unfollow、inbox check，含草稿与
@@ -169,8 +175,9 @@
 
 ### Task 15：bcn-migrate
 
-- `bcn-migrate` 读取 0.3 `config.toml`（`version = "5"`），输出 0.4 bootstrap 配置与业务配置
-  （`version = "6"`），库文件名取 0.3 sqlite 的 `name`；0.4 读到 `"5"` 时报错并提示运行 `bcn-migrate`。
+- `bcn-migrate` 读取 0.3 `config.toml`（`version = "5"`），输出 0.4 配置（`version = "6"`），并把 0.3 的库文件
+  （sqlite 的 `name`，连同 `-wal`、`-shm`）改名为 `node.sqlite3`；0.4 读到 `"5"` 时报错并提示运行
+  `bcn-migrate`。
 - 验收：转换本机 0.3 配置的副本，0.4 以转换结果启动并打开原库文件。
 
 ### Task 16：其余插件
