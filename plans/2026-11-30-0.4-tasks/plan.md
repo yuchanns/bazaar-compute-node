@@ -1,0 +1,176 @@
+# 0.4 实现任务
+
+## 状态
+
+- 模式：Plan
+- 架构依据：`plans/2026-11-30-0.4-architecture/plan.md`
+- 行为基准：`legacy/` 下的 0.3 代码，以及 0.3 外部 contrib 的已安装版本（telegram rc7、lark rc5、
+  codex rc9、claude-code rc7、antigravity rc6、starlink rc3、starlink-conversation rc3、sqlite rc10、
+  sidecar-unix rc11、system-service rc3、logging rc10、config-filesystem rc10）
+- 工作方式：按顺序逐个完成 Task，一个 Task 一个提交；每个 Task 完成并通过 CI 后停下等 review，
+  review 意见修改进该 Task 的提交
+
+## 通用要求
+
+- 每个 Task 开始前，逐行阅读对应的 0.3 源文件，在提交说明中列出翻译时遇到的 0.3 行为要点。
+- 命名采用 0.4 自己的名字；0.3 的类名、字段名只在对应关系说明中出现。
+- 测试走真实路径：核心逻辑用真实的 SpaceNet 节点与真实 SQLite 临时库；渠道与运行时只用真实 E2E，
+  在插件仓库的 CI 中执行。测试不读写真实的 `~/.bcn`。
+- 核心代码使用 SpaceNet 消息与 `bcn.queue` 维持顺序。
+- `cmd/bcn` 的终端输出用 lipgloss v2（`charm.land/lipgloss/v2`、`lipgloss/table`）配合 `colorprofile`：
+  交互终端输出带样式的表格、状态标记与卡片；管道、脚本与 `NO_COLOR` 下去掉 ANSI，保留按显示宽度
+  对齐的列（含中日韩字符）。
+
+## Task
+
+### Task 1：仓库骨架与 CI
+
+- `go.work` 串联根模块、`cmd/bcn`、`cmd/bcn-migrate`。
+- 根模块 `package bcn`：`New(options...)` 创建 SpaceNet 节点并以 `spacenet.WithContrib` 组装服务，
+  `Run(ctx)`、`Close()`；此时组装列表为空。
+- `cmd/bcn`：`bcn run` 启动节点并等待 SIGINT / SIGTERM，`bcn --version` 输出以 `-ldflags -X` 注入的
+  版本号。
+- `cmd/bcn-migrate`：`bcn-migrate --version`。
+- `.github/workflows/pull-request.yml` 与 `release.yml`，按架构计划「CI 与发版」一节实现。
+- 验收：三系统 CI 全绿；在 fork 的临时 tag 上手动触发一次 `cmd/bcn` 的 release 试跑，产物与
+  `SHA256SUMS` 齐全后删除该 tag 与 Release。
+
+### Task 2：时间轮与 `.timer`
+
+- 0.3 来源：`legacy/contrib/timer`（`wheel/wheel.py`、`timeouts.py`）。
+- 算法沿用旧 0.4 分支 `internal/timerwheel` 的分层时间轮（10ms tick，256 槽近轮加 4 级 64 槽，
+  约 497 天跨度），改为由 `.timer` 原生服务的驱动 goroutine 独占全部状态：登记、取消、推进都在这一个
+  goroutine 内完成，外部请求经由 SpaceNet 消息进入。
+- `.timer` 接口：`create(delay_ms, token)` 到期向调用方 send `timer(token)`；`cancel(token)`。
+- 提供给 Go 原生服务的到期回调接口，用于到期时取消阻塞调用的 `context`。
+- 验收：Lua 服务中登记、到期、取消，Go 服务中到期取消 `context`，覆盖跨级联的长延时。
+
+### Task 3：Lua 服务模板、`.audit` 与日志
+
+- 0.3 来源：`legacy/contrib/audit`、logging rc10。
+- `require "bcn"` 模板：`start`、`call`、`send`、`fork`、`wait`、`wakeup`、`queue`、`sleep`、`timeout`、
+  `json`、`uuid`（v5、v7）、`now`、`hash`、`log`、`audit.publish`，按架构计划「Lua 服务模板」一节实现。
+- `.audit`：接收事件，交给日志写入，转发给订阅者；`subscribe(address)`、`unsubscribe(address)`。
+- `cmd/bcn` 注入按天加大小滚动的日志文件写入，级别与格式（text / json）沿用 0.3 logging 的配置项。
+- 验收：一个测试 Lua 服务用模板完成命令分派、队列、定时、审计发布，日志文件按规则滚动。
+
+### Task 4：`.db` 与 0.3 表结构
+
+- 0.3 来源：`legacy/contrib/storage`、`legacy/contrib/schema`、sqlite rc10（`database.py`、`executor.py`）、
+  各 contrib 的 `schema/definitions.py`。
+- SDK 的 `.db` 只依赖 `database/sql`：`New` 接收 `*sql.DB` 与方言接口（`Rebind`、`Upsert`、
+  `TextSearch`），SQL 一律用 `?` 占位符书写，经方言改写后执行。
+- 连接解析接口：`Resolve(metadata map[string]string) (*sql.DB, error)`；每个领域操作携带渠道元数据，
+  写连接按解析结果分别独占。`cmd/bcn` 的实现忽略元数据，返回唯一的 SQLite 连接。
+- 渠道实例配置增加 `metadata`（字符串键值），在 Task 8 的配置中落地，Task 10 随渠道调用传给插件。
+- SDK 选项 `WithBackgroundMetadata(func(job string) []map[string]string)`，按架构计划「后台任务的元数据」
+  一节实现；三个任务分别在 Task 5（`unread.recover`、`attachments.reconcile`）与 Task 7
+  （`reminder.frontier`）中接入。
+- `cmd/bcn` 实现 SQLite 方言与建表，注入 modernc SQLite 驱动，打开 bootstrap 配置中指定的库文件，
+  默认 `node.sqlite3`。
+- 连接参数照 0.3 sqlite：WAL、`synchronous = NORMAL`、`busy_timeout` 5000ms；读连接池最多空闲 2 个，
+  空闲 60 秒回收。
+- `cmd/bcn` 建表采用 0.3 当前库的最终形态（`channel_sessions`、`threads`、`messages` 及 `message_search`、
+  `inbound_attachments`、`consumer_cursors`、`reminders`、`runtime_attempts`、`settings`），全部用
+  `CREATE ... IF NOT EXISTS`；0.3 的迁移账本表保持原样。
+- `.db` 骨架：用 `db.Conn` 独占的单写连接按到达顺序逐个执行写操作，每个操作一个事务；读操作在读连接池中并行；领域操作
+  以名字注册，由后续 Task 逐步加入。
+- 验收：对 0.3 正在使用的库文件的副本启动，表结构不变；并发读写下顺序与结果正确。
+
+### Task 5：消息存储操作
+
+- 0.3 来源：`legacy/contrib/messages/src/bazaar_contrib_messages/node/repository/`、`node/operations.py`、
+  `node/store.py`、`models.py`、`states.py`。
+- 在 `.db` 中实现 0.3 `MessageStore` 的全部操作：会话与 thread 的查找和保存、入站记录（含去重、编辑、
+  reply 解析、附件、`notification_requested` 与 `activate_pending_inbound`）、check、unread summary、
+  read history、inbox 目录、目标解析、出站 freshness 检查、出站物化与送达结果、search（FTS5 trigram 与
+  0.3 的相关度排序）、未读归属。
+- id 规则照 0.3：agent 本地 id 为 `uuid5(NAMESPACE_URL, "bcn:<agent>:<kind>:<id>")`，编辑消息 id 为
+  `uuid5(NAMESPACE_URL, "<id>:edit:<version>")`，seq 全局递增。
+- 验收：以 0.3 库文件副本为数据，对同一组输入比对 0.3 与 0.4 的读结果。
+
+### Task 6：`.ipc`、`bcc` 与消息命令
+
+- 0.3 来源：`legacy/contrib/sidecar`、sidecar-unix rc11、`legacy/contrib/agent/src/bazaar_contrib_agent/`
+  的 `bcc.py`、`wrapper.py`、`cli/`、`resources/bcc.*`，messages `node/dispatch.py`、`node/service.py`。
+- `.ipc`：Unix socket（Windows 为命名管道），0.3 sidecar 的按行 JSON 协议，按服务名路由。
+- `bcc`：每个 agent 工作区写入 `<workspace>/.bcn/bin/bcc`（Windows 为 `bcc.cmd` 与 `.ps1`），由 bcn
+  可执行文件提供 `bcc` 子命令实现，输出格式、错误码、`Next action` 照 0.3。
+- agent 服务中实现 message check / read / search / send、thread unfollow、inbox check，含草稿与
+  freshness 保留。
+- 验收：真实 `bcc` 进程对运行中的节点执行全部消息命令，输出与 0.3 一致。
+
+### Task 7：提醒
+
+- 0.3 来源：`legacy/contrib/reminder`。
+- `.reminder` 服务（frontier 与唤醒）、`.db` 中的提醒操作、agent 服务中的 schedule / list / snooze /
+  update / cancel 与触发后的系统消息，重复规则与时区照 0.3 `reminder_schedule.py`。
+- 验收：一次性与重复提醒的触发、snooze、update、cancel，节点重启后 frontier 恢复。
+
+### Task 8：配置、`.supervisor` 与审核
+
+- 0.3 来源：`legacy/contrib/config`、`legacy/contrib/agent`（`registry.py`、`command/`、`models.py`）、
+  `legacy/contrib/collaboration`。
+- bootstrap 配置（主目录、库文件名、日志）与业务配置（`version = "6"`，agents 及其渠道、运行时、
+  插件），文件读写带修订号的条件写入，照 config-filesystem。
+- `.supervisor`：按配置启停 agent 服务，处理配置变更与停机顺序。
+- `bcn agent list / add / edit / remove / review list / approve / deny`；联系人审核与 `review.reply`。
+- 验收：配置变更后服务按差异启停；审核状态写入 `channel_sessions.review`。
+
+### Task 9：插件宿主与 `.io`
+
+- 插件包格式（清单、权限、入口）、安装与批准命令、沙箱虚拟机按权限装配模板模块。
+- `.io`：子进程（按行读写、进程树终止，Windows 用 Job Object）、HTTP、WebSocket、工作区文件、附件流，
+  时限由 `.timer` 取消 `context`。
+- 验收：测试插件在沙箱中使用各类 I/O，未授权模块不可用，插件服务退出后句柄全部关闭。
+
+### Task 10：渠道契约
+
+- 0.3 来源：`legacy/contrib/channel`、agent `routing.py`。
+- 渠道插件导出的函数与 0.3 Channel 契约一一对应；入站消息字段照 0.3 `InboundMessage`；发送照 0.3
+  `ChannelSender` 的重试策略（30 秒超时、3 次、250ms 到 4 秒退避）与回执聚合。
+- agent 服务中的渠道路由、turn 与渠道目标映射、审批转发。
+- 验收：在插件仓库以真实 Telegram 完成入站、发送、审批卡片的 E2E。
+
+### Task 11：运行时契约与 ActorLoop
+
+- 0.3 来源：`legacy/contrib/harness`、agent `loop.py`、`activity.py`、`notice.py`、`instruction.py`、
+  `events.py`、`states.py`。
+- 运行时插件导出的函数与 0.3 Harness 契约一一对应，事件 payload 照 0.3 `HarnessOutput`。
+- agent 服务中翻译 ActorLoop：会话启停、steer、空闲超时、优先级与故障切换、恢复、inbox notice、
+  `runtime_attempts` 记录、审批、activity。
+- 验收：在插件仓库以真实 codex 完成多轮对话、steer、审批、会话恢复的 E2E。
+
+### Task 12：starlink
+
+- 0.3 来源：starlink rc3、starlink-conversation rc3。
+- starlink 插件长轮询服务端，调用按 `.ipc` 的路由转发；订阅 `.audit` 批量上报；会话查询操作在 `.db`
+  中实现。
+- 验收：对真实 Bazaar 服务端完成调用转发与事件上报。
+
+### Task 13：系统服务
+
+- 0.3 来源：system-service rc3（`service.py`、`supervisor.py`、`resources/`）。
+- `bcn system-service install / start / stop / restart / uninstall / status`，macOS launchd、Linux
+  systemd user unit、Windows 计划任务的文件内容与命令照 0.3；supervisor 循环把 bcn 可执行文件复制为
+  `bcn.running` 后运行，退出后 1 秒重启，用于 Windows 上替换正在运行的程序。
+- 验收：三系统 CI 的 system job 完成安装、启动、重启、停止、卸载。
+
+### Task 14：自升级
+
+- 0.3 来源：`legacy/contrib/node-management`、manager `install_host`。
+- `bcc node version`、`bcc node upgrade --message-id`：按 `cmd/bcn/v*` tag 查找版本，下载对应平台
+  Release 附件并校验 `SHA256SUMS`，替换 bcn 可执行文件，经系统服务重启；Windows 前台运行时拒绝，
+  照 0.3 `foreground()` 的判断。
+- 验收：从一个已发布的 rc 升级到下一个 rc。
+
+### Task 15：bcn-migrate
+
+- `bcn-migrate` 读取 0.3 `config.toml`（`version = "5"`），输出 0.4 bootstrap 配置与业务配置
+  （`version = "6"`），库文件名取 0.3 sqlite 的 `name`；0.4 读到 `"5"` 时报错并提示运行 `bcn-migrate`。
+- 验收：转换本机 0.3 配置的副本，0.4 以转换结果启动并打开原库文件。
+
+### Task 16：插件
+
+每个插件仓库一个 PR，按对应 0.3 contrib 翻译，顺序：telegram、lark、wecom、codex、claudecode、
+antigravity、starlink。每个插件以真实 E2E 在其仓库 CI 中验收。
