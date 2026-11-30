@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"maps"
+	"net/http"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"github.com/yuchanns/spacenet/runtime/contrib"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/audit"
+	"github.com/yuchanns/bazaar-compute-node/internal/bcc"
 	nodeconfig "github.com/yuchanns/bazaar-compute-node/internal/config"
 	"github.com/yuchanns/bazaar-compute-node/internal/db"
 	"github.com/yuchanns/bazaar-compute-node/internal/hostio"
@@ -169,8 +171,12 @@ func New(opts ...Option) (*Node, error) {
 		opt(&cfg)
 	}
 	contribs, native := services(cfg.logger, cfg.background)
-	contribs = append(contribs, plugin.Contrib(cfg.plugins), hostio.Contrib())
-	native = append(native, plugin.ServiceName, hostio.ServiceName)
+	endpoint := ""
+	if cfg.home != "" {
+		endpoint = ipc.Endpoint(cfg.home)
+	}
+	contribs = append(contribs, plugin.Contrib(cfg.plugins), hostio.Contrib(), bcc.Contrib(endpoint))
+	native = append(native, plugin.ServiceName, hostio.ServiceName, bcc.ServiceName)
 	if cfg.resolver != nil {
 		contribs = append(contribs, db.Contrib(cfg.resolver, cfg.dialect, messages.Ops))
 		native = append(native, db.ServiceName)
@@ -189,7 +195,14 @@ func New(opts ...Option) (*Node, error) {
 		native, supervisor = append(native, nodeconfig.ServiceName), "on"
 	}
 	if cfg.home != "" {
-		contribs = append(contribs, ipc.Contrib(ipc.Endpoint(cfg.home), route, cfg.remotes))
+		contribs = append(contribs, ipc.Contrib(endpoint, route, cfg.remotes,
+			ipc.WithHTTP(func(invoke ipc.Invoke) http.Handler { return bcc.HTTPHandler(bcc.Invoker(invoke)) }),
+			ipc.WithInternalRemote("bcc", func(invoke ipc.Invoke) ipc.Handler {
+				return func(ctx context.Context, r ipc.Request) (any, error) {
+					return bcc.HandleRemote(ctx, r.Method, r.Args, bcc.Invoker(invoke))
+				}
+			}),
+		))
 		native = append(native, ipc.ServiceName)
 	}
 	sn, err := spacenet.New(

@@ -165,8 +165,10 @@
 - 0.3 来源：`legacy/contrib/sidecar`、sidecar-unix rc11、`legacy/contrib/agent/src/bazaar_contrib_agent/`
   的 `bcc.py`、`wrapper.py`、`cli/`、`resources/bcc.*`，messages `node/dispatch.py`、`node/service.py`。
 - 在 Task 6 的 `.ipc` 上接入 `messages`、`reminder` 两个服务名，按 `agent_id` 转给 agent 服务。
-- `bcc`：每个 agent 工作区写入 `<workspace>/.bcn/bin/bcc`（Windows 为 `bcc.cmd` 与 `.ps1`），由 bcn
-  可执行文件提供 `bcc` 子命令实现，输出格式、错误码、`Next action` 照 0.3。
+- `bcc`：内核自带参数解析与输出格式化（不依赖 `cmd/bcn` 二进制），每个 agent 启动时在
+  `<workspace>/.bcn/bin/` 写入纯脚本垫片（Unix 为 `bcc`，Windows 为 `bcc.cmd` 与 `.ps1`）、退出时清理；
+  垫片按 `BCN_ENDPOINT`（照 0.2）直连 `.ipc`（Unix 经 `curl --unix-socket`、Windows 经
+  `NamedPipeClientStream`），输出格式、错误码、`Next action` 与退出码照 0.3。
 - agent 服务中实现 message check / read / search / send、thread unfollow、inbox check，含草稿与
   freshness 保留。
 - 验收：真实 `bcc` 进程对运行中的节点执行全部消息命令，输出与 0.3 一致。

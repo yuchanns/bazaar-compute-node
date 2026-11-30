@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
+	"net/http"
 	"sync"
 
 	"github.com/yuchanns/spacenet/runtime"
@@ -15,20 +17,58 @@ import (
 // ServiceName is the native service that serves the socket.
 const ServiceName = "bcn_ipc"
 
+// ServerOption configures optional transports on the .ipc server.
+type ServerOption func(*server)
+
+// WithHTTP serves HTTP/1.1 requests arriving on the same socket alongside NDJSON frames.
+func WithHTTP(build func(Invoke) http.Handler) ServerOption {
+	return func(s *server) { s.httpBuild = build }
+}
+
+// WithInternalRemote registers a built-in Go remote handler that can invoke other services.
+func WithInternalRemote(service string, build func(Invoke) Handler) ServerOption {
+	return func(s *server) {
+		if s.internalRemotes == nil {
+			s.internalRemotes = map[string]func(Invoke) Handler{}
+		}
+		s.internalRemotes[service] = build
+	}
+}
+
 // Contrib serves endpoint: a call to one of remotes is answered by it in Go, any
 // other is sent to the Lua service route names.
-func Contrib(endpoint string, route Route, remotes map[string]Handler) *contrib.Contrib {
+func Contrib(endpoint string, route Route, remotes map[string]Handler, opts ...ServerOption) *contrib.Contrib {
 	return contrib.New("ipc", contrib.WithService(ServiceName, func() runtime.ServiceHandler {
-		return &server{endpoint: endpoint, route: route, remotes: remotes}
+		s := &server{endpoint: endpoint, route: route, remotes: maps.Clone(remotes)}
+		if s.remotes == nil {
+			s.remotes = map[string]Handler{}
+		}
+		for _, opt := range opts {
+			opt(s)
+		}
+		if s.httpBuild != nil {
+			s.httpHandler = s.httpBuild(s.invoke)
+		}
+		for name, build := range s.internalRemotes {
+			if _, exists := s.remotes[name]; !exists {
+				s.remotes[name] = build(s.invoke)
+			}
+		}
+		return s
 	}))
 }
 
 type server struct {
-	endpoint string
-	route    Route
-	remotes  map[string]Handler
-	listener net.Listener
-	node     *runtime.Node
+	endpoint        string
+	route           Route
+	remotes         map[string]Handler
+	httpBuild       func(Invoke) http.Handler
+	httpHandler     http.Handler
+	httpListener    *connListener
+	httpServer      *http.Server
+	internalRemotes map[string]func(Invoke) Handler
+	listener        net.Listener
+	node            *runtime.Node
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -48,6 +88,14 @@ func (s *server) Init(actor *runtime.Actor, _ string) error {
 		return fmt.Errorf("ipc: %w", err)
 	}
 	s.listener = l
+	if s.httpHandler != nil {
+		s.httpListener = newConnListener(l.Addr())
+		s.httpServer = &http.Server{
+			Handler:     s.httpHandler,
+			BaseContext: func(net.Listener) context.Context { return s.ctx },
+		}
+		go func() { _ = s.httpServer.Serve(s.httpListener) }()
+	}
 	go s.accept()
 	return nil
 }
@@ -71,6 +119,18 @@ func (s *server) accept() {
 }
 
 func (s *server) serve(conn net.Conn) {
+	br := bufio.NewReaderSize(conn, 64<<10)
+	if s.httpListener != nil {
+		if first, err := br.Peek(1); err == nil && first[0] != '{' {
+			s.mu.Lock()
+			delete(s.conns, conn)
+			s.mu.Unlock()
+			if !s.httpListener.handoff(&peekedConn{Conn: conn, br: br}) {
+				conn.Close()
+			}
+			return
+		}
+	}
 	defer func() {
 		s.mu.Lock()
 		delete(s.conns, conn)
@@ -92,7 +152,7 @@ func (s *server) serve(conn net.Conn) {
 	}()
 	calls := map[string]context.CancelFunc{}
 	finished := make(chan string)
-	scanner := bufio.NewScanner(conn)
+	scanner := bufio.NewScanner(br)
 	scanner.Buffer(make([]byte, 64<<10), 64<<20)
 	lines := make(chan []byte)
 	go func() {
@@ -161,6 +221,58 @@ func (s *server) serve(conn net.Conn) {
 	close(replies)
 	<-done
 }
+
+func (s *server) invoke(ctx context.Context, service, method string, args ...any) (any, error) {
+	resp := s.handle(ctx, Request{Service: service, Method: method, Args: args})
+	if resp.Kind == "error" {
+		return nil, &RemoteError{Type: resp.Type, Message: resp.Message}
+	}
+	return resp.Value, nil
+}
+
+// connListener feeds already-accepted HTTP connections into a standard net/http.Server.
+type connListener struct {
+	addr  net.Addr
+	conns chan net.Conn
+	done  chan struct{}
+	once  sync.Once
+}
+
+func newConnListener(addr net.Addr) *connListener {
+	return &connListener{addr: addr, conns: make(chan net.Conn), done: make(chan struct{})}
+}
+
+func (l *connListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *connListener) Close() error {
+	l.once.Do(func() { close(l.done) })
+	return nil
+}
+
+func (l *connListener) Addr() net.Addr { return l.addr }
+
+func (l *connListener) handoff(c net.Conn) bool {
+	select {
+	case l.conns <- c:
+		return true
+	case <-l.done:
+		return false
+	}
+}
+
+type peekedConn struct {
+	net.Conn
+	br *bufio.Reader
+}
+
+func (c *peekedConn) Read(p []byte) (int, error) { return c.br.Read(p) }
 
 func (s *server) handle(ctx context.Context, r Request) Response {
 	if remote, ok := s.remotes[r.Service]; ok {
@@ -254,6 +366,12 @@ func (s *server) Close(*runtime.Actor) {
 
 	if s.cancel != nil {
 		s.cancel()
+	}
+	if s.httpListener != nil {
+		_ = s.httpListener.Close()
+	}
+	if s.httpServer != nil {
+		_ = s.httpServer.Close()
 	}
 	if s.listener != nil {
 		s.listener.Close()

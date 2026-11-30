@@ -35,6 +35,17 @@ func intPtr(t table, key string) *int64 {
 	return nil
 }
 
+func floatPtr(t table, key string) *float64 {
+	switch v := t[key].(type) {
+	case float64:
+		return &v
+	case int64:
+		f := float64(v)
+		return &f
+	}
+	return nil
+}
+
 func boolean(t table, key string) bool { v, _ := field[bool](t, key); return v }
 
 func list(t table, key string) []table {
@@ -240,6 +251,13 @@ func sessionFromLua(t table) ChannelSession {
 		TargetDisplayName: strPtr(t, "target_display_name"), TargetHandle: strPtr(t, "target_handle"),
 		TargetHandleKey: strPtr(t, "target_handle_key"), Metadata: metadataOf(t, "metadata"),
 	}
+	if c.TargetHandle != nil && *c.TargetHandle != "" {
+		key := casefold(*c.TargetHandle)
+		c.TargetHandleKey = &key
+	} else if c.TargetHandleKey != nil && *c.TargetHandleKey != "" {
+		key := casefold(*c.TargetHandleKey)
+		c.TargetHandleKey = &key
+	}
 	if v := intPtr(t, "created_at_ms"); v != nil {
 		c.CreatedAtMs = *v
 	}
@@ -256,6 +274,20 @@ func threadToLua(th Thread) map[string]any {
 	}
 	set(out, "last_activity_at_ms", th.LastActivityAtMs)
 	return out
+}
+
+func threadFromLua(t table) Thread {
+	th := Thread{
+		ID: str(t, "id"), ChannelSessionID: str(t, "channel_session_id"), WorkspaceID: str(t, "workspace_id"),
+		LastActivityAtMs: intPtr(t, "last_activity_at_ms"), Metadata: metadataOf(t, "metadata"),
+	}
+	if v := intPtr(t, "created_at_ms"); v != nil {
+		th.CreatedAtMs = *v
+	}
+	if v := intPtr(t, "updated_at_ms"); v != nil {
+		th.UpdatedAtMs = *v
+	}
+	return th
 }
 
 func targetToLua(r ResolvedTarget) map[string]any {

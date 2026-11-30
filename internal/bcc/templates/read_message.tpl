@@ -1,0 +1,1 @@
+[{{.Index}}/{{.Count}} seq={{.Seq}} msg={{.MessageID}} time={{.Timestamp}} type={{.SenderKind}} replyTarget={{.Target}}{{if .ReplyTo}} replyTo={{.ReplyTo}}{{end}}{{if .EditOf}} editOf={{.EditOf}}{{end}}] {{if .Sender}}{{.Sender}}: {{end}}{{.Body}}{{.AttachmentSuffix}}

@@ -9,6 +9,7 @@ local bcn = {
 	uuid = core.uuid,
 	now = core.now,
 	sha256 = core.sha256,
+	constant_time_equal = core.constant_time_equal,
 	fork = spacenet.fork,
 	wait = spacenet.wait,
 	wakeup = spacenet.wakeup,

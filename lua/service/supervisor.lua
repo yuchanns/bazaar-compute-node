@@ -135,6 +135,17 @@ local function bind_args(spec, pos_args, pos_n, kwargs)
 	return bound, n_params
 end
 
+local function agent_request(command, payload)
+	if type(payload) ~= "table" or type(payload.agent_id) ~= "string" or payload.agent_id == "" then
+		return { ok = false, code = "AGENT_REQUIRED", error = "agent_id must be a non-empty string" }
+	end
+	local running = agents[payload.agent_id]
+	if not running then
+		return { ok = false, code = "AGENT_NOT_AVAILABLE", error = "Agent is not available" }
+	end
+	return bcn.call(running.address, command, payload)
+end
+
 local remotes = {
 	["agent-configuration"] = {
 		list = {
@@ -189,6 +200,22 @@ local remotes = {
 			params = { "agent_id", "key", "value" },
 			fn = function(id, key, value)
 				return bcn.call(agent(id).address, "set_setting", key, value)
+			end,
+		},
+	},
+	messages = {
+		request = {
+			params = { "request" },
+			fn = function(payload)
+				return agent_request("messages_request", payload)
+			end,
+		},
+	},
+	reminder = {
+		request = {
+			params = { "request" },
+			fn = function(payload)
+				return agent_request("reminder_request", payload)
 			end,
 		},
 	},

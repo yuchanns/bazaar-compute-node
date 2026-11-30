@@ -1,11 +1,14 @@
 -- One agent: its configuration, conversations and everything that answers for them.
 local bcn = require "bcn"
 local channels = require "agent.channels"
+local messages = require "agent.messages"
 
 local id = ...
 local self = bcn.actor.agent(id)
 local config
 local agent
+local msg_service
+local wrapper_mode
 
 -- db runs a storage operation as the agent, in the databases the channel metadata
 -- scope resolves to, or the default one when scope is nil.
@@ -88,6 +91,13 @@ end
 
 local quit = bcn.quit
 bcn.quit = function()
+	if msg_service then
+		msg_service:stop()
+	end
+	if config and config.workspace and wrapper_mode ~= nil then
+		pcall(bcn.native, ".bcc", "wrapper.remove", config.workspace)
+		wrapper_mode = nil
+	end
 	if agent then
 		agent:stop()
 	end
@@ -97,9 +107,35 @@ end
 bcn.start({
 	configure = function(values)
 		config = values
-		agent = agent or channels.new({ id = id, name = values.name, workspace = values.workspace }, db)
-		agent.agent.name = values.name
+		if not agent then
+			local info = { id = id, name = values.name, mode = values.mode, workspace = values.workspace }
+			agent = channels.new(info, db)
+			msg_service = messages.new(info, db, agent)
+		else
+			agent.agent.name = values.name
+			agent.agent.mode = values.mode
+			agent.agent.workspace = values.workspace
+		end
+		if wrapper_mode ~= values.mode then
+			bcn.native(".bcc", "wrapper.install", values.workspace, id, values.mode)
+			wrapper_mode = values.mode
+		end
 		agent:apply(values.channel or {})
+	end,
+	-- messages_request handles bcc message/inbox/thread commands routed via .supervisor
+	messages_request = function(payload)
+		return msg_service:dispatch(payload)
+	end,
+	reminder_request = function(payload)
+		local resource = type(payload) == "table" and payload.resource or "reminder"
+		return { ok = false, code = "UNKNOWN_RESOURCE", error = "unsupported command resource: " .. tostring(resource) }
+	end,
+	-- bind_session / unbind_session track active runtime sessions for bcc verification
+	bind_session = function(actor, binding)
+		msg_service:bind_session(actor, binding)
+	end,
+	unbind_session = function(actor, session_id)
+		msg_service:unbind_session(actor, session_id)
 	end,
 	-- inbound(message) comes from a channel instance of this agent
 	inbound = function(message)
@@ -169,7 +205,7 @@ bcn.start({
 				scope = nil
 			end
 			local session, previous = db(scope, "review_contact", thread, decision, bcn.now())
-			local target = db(scope, "resolve_targets", session.canonical_target)[1]
+			local target = db(scope, "resolve_target", session.canonical_target)
 			agent:publish("channel.session.reviewed", "completed", {
 				thread_id = bcn.actor.id(thread), channel = session.channel, channel_session_id = session.id,
 			}, {

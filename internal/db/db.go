@@ -8,9 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/yuchanns/spacenet/runtime"
 	"github.com/yuchanns/spacenet/runtime/contrib"
+
+	"github.com/yuchanns/bazaar-compute-node/internal/timer"
 )
 
 // ServiceName is the native service that registers itself as .db.
@@ -75,12 +78,27 @@ type writeQueue struct {
 	head    int
 }
 
+type timersKey struct{}
+
+// WithTimeout bounds ctx using the node's timer wheel when one is attached and d > 0.
+func WithTimeout(ctx context.Context, d time.Duration) (context.Context, func(), error) {
+	if d <= 0 {
+		return ctx, func() {}, nil
+	}
+	timers, ok := ctx.Value(timersKey{}).(*timer.Timers)
+	if !ok || timers == nil {
+		return ctx, func() {}, nil
+	}
+	return timers.Context(ctx, d)
+}
+
 type service struct {
 	resolver       Resolver
 	dialect        Dialect
 	ops            map[string]Op
 	node           *runtime.Node
 	handle         uint32
+	timers         *timer.Timers
 	ctx            context.Context
 	cancel         context.CancelFunc
 	lastWriteReady chan struct{}
@@ -103,6 +121,7 @@ func Contrib(resolver Resolver, dialect Dialect, ops []Op) *contrib.Contrib {
 
 func (s *service) Init(actor *runtime.Actor, _ string) error {
 	s.node, s.handle = actor.Node(), actor.Handle()
+	s.timers, _ = timer.From(s.node)
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.writers = map[*sql.DB]*writeQueue{}
 	s.node.Command(actor, "REG", ".db")
@@ -248,11 +267,12 @@ func (s *service) drainWrites(db *sql.DB, q *writeQueue) {
 }
 
 func (s *service) runTx(db *sql.DB, op Op, args []any) ([]any, error) {
-	tx, err := db.BeginTx(s.ctx, &sql.TxOptions{ReadOnly: !op.Write})
+	ctx := context.WithValue(s.ctx, timersKey{}, s.timers)
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: !op.Write})
 	if err != nil {
 		return nil, err
 	}
-	out, err := op.Run(s.ctx, tx, s.dialect, args)
+	out, err := op.Run(ctx, tx, s.dialect, args)
 	if err != nil {
 		tx.Rollback()
 		return nil, err

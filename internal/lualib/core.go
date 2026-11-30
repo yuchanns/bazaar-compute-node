@@ -3,6 +3,7 @@ package lualib
 
 import (
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"time"
 	"uuid"
@@ -34,8 +35,9 @@ func Core(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 			"v5":  moelua.GoFunc1(uuidV5),
 			"url": "6ba7b811-9dad-11d1-80b4-00c04fd430c8",
 		},
-		"now":    moelua.GoFunc1(now),
-		"sha256": moelua.GoFunc1(sha256Hex),
+		"now":                 moelua.GoFunc1(now),
+		"sha256":              moelua.GoFunc1(sha256Hex),
+		"constant_time_equal": moelua.GoFunc1(constantTimeEqual),
 		// the protocol .timer sends expiries on, and its upper delay bound
 		"timer_protocol":     moelua.Int(timer.PType),
 		"timer_max_delay_ms": moelua.Int(timer.MaxDelayMs),
@@ -108,6 +110,18 @@ func sha256Hex(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	}
 	sum := sha256.Sum256([]byte(str))
 	return s.TryString(hex.EncodeToString(sum[:]))
+}
+
+func constantTimeEqual(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
+	a, err := ArgString(s, args, 0)
+	if err != nil {
+		return moelua.Nil(), err
+	}
+	b, err := ArgString(s, args, 1)
+	if err != nil {
+		return moelua.Nil(), err
+	}
+	return moelua.Bool(subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1), nil
 }
 
 // BackgroundModule is the name bcn.lua requires the background metadata hook by.
