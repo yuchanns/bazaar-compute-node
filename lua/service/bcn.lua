@@ -5,7 +5,8 @@ bcn.start({
 		return "pong"
 	end,
 }, function()
-	bcn.launch("bcn_timer")
-	bcn.launch("bcn_audit")
+	for name in string.gmatch(bcn.getenv("bcn_native"), "%S+") do
+		bcn.launch(name)
+	end
 	bcn.register(".bcn")
 end)

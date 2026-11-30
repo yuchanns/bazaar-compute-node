@@ -16,6 +16,7 @@ local bcn = {
 	exit = spacenet.exit,
 	launch = spacenet.launch,
 	register = spacenet.register,
+	getenv = spacenet.getenv,
 	newqueue = newqueue,
 }
 
@@ -162,6 +163,36 @@ bcn.audit = {
 			err ~= nil and core.json.encode(err) or "")
 	end,
 }
+
+local function unwrap_reply(status, ...)
+	if status == "ok" then
+		return ...
+	end
+	local message, code = ...
+	if code ~= nil then
+		bcn.error(code, message)
+	end
+	error(message, 3)
+end
+
+local empty_table = {}
+
+local storage_mt
+storage_mt = {
+	__index = function(self, key)
+		local prefix = rawget(self, 1)
+		local child = setmetatable({ prefix and (prefix .. "." .. key) or key }, storage_mt)
+		rawset(self, key, child)
+		return child
+	end,
+	__call = function(self, metadata, ...)
+		return unwrap_reply(spacenet.call(".db", "lua", rawget(self, 1), metadata or empty_table, ...))
+	end,
+}
+
+-- bcn.db.<operation>(metadata, ...) runs the storage operation of that dotted name;
+-- metadata is the channel's string table, or nil. Nodes are cached on first access.
+bcn.db = setmetatable({}, storage_mt)
 
 local callers = setmetatable({}, { __mode = "k" })
 

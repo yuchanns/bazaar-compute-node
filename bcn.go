@@ -6,11 +6,13 @@ import (
 	"embed"
 	"io/fs"
 	"log/slog"
+	"strings"
 
 	"github.com/yuchanns/spacenet"
 	"github.com/yuchanns/spacenet/runtime/contrib"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/audit"
+	"github.com/yuchanns/bazaar-compute-node/internal/db"
 	"github.com/yuchanns/bazaar-compute-node/internal/lualib"
 	"github.com/yuchanns/bazaar-compute-node/internal/timer"
 )
@@ -22,7 +24,23 @@ var luaFS embed.FS
 type Option func(*config)
 
 type config struct {
-	logger *slog.Logger
+	logger   *slog.Logger
+	resolver Resolver
+	dialect  Dialect
+}
+
+// Resolver picks the database for each storage operation from the channel metadata
+// it carries; a single-tenant embedder returns the same *sql.DB every time.
+type Resolver = db.Resolver
+
+// Dialect adapts the node's SQL, written with ? placeholders, to the embedder's
+// database.
+type Dialect = db.Dialect
+
+// WithDatabase stores data in the databases resolver picks. Creating tables is the
+// embedder's job; the node expects 0.3's table shapes.
+func WithDatabase(resolver Resolver, dialect Dialect) Option {
+	return func(c *config) { c.resolver, c.dialect = resolver, dialect }
 }
 
 // WithLogger sends service logs and audit events to logger; slog.Default() otherwise.
@@ -41,8 +59,14 @@ func New(opts ...Option) (*Node, error) {
 	for _, opt := range opts {
 		opt(&cfg)
 	}
+	contribs, native := services(cfg.logger)
+	if cfg.resolver != nil {
+		contribs = append(contribs, db.Contrib(cfg.resolver, cfg.dialect, nil))
+		native = append(native, db.ServiceName)
+	}
 	sn, err := spacenet.New(
-		spacenet.WithContrib(services(cfg.logger)...),
+		spacenet.WithContrib(contribs...),
+		spacenet.WithEnv("bcn_native", strings.Join(native, " ")),
 		spacenet.WithStart("bcn"),
 	)
 	if err != nil {
@@ -51,15 +75,15 @@ func New(opts ...Option) (*Node, error) {
 	return &Node{sn: sn}, nil
 }
 
-// services are the template every Lua service starts from, its scripts, and the
-// native services.
-func services(logger *slog.Logger) []*contrib.Contrib {
+// services are the template every Lua service starts from with its scripts, and the
+// native services the start service launches.
+func services(logger *slog.Logger) ([]*contrib.Contrib, []string) {
 	scripts, _ := fs.Sub(luaFS, "lua")
 	return []*contrib.Contrib{
 		contrib.New("bcn", contrib.WithFS(scripts), contrib.WithPreload(lualib.CoreModule, lualib.Core)),
 		timer.Contrib(),
 		audit.Contrib(logger),
-	}
+	}, []string{timer.ServiceName, audit.ServiceName}
 }
 
 // Run starts the node and blocks until ctx is done.

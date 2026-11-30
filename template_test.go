@@ -3,8 +3,10 @@ package bcn
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"log/slog"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -13,6 +15,9 @@ import (
 
 	"github.com/yuchanns/spacenet"
 	"github.com/yuchanns/spacenet/runtime/contrib"
+	_ "modernc.org/sqlite"
+
+	"github.com/yuchanns/bazaar-compute-node/internal/db"
 )
 
 const probe = `
@@ -54,6 +59,9 @@ bcn.start({
 		return encoded, math.type(decoded.x[1]), decoded.x[2] == bcn.json.null, math.type(decoded.x[3]),
 			decoded.y == bcn.json.null, decoded.z, bcn.json.encode(decoded.x), ok, sparse
 	end,
+	db = function()
+		return pcall(bcn.db.nothing, nil, 1)
+	end,
 	caller = function()
 		return bcn.caller()
 	end,
@@ -70,6 +78,7 @@ bcn.start({
 }, function()
 	bcn.launch("bcn_timer")
 	bcn.launch("bcn_audit")
+	bcn.launch("bcn_db")
 	bcn.call(".audit", "subscribe")
 	bcn.register(".probe")
 end)
@@ -92,12 +101,25 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
+type single struct{ db *sql.DB }
+
+func (s single) Resolve(context.Context, map[string]string) (*sql.DB, error) { return s.db, nil }
+
+func (single) Rebind(q string) string { return q }
+
 func startProbe(t *testing.T) (*spacenet.Node, *syncBuffer) {
 	t.Helper()
 	logs := &syncBuffer{}
 	scripts := contrib.New("probe", contrib.WithFS(fstest.MapFS{"service/probe.lua": {Data: []byte(probe)}}))
+	contribs, _ := services(slog.New(slog.NewJSONHandler(logs, nil)))
+	store, err := sql.Open("sqlite", "file:"+filepath.Join(t.TempDir(), "node.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	contribs = append(contribs, db.Contrib(single{store}, single{store}, nil))
 	node, err := spacenet.New(
-		spacenet.WithContrib(append(services(slog.New(slog.NewJSONHandler(logs, nil))), scripts)...),
+		spacenet.WithContrib(append(contribs, scripts)...),
 		spacenet.WithStart("probe"),
 	)
 	if err != nil {
@@ -178,6 +200,9 @@ func TestTemplateHelpers(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("helpers[%d] = %v, want %v", i, got[i], want[i])
 		}
+	}
+	if got := call(t, node, "db"); got[0] != false || !strings.Contains(got[1].(string), `unknown operation "nothing"`) {
+		t.Fatalf("db = %v", got)
 	}
 	if call(t, node, "caller")[0] == nil {
 		t.Fatal("caller is unknown")
