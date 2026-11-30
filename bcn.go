@@ -5,9 +5,13 @@ import (
 	"context"
 	"embed"
 	"io/fs"
+	"log/slog"
 
 	"github.com/yuchanns/spacenet"
+	"github.com/yuchanns/spacenet/runtime/contrib"
 
+	"github.com/yuchanns/bazaar-compute-node/internal/audit"
+	"github.com/yuchanns/bazaar-compute-node/internal/lualib"
 	"github.com/yuchanns/bazaar-compute-node/internal/timer"
 )
 
@@ -18,7 +22,12 @@ var luaFS embed.FS
 type Option func(*config)
 
 type config struct {
-	spacenet []spacenet.Option
+	logger *slog.Logger
+}
+
+// WithLogger sends service logs and audit events to logger; slog.Default() otherwise.
+func WithLogger(logger *slog.Logger) Option {
+	return func(c *config) { c.logger = logger }
 }
 
 // Node is a running Bazaar Compute Node.
@@ -28,23 +37,29 @@ type Node struct {
 
 // New assembles a Node.
 func New(opts ...Option) (*Node, error) {
-	var cfg config
+	cfg := config{logger: slog.Default()}
 	for _, opt := range opts {
 		opt(&cfg)
 	}
-	services, err := fs.Sub(luaFS, "lua")
-	if err != nil {
-		return nil, err
-	}
-	sn, err := spacenet.New(append([]spacenet.Option{
-		spacenet.WithFS(services),
-		spacenet.WithContrib(timer.Contrib()),
+	sn, err := spacenet.New(
+		spacenet.WithContrib(services(cfg.logger)...),
 		spacenet.WithStart("bcn"),
-	}, cfg.spacenet...)...)
+	)
 	if err != nil {
 		return nil, err
 	}
 	return &Node{sn: sn}, nil
+}
+
+// services are the template every Lua service starts from, its scripts, and the
+// native services.
+func services(logger *slog.Logger) []*contrib.Contrib {
+	scripts, _ := fs.Sub(luaFS, "lua")
+	return []*contrib.Contrib{
+		contrib.New("bcn", contrib.WithFS(scripts), contrib.WithPreload(lualib.CoreModule, lualib.Core)),
+		timer.Contrib(),
+		audit.Contrib(logger),
+	}
 }
 
 // Run starts the node and blocks until ctx is done.

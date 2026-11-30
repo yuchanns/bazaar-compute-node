@@ -1,16 +1,11 @@
-local spacenet = require "spacenet"
-require "spacenet.manager"
+local bcn = require "bcn"
 
-local commands = {}
-
-function commands.ping()
-	return "pong"
-end
-
-spacenet.start(function()
-	spacenet.launch("bcn_timer")
-	spacenet.dispatch("lua", function(_, _, cmd, ...)
-		spacenet.retpack(commands[cmd](...))
-	end)
-	spacenet.register(".bcn")
+bcn.start({
+	ping = function()
+		return "pong"
+	end,
+}, function()
+	bcn.launch("bcn_timer")
+	bcn.launch("bcn_audit")
+	bcn.register(".bcn")
 end)

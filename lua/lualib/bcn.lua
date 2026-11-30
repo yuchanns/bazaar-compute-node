@@ -1,0 +1,195 @@
+-- The template every bcn Lua service starts from.
+local spacenet = require "spacenet"
+require "spacenet.manager"
+local newqueue = require "spacenet.queue"
+local core = require "bcn.core"
+
+local bcn = {
+	json = core.json,
+	uuid = core.uuid,
+	now = core.now,
+	sha256 = core.sha256,
+	fork = spacenet.fork,
+	wait = spacenet.wait,
+	wakeup = spacenet.wakeup,
+	self = spacenet.self,
+	exit = spacenet.exit,
+	launch = spacenet.launch,
+	register = spacenet.register,
+	newqueue = newqueue,
+}
+
+local error_mt = {
+	__tostring = function(e)
+		return e.message
+	end,
+}
+
+-- bcn.error raises a structured error table (level 0, without Lua file:line prefixing)
+-- so callers read e.code / e.message directly instead of parsing error strings.
+function bcn.error(code, message, opts)
+	local err = { code = code, message = message }
+	if opts then
+		for k, v in pairs(opts) do
+			err[k] = v
+		end
+	end
+	error(setmetatable(err, error_mt), 0)
+end
+
+function bcn.call(address, ...)
+	return spacenet.call(address, "lua", ...)
+end
+
+function bcn.send(address, ...)
+	return spacenet.send(address, "lua", ...)
+end
+
+-- Weak values allow idle per-thread queues to be collected once no coroutine holds them.
+local queues = setmetatable({}, { __mode = "v" })
+
+-- bcn.queue(key)(fn, ...) runs fn after every earlier fn queued under the same key.
+function bcn.queue(key)
+	local q = queues[key]
+	if not q then
+		q = newqueue()
+		queues[key] = q
+	end
+	return q
+end
+
+local next_token = 0
+local sleeping = {}
+local timeouts = {}
+local max_delay_ms = core.timer_max_delay_ms
+
+local function token()
+	next_token = next_token + 1
+	return next_token
+end
+
+local function check_delay(ms)
+	if type(ms) ~= "number" or ms ~= ms or ms < 0 or ms > max_delay_ms or ms ~= math.floor(ms) then
+		bcn.error("INVALID_DELAY", "timer delay out of range")
+	end
+	return math.tointeger(ms)
+end
+
+function bcn.sleep(ms)
+	local delay = check_delay(ms)
+	local t = token()
+	sleeping[t] = "pending"
+	local err = spacenet.call(".timer", "lua", "create", delay, t)
+	if err ~= nil then
+		sleeping[t] = nil
+		bcn.error("TIMER_ERROR", err)
+	end
+	if sleeping[t] == "fired" then
+		sleeping[t] = nil
+		return
+	end
+	sleeping[t] = "waiting"
+	spacenet.wait(t)
+end
+
+-- bcn.timeout(ms, fn) runs fn in its own coroutine after ms unless the handle is canceled.
+function bcn.timeout(ms, fn)
+	local delay = check_delay(ms)
+	local t = token()
+	timeouts[t] = fn
+	local err = spacenet.call(".timer", "lua", "create", delay, t)
+	if err ~= nil then
+		timeouts[t] = nil
+		bcn.error("TIMER_ERROR", err)
+	end
+	return {
+		cancel = function()
+			if timeouts[t] then
+				timeouts[t] = nil
+				spacenet.send(".timer", "lua", "cancel", t)
+			end
+		end,
+	}
+end
+
+local function expire(t)
+	local fn = timeouts[t]
+	if fn then
+		timeouts[t] = nil
+		spacenet.fork(fn)
+	else
+		local state = sleeping[t]
+		if state == "waiting" then
+			sleeping[t] = nil
+			spacenet.wakeup(t)
+		elseif state == "pending" then
+			sleeping[t] = "fired"
+		end
+	end
+end
+
+-- expiries come on a protocol of their own, so no command name is taken by them
+spacenet.register_protocol {
+	name = "timer",
+	id = core.timer_protocol,
+	unpack = spacenet.unpack,
+	dispatch = function(_, _, token)
+		expire(token)
+	end,
+}
+
+local function log(level)
+	return function(fmt, ...)
+		local message = select("#", ...) > 0 and string.format(fmt, ...) or tostring(fmt)
+		local info = debug.getinfo(2, "Sl")
+		spacenet.send(".audit", "lua", "log", level, SERVICE_NAME, message, info.short_src .. ":" .. info.currentline)
+	end
+end
+
+bcn.log = {
+	debug = log "debug",
+	info = log "info",
+	warning = log "warning",
+	error = log "error",
+}
+
+bcn.audit = {
+	publish = function(name, context, payload, occurred_at_ms, err)
+		spacenet.send(".audit", "lua", "publish_json", name,
+			context ~= nil and core.json.encode(context) or "",
+			payload ~= nil and core.json.encode(payload) or "",
+			occurred_at_ms,
+			err ~= nil and core.json.encode(err) or "")
+	end,
+}
+
+local callers = setmetatable({}, { __mode = "k" })
+
+-- bcn.caller() is the address that sent the command being handled.
+function bcn.caller()
+	return callers[coroutine.running()]
+end
+
+-- bcn.start(commands, init) dispatches each Lua message to commands[name]; a call is
+-- answered with the function's return values. init runs once the service is up.
+function bcn.start(commands, init)
+	spacenet.start(function()
+		spacenet.dispatch("lua", function(session, source, name, ...)
+			local fn = commands[name]
+			if not fn then
+				error("unknown command " .. tostring(name))
+			end
+			callers[coroutine.running()] = source
+			if session == 0 then
+				fn(...)
+			else
+				spacenet.retpack(fn(...))
+			end
+		end)
+		if init then
+			init()
+		end
+	end)
+end
+
+return bcn
