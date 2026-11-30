@@ -15,6 +15,8 @@ local bcn = {
 	self = spacenet.self,
 	exit = spacenet.exit,
 	launch = spacenet.launch,
+	newservice = spacenet.newservice,
+	kill = spacenet.kill,
 	register = spacenet.register,
 	getenv = spacenet.getenv,
 	newqueue = newqueue,
@@ -175,6 +177,30 @@ local function unwrap_reply(status, ...)
 	error(message, 3)
 end
 
+-- bcn.native(address, ...) calls a native service that answers ("ok", ...) or
+-- ("error", message[, code]), raising the message or structured error table.
+function bcn.native(address, ...)
+	return unwrap_reply(spacenet.call(address, "lua", ...))
+end
+
+-- bcn.actor names whoever a runtime answers for: one conversation, or the agent
+-- itself. An id becomes an actor where it enters the node, and services pass the
+-- actor on as it is; bcn.actor.id(a) takes the id back out where it leaves.
+bcn.actor = {
+	thread = function(id)
+		return "thread:" .. id
+	end,
+	agent = function(id)
+		return "agent:" .. id
+	end,
+	is_thread = function(a)
+		return a:find("thread:", 1, true) == 1
+	end,
+	id = function(a)
+		return a:sub(a:find(":", 1, true) + 1)
+	end,
+}
+
 local empty_table = {}
 
 local storage_mt
@@ -190,9 +216,15 @@ storage_mt = {
 	end,
 }
 
--- bcn.db.<operation>(metadata, ...) runs the storage operation of that dotted name;
--- metadata is the channel's string table, or nil. Nodes are cached on first access.
+-- bcn.db.messages.record_inbound(metadata, ...) runs the storage operation of that
+-- dotted name; metadata is the channel's string table, or nil. Nodes are cached on first access.
 bcn.db = setmetatable({}, storage_mt)
+
+local background = require "bcn.background"
+
+-- bcn.background(job) lists the metadata sets a background job runs once for each of,
+-- or is nil when the embedder set no hook: the job runs once with no metadata.
+bcn.background = background.sets
 
 local callers = setmetatable({}, { __mode = "k" })
 

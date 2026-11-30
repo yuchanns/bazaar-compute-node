@@ -8,6 +8,7 @@ import (
 	_ "embed"
 	"net/url"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -64,4 +65,26 @@ func (d Database) Resolve(context.Context, map[string]string) (*sql.DB, error) {
 // Rebind keeps ? placeholders, which SQLite understands.
 func (Database) Rebind(query string) string {
 	return query
+}
+
+// Contains is 0.3's instr(lower(expr), lower(?)) > 0.
+func (Database) Contains(expr string) string {
+	return "instr(lower(" + expr + "), lower(?)) > 0"
+}
+
+// Search matches the trigram message_search index with 0.3's { body } : "term" query.
+func (Database) Search(rowKey string) (string, func(string) any) {
+	return rowKey + " IN (SELECT rowid FROM message_search WHERE message_search MATCH ?)", func(term string) any {
+		return `{ body } : "` + strings.ReplaceAll(term, `"`, `""`) + `"`
+	}
+}
+
+// CharLength is SQLite's LENGTH, which counts characters.
+func (Database) CharLength(expr string) string {
+	return "LENGTH(" + expr + ")"
+}
+
+// Greatest is SQLite's multi-argument MAX.
+func (Database) Greatest(exprs ...string) string {
+	return "MAX(" + strings.Join(exprs, ", ") + ")"
 }

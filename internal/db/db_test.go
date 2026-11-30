@@ -4,18 +4,16 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"testing/fstest"
 	"time"
 
+	"github.com/yuchanns/bazaar-compute-node/internal/db"
+	"github.com/yuchanns/bazaar-compute-node/internal/dbtest"
 	"github.com/yuchanns/spacenet"
 	"github.com/yuchanns/spacenet/runtime/contrib"
-	_ "modernc.org/sqlite"
-
-	"github.com/yuchanns/bazaar-compute-node/internal/db"
 )
 
 const probe = `
@@ -61,14 +59,10 @@ func (t tenants) Resolve(_ context.Context, metadata map[string]string) (*sql.DB
 	return nil, fmt.Errorf("unknown tenant %q", metadata["tenant"])
 }
 
-type dialect struct{}
-
-func (dialect) Rebind(q string) string { return q }
-
 var ops = []db.Op{
 	{Name: "append", Write: true, Run: func(ctx context.Context, q db.Querier, d db.Dialect, args []any) ([]any, error) {
 		var log string
-		if err := q.QueryRowContext(ctx, d.Rebind(`SELECT COALESCE((SELECT log FROM entries ORDER BY rowid DESC LIMIT 1), '')`)).Scan(&log); err != nil {
+		if err := q.QueryRowContext(ctx, d.Rebind(`SELECT COALESCE((SELECT log FROM entries ORDER BY id DESC LIMIT 1), '')`)).Scan(&log); err != nil {
 			return nil, err
 		}
 		time.Sleep(time.Duration(args[1].(int64)) * time.Millisecond)
@@ -78,7 +72,7 @@ var ops = []db.Op{
 	}},
 	{Name: "latest", Run: func(ctx context.Context, q db.Querier, d db.Dialect, _ []any) ([]any, error) {
 		var log string
-		err := q.QueryRowContext(ctx, d.Rebind(`SELECT COALESCE((SELECT log FROM entries ORDER BY rowid DESC LIMIT 1), '')`)).Scan(&log)
+		err := q.QueryRowContext(ctx, d.Rebind(`SELECT COALESCE((SELECT log FROM entries ORDER BY id DESC LIMIT 1), '')`)).Scan(&log)
 		return []any{log}, err
 	}},
 	{Name: "fail", Write: true, Run: func(ctx context.Context, q db.Querier, d db.Dialect, _ []any) ([]any, error) {
@@ -89,23 +83,21 @@ var ops = []db.Op{
 	}},
 }
 
-func open(t *testing.T, name string) *sql.DB {
-	t.Helper()
-	d, err := sql.Open("sqlite", "file:"+filepath.Join(t.TempDir(), name)+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
-	if _, err := d.Exec(`CREATE TABLE entries (log TEXT)`); err != nil {
-		t.Fatal(err)
-	}
-	return d
+var schemas = dbtest.Schemas{
+	SQLite:   `CREATE TABLE entries (id INTEGER PRIMARY KEY AUTOINCREMENT, log TEXT)`,
+	Postgres: `CREATE TABLE entries (id BIGSERIAL PRIMARY KEY, log TEXT)`,
+	MySQL:    `CREATE TABLE entries (id BIGINT AUTO_INCREMENT PRIMARY KEY, log TEXT)`,
 }
 
-func start(t *testing.T, resolver db.Resolver) *spacenet.Node {
+func open(t *testing.T) (*sql.DB, dbtest.Dialect) {
+	t.Helper()
+	return dbtest.Open(t, schemas)
+}
+
+func start(t *testing.T, resolver db.Resolver, dialect db.Dialect) *spacenet.Node {
 	t.Helper()
 	node, err := spacenet.New(
-		spacenet.WithContrib(db.Contrib(resolver, dialect{}, ops), contrib.New("probe", contrib.WithFS(fstest.MapFS{"service/probe.lua": {Data: []byte(probe)}}))),
+		spacenet.WithContrib(db.Contrib(resolver, dialect, ops), contrib.New("probe", contrib.WithFS(fstest.MapFS{"service/probe.lua": {Data: []byte(probe)}}))),
 		spacenet.WithStart("probe"),
 	)
 	if err != nil {
@@ -131,7 +123,8 @@ func call(t *testing.T, node *spacenet.Node, args ...any) ([]any, error) {
 }
 
 func TestConcurrentWritesLoseNothingAndReadsDoNotWait(t *testing.T) {
-	node := start(t, tenants{"a": open(t, "a.sqlite3")})
+	a1, dialect := open(t)
+	node := start(t, tenants{"a": a1}, dialect)
 	a := map[string]any{"tenant": "a"}
 	slow := make(chan error, 1)
 	go func() {
@@ -177,7 +170,9 @@ func TestConcurrentWritesLoseNothingAndReadsDoNotWait(t *testing.T) {
 }
 
 func TestMetadataPicksTheDatabaseAndErrorsComeBack(t *testing.T) {
-	node := start(t, tenants{"a": open(t, "a.sqlite3"), "b": open(t, "b.sqlite3")})
+	a1, dialect := open(t)
+	b1, _ := open(t)
+	node := start(t, tenants{"a": a1, "b": b1}, dialect)
 	if _, err := call(t, node, "append", map[string]any{"tenant": "a"}, "only-a", int64(0)); err != nil {
 		t.Fatal(err)
 	}
@@ -230,12 +225,13 @@ func (g *gatedResolver) Resolve(ctx context.Context, metadata map[string]string)
 }
 
 func TestWritesPreserveArrivalOrderDespiteResolverLatency(t *testing.T) {
+	a1, dialect := open(t)
 	resolver := &gatedResolver{
-		base:    tenants{"a": open(t, "a.sqlite3")},
+		base:    tenants{"a": a1},
 		waitFor: 2,
 		release: make(chan struct{}),
 	}
-	node := start(t, resolver)
+	node := start(t, resolver, dialect)
 
 	// Send three writes in strict arrival order (first -> second -> third) from one
 	// actor turn. The resolver holds "first" until both "second" and "third" have
@@ -275,7 +271,9 @@ func TestWritesPreserveArrivalOrderDespiteResolverLatency(t *testing.T) {
 }
 
 func TestWritesToDifferentDatabasesRunInParallel(t *testing.T) {
-	node := start(t, tenants{"a": open(t, "a.sqlite3"), "b": open(t, "b.sqlite3")})
+	a1, dialect := open(t)
+	b1, _ := open(t)
+	node := start(t, tenants{"a": a1, "b": b1}, dialect)
 	slow := make(chan error, 1)
 	go func() {
 		res, err := call(t, node, "append", map[string]any{"tenant": "a"}, "slow-a", int64(300))

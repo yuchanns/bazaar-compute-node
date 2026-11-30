@@ -1,0 +1,493 @@
+package messages
+
+import (
+	"context"
+	"database/sql"
+	_ "embed"
+	"fmt"
+	"math"
+	"strings"
+	"testing"
+
+	"github.com/yuchanns/bazaar-compute-node/internal/actor"
+	"github.com/yuchanns/bazaar-compute-node/internal/dbtest"
+)
+
+// v03_schema.sql is a live 0.3 database's schema, without its FTS5 shadow tables; the
+// postgres and mysql files are the same tables in those dialects.
+var (
+	//go:embed testdata/v03_schema.sql
+	v03SQLite string
+	//go:embed testdata/v03_schema_postgres.sql
+	v03Postgres string
+	//go:embed testdata/v03_schema_mysql.sql
+	v03MySQL string
+)
+
+const agent = "agent-1"
+
+type fixture struct {
+	t       *testing.T
+	db      *sql.DB
+	dialect dbtest.Dialect
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	d, dialect := dbtest.Open(t, dbtest.Schemas{SQLite: v03SQLite, Postgres: v03Postgres, MySQL: v03MySQL})
+	return &fixture{t, d, dialect}
+}
+
+// tx runs fn in one transaction as agent, like a .db operation.
+func (f *fixture) tx(fn func(*Store) error) {
+	f.t.Helper()
+	tx, err := f.db.Begin()
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if err := fn(NewStore(context.Background(), tx, f.dialect, agent, "有马佳奈")); err != nil {
+		tx.Rollback()
+		f.t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+type inbound struct {
+	kind, chat, id, body, sender string
+	mentions                     bool
+	replyTo                      *string
+	edit                         *string
+	at                           int64
+	presentation                 *TargetPresentation
+}
+
+// record writes one provider message the way a channel hands it over.
+func (f *fixture) record(in inbound, opening string) RecordResult {
+	f.t.Helper()
+	providerThread := "telegram:bot:" + in.chat + ":0"
+	m := Message{
+		Direction: Inbound, MessageID: "provider-" + in.chat + "-" + in.id,
+		ThreadID: "thread-" + in.chat, ChannelSessionID: "session-" + in.chat, Target: in.kind + ":session-" + in.chat,
+		Body: in.body, Sender: &Sender{ID: ptr("id-" + in.sender), Name: ptr(in.sender)}, MessageType: "text",
+		TargetKind: in.kind, Channel: ptr("telegram"), ChannelIdentity: ptr("bot"), ProviderThreadID: &providerThread,
+		ProviderMessageID: &in.id, EditVersion: in.edit, ReceivedAtMs: &in.at, MentionsAgent: in.mentions,
+		NotifiesRuntime: true, ReplyToMessageID: in.replyTo, TargetPresentation: in.presentation,
+		Metadata: map[string]any{"sender_kind": SenderHuman},
+	}
+	var r RecordResult
+	f.tx(func(s *Store) (err error) { r, err = s.RecordInbound(m, in.at, opening); return })
+	return r
+}
+
+func TestRecordInboundOpensConversationsAndDeduplicates(t *testing.T) {
+	f := newFixture(t)
+	dm := f.record(inbound{kind: KindDM, chat: "100", id: "1", body: "hello", sender: "alice", at: 10,
+		presentation: &TargetPresentation{Handle: ptr("Alice")}}, ReviewApproved)
+	if !dm.SessionCreated || !dm.ThreadCreated || !dm.MessageCreated || !dm.Session.Following || !dm.Message.NotifiesRuntime {
+		t.Fatalf("first DM %+v", dm)
+	}
+	if dm.Message.Target != "dm:session-100" || *dm.Session.TargetHandleKey != "alice" || dm.Message.Seq != 1 {
+		t.Fatalf("dm target %q key %v seq %d", dm.Message.Target, *dm.Session.TargetHandleKey, dm.Message.Seq)
+	}
+	again := f.record(inbound{kind: KindDM, chat: "100", id: "1", body: "hello", sender: "alice", at: 11}, ReviewApproved)
+	if again.MessageCreated || again.Message.MessageID != dm.Message.MessageID {
+		t.Fatalf("redelivery created %+v", again.Message)
+	}
+
+	group := f.record(inbound{kind: KindGroup, chat: "200", id: "1", body: "chatter", sender: "bob", at: 20}, ReviewApproved)
+	if group.Session.Following || group.Message.NotifiesRuntime {
+		t.Fatalf("unmentioned group message notified: following=%v", group.Session.Following)
+	}
+	mention := f.record(inbound{kind: KindGroup, chat: "200", id: "2", body: "@bot hi", sender: "bob", mentions: true, at: 21}, ReviewApproved)
+	if !mention.Session.Following || !mention.Message.NotifiesRuntime {
+		t.Fatal("a mention did not make the group followed")
+	}
+	reply := f.record(inbound{kind: KindGroup, chat: "200", id: "3", body: "re", sender: "bob", at: 22, replyTo: &group.Message.MessageID}, ReviewApproved)
+	if *reply.Message.ReplyToMessageID != group.Message.MessageID {
+		t.Fatalf("reply resolved to %v", *reply.Message.ReplyToMessageID)
+	}
+	edited := f.record(inbound{kind: KindGroup, chat: "200", id: "2", body: "@bot hi!", sender: "bob", mentions: true, at: 23, edit: ptr("1")}, ReviewApproved)
+	if edited.Message.EditOfMessageID == nil || *edited.Message.EditOfMessageID != mention.Message.MessageID {
+		t.Fatalf("edit of %v", edited.Message.EditOfMessageID)
+	}
+}
+
+func TestPendingConversationsStayQuietUntilApproved(t *testing.T) {
+	f := newFixture(t)
+	first := f.record(inbound{kind: KindDM, chat: "300", id: "1", body: "may I?", sender: "carol", at: 30}, ReviewPending)
+	if first.Message.NotifiesRuntime || first.Session.Review != ReviewPending {
+		t.Fatalf("pending DM notified: %+v", first.Message)
+	}
+	f.tx(func(s *Store) error {
+		first.Session.Review, first.Session.UpdatedAtMs = ReviewApproved, 31
+		if err := s.SaveChannelSession(first.Session); err != nil {
+			return err
+		}
+		return s.ActivatePendingInbound(actor.Thread(first.Thread.ID))
+	})
+	f.tx(func(s *Store) error {
+		summary, err := s.ReadUnreadSummary(ptr(actor.Thread(first.Thread.ID)), 10)
+		if err != nil {
+			return err
+		}
+		if summary.Total != 1 || summary.Messages[0].Body != "may I?" {
+			return fmt.Errorf("after approval unread = %+v", summary)
+		}
+		return nil
+	})
+
+	denied := f.record(inbound{kind: KindDM, chat: "301", id: "1", body: "x", sender: "dave", at: 40}, ReviewPending)
+	f.tx(func(s *Store) error {
+		denied.Session.Review, denied.Session.UpdatedAtMs = ReviewDenied, 41
+		return s.SaveChannelSession(denied.Session)
+	})
+	again := f.record(inbound{kind: KindDM, chat: "301", id: "2", body: "please", sender: "dave", at: 42}, ReviewPending)
+	if again.Session.Review != ReviewPending {
+		t.Fatalf("a denied contact who wrote again is %s", again.Session.Review)
+	}
+}
+
+func TestCheckAdvancesTheCursorAndHistoryReadsAround(t *testing.T) {
+	f := newFixture(t)
+	var thread actor.Thread
+	for i := range 5 {
+		r := f.record(inbound{kind: KindDM, chat: "400", id: fmt.Sprint(i), body: fmt.Sprintf("m%d", i), sender: "erin", at: int64(50 + i)}, ReviewApproved)
+		thread = actor.Thread(r.Thread.ID)
+	}
+	f.tx(func(s *Store) error {
+		results, err := s.CheckMessages([]actor.Thread{thread}, 100)
+		if err != nil {
+			return err
+		}
+		if len(results[0].Messages) != 5 || results[0].DeliveredThroughSeq != 5 {
+			return fmt.Errorf("check = %d messages through %d", len(results[0].Messages), results[0].DeliveredThroughSeq)
+		}
+		if again, err := s.CheckMessages([]actor.Thread{thread}, 101); err != nil || len(again[0].Messages) != 0 {
+			return fmt.Errorf("second check = %v, %v", again, err)
+		}
+		history, err := s.ReadHistory("dm:session-400", "provider-400-2", 3, ReviewApproved)
+		if err != nil {
+			return err
+		}
+		var bodies []string
+		for _, m := range history.Messages {
+			bodies = append(bodies, m.Body)
+		}
+		if strings.Join(bodies, ",") != "m1,m2,m3" || !history.HasBefore || history.SnapshotSeq != 5 {
+			return fmt.Errorf("history around m2 = %v before=%v snapshot=%d", bodies, history.HasBefore, history.SnapshotSeq)
+		}
+		return nil
+	})
+}
+
+func TestTargetsResolveByLabelHandleAndId(t *testing.T) {
+	f := newFixture(t)
+	f.record(inbound{kind: KindGroup, chat: "500", id: "1", body: "x", sender: "f", at: 60, presentation: &TargetPresentation{DisplayName: ptr("ops")}}, ReviewApproved)
+	f.record(inbound{kind: KindDM, chat: "501", id: "1", body: "x", sender: "g", at: 61, presentation: &TargetPresentation{Handle: ptr("Grace")}}, ReviewApproved)
+	f.tx(func(s *Store) error {
+		for raw, display := range map[string]string{
+			"#anything:session-500": "#ops:session-500", "group:session-500": "#ops:session-500",
+			"dm:@grace": "dm:@Grace", "dm:session-501": "dm:@Grace",
+		} {
+			r, err := s.ResolveTarget(raw)
+			if err != nil {
+				return fmt.Errorf("%s: %w", raw, err)
+			}
+			if r.DisplayTarget() != display {
+				return fmt.Errorf("%s displays as %s", raw, r.DisplayTarget())
+			}
+		}
+		if _, err := s.ResolveTarget("dm:@nobody"); err != ErrTargetNotFound {
+			return fmt.Errorf("unknown handle: %v", err)
+		}
+		return nil
+	})
+	f.record(inbound{kind: KindDM, chat: "502", id: "1", body: "x", sender: "g2", at: 62, presentation: &TargetPresentation{Handle: ptr("grace")}}, ReviewApproved)
+	f.tx(func(s *Store) error {
+		if _, err := s.ResolveTarget("dm:@grace"); err != ErrAmbiguousTarget {
+			return fmt.Errorf("shared handle: %v", err)
+		}
+		r, err := s.ResolveTarget("dm:session-501")
+		if err != nil || r.DisplayTarget() != "dm:session-501" {
+			return fmt.Errorf("shared handle displays as %v, %v", r.DisplayTarget(), err)
+		}
+		return nil
+	})
+}
+
+func TestOutboundHoldsWhenTheTargetMovedAndRecordsDelivery(t *testing.T) {
+	f := newFixture(t)
+	r := f.record(inbound{kind: KindDM, chat: "600", id: "1", body: "question", sender: "h", at: 70}, ReviewApproved)
+	draft := Draft{Target: "dm:session-600", Thread: actor.Thread(r.Thread.ID), Body: "answer", CreatedAtMs: 80, ReplyTo: &r.Message.MessageID}
+	f.tx(func(s *Store) error {
+		current, hold, err := s.CheckOutboundFreshness(actor.Thread(r.Thread.ID), nil, draft, false)
+		if err != nil || hold == nil || current != 1 || hold.NewerTotal != 1 {
+			return fmt.Errorf("unseen message did not hold: %d %+v %v", current, hold, err)
+		}
+		if _, hold, err := s.CheckOutboundFreshness(actor.Thread(r.Thread.ID), &current, draft, false); err != nil || hold != nil {
+			return fmt.Errorf("seen message held: %+v %v", hold, err)
+		}
+		out, err := s.MaterializeOutbound(actor.Thread(r.Thread.ID), current, draft, 81)
+		if err != nil || out.Outbound == nil || out.ReplyToProviderID == nil || *out.ReplyToProviderID != "1" {
+			return fmt.Errorf("materialize = %+v %v", out, err)
+		}
+		saved, err := s.SaveMessage(*out.Outbound)
+		if err != nil {
+			return err
+		}
+		sent := *saved.transition(DeliverySent, 82, ptr("p-9"), nil, nil, nil).DeliveryState
+		saved.DeliveryState, saved.ProviderMessageID, saved.CompletedAtMs = &sent, ptr("p-9"), ptr(int64(82))
+		if _, err := s.SaveMessage(saved); err != nil {
+			return err
+		}
+		got, ok, err := s.GetMessage(saved.MessageID, Outbound)
+		if err != nil || !ok || *got.DeliveryState != DeliverySent || *got.Sender.Name != "有马佳奈" || got.Seq != 2 {
+			return fmt.Errorf("stored outbound %+v %v", got, err)
+		}
+		return nil
+	})
+	f.record(inbound{kind: KindDM, chat: "600", id: "2", body: "wait", sender: "h", at: 90}, ReviewApproved)
+	f.tx(func(s *Store) error {
+		out, err := s.MaterializeOutbound(actor.Thread(r.Thread.ID), 1, draft, 91)
+		if err != nil || out.Hold == nil || out.Hold.Messages[0].Body != "wait" {
+			return fmt.Errorf("stale send did not hold: %+v %v", out, err)
+		}
+		return nil
+	})
+}
+
+func TestInboxCatalogAndSearch(t *testing.T) {
+	f := newFixture(t)
+	f.record(inbound{kind: KindDM, chat: "700", id: "1", body: "部署计划在周五", sender: "ivy", at: 100}, ReviewApproved)
+	f.record(inbound{kind: KindDM, chat: "701", id: "1", body: "lunch at noon", sender: "jack", at: 101}, ReviewApproved)
+	f.record(inbound{kind: KindDM, chat: "702", id: "1", body: "hi", sender: "kim", at: 102}, ReviewPending)
+	f.tx(func(s *Store) error {
+		page, err := s.ReadInboxCatalog(nil, 0, ReviewApproved, nil, false)
+		if err != nil {
+			return err
+		}
+		if page.Total != 2 || page.PendingReview != 1 || page.Targets[0].CanonicalTarget != "dm:session-701" || page.Targets[0].PendingCount != 1 {
+			return fmt.Errorf("catalog %+v", page)
+		}
+		res, err := s.SearchMessages(SearchRequest{Query: "部署计", Sort: "relevance", Limit: 10}, nil, ReviewApproved)
+		if err != nil {
+			return err
+		}
+		if len(res.Hits) != 1 || res.Hits[0].Body != "部署计划在周五" || res.Sort != "relevance" {
+			return fmt.Errorf("search %+v", res)
+		}
+		res, err = s.SearchMessages(SearchRequest{Query: "at", Sender: ptr("@jack"), Sort: "relevance", Limit: 10}, nil, ReviewApproved)
+		if err != nil || len(res.Hits) != 1 || res.Sort != "time" {
+			return fmt.Errorf("short fragment search %+v %v", res, err)
+		}
+		if res, err := s.SearchMessages(SearchRequest{Query: "hi", Limit: 10}, nil, ReviewApproved); err != nil || len(res.Hits) != 0 {
+			return fmt.Errorf("pending conversation searchable: %+v %v", res, err)
+		}
+		known, ok, err := s.FindKnownSender("IVY")
+		if err != nil || !ok || known.Channel != "telegram" || *known.Sender.ID != "id-ivy" {
+			return fmt.Errorf("known sender %+v %v %v", known, ok, err)
+		}
+		return nil
+	})
+}
+
+func TestSnippetCutsAroundTheFirstMatch(t *testing.T) {
+	body := strings.Repeat("前", 100) + "关键" + strings.Repeat("后", 300)
+	got := []rune(snippet(body, []string{"关键"}))
+	if got[0] != '…' || got[len(got)-1] != '…' || len(got) != 240 || !strings.Contains(string(got), "关键") {
+		t.Fatalf("snippet %d runes: %q", len(got), string(got))
+	}
+}
+
+func TestSaveMessageValidatesRequiredFieldsWithoutPanicking(t *testing.T) {
+	f := newFixture(t)
+	r := f.record(inbound{kind: KindDM, chat: "800", id: "1", body: "hello", sender: "h", at: 70}, ReviewApproved)
+
+	f.tx(func(s *Store) error {
+		base := Message{
+			Direction:        Outbound,
+			MessageID:        "out-validate-1",
+			ThreadID:         r.Thread.ID,
+			ChannelSessionID: r.Session.ID,
+			Target:           r.Session.CanonicalTarget(),
+			Body:             "reply",
+			MessageType:      "text",
+		}
+		// Missing delivery_state must return an error rather than panicking.
+		if _, err := s.SaveMessage(base); err == nil {
+			return fmt.Errorf("expected error for outbound message without delivery_state")
+		}
+		// Invalid delivery_state must return an error.
+		badState := base
+		badState.DeliveryState = ptr("bogus")
+		badState.CreatedAtMs = ptr(int64(80))
+		badState.AttemptedAtMs = ptr(int64(81))
+		if _, err := s.SaveMessage(badState); err == nil {
+			return fmt.Errorf("expected error for invalid delivery_state")
+		}
+		// Missing created_at_ms or provider_attempted_at_ms must return an error.
+		noCreated := base
+		noCreated.DeliveryState = ptr(DeliveryPending)
+		noCreated.AttemptedAtMs = ptr(int64(81))
+		if _, err := s.SaveMessage(noCreated); err == nil {
+			return fmt.Errorf("expected error for missing created_at_ms")
+		}
+		noAttempted := base
+		noAttempted.DeliveryState = ptr(DeliveryPending)
+		noAttempted.CreatedAtMs = ptr(int64(80))
+		if _, err := s.SaveMessage(noAttempted); err == nil {
+			return fmt.Errorf("expected error for missing provider_attempted_at_ms")
+		}
+
+		// Valid pending insert succeeds, then terminal transition missing timestamps must error instead of panicking.
+		valid := base
+		valid.DeliveryState = ptr(DeliveryPending)
+		valid.CreatedAtMs = ptr(int64(80))
+		valid.AttemptedAtMs = ptr(int64(81))
+		saved, err := s.SaveMessage(valid)
+		if err != nil {
+			return fmt.Errorf("valid outbound insert failed: %v", err)
+		}
+		noTimestampTransition := saved
+		noTimestampTransition.DeliveryState = ptr(DeliverySent)
+		noTimestampTransition.AttemptedAtMs = nil
+		noTimestampTransition.CompletedAtMs = nil
+		if _, err := s.SaveMessage(noTimestampTransition); err == nil {
+			return fmt.Errorf("expected error for terminal outbound transition without timestamp")
+		}
+
+		// Invalid direction must return an error.
+		badDir := base
+		badDir.Direction = "sideways"
+		if _, err := s.SaveMessage(badDir); err == nil {
+			return fmt.Errorf("expected error for invalid direction")
+		}
+
+		// Inbound attachment missing attachment_id must return an error instead of panicking.
+		badAtt := Message{
+			Direction:         Inbound,
+			MessageID:         "in-missing-att-id",
+			ThreadID:          r.Thread.ID,
+			ChannelSessionID:  r.Session.ID,
+			Channel:           ptr("telegram"),
+			ProviderThreadID:  ptr("800"),
+			ProviderMessageID: ptr("2"),
+			ReceivedAtMs:      ptr(int64(90)),
+			Target:            r.Session.CanonicalTarget(),
+			TargetKind:        KindDM,
+			MessageType:       "text",
+			Body:              "file",
+			Attachments:       []Attachment{{Name: "a.txt", Kind: "file", State: "pending"}},
+		}
+		if _, err := s.SaveMessage(badAtt); err == nil {
+			return fmt.Errorf("expected error for inbound attachment missing attachment_id")
+		}
+		return nil
+	})
+}
+
+func TestUpdateOutboundRejectsAttachmentChanges(t *testing.T) {
+	f := newFixture(t)
+	r := f.record(inbound{kind: KindDM, chat: "801", id: "1", body: "send file", sender: "h", at: 70}, ReviewApproved)
+
+	f.tx(func(s *Store) error {
+		att := Attachment{
+			Name:         "report.txt",
+			Kind:         "file",
+			State:        "ready",
+			RelativePath: ptr("report.txt"),
+			MediaType:    ptr("text/plain"),
+			SizeBytes:    ptr(int64(12)),
+			SHA256:       ptr("abc123"),
+		}
+		orig := Message{
+			Direction:        Outbound,
+			MessageID:        "out-att-1",
+			ThreadID:         r.Thread.ID,
+			ChannelSessionID: r.Session.ID,
+			Target:           r.Session.CanonicalTarget(),
+			Body:             "attached",
+			MessageType:      "text",
+			Attachments:      []Attachment{att},
+			DeliveryState:    ptr(DeliveryPending),
+			CreatedAtMs:      ptr(int64(80)),
+			AttemptedAtMs:    ptr(int64(81)),
+		}
+		saved, err := s.SaveMessage(orig)
+		if err != nil {
+			return fmt.Errorf("insert outbound with attachment: %v", err)
+		}
+
+		// Mutating attachment fields or dropping/adding attachments must fail.
+		mutated := saved
+		mutated.DeliveryState = ptr(DeliverySent)
+		mutated.CompletedAtMs = ptr(int64(82))
+		mutated.Attachments = []Attachment{{
+			Name:         "other.txt",
+			RelativePath: ptr("other.txt"),
+			MediaType:    ptr("text/plain"),
+			SizeBytes:    ptr(int64(12)),
+			SHA256:       ptr("abc123"),
+		}}
+		if _, err := s.SaveMessage(mutated); err == nil {
+			return fmt.Errorf("expected error when outbound attachment changes")
+		}
+
+		dropped := saved
+		dropped.DeliveryState = ptr(DeliverySent)
+		dropped.CompletedAtMs = ptr(int64(82))
+		dropped.Attachments = nil
+		if _, err := s.SaveMessage(dropped); err == nil {
+			return fmt.Errorf("expected error when outbound attachments are removed")
+		}
+
+		// Unchanged attachments succeed even if non-persisted kind/state fields are omitted.
+		same := saved
+		same.DeliveryState = ptr(DeliverySent)
+		same.CompletedAtMs = ptr(int64(82))
+		same.Attachments = []Attachment{{
+			Name:         "report.txt",
+			RelativePath: ptr("report.txt"),
+			MediaType:    ptr("text/plain"),
+			SizeBytes:    ptr(int64(12)),
+			SHA256:       ptr("abc123"),
+		}}
+		if _, err := s.SaveMessage(same); err != nil {
+			return fmt.Errorf("update with identical outbound attachments failed: %v", err)
+		}
+		return nil
+	})
+}
+
+func TestSearchAndListRejectInvalidPagination(t *testing.T) {
+	f := newFixture(t)
+	r := f.record(inbound{kind: KindDM, chat: "802", id: "1", body: "searchable text", sender: "h", at: 70}, ReviewApproved)
+
+	f.tx(func(s *Store) error {
+		if _, err := s.SearchMessages(SearchRequest{Query: "searchable", Limit: -1}, nil, ReviewApproved); err == nil {
+			return fmt.Errorf("expected error for negative search limit")
+		}
+		if _, err := s.SearchMessages(SearchRequest{Query: "searchable", Limit: math.MaxInt64}, nil, ReviewApproved); err == nil {
+			return fmt.Errorf("expected error for overflowing search limit")
+		}
+		if _, err := s.SearchMessages(SearchRequest{Query: "searchable", Limit: 10, Offset: -1}, nil, ReviewApproved); err == nil {
+			return fmt.Errorf("expected error for negative search offset")
+		}
+		neg := int64(-1)
+		if _, err := s.ListInboxTargets(&neg, 0, ReviewApproved, nil, false); err == nil {
+			return fmt.Errorf("expected error for negative inbox limit")
+		}
+		if _, err := s.ListInboxTargets(nil, -1, ReviewApproved, nil, false); err == nil {
+			return fmt.Errorf("expected error for negative inbox offset")
+		}
+		if _, err := s.ReadHistory(r.Session.CanonicalTarget(), "", -1, ReviewApproved); err == nil {
+			return fmt.Errorf("expected error for negative history limit")
+		}
+		if _, err := s.ReadUnreadSummary(nil, -1); err == nil {
+			return fmt.Errorf("expected error for negative unread limit")
+		}
+		return nil
+	})
+}

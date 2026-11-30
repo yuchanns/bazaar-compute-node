@@ -8,12 +8,14 @@ import (
 	"log/slog"
 	"strings"
 
+	"github.com/yuchanns/moelua"
 	"github.com/yuchanns/spacenet"
 	"github.com/yuchanns/spacenet/runtime/contrib"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/audit"
 	"github.com/yuchanns/bazaar-compute-node/internal/db"
 	"github.com/yuchanns/bazaar-compute-node/internal/lualib"
+	"github.com/yuchanns/bazaar-compute-node/internal/messages"
 	"github.com/yuchanns/bazaar-compute-node/internal/timer"
 )
 
@@ -24,9 +26,10 @@ var luaFS embed.FS
 type Option func(*config)
 
 type config struct {
-	logger   *slog.Logger
-	resolver Resolver
-	dialect  Dialect
+	logger     *slog.Logger
+	resolver   Resolver
+	dialect    Dialect
+	background func(job string) []map[string]string
 }
 
 // Resolver picks the database for each storage operation from the channel metadata
@@ -48,6 +51,14 @@ func WithLogger(logger *slog.Logger) Option {
 	return func(c *config) { c.logger = logger }
 }
 
+// WithBackgroundMetadata gives background jobs that scan storage without a channel
+// request the metadata sets to cover; each job runs once per set. The jobs are
+// reminder.frontier, unread.recover and attachments.reconcile. Without it the hook is
+// nil and every job runs once with no metadata.
+func WithBackgroundMetadata(sets func(job string) []map[string]string) Option {
+	return func(c *config) { c.background = sets }
+}
+
 // Node is a running Bazaar Compute Node.
 type Node struct {
 	sn *spacenet.Node
@@ -59,9 +70,9 @@ func New(opts ...Option) (*Node, error) {
 	for _, opt := range opts {
 		opt(&cfg)
 	}
-	contribs, native := services(cfg.logger)
+	contribs, native := services(cfg.logger, cfg.background)
 	if cfg.resolver != nil {
-		contribs = append(contribs, db.Contrib(cfg.resolver, cfg.dialect, nil))
+		contribs = append(contribs, db.Contrib(cfg.resolver, cfg.dialect, messages.Ops))
 		native = append(native, db.ServiceName)
 	}
 	sn, err := spacenet.New(
@@ -77,10 +88,13 @@ func New(opts ...Option) (*Node, error) {
 
 // services are the template every Lua service starts from with its scripts, and the
 // native services the start service launches.
-func services(logger *slog.Logger) ([]*contrib.Contrib, []string) {
+func services(logger *slog.Logger, background func(job string) []map[string]string) ([]*contrib.Contrib, []string) {
 	scripts, _ := fs.Sub(luaFS, "lua")
 	return []*contrib.Contrib{
-		contrib.New("bcn", contrib.WithFS(scripts), contrib.WithPreload(lualib.CoreModule, lualib.Core)),
+		contrib.New("bcn", contrib.WithFS(scripts), contrib.WithPreloads(map[string]moelua.GoFunc{
+			lualib.CoreModule:       lualib.Core,
+			lualib.BackgroundModule: lualib.Background(background),
+		})),
 		timer.Contrib(),
 		audit.Contrib(logger),
 	}, []string{timer.ServiceName, audit.ServiceName}

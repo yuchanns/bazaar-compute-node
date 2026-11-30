@@ -17,3 +17,47 @@ jobs:
       - uses: ./.github/actions/test
         with:
           modules: . cmd/bcn cmd/bcn-migrate
+
+  postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: bcn
+          POSTGRES_DB: bcn
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-retries 30
+    env:
+      BCN_TEST_POSTGRES: postgres://postgres:bcn@127.0.0.1:5432/bcn?sslmode=disable
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - uses: ./.github/actions/test
+        with:
+          modules: .
+
+  mysql:
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: bcn
+          MYSQL_DATABASE: bcn
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -pbcn"
+          --health-interval 2s
+          --health-retries 60
+    env:
+      BCN_TEST_MYSQL: root:bcn@tcp(127.0.0.1:3306)/bcn?parseTime=false
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - uses: ./.github/actions/test
+        with:
+          modules: .

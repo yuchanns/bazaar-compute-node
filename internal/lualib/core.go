@@ -2,7 +2,6 @@
 package lualib
 
 import (
-	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"time"
@@ -10,6 +9,7 @@ import (
 
 	"github.com/yuchanns/moelua"
 
+	"github.com/yuchanns/bazaar-compute-node/internal/ids"
 	"github.com/yuchanns/bazaar-compute-node/internal/timer"
 )
 
@@ -79,7 +79,7 @@ func uuidV7(s *moelua.State, _ []moelua.Value) (moelua.Value, error) {
 	return s.TryString(uuid.NewV7().String())
 }
 
-// uuidV5 is uuid.v5(namespace, name), RFC 9562 name-based with SHA-1.
+// uuidV5 is uuid.v5(namespace, name), Python's uuid5.
 func uuidV5(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	ns, err := ArgString(s, args, 0)
 	if err != nil {
@@ -93,14 +93,7 @@ func uuidV5(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	h := sha1.New()
-	h.Write(space[:])
-	h.Write([]byte(name))
-	var u uuid.UUID
-	copy(u[:], h.Sum(nil))
-	u[6] = u[6]&0x0f | 0x50
-	u[8] = u[8]&0x3f | 0x80
-	return s.TryString(u.String())
+	return s.TryString(ids.V5(space, name))
 }
 
 func now(_ *moelua.State, _ []moelua.Value) (moelua.Value, error) {
@@ -114,4 +107,46 @@ func sha256Hex(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	}
 	sum := sha256.Sum256([]byte(str))
 	return s.TryString(hex.EncodeToString(sum[:]))
+}
+
+// BackgroundModule is the name bcn.lua requires the background metadata hook by.
+const BackgroundModule = "bcn.background"
+
+// Background loads bcn.background: sets(job) returns the metadata sets sets(job) gives,
+// or nil when the embedder set no hook, meaning one run with no metadata.
+func Background(sets func(job string) []map[string]string) moelua.GoFunc {
+	return func(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+		module, err := namespace(s, map[string]any{
+			"sets": moelua.GoFunc1(func(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
+				job, err := ArgString(s, args, 0)
+				if err != nil || sets == nil {
+					return moelua.Nil(), err
+				}
+				list, err := s.TryNewTable(0, 0)
+				if err != nil {
+					return moelua.Nil(), err
+				}
+				pin := s.Pin(list.Value())
+				defer pin.Release()
+				for i, set := range sets(job) {
+					entry := map[string]any{}
+					for k, v := range set {
+						entry[k] = v
+					}
+					t, err := namespace(s, entry)
+					if err != nil {
+						return moelua.Nil(), err
+					}
+					if err := list.SetInt(int64(i+1), t); err != nil {
+						return moelua.Nil(), err
+					}
+				}
+				return list.Value(), nil
+			}),
+		})
+		if err != nil {
+			return nil, err
+		}
+		return []moelua.Value{module}, nil
+	}
 }
