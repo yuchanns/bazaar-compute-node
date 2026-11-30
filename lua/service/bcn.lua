@@ -8,6 +8,7 @@ function commands.ping()
 end
 
 spacenet.start(function()
+	spacenet.launch("bcn_timer")
 	spacenet.dispatch("lua", function(_, _, cmd, ...)
 		spacenet.retpack(commands[cmd](...))
 	end)
