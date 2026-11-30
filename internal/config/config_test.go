@@ -1,0 +1,111 @@
+package config
+
+import (
+	"strings"
+	"testing"
+)
+
+const sample = `version = "6"
+
+[logging]
+level = "debug"
+
+[[agents]]
+id = "a1"
+name = "kana"
+mode = "session"
+sandbox = "danger-full-access"
+idle_timeout = 30
+harness = [{ kind = "claudecode", model = "opus" }]
+
+[[agents.channel]]
+kind = "telegram"
+`
+
+func TestParseKeepsOtherSectionsAndRoundTrips(t *testing.T) {
+	c, err := Parse([]byte(sample))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a := c.Agents[0]; a.Sandbox != "danger-full-access" || a.IdleTimeout != 30 || a.Harness[0]["model"] != "opus" {
+		t.Fatalf("agent %+v", a)
+	}
+	encoded, err := c.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := Parse(encoded)
+	if err != nil || again.Agents[0].Name != "kana" || again.Section("logging").(map[string]any)["level"] != "debug" || again.Section("version") != "6" {
+		t.Fatalf("round trip %+v %v\n%s", again, err, encoded)
+	}
+}
+
+func TestParseRejectsWhat03Rejects(t *testing.T) {
+	for name, doc := range map[string]string{
+		"bad id":            strings.Replace(sample, `id = "a1"`, `id = "-a"`, 1),
+		"no channel":        strings.Replace(sample, "[[agents.channel]]\nkind = \"telegram\"\n", "", 1),
+		"bad mode":          strings.Replace(sample, `mode = "session"`, `mode = "solo"`, 1),
+		"bad sandbox":       strings.Replace(sample, `sandbox = "danger-full-access"`, `sandbox = "open"`, 1),
+		"negative idle":     strings.Replace(sample, `idle_timeout = 30`, `idle_timeout = -1`, 1),
+		"nan idle":          strings.Replace(sample, `idle_timeout = 30`, `idle_timeout = nan`, 1),
+		"inf idle":          strings.Replace(sample, `idle_timeout = 30`, `idle_timeout = inf`, 1),
+		"neg inf idle":      strings.Replace(sample, `idle_timeout = 30`, `idle_timeout = -inf`, 1),
+		"nan provider opt":  strings.Replace(sample, `model = "opus"`, `model = "opus", timeout = nan`, 1),
+		"inf provider opt":  strings.Replace(sample, `model = "opus"`, `model = "opus", timeout = inf`, 1),
+		"duplicate":         sample + strings.Replace(sample[strings.Index(sample, "[[agents]]"):], `id = "a1"`, `id = "a2"`, 1),
+	} {
+		if _, err := Parse([]byte(doc)); err == nil {
+			t.Errorf("%s was accepted", name)
+		}
+	}
+}
+
+func TestAddEditRemoveKeepIDs(t *testing.T) {
+	c, _ := Parse([]byte(sample))
+	c, added, err := c.Add(Agent{Name: "arima", Channel: []Provider{{"kind": "lark"}}, Harness: []Provider{{"kind": "codex"}}})
+	if err != nil || added.ID == "" || added.Mode != "session" {
+		t.Fatalf("add %+v %v", added, err)
+	}
+	c, edited, err := c.Edit("arima", func(a *Agent) { a.Name, a.ID = "yuki", "forged" })
+	if err != nil || edited.ID != added.ID {
+		t.Fatalf("edit %+v %v", edited, err)
+	}
+	if _, err := c.Select("arima"); err == nil {
+		t.Fatal("old name still selects")
+	}
+	c, removed, err := c.Remove(added.ID)
+	if err != nil || removed.Name != "yuki" || len(c.Agents) != 1 {
+		t.Fatalf("remove %+v %v", removed, err)
+	}
+}
+
+func TestAgentFromMapAndLuaRejectNonNumericIdleTimeout(t *testing.T) {
+	baseMap := map[string]any{
+		"name":         "kana",
+		"mode":         "session",
+		"idle_timeout": "30s",
+		"channel":      []any{map[string]any{"kind": "telegram"}},
+		"harness":      []any{map[string]any{"kind": "codex"}},
+	}
+	if _, err := AgentFromMap(baseMap); err == nil {
+		t.Fatal("AgentFromMap accepted non-numeric idle_timeout string")
+	}
+	baseMap["idle_timeout"] = true
+	if _, err := AgentFromMap(baseMap); err == nil {
+		t.Fatal("AgentFromMap accepted boolean idle_timeout")
+	}
+	baseMap["idle_timeout"] = int64(30)
+	baseMap["mode"] = int64(1)
+	if _, err := AgentFromMap(baseMap); err == nil {
+		t.Fatal("AgentFromMap accepted non-string mode")
+	}
+
+	luaTbl := map[any]any{
+		"name":         "kana",
+		"mode":         "session",
+		"idle_timeout": "30s",
+	}
+	if _, err := AgentFromLua(luaTbl); err == nil {
+		t.Fatal("AgentFromLua accepted non-numeric idle_timeout string")
+	}
+}

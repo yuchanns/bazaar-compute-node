@@ -1,0 +1,67 @@
+package messages
+
+import (
+	"database/sql"
+	"errors"
+
+	"github.com/yuchanns/bazaar-compute-node/internal/actor"
+)
+
+// ReviewContact is 0.3's review_contact storage step: record decision on the thread's
+// conversation and, when a pending conversation is approved, wake its quiet messages.
+// It reports the conversation and the review it had before.
+func (s *Store) ReviewContact(thread actor.Thread, decision string, nowMs int64) (ChannelSession, string, error) {
+	if decision != ReviewPending && decision != ReviewApproved && decision != ReviewDenied {
+		return ChannelSession{}, "", codedf("INVALID_COMMAND", "invalid review decision: %q", decision)
+	}
+	t, ok, err := s.GetThread(thread)
+	if err != nil {
+		return ChannelSession{}, "", err
+	}
+	if !ok {
+		return ChannelSession{}, "", codedf("INVALID_COMMAND", "thread is not found: %s", thread)
+	}
+	session, ok, err := s.GetChannelSession(t.ChannelSessionID)
+	if err != nil {
+		return session, "", err
+	}
+	if !ok {
+		return ChannelSession{}, "", errorf("unknown channel session: %s", t.ChannelSessionID)
+	}
+	previous := session.Review
+	session.Review, session.UpdatedAtMs = decision, max(session.UpdatedAtMs, nowMs)
+	if err := s.SaveChannelSession(session); err != nil {
+		return session, previous, err
+	}
+	if previous == ReviewPending && decision == ReviewApproved {
+		if err := s.ActivatePendingInbound(thread); err != nil {
+			return session, previous, err
+		}
+	}
+	return session, previous, nil
+}
+
+// GetSetting reads one of the agent's settings, such as review.reply.
+func (s *Store) GetSetting(key string) (*string, error) {
+	var value string
+	err := s.row(`SELECT value FROM settings WHERE agent_id = ? AND settings.key = ?`, s.agent, key).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return &value, err
+}
+
+// SetSetting stores one of the agent's settings.
+func (s *Store) SetSetting(key, value string, nowMs int64) error {
+	existing, err := s.GetSetting(key)
+	if err != nil {
+		return err
+	}
+	if existing != nil {
+		return s.exec(`UPDATE settings SET value = ?, updated_at_ms = ?
+			WHERE agent_id = ? AND settings.key = ?`, value, nowMs, s.agent, key)
+	}
+	// the column list is left out: key is reserved in MySQL, and 0.3's settings columns
+	// are agent_id, key, value, updated_at_ms in that order
+	return s.exec(`INSERT INTO settings VALUES (?, ?, ?, ?)`, s.agent, key, value, nowMs)
+}

@@ -9,4 +9,7 @@ bcn.start({
 		bcn.launch(name)
 	end
 	bcn.register(".bcn")
+	if bcn.getenv("bcn_supervisor") == "on" then
+		bcn.newservice("supervisor")
+	end
 end)

@@ -4,8 +4,11 @@ package bcn
 import (
 	"context"
 	"embed"
+	"encoding/json/v2"
 	"io/fs"
 	"log/slog"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/yuchanns/moelua"
@@ -13,7 +16,9 @@ import (
 	"github.com/yuchanns/spacenet/runtime/contrib"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/audit"
+	nodeconfig "github.com/yuchanns/bazaar-compute-node/internal/config"
 	"github.com/yuchanns/bazaar-compute-node/internal/db"
+	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
 	"github.com/yuchanns/bazaar-compute-node/internal/lualib"
 	"github.com/yuchanns/bazaar-compute-node/internal/messages"
 	"github.com/yuchanns/bazaar-compute-node/internal/timer"
@@ -30,6 +35,23 @@ type config struct {
 	resolver   Resolver
 	dialect    Dialect
 	background func(job string) []map[string]string
+	source     ConfigSource
+	home       string
+}
+
+// ConfigSource is where the node's configuration lives; the embedder decides.
+type ConfigSource = nodeconfig.Source
+
+// WithConfigSource runs the agents configured in source. A change is saved to source
+// before it is applied; a source that cannot store refuses changes by failing Save.
+func WithConfigSource(source ConfigSource) Option {
+	return func(c *config) { c.source = source }
+}
+
+// WithHome is the node's directory: it serves bcn and bcc on the endpoint home names,
+// home/bcn.sock, or a named pipe on Windows.
+func WithHome(home string) Option {
+	return func(c *config) { c.home = home }
 }
 
 // Resolver picks the database for each storage operation from the channel metadata
@@ -75,9 +97,27 @@ func New(opts ...Option) (*Node, error) {
 		contribs = append(contribs, db.Contrib(cfg.resolver, cfg.dialect, messages.Ops))
 		native = append(native, db.ServiceName)
 	}
+	supervisor := "off"
+	if cfg.source != nil {
+		data, _, err := cfg.source.Load(context.Background())
+		if err != nil {
+			return nil, err
+		}
+		initial, err := nodeconfig.Parse(data)
+		if err != nil {
+			return nil, err
+		}
+		contribs = append(contribs, nodeconfig.Contrib(cfg.source, initial))
+		native, supervisor = append(native, nodeconfig.ServiceName), "on"
+	}
+	if cfg.home != "" {
+		contribs = append(contribs, ipc.Contrib(ipc.Endpoint(cfg.home), route))
+		native = append(native, ipc.ServiceName)
+	}
 	sn, err := spacenet.New(
 		spacenet.WithContrib(contribs...),
 		spacenet.WithEnv("bcn_native", strings.Join(native, " ")),
+		spacenet.WithEnv("bcn_supervisor", supervisor),
 		spacenet.WithStart("bcn"),
 	)
 	if err != nil {
@@ -98,6 +138,41 @@ func services(logger *slog.Logger, background func(job string) []map[string]stri
 		timer.Contrib(),
 		audit.Contrib(logger),
 	}, []string{timer.ServiceName, audit.ServiceName}
+}
+
+// route sends every remote service to .supervisor, which answers or forwards it.
+func route(r ipc.Request) (string, []any) {
+	r = encodeAgentValues(r)
+	return ".supervisor", []any{"remote", r.Service, r.Method, r.Args, int64(len(r.Args)), r.Kwargs}
+}
+
+// encodeAgentValues encodes agent-configuration add/edit payload objects as JSON so
+// empty arrays vs empty objects and exact integer values survive the Lua boundary.
+func encodeAgentValues(r ipc.Request) ipc.Request {
+	if r.Service != "agent-configuration" || (r.Method != "add" && r.Method != "edit") {
+		return r
+	}
+	valIdx := 0
+	if r.Method == "edit" {
+		valIdx = 1
+	}
+	if valIdx < len(r.Args) {
+		args := slices.Clone(r.Args)
+		if raw, err := json.Marshal(args[valIdx]); err == nil {
+			args[valIdx] = string(raw)
+		}
+		r.Args = args
+	}
+	if r.Kwargs != nil {
+		if v, ok := r.Kwargs["values"]; ok {
+			kwargs := maps.Clone(r.Kwargs)
+			if raw, err := json.Marshal(v); err == nil {
+				kwargs["values"] = string(raw)
+			}
+			r.Kwargs = kwargs
+		}
+	}
+	return r
 }
 
 // Run starts the node and blocks until ctx is done.
