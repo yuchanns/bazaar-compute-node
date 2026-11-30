@@ -37,6 +37,7 @@
 | starlink 插件 | Lua（沙箱） | 每节点至多 1 个 | starlink、starlink-conversation |
 | `.db` | Go | 每节点 1 个 | storage、sqlite、schema |
 | `.ipc` | Go | 每节点 1 个 | sidecar、sidecar-unix、invoke 的远程调用 |
+| `.plugins` | Go | 每节点 1 个 | manager 的 contrib 加载 |
 | `.timer` | Go | 每节点 1 个 | timer-wheel |
 | `.audit` | Go | 每节点 1 个 | audit、logging |
 | `.io` | Go | 每节点 1 个 | 插件所需的进程、HTTP、WebSocket、文件与附件流 |
@@ -86,8 +87,9 @@ thread 的这些操作按到达顺序执行，不同 thread 之间可在 yield �
 
 ### 插件服务
 
-- 每个插件实例运行在一个独立的沙箱 MoeLua 虚拟机里，只加载其权限允许的宿主模块，由 `.supervisor`
-  启动并持有地址。
+- 插件由嵌入方交给核心：Lua 包（清单与文件）或 Go 实现，`.plugins` 按名字启动实例，实例地址交给
+  启动它的服务。Lua 实例运行在独立的环境里，只有 Lua 的安全子集、插件模板与宿主模块；插件值可选实现
+  `Granter`，实例的每个宿主模块与 I/O 动作都先问它给出的 `Grant`。发现、安装与批准属于 `cmd/bcn`。
 - 渠道插件实现 0.3 Channel 契约：`get_identity`、`dm_address`、`prepare_send` 及发送、
   `request_approval`，以及入站消息流。
 - 运行时插件实现 0.3 Harness 契约：`start_session`、`reconcile_session`、`start_turn` 及事件流、
@@ -172,8 +174,8 @@ thread 的这些操作按到达顺序执行，不同 thread 之间可在 yield �
   `bcn.hash`。
 - 插件 I/O：`bcn.process`、`bcn.http`、`bcn.websocket`、`bcn.fs`、`bcn.attachments`，背后是 `.io`，
   句柄是 Lua userdata，读写方法挂在句柄上。
-- 插件沙箱使用同一个模板，按插件清单中已批准的权限装配：未授权的模块在该插件的虚拟机中不存在，
-  `bcn.db` 只提供给核心服务。
+- 插件实例使用同一个模板的子集，`bcn.db` 等节点能力只提供给核心服务；宿主模块在 require 时由实例的
+  `Grant` 决定是否可用。
 
 ## 通信
 

@@ -120,5 +120,6 @@ func normalizeJSONNumbers(v any) any {
 // Route names the service and command a request reaches.
 type Route func(r Request) (target string, args []any)
 
-// Handler answers one request; .ipc runs each in its own goroutine.
+// Handler answers the requests to one service in Go; .ipc runs each in its own
+// goroutine.
 type Handler func(ctx context.Context, r Request) (any, error)

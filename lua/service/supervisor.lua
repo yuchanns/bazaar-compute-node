@@ -11,7 +11,7 @@ local function apply(list, json_by_id)
 	end
 	for id, running in pairs(agents) do
 		if not wanted[id] then
-			bcn.send(running.address, "stop")
+			bcn.call(running.address, "quit")
 			agents[id] = nil
 		end
 	end
@@ -30,7 +30,7 @@ local function apply(list, json_by_id)
 		local ok, err = pcall(bcn.call, running.address, "configure", agent)
 		if not ok then
 			if is_new then
-				bcn.send(running.address, "stop")
+				pcall(bcn.call, running.address, "quit")
 			end
 			error(err, 0)
 		end

@@ -1,0 +1,576 @@
+package bcn
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"testing/fstest"
+	"time"
+
+	"github.com/coder/websocket"
+)
+
+// The test binary stands in for a harness CLI: BCN_IO_HELPER picks what it does.
+func TestMain(m *testing.M) {
+	switch os.Getenv("BCN_IO_HELPER") {
+	case "":
+		os.Exit(m.Run())
+	case "echo":
+		fmt.Fprintln(os.Stderr, "ready")
+		scanner := bufio.NewScanner(os.Stdin)
+		for scanner.Scan() {
+			fmt.Println("echo:" + scanner.Text())
+		}
+		os.Exit(3)
+	case "tree":
+		// a child that outlives nothing: it beats until its tree is ended
+		child := exec.Command(os.Args[0])
+		child.Env = append(os.Environ(), "BCN_IO_HELPER=beat")
+		if err := child.Start(); err != nil {
+			os.Exit(1)
+		}
+		fmt.Println("started")
+		select {}
+	case "beat":
+		for {
+			os.WriteFile(os.Getenv("BCN_IO_BEAT"), []byte(time.Now().String()), 0o600)
+			time.Sleep(20 * time.Millisecond)
+		}
+	case "orphan":
+		child := exec.Command(os.Args[0])
+		child.Env = append(os.Environ(), "BCN_IO_HELPER=beat")
+		child.Stdout = os.Stdout
+		child.Stderr = os.Stderr
+		if err := child.Start(); err != nil {
+			os.Exit(1)
+		}
+		fmt.Println("parent-done")
+		os.Exit(7)
+	}
+}
+
+const ioPlugin = `
+local bcn = require "bcn"
+
+bcn.start({
+	ping = function()
+		return "pong"
+	end,
+	echo = function()
+		local process = require "bcn.process"
+		local p = process.spawn { command = "bcnhelper", env = { BCN_IO_HELPER = "echo" } }
+		local err = p:read_error_line()
+		p:write("a\nb\n")
+		p:close_stdin()
+		local lines = {}
+		while true do
+			local line = p:read_line()
+			if not line then
+				break
+			end
+			lines[#lines + 1] = line
+		end
+		return err, table.concat(lines), p:wait()
+	end,
+	spawn = function()
+		local process = require "bcn.process"
+		local ok, err = pcall(process.spawn, { command = "bcnhelper" })
+		return ok, tostring(err)
+	end,
+	tree = function(beat)
+		local process = require "bcn.process"
+		local p = process.spawn { command = "bcnhelper", env = { BCN_IO_HELPER = "tree", BCN_IO_BEAT = beat } }
+		local started = p:read_line()
+		local fs = require "bcn.fs"
+		while not pcall(fs.stat, beat) do
+			bcn.sleep(10)
+		end
+		if beat:find "kill" then
+			p:kill()
+			return started, p:wait()
+		end
+		return started
+	end,
+	get = function(url)
+		local http = require "bcn.http"
+		local ok, res = pcall(http.request, { url = url, headers = { ["X-Probe"] = "1" }, timeout_ms = 2000 })
+		if not ok then
+			return false, tostring(res)
+		end
+		return res.status, res.body, res.headers["x-answer"]
+	end,
+	slow = function(url)
+		local http = require "bcn.http"
+		return pcall(http.request, { url = url, timeout_ms = 100 })
+	end,
+	socket = function(url)
+		local websocket = require "bcn.websocket"
+		local ws = websocket.connect(url)
+		ws:send("ping")
+		local reply = ws:receive()
+		ws:close()
+		local after, reason = ws:receive()
+		return reply, after, reason
+	end,
+	hold = function(url, beat)
+		local websocket = require "bcn.websocket"
+		websocket.connect(url)
+		local process = require "bcn.process"
+		local p = process.spawn { command = "bcnhelper", env = { BCN_IO_HELPER = "tree", BCN_IO_BEAT = beat } }
+		p:read_line()
+		local fs = require "bcn.fs"
+		while not pcall(fs.stat, beat) do
+			bcn.sleep(10)
+		end
+		bcn.fork(function() bcn.exit() end)
+	end,
+	files = function()
+		local fs = require "bcn.fs"
+		local ok, err = pcall(fs.read, "secret.txt")
+		return fs.read("notes/hello.txt"), table.concat(fs.list("notes"), ","), fs.stat("notes/hello.txt").size, ok, tostring(err)
+	end,
+	transfer = function(url)
+		local attachments = require "bcn.attachments"
+		local file = attachments.download { url = url .. "/file", name = "../photo.jpg" }
+		local sent = attachments.upload { path = file.path, url = url .. "/upload", field = "file", fields = { chat = "7" } }
+		return file.path, file.size, file.sha256, file.content_type, sent.status, sent.body
+	end,
+	orphan = function(beat)
+		local process = require "bcn.process"
+		local p = process.spawn { command = "bcnhelper", env = { BCN_IO_HELPER = "orphan", BCN_IO_BEAT = beat } }
+		local lines = {}
+		while true do
+			local line = p:read_line()
+			if not line then
+				break
+			end
+			lines[#lines + 1] = line
+		end
+		return table.concat(lines), p:wait()
+	end,
+	pending_ws = function(url)
+		local websocket = require "bcn.websocket"
+		bcn.fork(function()
+			pcall(websocket.connect, url)
+		end)
+	end,
+	exit_now = function()
+		bcn.fork(function() bcn.exit() end)
+	end,
+	wait_then_read = function()
+		local process = require "bcn.process"
+		local p = process.spawn { command = "bcnhelper", env = { BCN_IO_HELPER = "echo" } }
+		p:write("a\nb\n")
+		p:close_stdin()
+		local code = p:wait()
+		local lines = {}
+		while true do
+			local line = p:read_line()
+			if not line then
+				break
+			end
+			lines[#lines + 1] = line
+		end
+		local err_lines = {}
+		while true do
+			local line = p:read_error_line()
+			if not line then
+				break
+			end
+			err_lines[#err_lines + 1] = line
+		end
+		return code, table.concat(lines), table.concat(err_lines), p:read_line(), p:read_error_line(), p:wait()
+	end,
+	bad_upload = function(path, url, method)
+		local attachments = require "bcn.attachments"
+		local ok, err = pcall(attachments.upload, { path = path, url = url, method = method, field = "file", fields = { chat = "7" } })
+		return ok, tostring(err)
+	end,
+})
+`
+
+type ioGrant struct{ deny map[string]string }
+
+func (g ioGrant) refuse(kind, target string) error {
+	if g.deny[kind] != "" && strings.Contains(target, g.deny[kind]) {
+		return errors.New("refused " + kind + " " + target)
+	}
+	return nil
+}
+func (g ioGrant) Module(name string) error  { return g.refuse("module", name) }
+func (g ioGrant) Dial(e Endpoint) error     { return g.refuse("dial", e.Host+" "+e.Addr.String()) }
+func (g ioGrant) Exec(c Command) error      { return g.refuse("exec", c.Name) }
+func (g ioGrant) Read(path string) error    { return g.refuse("read", path) }
+func (g ioGrant) Call(string, string) error { return nil }
+
+type ioPackage struct {
+	*LuaPlugin
+	grant ioGrant
+}
+
+func (p ioPackage) Grant(Instance) (Grant, error) { return p.grant, nil }
+
+func ioNode(t *testing.T, deny map[string]string) (*Node, string, string) {
+	t.Helper()
+	bin := t.TempDir()
+	name := "bcnhelper"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, name), data, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	workspace := t.TempDir()
+	p := ioPackage{&LuaPlugin{
+		Manifest: Manifest{Name: "io", Version: "1.0.0", Kind: KindHarness, Main: "main.lua"},
+		Files:    fstest.MapFS{"main.lua": {Data: []byte(ioPlugin)}},
+		Revision: "1",
+	}, ioGrant{deny}}
+	node := pluginNode(t, p)
+	res, err := nodeCall(t, node, ".plugins", "start", "agent-1/harness:0", "io", "agent-1", workspace)
+	if err != nil || res[0] != "ok" {
+		t.Fatalf("start = %v %v", res, err)
+	}
+	address := res[1].(string)
+	waitFor(t, func() bool { _, err := nodeCall(t, node, address, "ping"); return err == nil })
+	return node, address, workspace
+}
+
+func ioCall(t *testing.T, node *Node, address string, args ...any) []any {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	res, err := node.sn.Call(ctx, address, args...)
+	if err != nil {
+		t.Fatalf("%v: %v", args, err)
+	}
+	return res
+}
+
+func beating(path string) bool {
+	before, _ := os.ReadFile(path)
+	time.Sleep(150 * time.Millisecond)
+	after, _ := os.ReadFile(path)
+	return len(after) > 0 && string(before) != string(after)
+}
+
+func TestProcessLinesAndExit(t *testing.T) {
+	node, address, _ := ioNode(t, nil)
+	res := ioCall(t, node, address, "echo")
+	if res[0] != "ready\n" || res[1] != "echo:a\necho:b\n" || res[2] != int64(3) {
+		t.Fatalf("echo = %q", res)
+	}
+}
+
+func TestProcessKillEndsTree(t *testing.T) {
+	node, address, workspace := ioNode(t, nil)
+	beat := filepath.Join(workspace, "kill-beat")
+	res := ioCall(t, node, address, "tree", beat)
+	if res[0] != "started\n" {
+		t.Fatalf("tree = %q", res)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if beating(beat) {
+		t.Fatal("the child outlived the kill")
+	}
+}
+
+func TestGrantRefusesExec(t *testing.T) {
+	node, address, _ := ioNode(t, map[string]string{"exec": "bcnhelper"})
+	if res := ioCall(t, node, address, "spawn"); res[0] != false || !strings.Contains(res[1].(string), "refused exec bcnhelper") {
+		t.Fatalf("spawn = %v", res)
+	}
+}
+
+func TestHTTPRequestAndGrant(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slow" {
+			<-r.Context().Done()
+			return
+		}
+		w.Header().Set("X-Answer", r.Header.Get("X-Probe"))
+		io.WriteString(w, "hello")
+	}))
+	defer server.Close()
+	node, address, _ := ioNode(t, nil)
+	if res := ioCall(t, node, address, "get", server.URL); res[0] != int64(200) || res[1] != "hello" || res[2] != "1" {
+		t.Fatalf("get = %v", res)
+	}
+	if res := ioCall(t, node, address, "slow", server.URL+"/slow"); res[0] != false || !strings.Contains(res[1].(string), "timed out") {
+		t.Fatalf("slow = %v", res)
+	}
+
+	refused, refusedAt, _ := ioNode(t, map[string]string{"dial": "127.0.0.1"})
+	if res := ioCall(t, refused, refusedAt, "get", server.URL); res[0] != false || !strings.Contains(res[1].(string), "refused dial") {
+		t.Fatalf("refused get = %v", res)
+	}
+}
+
+func echoSocket(closed chan<- struct{}) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		for {
+			kind, data, err := conn.Read(r.Context())
+			if err != nil {
+				if closed != nil {
+					close(closed)
+				}
+				return
+			}
+			conn.Write(r.Context(), kind, append([]byte("re:"), data...))
+		}
+	}))
+}
+
+func TestWebSocketMessages(t *testing.T) {
+	server := echoSocket(nil)
+	defer server.Close()
+	node, address, _ := ioNode(t, nil)
+	res := ioCall(t, node, address, "socket", "ws"+strings.TrimPrefix(server.URL, "http"))
+	if res[0] != "re:ping" || res[1] != nil || res[2] == nil {
+		t.Fatalf("socket = %v", res)
+	}
+}
+
+func TestHandlesCloseWhenInstanceExits(t *testing.T) {
+	closed := make(chan struct{})
+	server := echoSocket(closed)
+	defer server.Close()
+	node, address, workspace := ioNode(t, nil)
+	beat := filepath.Join(workspace, "hold-beat")
+	ioCall(t, node, address, "hold", "ws"+strings.TrimPrefix(server.URL, "http"), beat)
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the socket stayed open after its instance exited")
+	}
+	time.Sleep(100 * time.Millisecond)
+	if beating(beat) {
+		t.Fatal("the process tree outlived its instance")
+	}
+}
+
+func TestFilesReadInWorkspaceAndGrant(t *testing.T) {
+	node, address, workspace := ioNode(t, map[string]string{"read": "secret"})
+	os.MkdirAll(filepath.Join(workspace, "notes"), 0o700)
+	os.WriteFile(filepath.Join(workspace, "notes", "hello.txt"), []byte("hi"), 0o600)
+	os.WriteFile(filepath.Join(workspace, "secret.txt"), []byte("no"), 0o600)
+	res := ioCall(t, node, address, "files")
+	if res[0] != "hi" || res[1] != "hello.txt" || res[2] != int64(2) || res[3] != false || !strings.Contains(res[4].(string), "refused read") {
+		t.Fatalf("files = %v", res)
+	}
+}
+
+func TestAttachmentsDownloadAndUpload(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/file":
+			w.Header().Set("Content-Type", "image/jpeg")
+			io.WriteString(w, "jpeg-bytes")
+		case "/upload":
+			file, header, err := r.FormFile("file")
+			if err != nil {
+				http.Error(w, err.Error(), 400)
+				return
+			}
+			data, _ := io.ReadAll(file)
+			fmt.Fprintf(w, "%s %s %s", r.FormValue("chat"), header.Filename, data)
+		}
+	}))
+	defer server.Close()
+	node, address, workspace := ioNode(t, nil)
+	res := ioCall(t, node, address, "transfer", server.URL)
+	path := res[0].(string)
+	if !strings.HasPrefix(path, filepath.Join(workspace, ".bcn", "attachments")) || filepath.Base(path) != "photo.jpg" {
+		t.Fatalf("saved at %s", path)
+	}
+	sum := sha256.Sum256([]byte("jpeg-bytes"))
+	if res[1] != int64(10) || res[2] != hex.EncodeToString(sum[:]) || res[3] != "image/jpeg" {
+		t.Fatalf("download = %v", res)
+	}
+	if res[4] != int64(200) || res[5] != "7 photo.jpg jpeg-bytes" {
+		t.Fatalf("upload = %v", res)
+	}
+}
+
+func TestLuaPluginUsesIODuringStartInit(t *testing.T) {
+	const initReader = `
+local bcn = require "bcn"
+local fs = require "bcn.fs"
+
+local loaded
+bcn.start({
+	loaded = function()
+		return loaded
+	end,
+}, function()
+	loaded = fs.read("boot.txt")
+end)
+`
+	workspace := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workspace, "boot.txt"), []byte("from-init"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := &LuaPlugin{
+		Manifest: Manifest{Name: "initio", Version: "1.0.0", Kind: KindHarness, Main: "main.lua"},
+		Files:    fstest.MapFS{"main.lua": {Data: []byte(initReader)}},
+		Revision: "1",
+	}
+	node := pluginNode(t, p)
+	res, err := nodeCall(t, node, ".plugins", "start", "agent-1/harness:init", "initio", "agent-1", workspace)
+	if err != nil || res[0] != "ok" {
+		t.Fatalf("start = %v %v", res, err)
+	}
+	address := res[1].(string)
+	if res := ioCall(t, node, address, "loaded"); res[0] != "from-init" {
+		t.Fatalf("loaded = %v", res)
+	}
+}
+
+func TestProcessExitsPromptlyWhenDescendantHoldsPipes(t *testing.T) {
+	node, address, workspace := ioNode(t, nil)
+	beat := filepath.Join(workspace, "orphan-beat")
+	res := ioCall(t, node, address, "orphan", beat)
+	if res[0] != "parent-done\n" || res[1] != int64(7) {
+		t.Fatalf("orphan = %q", res)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if beating(beat) {
+		t.Fatal("descendant outlived direct child exit")
+	}
+}
+
+func TestPendingWebSocketHandshakeCancelsOnInstanceExit(t *testing.T) {
+	reached := make(chan struct{})
+	canceled := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(reached)
+		<-r.Context().Done()
+		close(canceled)
+	}))
+	defer server.Close()
+
+	node, address, _ := ioNode(t, nil)
+	ioCall(t, node, address, "pending_ws", "ws"+strings.TrimPrefix(server.URL, "http"))
+	select {
+	case <-reached:
+	case <-time.After(5 * time.Second):
+		t.Fatal("websocket dial did not reach server")
+	}
+	ioCall(t, node, address, "exit_now")
+	select {
+	case <-canceled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("pending websocket handshake was not canceled when owner exited")
+	}
+}
+
+func TestProcessWaitPreservesUnreadOutput(t *testing.T) {
+	node, address, _ := ioNode(t, nil)
+	res := ioCall(t, node, address, "wait_then_read")
+	if res[0] != int64(3) || res[1] != "echo:a\necho:b\n" || res[2] != "ready\n" ||
+		res[3] != nil || res[4] != nil || res[5] != int64(3) {
+		t.Fatalf("wait_then_read = %q", res)
+	}
+}
+
+func TestHTTPClientReusesConnectionsAndClosesIdleOnExit(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		opened   int
+		active   int
+		allClose = make(chan struct{})
+		signaled bool
+	)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "ok")
+	}))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch state {
+		case http.StateNew:
+			opened++
+			active++
+		case http.StateClosed:
+			active--
+			if opened > 0 && active == 0 && !signaled {
+				signaled = true
+				close(allClose)
+			}
+		}
+	}
+	server.Start()
+	defer server.Close()
+
+	node, address, _ := ioNode(t, nil)
+	for range 2 {
+		if res := ioCall(t, node, address, "get", server.URL); res[0] != int64(200) || res[1] != "ok" {
+			t.Fatalf("get = %v", res)
+		}
+	}
+	mu.Lock()
+	gotOpened := opened
+	mu.Unlock()
+	if gotOpened != 1 {
+		t.Fatalf("expected keep-alive reuse (1 connection), got %d", gotOpened)
+	}
+
+	ioCall(t, node, address, "exit_now")
+	select {
+	case <-allClose:
+	case <-time.After(5 * time.Second):
+		t.Fatal("idle HTTP connection stayed open after plugin instance exited")
+	}
+}
+
+func TestMultipartUploadRequestErrorDoesNotLeakGoroutines(t *testing.T) {
+	node, address, workspace := ioNode(t, nil)
+	sample := filepath.Join(workspace, "sample.txt")
+	if err := os.WriteFile(sample, []byte("payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Warm up any one-time goroutines.
+	if res := ioCall(t, node, address, "bad_upload", sample, "://bad-url", "POST"); res[0] != false {
+		t.Fatalf("expected error on bad URL, got %v", res)
+	}
+	before := runtime.NumGoroutine()
+	for range 20 {
+		if res := ioCall(t, node, address, "bad_upload", sample, "://bad-url", "POST"); res[0] != false {
+			t.Fatalf("expected error on bad URL, got %v", res)
+		}
+		if res := ioCall(t, node, address, "bad_upload", sample, "http://127.0.0.1:1/upload", "BAD METHOD"); res[0] != false {
+			t.Fatalf("expected error on bad method, got %v", res)
+		}
+	}
+	waitFor(t, func() bool {
+		return runtime.NumGoroutine() <= before+5
+	})
+}

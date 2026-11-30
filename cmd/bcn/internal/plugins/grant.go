@@ -1,0 +1,112 @@
+package plugins
+
+import (
+	"fmt"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	bcn "github.com/yuchanns/bazaar-compute-node"
+)
+
+// grant enforces approved permissions for one instance.
+type grant struct {
+	name      string
+	kind      bcn.Kind
+	approved  Permissions
+	workspace string
+}
+
+func (g grant) refuse(format string, args ...any) error {
+	return fmt.Errorf("%s is not approved to "+format, append([]any{g.name}, args...)...)
+}
+
+func (g grant) Module(name string) error {
+	ok := false
+	switch name {
+	case "bcn.process":
+		ok = len(g.approved.Exec) > 0
+	case "bcn.http", "bcn.websocket":
+		ok = len(g.approved.Network) > 0 || len(g.approved.PrivateHosts) > 0
+	case "bcn.fs":
+		ok = g.kind == bcn.KindHarness
+	case "bcn.attachments":
+		ok = g.approved.Attachments
+	}
+	if !ok {
+		return g.refuse("use %s", name)
+	}
+	return nil
+}
+
+var cgnat = netip.MustParsePrefix("100.64.0.0/10")
+
+func private(addr netip.Addr) bool {
+	return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
+		addr.IsUnspecified() || addr.IsMulticast() || cgnat.Contains(addr)
+}
+
+// Dial lets the instance reach the hosts it was approved for; a loopback or private
+// address must itself be approved, by its host name or address, so a public name that
+// resolves inward stays out.
+func (g grant) Dial(e bcn.Endpoint) error {
+	host := strings.ToLower(e.Host)
+	if private(e.Addr.Addr()) {
+		if slices.Contains(g.approved.PrivateHosts, host) || slices.Contains(g.approved.PrivateHosts, e.Addr.Addr().String()) {
+			return nil
+		}
+		return g.refuse("reach %s at %s", e.Host, e.Addr.Addr())
+	}
+	for _, pattern := range append(slices.Clone(g.approved.Network), g.approved.PrivateHosts...) {
+		pattern = strings.ToLower(pattern)
+		if pattern == host {
+			return nil
+		}
+		if suffix, ok := strings.CutPrefix(pattern, "*."); ok {
+			if sub, ok := strings.CutSuffix(host, "."+suffix); ok && sub != "" && !strings.Contains(sub, ".") {
+				return nil
+			}
+		}
+	}
+	return g.refuse("connect to %s", e.Host)
+}
+
+func (g grant) Exec(c bcn.Command) error {
+	if !slices.Contains(g.approved.Exec, c.Name) {
+		return g.refuse("run %s", c.Name)
+	}
+	return nil
+}
+
+// Read lets a harness read its workspace and the paths it was approved for.
+func (g grant) Read(path string) error {
+	roots := []string{g.workspace}
+	home, _ := os.UserHomeDir()
+	for _, root := range g.approved.FSRead {
+		if rest, ok := strings.CutPrefix(root, "~"); ok && home != "" {
+			root = filepath.Join(home, rest)
+		}
+		roots = append(roots, root)
+	}
+	for _, root := range roots {
+		if root == "" {
+			continue
+		}
+		if resolved, err := filepath.EvalSymlinks(root); err == nil {
+			root = resolved
+		}
+		if rel, err := filepath.Rel(root, path); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return nil
+		}
+	}
+	return g.refuse("read %s", path)
+}
+
+func (g grant) Call(service, method string) error {
+	if slices.Contains(g.approved.HostAPI, service+"."+method) || slices.Contains(g.approved.HostAPI, service+".*") {
+		return nil
+	}
+	return g.refuse("call %s.%s", service, method)
+}

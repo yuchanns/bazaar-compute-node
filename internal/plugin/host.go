@@ -1,0 +1,423 @@
+package plugin
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+
+	"github.com/yuchanns/spacenet/runtime"
+	"github.com/yuchanns/spacenet/runtime/contrib"
+)
+
+// ServiceName is the native service that starts and stops plugin instances; it
+// registers itself as .plugins.
+const ServiceName = "bcn_plugins"
+
+// goService runs one instance of a Go plugin.
+const goService = "bcn_plugin_go"
+
+const extKey = "bcn.plugins"
+
+// Registry is what the instances' own services read: each instance by id while it
+// starts, and by address while it runs.
+type Registry struct {
+	handle    uint32
+	node      *runtime.Node
+	instances sync.Map // id → *instance
+	handles   sync.Map // address → *instance
+	exits     atomic.Uint32
+}
+
+type instance struct {
+	Instance
+	plugin  Plugin
+	grant   Grant
+	starter uint32
+	handle  atomic.Uint32
+	// started is answered once the instance is up, or failed to come up
+	started func(address string, err error)
+	// quitting is set once quit was asked; after runs once the service has exited, and
+	// reconcile restarts or notifies according to the latest s.plugins when it exits.
+	quitting  bool
+	reconcile bool
+	after     []func()
+}
+
+// ready is what a Go instance's service sends .plugins once New has returned.
+type ready struct{ address uint32 }
+
+// launched is .launcher's answer for a Lua instance, as skynet.newservice's: the
+// address once its bcn.start has run, or the error it failed with.
+type launched struct {
+	i       *instance
+	address uint32
+	err     error
+}
+
+// ForwardExits sends the exits .plugins learns of on to address too, as .plugins
+// receives them: from the exiting service, with no payload.
+func (r *Registry) ForwardExits(address uint32) {
+	r.exits.Store(address)
+}
+
+// From returns the node's registry once .plugins is up.
+func From(node *runtime.Node) (*Registry, bool) {
+	return node.Ext[*Registry](extKey)
+}
+
+// Running returns the instance at address and its grant, nil when it may do anything.
+func (r *Registry) Running(address uint32) (Instance, Grant, bool) {
+	v, ok := r.handles.Load(address)
+	if !ok {
+		return Instance{}, nil, false
+	}
+	i := v.(*instance)
+	return i.Instance, i.grant, true
+}
+
+type apply struct {
+	plugins []Plugin
+	done    chan error
+}
+
+// Apply replaces the node's plugins: the instances of a plugin that is gone quit, and
+// those of a plugin whose revision or kind changed quit and, once they have exited,
+// start again from the new one.
+func (r *Registry) Apply(ctx context.Context, plugins []Plugin) error {
+	done := make(chan error, 1)
+	if !r.node.PushTypedMessage(r.handle, runtime.Message{Type: runtime.PTypeClient, Payload: apply{plugins, done}}) {
+		return errors.New("plugins: the node is not running")
+	}
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Contrib provides .plugins with the node's initial plugins, and the services that run
+// their instances.
+func Contrib(plugins []Plugin) *contrib.Contrib {
+	return contrib.New("plugins",
+		contrib.WithService(ServiceName, func() runtime.ServiceHandler {
+			return &service{initial: plugins}
+		}),
+		contrib.WithService(goService, func() runtime.ServiceHandler {
+			return &native{}
+		}),
+		contrib.WithPreload(SandboxModule, sandbox),
+	)
+}
+
+type service struct {
+	initial []Plugin
+	reg     *Registry
+	node    *runtime.Node
+	actor   *runtime.Actor
+	handle  uint32
+	plugins map[string]Plugin
+	running map[string]*instance
+}
+
+func (s *service) Init(actor *runtime.Actor, _ string) error {
+	s.node, s.actor, s.handle = actor.Node(), actor, actor.Handle()
+	s.reg = &Registry{handle: s.handle, node: s.node}
+	s.node.SetExt(extKey, s.reg)
+	plugins, err := byName(s.initial)
+	if err != nil {
+		return err
+	}
+	s.plugins, s.running = plugins, map[string]*instance{}
+	s.node.Command(actor, "REG", ".plugins")
+	// every service that exits is reported here, so a quitting instance's successor
+	// starts only once it has gone
+	s.node.Command(actor, "MONITOR", runtime.FormatHandle(s.handle))
+	return nil
+}
+
+func byName(list []Plugin) (map[string]Plugin, error) {
+	plugins := make(map[string]Plugin, len(list))
+	for _, p := range list {
+		b := p.base()
+		if _, ok := plugins[b.name]; ok {
+			return nil, fmt.Errorf("plugins: %s is given twice", b.name)
+		}
+		plugins[b.name] = p
+	}
+	return plugins, nil
+}
+
+func (s *service) Dispatch(actor *runtime.Actor, msg *runtime.Message) error {
+	switch p := msg.Payload.(type) {
+	case apply:
+		p.done <- s.apply(p.plugins)
+		return nil
+	case ready:
+		s.up(p.address)
+		return nil
+	case launched:
+		s.launched(p)
+		return nil
+	}
+	if msg.Type == runtime.PTypeClient && msg.Payload == nil {
+		s.exited(msg.Source)
+		return nil
+	}
+	if msg.Type != runtime.PTypeLua {
+		return nil
+	}
+	args, err := runtime.UnpackGoValues(msg.Data)
+	if err != nil || len(args) == 0 {
+		s.reply(msg, nil, errors.New("plugins: malformed request"))
+		return nil
+	}
+	switch args[0] {
+	case "start":
+		// answered once the instance is up
+		source, session := msg.Source, msg.Session
+		s.start(argAt[string](args, 1), argAt[string](args, 2), argAt[string](args, 3), argAt[string](args, 4), source,
+			func(address string, err error) {
+				s.reply(&runtime.Message{Source: source, Session: session}, []any{address}, err)
+			})
+	case "stop":
+		// answered once the instance has exited
+		source, session := msg.Source, msg.Session
+		answer := func() { s.reply(&runtime.Message{Source: source, Session: session}, nil, nil) }
+		if i, ok := s.running[argAt[string](args, 1)]; ok {
+			i.reconcile = false
+		}
+		if !s.quit(argAt[string](args, 1), answer) {
+			answer()
+		}
+	default:
+		s.reply(msg, nil, fmt.Errorf("plugins: unknown command %v", args[0]))
+	}
+	return nil
+}
+
+// start runs instance id of plugin name for agent, telling starter when apply replaces
+// or stops it; started is answered once the instance is up, with its address.
+func (s *service) start(id, name, agent, workspace string, starter uint32, started func(string, error)) {
+	if _, ok := s.running[id]; ok {
+		started("", fmt.Errorf("plugins: instance %s is running", id))
+		return
+	}
+	p, ok := s.plugins[name]
+	if !ok {
+		started("", fmt.Errorf("plugins: %s is not installed", name))
+		return
+	}
+	b := p.base()
+	i := &instance{Instance: Instance{Plugin: name, Kind: b.kind, ID: id, Agent: agent, Workspace: workspace},
+		plugin: p, starter: starter, started: started}
+	if g, ok := p.(Granter); ok && b.lua != nil {
+		grant, err := g.Grant(i.Instance)
+		if err != nil {
+			started("", err)
+			return
+		}
+		i.grant = grant
+	}
+	s.reg.instances.Store(id, i)
+	s.running[id] = i
+	if b.native != nil {
+		h, err := s.node.Launch(goService, id)
+		if err != nil {
+			s.failed(i, err)
+			return
+		}
+		i.handle.Store(h)
+		s.reg.handles.Store(h, i)
+		return
+	}
+	// as skynet.newservice: .launcher answers once the service's bcn.start has run, so
+	// nothing is sent to it before it can receive
+	go func() {
+		out, err := s.node.CallLua(context.Background(), ".launcher", "LAUNCH", "snlua", "plugin", id)
+		l := launched{i: i, err: err}
+		if err == nil {
+			l.address = uint32(argAt[int64](out, 0))
+		}
+		if l.err == nil && l.address == 0 {
+			l.err = fmt.Errorf("plugins: %s did not start", id)
+		}
+		s.node.PushTypedMessage(s.handle, runtime.Message{Type: runtime.PTypeClient, Payload: l})
+	}()
+}
+
+func (s *service) launched(l launched) {
+	if s.running[l.i.ID] != l.i {
+		return
+	}
+	if l.err != nil {
+		s.failed(l.i, fmt.Errorf("plugins: %s exited while starting: %w", l.i.ID, l.err))
+		return
+	}
+	l.i.handle.Store(l.address)
+	s.reg.handles.Store(l.address, l.i)
+	s.up(l.address)
+}
+
+// failed forgets an instance that did not come up and answers whoever waited on it.
+func (s *service) failed(i *instance, err error) {
+	if h := i.handle.Load(); h != 0 {
+		s.reg.handles.Delete(h)
+	}
+	s.reg.instances.Delete(i.ID)
+	delete(s.running, i.ID)
+	if i.started != nil {
+		i.started("", err)
+		i.started = nil
+	}
+	after := i.after
+	i.after = nil
+	i.reconcile = false
+	for _, fn := range after {
+		fn()
+	}
+}
+
+// up answers the start of the instance at address.
+func (s *service) up(address uint32) {
+	v, ok := s.reg.handles.Load(address)
+	if !ok {
+		return
+	}
+	i := v.(*instance)
+	if i.started != nil {
+		i.started(runtime.FormatHandle(address), nil)
+		i.started = nil
+	}
+	// quit was asked while it was coming up
+	if i.quitting {
+		s.ask(i)
+	}
+}
+
+// quit asks instance id to quit, as ltask's root asks a service: its quit command
+// cleans up and returns, then it exits. after runs once it has; quit is false when
+// no such instance runs.
+func (s *service) quit(id string, after func()) bool {
+	i, ok := s.running[id]
+	if !ok {
+		return false
+	}
+	if after != nil {
+		i.after = append(i.after, after)
+	}
+	if !i.quitting {
+		i.quitting = true
+		if i.started == nil {
+			s.ask(i)
+		}
+	}
+	return true
+}
+
+func (s *service) ask(i *instance) {
+	data, _ := runtime.PackGoValues("quit")
+	s.node.Send(nil, s.handle, i.handle.Load(), runtime.PTypeLua, s.actor.NewSession(), data)
+}
+
+// exited forgets the instance at address, if it was one, and runs what waited for it.
+func (s *service) exited(address uint32) {
+	if forward := s.reg.exits.Load(); forward != 0 {
+		s.node.PushTypedMessage(forward, runtime.Message{Source: address, Type: runtime.PTypeClient})
+	}
+	v, ok := s.reg.handles.LoadAndDelete(address)
+	if !ok {
+		return
+	}
+	i := v.(*instance)
+	if i.started != nil {
+		s.failed(i, fmt.Errorf("plugins: %s exited while starting", i.ID))
+		return
+	}
+	s.reg.instances.Delete(i.ID)
+	delete(s.running, i.ID)
+	reconcile := i.reconcile
+	i.reconcile = false
+	after := i.after
+	i.after = nil
+	if !i.quitting {
+		s.notify(i.starter, i.ID, nil)
+	}
+	for _, fn := range after {
+		fn()
+	}
+	if reconcile {
+		s.reconcileAfterExit(i)
+	}
+}
+
+func (s *service) reconcileAfterExit(i *instance) {
+	if _, ok := s.plugins[i.Plugin]; !ok {
+		s.notify(i.starter, i.ID, nil)
+		return
+	}
+	s.start(i.ID, i.Plugin, i.Agent, i.Workspace, i.starter, func(address string, err error) {
+		if err != nil {
+			s.notify(i.starter, i.ID, nil)
+			return
+		}
+		s.notify(i.starter, i.ID, address)
+	})
+}
+
+func (s *service) apply(list []Plugin) error {
+	plugins, err := byName(list)
+	if err != nil {
+		return err
+	}
+	s.plugins = plugins
+	for id, i := range s.running {
+		if i.quitting {
+			// Already exiting from an earlier Apply (or stop); reconcileAfterExit will
+			// observe the updated s.plugins once exit completes.
+			continue
+		}
+		old, now := i.plugin.base(), plugins[i.Plugin]
+		if now != nil && now.base().revision == old.revision && now.base().kind == old.kind {
+			continue
+		}
+		i.reconcile = true
+		s.quit(id, nil)
+	}
+	return nil
+}
+
+// notify tells starter instance id now runs at address, or stopped when it is nil.
+func (s *service) notify(starter uint32, id string, address any) {
+	data, err := runtime.PackGoValues("plugin", id, address)
+	if err != nil {
+		return
+	}
+	s.node.Send(nil, s.handle, starter, runtime.PTypeLua, 0, data)
+}
+
+func (s *service) reply(msg *runtime.Message, out []any, err error) {
+	if msg.Session == 0 {
+		return
+	}
+	values := append([]any{"ok"}, out...)
+	if err != nil {
+		values = []any{"error", err.Error()}
+	}
+	data, _ := runtime.PackGoValues(values...)
+	s.node.Send(nil, s.handle, msg.Source, runtime.PTypeResponse, msg.Session, data)
+}
+
+func (s *service) Signal(*runtime.Actor, int) {}
+func (s *service) Close(*runtime.Actor)       {}
+
+func argAt[T any](args []any, i int) T {
+	var zero T
+	if i >= len(args) {
+		return zero
+	}
+	v, _ := args[i].(T)
+	return v
+}

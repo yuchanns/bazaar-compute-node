@@ -1,0 +1,92 @@
+-- The plugin side of .io: requests, and the events .io sends about open handles,
+-- queued per handle and kind until a coroutine takes them.
+local spacenet = require "spacenet"
+local core = require "bcn.io.core"
+
+local io = {}
+
+local handles = {}
+
+local function unwrap(status, ...)
+	if status ~= "ok" then
+		error(..., 3)
+	end
+	return ...
+end
+
+-- io.call(op, ...) runs one .io operation, raising its error.
+function io.call(op, ...)
+	return unwrap(spacenet.call(".io", "lua", op, ...))
+end
+
+-- io.open(op, ...) opens a handle and starts queueing its events.
+function io.open(op, ...)
+	local id = io.call(op, ...)
+	handles[id] = handles[id] or { queues = {}, waiting = {} }
+	return id
+end
+
+function io.event(id, kind, ...)
+	local h = handles[id]
+	if not h then
+		h = { queues = {}, waiting = {} }
+		handles[id] = h
+	end
+	local q = h.queues[kind]
+	if not q then
+		q = { head = 1, tail = 0 }
+		h.queues[kind] = q
+	end
+	local tail = q.tail + 1
+	q.tail = tail
+	q[tail] = table.pack(...)
+	local co = h.waiting[kind]
+	if co then
+		h.waiting[kind] = nil
+		spacenet.wakeup(co)
+	end
+end
+
+-- events come on a protocol of their own, so no command name is taken by them
+spacenet.register_protocol {
+	name = "io",
+	id = core.protocol,
+	unpack = spacenet.unpack,
+	dispatch = function(_, _, id, kind, ...)
+		io.event(id, kind, ...)
+	end,
+}
+
+-- io.next(id, kind) waits for the next event of kind on id and returns its values.
+function io.next(id, kind)
+	local h = handles[id]
+	local co = coroutine.running()
+	while true do
+		local q = h.queues[kind]
+		if q and q.head <= q.tail then
+			local head = q.head
+			local e = q[head]
+			q[head] = nil
+			if head == q.tail then
+				q.head, q.tail = 1, 0
+			else
+				q.head = head + 1
+			end
+			return table.unpack(e, 1, e.n)
+		end
+		h.waiting[kind] = co
+		spacenet.wait(co)
+	end
+end
+
+-- io.peek(id, kind) reports whether an event of kind is waiting on id.
+function io.peek(id, kind)
+	local q = handles[id].queues[kind]
+	return q ~= nil and q.head <= q.tail
+end
+
+function io.forget(id)
+	handles[id] = nil
+end
+
+return io

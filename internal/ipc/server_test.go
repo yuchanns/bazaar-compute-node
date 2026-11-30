@@ -63,7 +63,7 @@ func startIPCProbe(t *testing.T) (string, *spacenet.Node) {
 	}
 	node, err := spacenet.New(
 		spacenet.WithContrib(
-			Contrib(endpoint, route),
+			Contrib(endpoint, route, nil),
 			contrib.New("probe", contrib.WithFS(fstest.MapFS{"service/probe.lua": {Data: []byte(ipcProbeLua)}})),
 		),
 		spacenet.WithStart("probe"),

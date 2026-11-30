@@ -22,7 +22,7 @@ func Core(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	module, err := namespace(s, map[string]any{
+	module, err := Namespace(s, map[string]any{
 		"json": map[string]any{
 			"encode": moelua.GoFunc1(jsonEncode),
 			"decode": moelua.GoFunc1(jsonDecode),
@@ -46,7 +46,8 @@ func Core(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 	return []moelua.Value{module}, nil
 }
 
-func namespace(s *moelua.State, fields map[string]any) (moelua.Value, error) {
+// Namespace builds a Lua table of strings, Go functions, values and nested namespaces.
+func Namespace(s *moelua.State, fields map[string]any) (moelua.Value, error) {
 	tbl, err := s.TryNewTable(0, len(fields))
 	if err != nil {
 		return moelua.Nil(), err
@@ -59,7 +60,7 @@ func namespace(s *moelua.State, fields map[string]any) (moelua.Value, error) {
 		case moelua.GoFunc1:
 			v, err = s.TryNewFunc1(name, f)
 		case map[string]any:
-			v, err = namespace(s, f)
+			v, err = Namespace(s, f)
 		case string:
 			v, err = s.TryString(f)
 		case moelua.Value:
@@ -116,7 +117,7 @@ const BackgroundModule = "bcn.background"
 // or nil when the embedder set no hook, meaning one run with no metadata.
 func Background(sets func(job string) []map[string]string) moelua.GoFunc {
 	return func(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
-		module, err := namespace(s, map[string]any{
+		module, err := Namespace(s, map[string]any{
 			"sets": moelua.GoFunc1(func(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 				job, err := ArgString(s, args, 0)
 				if err != nil || sets == nil {
@@ -133,7 +134,7 @@ func Background(sets func(job string) []map[string]string) moelua.GoFunc {
 					for k, v := range set {
 						entry[k] = v
 					}
-					t, err := namespace(s, entry)
+					t, err := Namespace(s, entry)
 					if err != nil {
 						return moelua.Nil(), err
 					}
