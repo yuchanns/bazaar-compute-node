@@ -279,26 +279,60 @@ function bcn.caller()
 	return callers[coroutine.running()]
 end
 
--- bcn.quit() is what a quit message runs; it exits. A service that has to finish
--- something first replaces it, as with ltask.quit:
+local quitting = false
+local quit_responses
+
+local function reply_quit(ok)
+	local list = quit_responses
+	if list == nil then
+		return
+	end
+	quit_responses = nil
+	for i = 1, #list do
+		list[i](ok)
+	end
+end
+
+-- bcn.quit() is what a quit message runs; it answers any pending quit callers
+-- and exits. A service that has to finish something first replaces it, as with
+-- ltask.quit:
 --
 --	local quit = bcn.quit
 --	bcn.quit = function() ...; quit() end
 --
 -- one that never calls the quit it replaced does not exit.
-bcn.quit = spacenet.exit
+bcn.quit = function()
+	reply_quit(true)
+	spacenet.exit()
+end
 
 -- bcn.start(commands, init) dispatches each Lua message to commands[name]; a call is
 -- answered with the function's return values. init runs once the service is up; a
--- quit message is answered, then runs bcn.quit.
+-- quit message runs bcn.quit and is answered once bcn.quit completes (just before exit).
 function bcn.start(commands, init)
 	spacenet.start(function()
 		spacenet.dispatch("lua", function(session, source, name, ...)
 			if name == "quit" then
 				if session ~= 0 then
-					spacenet.retpack()
+					local resp = spacenet.response()
+					if quit_responses == nil then
+						quit_responses = { resp }
+					else
+						quit_responses[#quit_responses + 1] = resp
+					end
 				end
-				return bcn.quit()
+				if quitting then
+					return
+				end
+				quitting = true
+				local ok, err = pcall(bcn.quit)
+				quitting = false
+				if not ok then
+					reply_quit(false)
+					error(err, 0)
+				end
+				reply_quit(true)
+				return
 			end
 			local fn = commands[name]
 			if not fn then

@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/yuchanns/moelua"
 	"github.com/yuchanns/spacenet"
@@ -161,9 +163,16 @@ func WithPlugin(plugins ...Plugin) Option {
 	return func(c *config) { c.plugins = append(c.plugins, plugins...) }
 }
 
+const (
+	shutdownTimeout   = 15 * time.Second
+	auditFlushTimeout = 2 * time.Second
+)
+
 // Node is a running Bazaar Compute Node.
 type Node struct {
-	sn *spacenet.Node
+	sn        *spacenet.Node
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // New assembles a Node.
@@ -293,7 +302,19 @@ func (n *Node) Apply(ctx context.Context, plugins ...Plugin) error {
 	return reg.Apply(ctx, plugins)
 }
 
-// Close stops the node.
+// Close stops the node gracefully, waiting for services and plugins to finish
+// cleanup and flushing pending audit events before tearing down the runtime.
 func (n *Node) Close() error {
-	return n.sn.Close()
+	n.closeOnce.Do(func() {
+		quitCtx, cancelQuit := context.WithTimeout(context.Background(), shutdownTimeout)
+		_, _ = n.sn.Call(quitCtx, ".bcn", "quit")
+		cancelQuit()
+
+		flushCtx, cancelFlush := context.WithTimeout(context.Background(), auditFlushTimeout)
+		_, _ = n.sn.Call(flushCtx, ".audit", "flush")
+		cancelFlush()
+
+		n.closeErr = n.sn.Close()
+	})
+	return n.closeErr
 }

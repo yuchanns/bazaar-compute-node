@@ -116,6 +116,8 @@ func (s *service) command(actor *runtime.Actor, msg *runtime.Message) {
 			"publisher", arg[string](args, 2), "source", arg[string](args, 4))
 	case "subscribe", "unsubscribe":
 		s.subscribe(subscribe{address: msg.Source, cancel: args[0] == "unsubscribe"})
+	case "flush":
+		// FIFO actor mailbox guarantees all earlier publish/log messages have been written.
 	}
 	if msg.Session != 0 {
 		actor.Node().Send(actor, 0, msg.Source, runtime.PTypeResponse, msg.Session, nil)
