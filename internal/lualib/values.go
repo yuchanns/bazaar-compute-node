@@ -78,10 +78,36 @@ func MarkArray(s *moelua.State, tbl *moelua.Table) error {
 	return tbl.SetMetatable(mt)
 }
 
-// IsArray reports whether tbl was marked as a JSON array by MarkArray.
-func IsArray(s *moelua.State, tbl *moelua.Table) bool {
-	mt, want := tbl.Metatable(), s.GetMetatableByName(ArrayMetatableName)
-	return mt != nil && want != nil && mt.Raw() == want.Raw()
+// UnpackToGo turns a SpaceNet-unpacked Lua value into JSON-shaped Go values:
+// lualib.NullToken becomes nil, non-empty 1..n integer tables become []any,
+// and empty or non-sequence tables become map[string]any.
+func UnpackToGo(v any) any {
+	if v == NullToken {
+		return nil
+	}
+	t, ok := v.(map[any]any)
+	if !ok {
+		return v
+	}
+	if len(t) > 0 {
+		items := make([]any, len(t))
+		for i := range items {
+			item, ok := t[int64(i+1)]
+			if !ok {
+				items = nil
+				break
+			}
+			items[i] = UnpackToGo(item)
+		}
+		if items != nil {
+			return items
+		}
+	}
+	obj := make(map[string]any, len(t))
+	for k, item := range t {
+		obj[fmt.Sprint(k)] = UnpackToGo(item)
+	}
+	return obj
 }
 
 // Arg returns args[idx], or nil past the end.

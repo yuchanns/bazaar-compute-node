@@ -1,7 +1,6 @@
 package lualib
 
 import (
-	"bytes"
 	"cmp"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
@@ -56,17 +55,20 @@ type field struct {
 	val moelua.Value
 }
 
-// table encodes an array-marked table, or one whose keys are exactly 1..n, as an
-// array; any other table as an object with sorted keys.
-func (j luaJSON) table(enc *jsontext.Encoder, tbl *moelua.Table) error {
-	var fields []field
-	sequence := true
+// classifyTable applies the single bcn.json table rule shared by MarshalJSON and ToGo:
+// an array-marked table, or a non-empty table whose keys are exactly 1..n, is an array;
+// any other table is an object with stringified keys.
+func classifyTable(s *moelua.State, tbl *moelua.Table) (fields []field, asArray bool, arrLen int64, err error) {
 	n := tbl.Len()
-	err := tbl.ForEach(func(k, val moelua.Value) error {
+	if isArray(s, tbl) {
+		return nil, true, n, nil
+	}
+	sequence := true
+	err = tbl.ForEach(func(k, val moelua.Value) error {
 		var key string
 		switch {
 		case k.IsString():
-			key, _ = j.s.ToString(k)
+			key, _ = s.ToString(k)
 			sequence = false
 		case k.IsInt():
 			idx := k.Int()
@@ -81,9 +83,22 @@ func (j luaJSON) table(enc *jsontext.Encoder, tbl *moelua.Table) error {
 		return nil
 	})
 	if err != nil {
+		return nil, false, 0, err
+	}
+	if sequence && len(fields) > 0 && int64(len(fields)) == n {
+		return nil, true, n, nil
+	}
+	return fields, false, 0, nil
+}
+
+// table encodes an array-marked table, or one whose keys are exactly 1..n, as an
+// array; any other table as an object with sorted keys.
+func (j luaJSON) table(enc *jsontext.Encoder, tbl *moelua.Table) error {
+	fields, asArray, n, err := classifyTable(j.s, tbl)
+	if err != nil {
 		return err
 	}
-	if (sequence && len(fields) > 0 && int64(len(fields)) == n) || IsArray(j.s, tbl) {
+	if asArray {
 		if err := enc.WriteToken(jsontext.BeginArray); err != nil {
 			return err
 		}
@@ -107,6 +122,11 @@ func (j luaJSON) table(enc *jsontext.Encoder, tbl *moelua.Table) error {
 		}
 	}
 	return enc.WriteToken(jsontext.EndObject)
+}
+
+func isArray(s *moelua.State, tbl *moelua.Table) bool {
+	mt, want := tbl.Metatable(), s.GetMetatableByName(ArrayMetatableName)
+	return mt != nil && want != nil && mt.Raw() == want.Raw()
 }
 
 // UnmarshalJSONFrom builds the Lua value: arrays come back array-marked, null as
@@ -211,12 +231,111 @@ func (j *luaJSON) object(dec *jsontext.Decoder) error {
 	return nil
 }
 
+// ToGo converts a Lua value directly into JSON-shaped Go values (nil, bool, int64,
+// float64, string, []any, map[string]any) using the exact bcn.json rules shared with
+// MarshalJSON (array-marked tables, bcn.json.null, 1..n sequences, max depth 64).
+func ToGo(s *moelua.State, v moelua.Value) (any, error) {
+	return toGo(s, v, 0)
+}
+
+func toGo(s *moelua.State, v moelua.Value, depth int) (any, error) {
+	if depth > maxJSONDepth {
+		return nil, errors.New("bcn.json.encode: nesting too deep")
+	}
+	switch {
+	case v.IsNil(), IsNull(s, v):
+		return nil, nil
+	case v.IsBool():
+		return v.IsTrue(), nil
+	case v.IsInt():
+		return v.Int(), nil
+	case v.IsFloat():
+		f := v.Float()
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return nil, fmt.Errorf("bcn.json.encode: %v is not a JSON number", f)
+		}
+		return f, nil
+	case v.IsString():
+		str, _ := s.ToString(v)
+		return str, nil
+	case v.IsTable():
+		tbl := s.TableOf(v)
+		fields, asArray, n, err := classifyTable(s, tbl)
+		if err != nil {
+			return nil, err
+		}
+		if asArray {
+			out := make([]any, n)
+			for i := int64(1); i <= n; i++ {
+				item, err := toGo(s, tbl.GetInt(i), depth+1)
+				if err != nil {
+					return nil, err
+				}
+				out[i-1] = item
+			}
+			return out, nil
+		}
+		out := make(map[string]any, len(fields))
+		for _, f := range fields {
+			item, err := toGo(s, f.val, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			out[f.key] = item
+		}
+		return out, nil
+	}
+	return nil, fmt.Errorf("bcn.json.encode: cannot encode a %s", v.TypeName())
+}
+
+// Int64Numbers is an encoding/json/v2 option that decodes integral JSON numbers
+// into int64 instead of float64 whenever unmarshaling into any, delegating all
+// other JSON values to the standard library decoder.
+var Int64Numbers = json.WithUnmarshalers(
+	json.UnmarshalFromFunc(func(dec *jsontext.Decoder, dst *any) error {
+		if dec.PeekKind() != '0' {
+			return errors.ErrUnsupported
+		}
+		tok, err := dec.ReadToken()
+		if err != nil {
+			return err
+		}
+		raw := tok.String()
+		if i, perr := strconv.ParseInt(raw, 10, 64); perr == nil {
+			*dst = i
+			return nil
+		}
+		f, perr := strconv.ParseFloat(raw, 64)
+		if perr != nil {
+			return perr
+		}
+		*dst = f
+		return nil
+	}),
+)
+
+// MarshalJSON encodes v to JSON bytes using bcn.json rules (sorted object keys,
+// array-marked tables, bcn.json.null, max depth 64, and invalid UTF-8 allowed).
+func MarshalJSON(s *moelua.State, v moelua.Value) ([]byte, error) {
+	return json.Marshal(luaJSON{s: s, v: v}, jsontext.AllowInvalidUTF8(true))
+}
+
+// UnmarshalJSONAny decodes JSON bytes into Go values via encoding/json/v2,
+// preserving exact int64 precision for integer numbers.
+func UnmarshalJSONAny(data []byte) (any, error) {
+	var val any
+	if err := json.Unmarshal(data, &val, Int64Numbers, jsontext.AllowInvalidUTF8(true)); err != nil {
+		return nil, err
+	}
+	return val, nil
+}
+
 func jsonEncode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
-	var buf bytes.Buffer
-	if err := json.MarshalWrite(&buf, luaJSON{s: s, v: Arg(args, 0)}, jsontext.AllowInvalidUTF8(true)); err != nil {
+	data, err := MarshalJSON(s, Arg(args, 0))
+	if err != nil {
 		return moelua.Nil(), err
 	}
-	return s.TryString(buf.String())
+	return s.TryString(string(data))
 }
 
 func jsonDecode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
