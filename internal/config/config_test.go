@@ -109,3 +109,35 @@ func TestAgentFromMapAndLuaRejectNonNumericIdleTimeout(t *testing.T) {
 		t.Fatal("AgentFromLua accepted non-numeric idle_timeout string")
 	}
 }
+
+func TestParseStarlinkRoundTripAndValidation(t *testing.T) {
+	doc := sample + `
+[starlink]
+kind = "starlink"
+server = "https://bazaar.example.com"
+token_env = "STARLINK_TOKEN"
+`
+	c, err := Parse([]byte(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Starlink.Kind() != "starlink" || c.Starlink["server"] != "https://bazaar.example.com" || c.Starlink["token_env"] != "STARLINK_TOKEN" {
+		t.Fatalf("unexpected starlink: %+v", c.Starlink)
+	}
+	encoded, err := c.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := Parse(encoded)
+	if err != nil || again.Starlink.Kind() != "starlink" || again.Starlink["server"] != "https://bazaar.example.com" {
+		t.Fatalf("round trip %+v %v\n%s", again.Starlink, err, encoded)
+	}
+	for name, bad := range map[string]string{
+		"missing kind":     sample + "\n[starlink]\nserver = \"https://bazaar.example.com\"\n",
+		"non-finite float": sample + "\n[starlink]\nkind = \"starlink\"\ntimeout = nan\n",
+	} {
+		if _, err := Parse([]byte(bad)); err == nil {
+			t.Errorf("%s was accepted", name)
+		}
+	}
+}

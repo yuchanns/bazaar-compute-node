@@ -90,7 +90,7 @@ func run(ctx context.Context, n *node) error {
 	// is installed now
 	apply := func(ctx context.Context, r bcn.Request) (any, error) {
 		if r.Method != "apply" {
-			return nil, fmt.Errorf("unknown plugins.%s", r.Method)
+			return nil, &bcn.RemoteError{Type: "LookupError", Message: fmt.Sprintf("unknown plugins.%s", r.Method)}
 		}
 		installed, err := n.plugins().Plugins()
 		if err != nil {

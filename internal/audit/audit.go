@@ -7,6 +7,7 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"log/slog"
+	"maps"
 	"time"
 	"uuid"
 
@@ -40,10 +41,18 @@ type Event struct {
 	Error        *Error
 }
 
+type subMode uint8
+
+const (
+	subRecord subMode = iota
+	subRaw
+)
+
 type (
 	publish   Event
 	subscribe struct {
 		address uint32
+		mode    subMode
 		cancel  bool
 	}
 	logEntry struct {
@@ -59,7 +68,7 @@ type service struct {
 	runID       string
 	sequence    int64
 	origin      time.Time
-	subscribers map[uint32]struct{}
+	subscribers map[uint32]subMode
 }
 
 // Contrib provides the .audit service, which writes to logger, and the bcn.audit.core preload.
@@ -75,7 +84,7 @@ func Contrib(logger *slog.Logger) *contrib.Contrib {
 func (s *service) Init(actor *runtime.Actor, _ string) error {
 	s.runID = uuid.NewV7().String()
 	s.origin = time.Now()
-	s.subscribers = map[uint32]struct{}{}
+	s.subscribers = map[uint32]subMode{}
 	actor.Node().SetExt(extKey, &Audit{node: actor.Node(), handle: actor.Handle()})
 	actor.Node().Command(actor, "REG", ".audit")
 	return nil
@@ -107,8 +116,14 @@ func (s *service) command(actor *runtime.Actor, msg *runtime.Message) {
 		return
 	}
 	switch args[0] {
-	case "subscribe", "unsubscribe":
-		s.subscribe(subscribe{address: msg.Source, cancel: args[0] == "unsubscribe"})
+	case "subscribe":
+		mode := subRecord
+		if len(args) > 1 && args[1] == "raw" {
+			mode = subRaw
+		}
+		s.subscribe(subscribe{address: msg.Source, mode: mode})
+	case "unsubscribe":
+		s.subscribe(subscribe{address: msg.Source, cancel: true})
 	case "flush":
 		// FIFO actor mailbox guarantees all earlier publish/log messages have been written.
 	}
@@ -121,18 +136,26 @@ func (s *service) subscribe(p subscribe) {
 	if p.cancel {
 		delete(s.subscribers, p.address)
 	} else {
-		s.subscribers[p.address] = struct{}{}
+		s.subscribers[p.address] = p.mode
 	}
 }
 
 // publish stamps the event like 0.3 NodeAudit, logs it as sorted JSON at info or
-// error level, and forwards it to every subscriber as audit(record).
+// error level, and forwards it to every subscriber: record subscribers receive
+// audit(record) and raw subscribers receive audit(run_id, sequence, json_line).
 func (s *service) publish(actor *runtime.Actor, ev Event) {
 	observed := time.Now().UnixMilli()
 	s.sequence++
 	occurred := ev.OccurredAtMs
 	if occurred == 0 {
 		occurred = observed
+	}
+	ctx := ev.Context
+	if ctx == nil {
+		ctx = map[string]any{"agent_id": ""}
+	} else if _, ok := ctx["agent_id"].(string); !ok {
+		ctx = maps.Clone(ctx)
+		ctx["agent_id"] = ""
 	}
 	record := map[string]any{
 		"id":             uuid.NewV7().String(),
@@ -142,7 +165,7 @@ func (s *service) publish(actor *runtime.Actor, ev Event) {
 		"occurred_at_ms": occurred,
 		"observed_at_ms": observed,
 		"monotonic_ns":   time.Since(s.origin).Nanoseconds(),
-		"context":        ev.Context,
+		"context":        ctx,
 		"payload":        ev.Payload,
 		"level":          "info",
 	}
@@ -165,12 +188,31 @@ func (s *service) publish(actor *runtime.Actor, ev Event) {
 	if len(s.subscribers) == 0 {
 		return
 	}
-	data, err := runtime.PackGoValues("audit", record)
-	if err != nil {
-		return
-	}
-	for address := range s.subscribers {
-		actor.Node().Send(actor, 0, address, runtime.PTypeLua, 0, data)
+	var recordData, rawData []byte
+	for address, mode := range s.subscribers {
+		var data []byte
+		if mode == subRaw {
+			if rawData == nil {
+				var err error
+				rawData, err = runtime.PackGoValues("audit", s.runID, s.sequence, string(line))
+				if err != nil {
+					continue
+				}
+			}
+			data = rawData
+		} else {
+			if recordData == nil {
+				var err error
+				recordData, err = runtime.PackGoValues("audit", record)
+				if err != nil {
+					continue
+				}
+			}
+			data = recordData
+		}
+		if actor.Node().Send(actor, 0, address, runtime.PTypeLua, 0, data) < 0 {
+			delete(s.subscribers, address)
+		}
 	}
 }
 

@@ -229,8 +229,12 @@ bcn.log = {
 
 bcn.audit = {
 	publish = audit_core.publish,
-	subscribe = function()
-		spacenet.call(".audit", "lua", "subscribe")
+	subscribe = function(mode)
+		if mode ~= nil then
+			spacenet.call(".audit", "lua", "subscribe", mode)
+		else
+			spacenet.call(".audit", "lua", "subscribe")
+		end
 	end,
 	unsubscribe = function()
 		spacenet.call(".audit", "lua", "unsubscribe")

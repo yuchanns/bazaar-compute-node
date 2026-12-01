@@ -54,6 +54,12 @@ func (s *service) Dispatch(_ *runtime.Actor, msg *runtime.Message) error {
 	switch args[0] {
 	case "agents":
 		s.reply(msg.Source, msg.Session, []any{s.running(s.initial.Agents), s.runningJSON(s.initial.Agents)}, nil)
+	case "starlink":
+		var sl any
+		if len(s.initial.Starlink) > 0 {
+			sl = luaValue(map[string]any(s.initial.Starlink))
+		}
+		s.reply(msg.Source, msg.Session, []any{sl}, nil)
 	case "update":
 		go func(source uint32, session int32) {
 			agent, agents, err := s.update(args[1:])

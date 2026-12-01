@@ -3,15 +3,19 @@ package ipc
 import (
 	"bufio"
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"maps"
 	"net"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/yuchanns/spacenet/runtime"
 	"github.com/yuchanns/spacenet/runtime/contrib"
+
+	"github.com/yuchanns/bazaar-compute-node/internal/timer"
 )
 
 // ServiceName is the native service that serves the socket.
@@ -58,6 +62,11 @@ func Contrib(endpoint string, route Route, remotes map[string]Handler, opts ...S
 	}))
 }
 
+type luaCall struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
 type server struct {
 	endpoint        string
 	route           Route
@@ -69,20 +78,30 @@ type server struct {
 	internalRemotes map[string]func(Invoke) Handler
 	listener        net.Listener
 	node            *runtime.Node
+	handle          uint32
+	timers          *timer.Timers
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	mu     sync.Mutex
-	closed bool
-	conns  map[net.Conn]struct{}
+	ctx      context.Context
+	cancel   context.CancelFunc
+	mu       sync.Mutex
+	closed   bool
+	conns    map[net.Conn]struct{}
+	nextCall uint64
+	luaCalls map[uint32]map[uint64]*luaCall
 }
 
-// Init listens on the endpoint, refusing one another node still serves, as 0.3's
-// sidecars do.
+// Init registers .ipc and, when endpoint is non-empty, listens on the socket/pipe,
+// refusing one another node still serves, as 0.3's sidecars do.
 func (s *server) Init(actor *runtime.Actor, _ string) error {
-	s.node = actor.Node()
+	s.node, s.handle = actor.Node(), actor.Handle()
+	s.timers, _ = timer.From(s.node)
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.conns = map[net.Conn]struct{}{}
+	s.luaCalls = map[uint32]map[uint64]*luaCall{}
+	s.node.Command(actor, "REG", ".ipc")
+	if s.endpoint == "" {
+		return nil
+	}
 	l, err := listen(s.endpoint)
 	if err != nil {
 		return fmt.Errorf("ipc: %w", err)
@@ -207,7 +226,7 @@ func (s *server) serve(conn net.Conn) {
 			calls[f.ID] = stop
 			pending++
 			go func(id string, r Request) {
-				replies <- reply{ID: id, Response: s.handle(callCtx, r)}
+				replies <- reply{ID: id, Response: s.handleRequest(callCtx, r)}
 				finished <- id
 			}(f.ID, *f.Request)
 		case id := <-finished:
@@ -223,7 +242,7 @@ func (s *server) serve(conn net.Conn) {
 }
 
 func (s *server) invoke(ctx context.Context, service, method string, args ...any) (any, error) {
-	resp := s.handle(ctx, Request{Service: service, Method: method, Args: args})
+	resp := s.handleRequest(ctx, Request{Service: service, Method: method, Args: args})
 	if resp.Kind == "error" {
 		return nil, &RemoteError{Type: resp.Type, Message: resp.Message}
 	}
@@ -274,10 +293,25 @@ type peekedConn struct {
 
 func (c *peekedConn) Read(p []byte) (int, error) { return c.br.Read(p) }
 
-func (s *server) handle(ctx context.Context, r Request) Response {
+func (s *server) handleRequest(ctx context.Context, r Request) Response {
 	if remote, ok := s.remotes[r.Service]; ok {
 		value, err := remote(ctx, r)
 		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) ||
+				(errors.Is(err, context.Canceled) && errors.Is(context.Cause(ctx), context.DeadlineExceeded)) {
+				return Response{Kind: "error", Type: "TimeoutError", Message: err.Error()}
+			}
+			if errors.Is(err, context.Canceled) {
+				return Response{Kind: "error", Type: "CancelledError", Message: err.Error()}
+			}
+			var re *RemoteError
+			if errors.As(err, &re) {
+				kind := re.Type
+				if kind == "" {
+					kind = "ValueError"
+				}
+				return Response{Kind: "error", Type: kind, Message: re.Message}
+			}
 			return Response{Kind: "error", Type: "ValueError", Message: err.Error()}
 		}
 		return Response{Kind: "result", Value: value}
@@ -289,14 +323,24 @@ func (s *server) handle(ctx context.Context, r Request) Response {
 	out, err := s.node.CallLua(ctx, target, args...)
 	if err != nil {
 		kind := "ValueError"
-		if errors.Is(err, context.Canceled) {
+		switch {
+		case errors.Is(err, context.DeadlineExceeded),
+			errors.Is(err, context.Canceled) && errors.Is(context.Cause(ctx), context.DeadlineExceeded):
+			kind = "TimeoutError"
+		case errors.Is(err, context.Canceled):
 			kind = "CancelledError"
 		}
 		return Response{Kind: "error", Type: kind, Message: err.Error()}
 	}
 	if len(out) > 1 && out[0] == "error" {
 		message, _ := out[1].(string)
-		return Response{Kind: "error", Type: "ValueError", Message: message}
+		kind := "ValueError"
+		if len(out) > 2 {
+			if t, ok := out[2].(string); ok && t != "" {
+				kind = t
+			}
+		}
+		return Response{Kind: "error", Type: kind, Message: message}
 	}
 	if len(out) > 1 && out[0] == "ok_json" {
 		raw, ok := out[1].(string)
@@ -347,8 +391,195 @@ func plain(v any) any {
 	return obj
 }
 
-func (s *server) Dispatch(*runtime.Actor, *runtime.Message) error { return nil }
-func (s *server) Signal(*runtime.Actor, int)                      {}
+func marshalWireResponse(resp Response) ([]byte, error) {
+	if resp.Kind == "error" {
+		kind := resp.Type
+		if kind == "" {
+			kind = "ValueError"
+		}
+		return json.Marshal(struct {
+			Kind    string `json:"kind"`
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		}{Kind: "error", Type: kind, Message: resp.Message})
+	}
+	return json.Marshal(struct {
+		Kind  string `json:"kind"`
+		Value any    `json:"value"`
+	}{Kind: "result", Value: resp.Value})
+}
+
+func (s *server) replyLua(dest uint32, session int32, values ...any) {
+	if session == 0 {
+		return
+	}
+	data, err := runtime.PackGoValues(values...)
+	if err != nil {
+		data, _ = runtime.PackGoValues("error", err.Error())
+	}
+	s.node.Send(nil, s.handle, dest, runtime.PTypeResponse, session, data)
+}
+
+func argAt[T any](args []any, i int) T {
+	var zero T
+	if i >= len(args) {
+		return zero
+	}
+	v, _ := args[i].(T)
+	return v
+}
+
+// Dispatch handles Lua commands on .ipc:
+//   - call(service, method, argsJSON, kwargsJSON, timeoutMs): invokes the IPC router
+//     with the same remotes + route path as socket clients, replying ("ok", wireJSON)
+//     where wireJSON matches the sidecar Result or Failure JSON object.
+//   - cancel(): cancels every in-flight call started by msg.Source and replies ("ok")
+//     once they complete (bounded by node close / 5s).
+func (s *server) Dispatch(_ *runtime.Actor, msg *runtime.Message) error {
+	if msg.Type != runtime.PTypeLua {
+		return nil
+	}
+	args, err := runtime.UnpackGoValues(msg.Data)
+	if err != nil || len(args) == 0 {
+		s.replyLua(msg.Source, msg.Session, "error", "ipc: malformed request")
+		return nil
+	}
+	switch args[0] {
+	case "call":
+		s.dispatchCall(msg.Source, msg.Session, args[1:])
+	case "cancel":
+		s.dispatchCancel(msg.Source, msg.Session)
+	default:
+		s.replyLua(msg.Source, msg.Session, "error", fmt.Sprintf("ipc: unknown command %v", args[0]))
+	}
+	return nil
+}
+
+func (s *server) dispatchCall(source uint32, session int32, args []any) {
+	service := argAt[string](args, 0)
+	method := argAt[string](args, 1)
+	if service == "" || method == "" {
+		s.replyLua(source, session, "error", "ipc: call requires service and method")
+		return
+	}
+	var reqArgs []any
+	if rawArgs := argAt[string](args, 2); rawArgs != "" {
+		if err := unmarshalJSON([]byte(rawArgs), &reqArgs); err != nil {
+			s.replyLua(source, session, "error", "ipc: invalid args json: "+err.Error())
+			return
+		}
+		for i, v := range reqArgs {
+			reqArgs[i] = normalizeJSONNumbers(v)
+		}
+	}
+	var reqKwargs map[string]any
+	if rawKwargs := argAt[string](args, 3); rawKwargs != "" {
+		if err := unmarshalJSON([]byte(rawKwargs), &reqKwargs); err != nil {
+			s.replyLua(source, session, "error", "ipc: invalid kwargs json: "+err.Error())
+			return
+		}
+		for k, v := range reqKwargs {
+			reqKwargs[k] = normalizeJSONNumbers(v)
+		}
+	}
+	timeoutMs := argAt[int64](args, 4)
+	req := Request{Service: service, Method: method, Args: reqArgs, Kwargs: reqKwargs}
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		raw, _ := marshalWireResponse(Response{Kind: "error", Type: "CancelledError", Message: "ipc: server closed"})
+		s.replyLua(source, session, "ok", string(raw))
+		return
+	}
+	s.nextCall++
+	id := s.nextCall
+	callCtx, cancelCall := context.WithCancel(s.ctx)
+	lc := &luaCall{cancel: cancelCall, done: make(chan struct{})}
+	if s.luaCalls[source] == nil {
+		s.luaCalls[source] = map[uint64]*luaCall{}
+	}
+	s.luaCalls[source][id] = lc
+	s.mu.Unlock()
+
+	go func() {
+		defer func() {
+			s.mu.Lock()
+			if owned := s.luaCalls[source]; owned != nil {
+				delete(owned, id)
+				if len(owned) == 0 {
+					delete(s.luaCalls, source)
+				}
+			}
+			s.mu.Unlock()
+			cancelCall()
+			close(lc.done)
+		}()
+		runCtx := callCtx
+		if timeoutMs > 0 && s.timers != nil {
+			bounded, stop, err := s.timers.Context(callCtx, time.Duration(timeoutMs)*time.Millisecond)
+			if err != nil {
+				raw, _ := marshalWireResponse(Response{Kind: "error", Type: "ValueError", Message: err.Error()})
+				s.replyLua(source, session, "ok", string(raw))
+				return
+			}
+			defer stop()
+			runCtx = bounded
+		}
+		resp := s.handleRequest(runCtx, req)
+		raw, err := marshalWireResponse(resp)
+		if err != nil {
+			raw, _ = marshalWireResponse(Response{
+				Kind:    "error",
+				Type:    "ValueError",
+				Message: "ipc: failed to encode response: " + err.Error(),
+			})
+		}
+		s.replyLua(source, session, "ok", string(raw))
+	}()
+}
+
+func (s *server) dispatchCancel(source uint32, session int32) {
+	s.mu.Lock()
+	owned := s.luaCalls[source]
+	delete(s.luaCalls, source)
+	s.mu.Unlock()
+	if len(owned) == 0 {
+		s.replyLua(source, session, "ok")
+		return
+	}
+	dones := make([]chan struct{}, 0, len(owned))
+	for _, lc := range owned {
+		lc.cancel()
+		dones = append(dones, lc.done)
+	}
+	if session == 0 {
+		return
+	}
+	go func() {
+		waitCtx := s.ctx
+		var stop func()
+		if s.timers != nil {
+			if bounded, cancel, err := s.timers.Context(s.ctx, 5*time.Second); err == nil {
+				waitCtx, stop = bounded, cancel
+			}
+		}
+		if stop != nil {
+			defer stop()
+		}
+		for _, done := range dones {
+			select {
+			case <-done:
+			case <-waitCtx.Done():
+				s.replyLua(source, session, "ok")
+				return
+			}
+		}
+		s.replyLua(source, session, "ok")
+	}()
+}
+
+func (s *server) Signal(*runtime.Actor, int) {}
 
 func (s *server) Close(*runtime.Actor) {
 	s.mu.Lock()
@@ -362,6 +593,12 @@ func (s *server) Close(*runtime.Actor) {
 		conns = append(conns, conn)
 	}
 	clear(s.conns)
+	for _, owned := range s.luaCalls {
+		for _, lc := range owned {
+			lc.cancel()
+		}
+	}
+	clear(s.luaCalls)
 	s.mu.Unlock()
 
 	if s.cancel != nil {

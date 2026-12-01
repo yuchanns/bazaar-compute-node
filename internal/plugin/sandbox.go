@@ -159,8 +159,13 @@ func callCheck(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 		}
 	}
 
+	// Starlink instances may cancel their own in-flight .ipc calls during shutdown.
+	if i.Kind == Starlink && addr == ".ipc" && cmd == "cancel" {
+		return moelua.Nil(), nil
+	}
+
 	service, method := strings.TrimPrefix(addr, "."), cmd
-	if addr == ".supervisor" && cmd == "remote" {
+	if (addr == ".supervisor" && cmd == "remote") || (addr == ".ipc" && cmd == "call") {
 		if len(args) < 5 || !args[3].IsString() || !args[4].IsString() {
 			return s.TryString("sandbox: malformed remote call")
 		}

@@ -48,14 +48,15 @@ type Agent struct {
 	Channel     []Provider `toml:"channel"`
 }
 
-// Config is the whole document; sections other than agents, such as [logging], are
-// kept for whoever reads them.
+// Config is the whole document; sections other than agents and starlink, such as
+// [logging], are kept for whoever reads them.
 type Config struct {
-	Agents []Agent
-	rest   map[string]any
+	Agents   []Agent
+	Starlink Provider
+	rest     map[string]any
 }
 
-// Section returns a top-level section other than agents.
+// Section returns a top-level section other than agents and starlink.
 func (c Config) Section(name string) any { return c.rest[name] }
 
 var agentID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
@@ -66,7 +67,8 @@ func Parse(data []byte) (Config, error) {
 		return Config{rest: map[string]any{}}, nil
 	}
 	var doc struct {
-		Agents []Agent `toml:"agents"`
+		Agents   []Agent  `toml:"agents"`
+		Starlink Provider `toml:"starlink"`
 	}
 	if _, err := toml.Decode(string(data), &doc); err != nil {
 		return Config{}, fmt.Errorf("config: %w", err)
@@ -76,7 +78,8 @@ func Parse(data []byte) (Config, error) {
 		return Config{}, fmt.Errorf("config: %w", err)
 	}
 	delete(rest, "agents")
-	c := Config{Agents: doc.Agents, rest: rest}
+	delete(rest, "starlink")
+	c := Config{Agents: doc.Agents, Starlink: doc.Starlink, rest: rest}
 	return c, c.Validate()
 }
 
@@ -113,6 +116,14 @@ func (c Config) Validate() error {
 			}
 		}
 		ids[a.ID], names[a.Name] = true, true
+	}
+	if len(c.Starlink) > 0 {
+		if c.Starlink.Kind() == "" {
+			return errors.New("config: starlink provider without kind")
+		}
+		if hasNonFiniteFloat(map[string]any(c.Starlink)) {
+			return fmt.Errorf("config: starlink provider %s contains a non-finite number", c.Starlink.Kind())
+		}
 	}
 	return nil
 }
@@ -154,6 +165,9 @@ func (c Config) Encode() ([]byte, error) {
 		doc = map[string]any{}
 	}
 	doc["agents"] = c.Agents
+	if len(c.Starlink) > 0 {
+		doc["starlink"] = map[string]any(c.Starlink)
+	}
 	var buf bytes.Buffer
 	if err := toml.NewEncoder(&buf).Encode(doc); err != nil {
 		return nil, fmt.Errorf("config: %w", err)

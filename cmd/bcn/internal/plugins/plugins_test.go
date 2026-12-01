@@ -164,6 +164,20 @@ func TestGrantFollowsApprovedPermissions(t *testing.T) {
 			t.Errorf("%s: allowed", name)
 		}
 	}
+
+	// Wildcard network allows any public host while still refusing private/loopback addresses;
+	// wildcard private_hosts additionally permits private/loopback addresses.
+	pubWild := grant{name: "starlink", kind: bcn.KindStarlink, approved: Permissions{Network: []string{"*"}}}
+	if err := pubWild.Dial(bcn.Endpoint{Host: "bazaar.example.com", Addr: addr("93.184.216.34:443")}); err != nil {
+		t.Errorf("wildcard network refused public host: %v", err)
+	}
+	if err := pubWild.Dial(bcn.Endpoint{Host: "127.0.0.1", Addr: addr("127.0.0.1:8080")}); err == nil {
+		t.Errorf("wildcard network allowed loopback without private_hosts")
+	}
+	privWild := grant{name: "starlink", kind: bcn.KindStarlink, approved: Permissions{Network: []string{"*"}, PrivateHosts: []string{"*"}}}
+	if err := privWild.Dial(bcn.Endpoint{Host: "127.0.0.1", Addr: addr("127.0.0.1:8080")}); err != nil {
+		t.Errorf("wildcard private_hosts refused loopback: %v", err)
+	}
 }
 
 func TestSearchFindsTaggedRepositories(t *testing.T) {
