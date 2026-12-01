@@ -131,6 +131,32 @@ type freshnessHoldView struct {
 	Target          string
 }
 
+type reminderScheduleView struct {
+	ReminderID string
+	RepeatRule string
+	Title      string
+	NextFire   string
+}
+
+type reminderListItemView struct {
+	ReminderID string
+	State      string
+	RepeatRule string
+	Timestamp  string
+	Title      string
+	Anchor     string
+}
+
+type reminderListView struct {
+	Reminders []reminderListItemView
+}
+
+type reminderMutationView struct {
+	Verb       string
+	ReminderID string
+	NextFire   string
+}
+
 // FormatError renders 0.3's error.tpl (without trailing newline).
 func FormatError(message, code string, draftSaved bool, nextAction string) string {
 	return renderTemplate("error.tpl", errorView{
@@ -431,6 +457,88 @@ func FormatFreshnessHold(hold map[string]any, loc *time.Location) string {
 		MessageLines:    msgLines,
 		Target:          string(quotedTarget),
 	})
+}
+
+// FormatUTCTimestamp formats epoch milliseconds as YYYY-MM-DDTHH:MM:SS.mmmZ matching 0.3.
+func FormatUTCTimestamp(ms int64) string {
+	return time.UnixMilli(ms).UTC().Format("2006-01-02T15:04:05.000Z")
+}
+
+func quotedReminderTitle(reminder map[string]any) string {
+	raw, _ := json.Marshal(strVal(reminder["title"]))
+	return string(raw)
+}
+
+// FormatReminderSchedule renders 0.3's reminder_schedule.tpl.
+func FormatReminderSchedule(result map[string]any) string {
+	reminder := mapVal(result["reminder"])
+	nextFire, _ := int64Val(reminder["next_fire_at_ms"])
+	return renderTemplate("reminder_schedule.tpl", reminderScheduleView{
+		ReminderID: strVal(reminder["reminder_id"]),
+		RepeatRule: strVal(reminder["repeat_rule"]),
+		Title:      quotedReminderTitle(reminder),
+		NextFire:   FormatUTCTimestamp(nextFire),
+	})
+}
+
+// FormatReminderList renders 0.3's reminder_list.tpl.
+func FormatReminderList(result map[string]any) string {
+	rawItems := listVal(result["reminders"])
+	items := make([]reminderListItemView, 0, len(rawItems))
+	for _, raw := range rawItems {
+		r := mapVal(raw)
+		state := strVal(r["state"])
+		var tsKey string
+		switch state {
+		case "scheduled":
+			tsKey = "next_fire_at_ms"
+		case "fired":
+			tsKey = "last_fired_at_ms"
+		case "canceled":
+			tsKey = "canceled_at_ms"
+		default:
+			continue
+		}
+		ts, _ := int64Val(r[tsKey])
+		items = append(items, reminderListItemView{
+			ReminderID: strVal(r["reminder_id"]),
+			State:      state,
+			RepeatRule: strVal(r["repeat_rule"]),
+			Timestamp:  FormatUTCTimestamp(ts),
+			Title:      quotedReminderTitle(r),
+			Anchor:     strVal(r["anchor_message_id"]),
+		})
+	}
+	return renderTemplate("reminder_list.tpl", reminderListView{Reminders: items})
+}
+
+func formatReminderMutation(result map[string]any, verb string, includeNext bool) string {
+	reminder := mapVal(result["reminder"])
+	nextFire := ""
+	if includeNext {
+		ts, _ := int64Val(reminder["next_fire_at_ms"])
+		nextFire = FormatUTCTimestamp(ts)
+	}
+	return renderTemplate("reminder_mutation.tpl", reminderMutationView{
+		Verb:       verb,
+		ReminderID: strVal(reminder["reminder_id"]),
+		NextFire:   nextFire,
+	})
+}
+
+// FormatReminderSnooze renders 0.3's reminder_mutation.tpl for snooze.
+func FormatReminderSnooze(result map[string]any) string {
+	return formatReminderMutation(result, "snoozed", true)
+}
+
+// FormatReminderUpdate renders 0.3's reminder_mutation.tpl for update.
+func FormatReminderUpdate(result map[string]any) string {
+	return formatReminderMutation(result, "updated", true)
+}
+
+// FormatReminderCancel renders 0.3's reminder_mutation.tpl for cancel.
+func FormatReminderCancel(result map[string]any) string {
+	return formatReminderMutation(result, "canceled", false)
 }
 
 func mapVal(v any) map[string]any {

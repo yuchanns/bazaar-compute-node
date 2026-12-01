@@ -1,0 +1,2 @@
+{{- if not .Reminders}}No reminders.{{else}}{{range $i, $r := .Reminders}}{{if $i}}
+{{end}}#{{$r.ReminderID}} [{{$r.State}}] ({{if or (eq $r.State "fired") (not $r.RepeatRule)}}one-time{{else}}{{$r.RepeatRule}}{{end}}) {{if eq $r.State "scheduled"}}next={{$r.Timestamp}}{{else if eq $r.State "fired"}}fired_at={{$r.Timestamp}}{{else}}canceled_at={{$r.Timestamp}}{{end}} {{$r.Title}} anchor={{$r.Anchor}}{{end}}{{end}}

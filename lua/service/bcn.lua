@@ -11,5 +11,7 @@ bcn.start({
 	bcn.register(".bcn")
 	if bcn.getenv("bcn_supervisor") == "on" then
 		bcn.newservice("supervisor")
+	elseif bcn.getenv("bcn_db") == "on" then
+		bcn.newservice("reminder")
 	end
 end)

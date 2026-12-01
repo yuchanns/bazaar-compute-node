@@ -114,6 +114,7 @@ func newRootCommand(inv Invocation, invoke Invoker, showInbox bool, loc *time.Lo
 	root.AddCommand(
 		newMessageCommand(inv, invoke, loc),
 		newThreadCommand(inv, invoke),
+		newReminderCommand(inv, invoke),
 	)
 	if showInbox {
 		root.AddCommand(newInboxCommand(inv, invoke))
@@ -387,6 +388,215 @@ func newInboxCommand(inv Invocation, invoke Invoker) *cobra.Command {
 		},
 	})
 	return inboxCmd
+}
+
+func newReminderCommand(inv Invocation, invoke Invoker) *cobra.Command {
+	remCmd := &cobra.Command{
+		Use:   "reminder",
+		Short: "Reminder operations",
+	}
+	remCmd.AddCommand(
+		newReminderScheduleCommand(inv, invoke),
+		newReminderListCommand(inv, invoke),
+		newReminderSnoozeCommand(inv, invoke),
+		newReminderUpdateCommand(inv, invoke),
+		newReminderCancelCommand(inv, invoke),
+	)
+	return remCmd
+}
+
+func newReminderScheduleCommand(inv Invocation, invoke Invoker) *cobra.Command {
+	var (
+		title        string
+		delaySeconds int64
+		fireAt       string
+		repeat       string
+		tz           string
+		messageID    string
+	)
+	cmd := &cobra.Command{
+		Use:   "schedule",
+		Short: "Schedule a one-time or recurring Reminder.",
+		Long: "Schedule a persistent Reminder anchored to an inbound message in the " +
+			"current session. --title and --message-id are required. Provide at least " +
+			"one of --delay-seconds, --fire-at, or --repeat; --delay-seconds and " +
+			"--fire-at cannot be combined.\n\n" +
+			"Recurrence rules: every:15m | every:2h | every:1d | daily@09:00 | " +
+			"weekly:mon,fri@09:00. Use --tz with calendar recurrences when a specific " +
+			"IANA timezone is required.",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			payload := map[string]any{}
+			if cmd.Flags().Changed("title") {
+				payload["title"] = title
+			}
+			if cmd.Flags().Changed("delay-seconds") {
+				payload["delay_seconds"] = delaySeconds
+			}
+			if cmd.Flags().Changed("fire-at") {
+				payload["fire_at"] = fireAt
+			}
+			if cmd.Flags().Changed("repeat") {
+				payload["repeat_rule"] = repeat
+			}
+			if cmd.Flags().Changed("tz") {
+				payload["timezone"] = tz
+			}
+			if cmd.Flags().Changed("message-id") {
+				payload["message_id"] = messageID
+			}
+			res, err := sendRequest(cmd.Context(), inv.Env, invoke, "reminder", "reminder", "schedule", payload)
+			if err != nil {
+				return err
+			}
+			if _, err := fmt.Fprintln(cmd.OutOrStdout(), FormatReminderSchedule(res)); err != nil {
+				return &runtimeError{err: err}
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&title, "title", "", "Required short description of what the Reminder is about.")
+	cmd.Flags().Int64Var(&delaySeconds, "delay-seconds", 0, "Fire this many seconds from command evaluation time.")
+	cmd.Flags().StringVar(&fireAt, "fire-at", "", "Absolute ISO-8601 timestamp for the first fire.")
+	cmd.Flags().StringVar(&repeat, "repeat", "", "Optional recurrence rule; see supported grammar above.")
+	cmd.Flags().StringVar(&tz, "tz", "", "IANA timezone for calendar recurrence, for example Asia/Shanghai.")
+	cmd.Flags().StringVar(&messageID, "message-id", "", "Required full uuid for the local inbound message used as anchor.")
+	return cmd
+}
+
+func newReminderListCommand(inv Invocation, invoke Invoker) *cobra.Command {
+	var (
+		allFlag bool
+		status  string
+	)
+	cmd := &cobra.Command{
+		Use:   "list",
+		Short: "List your own reminders (defaults to scheduled and fired)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			payload := map[string]any{
+				"all": allFlag,
+			}
+			if cmd.Flags().Changed("status") {
+				payload["status"] = status
+			}
+			res, err := sendRequest(cmd.Context(), inv.Env, invoke, "reminder", "reminder", "list", payload)
+			if err != nil {
+				return err
+			}
+			if _, err := fmt.Fprintln(cmd.OutOrStdout(), FormatReminderList(res)); err != nil {
+				return &runtimeError{err: err}
+			}
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&allFlag, "all", false, "Include canceled reminders")
+	cmd.Flags().StringVar(&status, "status", "", "Comma-separated statuses (scheduled,fired,canceled). Default: scheduled,fired")
+	return cmd
+}
+
+func newReminderSnoozeCommand(inv Invocation, invoke Invoker) *cobra.Command {
+	var (
+		reminderID string
+		by         string
+	)
+	cmd := &cobra.Command{
+		Use:   "snooze",
+		Short: "Snooze a scheduled or fired reminder",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			payload := map[string]any{}
+			if cmd.Flags().Changed("id") {
+				payload["reminder_id"] = reminderID
+			}
+			if cmd.Flags().Changed("by") {
+				payload["by"] = by
+			}
+			res, err := sendRequest(cmd.Context(), inv.Env, invoke, "reminder", "reminder", "snooze", payload)
+			if err != nil {
+				return err
+			}
+			if _, err := fmt.Fprintln(cmd.OutOrStdout(), FormatReminderSnooze(res)); err != nil {
+				return &runtimeError{err: err}
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&reminderID, "id", "", "Reminder id (full uuid)")
+	cmd.Flags().StringVar(&by, "by", "", "Snooze duration, e.g. 30m, 2h, 1d")
+	return cmd
+}
+
+func newReminderUpdateCommand(inv Invocation, invoke Invoker) *cobra.Command {
+	var (
+		reminderID string
+		fireAt     string
+		inDuration string
+		cadence    string
+		title      string
+	)
+	cmd := &cobra.Command{
+		Use:   "update",
+		Short: "Update one field on a scheduled reminder",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			payload := map[string]any{}
+			if cmd.Flags().Changed("id") {
+				payload["reminder_id"] = reminderID
+			}
+			if cmd.Flags().Changed("fire-at") {
+				payload["fire_at"] = fireAt
+			}
+			if cmd.Flags().Changed("in") {
+				payload["in"] = inDuration
+			}
+			if cmd.Flags().Changed("cadence") {
+				payload["cadence"] = cadence
+			}
+			if cmd.Flags().Changed("title") {
+				payload["title"] = title
+			}
+			res, err := sendRequest(cmd.Context(), inv.Env, invoke, "reminder", "reminder", "update", payload)
+			if err != nil {
+				return err
+			}
+			if _, err := fmt.Fprintln(cmd.OutOrStdout(), FormatReminderUpdate(res)); err != nil {
+				return &runtimeError{err: err}
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&reminderID, "id", "", "Reminder id (full uuid)")
+	cmd.Flags().StringVar(&fireAt, "fire-at", "", "New absolute next fire time")
+	cmd.Flags().StringVar(&inDuration, "in", "", "New relative next fire time, e.g. 30m, 2h")
+	cmd.Flags().StringVar(&cadence, "cadence", "", "New recurrence rule: every:15m | daily@09:00 | weekly:mon,fri@09:00")
+	cmd.Flags().StringVar(&title, "title", "", "New reminder title")
+	return cmd
+}
+
+func newReminderCancelCommand(inv Invocation, invoke Invoker) *cobra.Command {
+	var reminderID string
+	cmd := &cobra.Command{
+		Use:   "cancel",
+		Short: "Cancel a scheduled reminder by id (full uuid)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			payload := map[string]any{}
+			if cmd.Flags().Changed("id") {
+				payload["reminder_id"] = reminderID
+			}
+			res, err := sendRequest(cmd.Context(), inv.Env, invoke, "reminder", "reminder", "cancel", payload)
+			if err != nil {
+				return err
+			}
+			if _, err := fmt.Fprintln(cmd.OutOrStdout(), FormatReminderCancel(res)); err != nil {
+				return &runtimeError{err: err}
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&reminderID, "id", "", "Reminder id (full uuid)")
+	return cmd
 }
 
 func resolveLocation(tz string) *time.Location {

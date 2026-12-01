@@ -307,7 +307,11 @@ var Ops = []db.Op{
 		return []any{stringsToLua(paths)}, err
 	}),
 	op("unread_owners", false, func(c call) ([]any, error) {
-		owners, err := ListUnreadOwners(c.store, &c.store.agent)
+		var agent *actor.Agent
+		if c.store.agent != "" {
+			agent = &c.store.agent
+		}
+		owners, err := ListUnreadOwners(c.store, agent)
 		if err != nil {
 			return nil, err
 		}

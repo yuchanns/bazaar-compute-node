@@ -27,6 +27,7 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/lualib"
 	"github.com/yuchanns/bazaar-compute-node/internal/messages"
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
+	"github.com/yuchanns/bazaar-compute-node/internal/reminders"
 	"github.com/yuchanns/bazaar-compute-node/internal/timer"
 )
 
@@ -177,9 +178,12 @@ func New(opts ...Option) (*Node, error) {
 	}
 	contribs = append(contribs, plugin.Contrib(cfg.plugins), hostio.Contrib(), bcc.Contrib(endpoint))
 	native = append(native, plugin.ServiceName, hostio.ServiceName, bcc.ServiceName)
+	dbEnabled := "off"
 	if cfg.resolver != nil {
-		contribs = append(contribs, db.Contrib(cfg.resolver, cfg.dialect, messages.Ops))
+		ops := append(slices.Clone(messages.Ops), reminders.Ops...)
+		contribs = append(contribs, db.Contrib(cfg.resolver, cfg.dialect, ops))
 		native = append(native, db.ServiceName)
+		dbEnabled = "on"
 	}
 	supervisor := "off"
 	if cfg.source != nil {
@@ -208,6 +212,7 @@ func New(opts ...Option) (*Node, error) {
 	sn, err := spacenet.New(
 		spacenet.WithContrib(contribs...),
 		spacenet.WithEnv("bcn_native", strings.Join(native, " ")),
+		spacenet.WithEnv("bcn_db", dbEnabled),
 		spacenet.WithEnv("bcn_supervisor", supervisor),
 		spacenet.WithStart("bcn"),
 	)
@@ -225,6 +230,7 @@ func services(logger *slog.Logger, background func(job string) []map[string]stri
 		contrib.New("bcn", contrib.WithFS(scripts), contrib.WithPreloads(map[string]moelua.GoFunc{
 			lualib.CoreModule:       lualib.Core,
 			lualib.BackgroundModule: lualib.Background(background),
+			reminders.CoreModule:    reminders.Preload,
 		})),
 		timer.Contrib(),
 		audit.Contrib(logger),

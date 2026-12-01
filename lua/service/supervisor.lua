@@ -3,6 +3,7 @@
 local bcn = require "bcn"
 
 local agents = {}
+local reminder_addr
 
 local function apply(list, json_by_id)
 	local wanted = {}
@@ -38,6 +39,9 @@ local function apply(list, json_by_id)
 		running.json = agent_json
 		if is_new then
 			agents[id] = running
+			if reminder_addr ~= nil then
+				pcall(bcn.send, reminder_addr, "agent_ready", id)
+			end
 		end
 	end
 end
@@ -221,6 +225,19 @@ local remotes = {
 	},
 }
 
+local quit = bcn.quit
+bcn.quit = function()
+	if reminder_addr ~= nil then
+		pcall(bcn.call, reminder_addr, "quit")
+		reminder_addr = nil
+	end
+	for id, running in pairs(agents) do
+		pcall(bcn.call, running.address, "quit")
+		agents[id] = nil
+	end
+	quit()
+end
+
 bcn.start({
 	-- remote(service, method, args, argc, kwargs) is a call that came in through .ipc;
 	-- it binds positional and keyword arguments and answers ("ok", value),
@@ -249,4 +266,7 @@ bcn.start({
 		local list, list_json = bcn.native(".config", "agents")
 		apply(list, list_json)
 	end)
+	if bcn.getenv("bcn_db") == "on" then
+		reminder_addr = bcn.newservice("reminder")
+	end
 end)
