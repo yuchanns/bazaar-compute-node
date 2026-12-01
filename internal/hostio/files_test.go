@@ -116,3 +116,11 @@ bcn.start({
 		t.Fatalf("inspect_and_expire = %v", res)
 	}
 }
+
+func TestTrimNewline(t *testing.T) {
+	for in, want := range map[string]string{"a\n": "a", "a\r\n": "a", "a\r": "a\r", "\n": "", "a": "a", "": ""} {
+		if got := trimNewline(in); got != want {
+			t.Fatalf("trimNewline(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

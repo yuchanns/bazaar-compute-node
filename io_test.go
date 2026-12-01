@@ -87,7 +87,53 @@ bcn.start({
 	spawn = function()
 		local process = require "bcn.process"
 		local ok, err = pcall(process.spawn, { command = "bcnhelper" })
-		return ok, tostring(err)
+		return ok, tostring(err), type(err) == "table" and err.code or nil
+	end,
+	codes = function(url, missing_url, closed_url)
+		local process = require "bcn.process"
+		local fs = require "bcn.fs"
+		local http = require "bcn.http"
+		local attachments = require "bcn.attachments"
+		local out = {}
+		local function code(fn, ...)
+			local ok, err = pcall(fn, ...)
+			if ok then
+				out[#out + 1] = "ok"
+			elseif type(err) == "table" then
+				local extra = err.status ~= nil and ("|status=" .. tostring(err.status)) or ""
+				out[#out + 1] = err.code .. extra .. "|" .. tostring(err)
+			else
+				out[#out + 1] = "string|" .. tostring(err)
+			end
+		end
+		code(process.spawn, { command = "bcn-no-such-executable" })
+		code(process.spawn, { command = "bin/bcnhelper" })
+		code(fs.read, "missing.txt")
+		code(fs.read, "secret.txt")
+		code(http.request, { url = url, timeout_ms = 100 })
+		code(http.request, { url = closed_url, timeout_ms = 10000 })
+		code(attachments.download, { url = missing_url, attachment_id = bcn.uuid.v7(), name = "a.txt" })
+		local p = process.spawn { command = "bcnhelper", env = { BCN_IO_HELPER = "echo" } }
+		p:close_stdin()
+		code(p.write, p, "late\n")
+		p:wait()
+		return table.concat(out, "\n"), bcn.log.enabled("debug"), bcn.log.enabled("info"), bcn.log.enabled("error"), bcn.log.enabled("nope")
+	end,
+	trimmed = function()
+		local process = require "bcn.process"
+		local p = process.spawn { command = "bcnhelper", env = { BCN_IO_HELPER = "echo" }, trim_newline = true }
+		local err = p:read_error_line()
+		p:write("a\nb\n\n")
+		p:close_stdin()
+		local lines = {}
+		while true do
+			local line = p:read_line()
+			if not line then
+				break
+			end
+			lines[#lines + 1] = "[" .. line .. "]"
+		end
+		return err, table.concat(lines), p:wait()
 	end,
 	tree = function(beat)
 		local process = require "bcn.process"
@@ -113,7 +159,8 @@ bcn.start({
 	end,
 	slow = function(url)
 		local http = require "bcn.http"
-		return pcall(http.request, { url = url, timeout_ms = 100 })
+		local ok, err = pcall(http.request, { url = url, timeout_ms = 100 })
+		return ok, tostring(err), type(err) == "table" and err.code or nil
 	end,
 	socket = function(url)
 		local websocket = require "bcn.websocket"
@@ -322,8 +369,58 @@ func TestProcessKillEndsTree(t *testing.T) {
 
 func TestGrantRefusesExec(t *testing.T) {
 	node, address, _ := ioNode(t, map[string]string{"exec": "bcnhelper"})
-	if res := ioCall(t, node, address, "spawn"); res[0] != false || !strings.Contains(res[1].(string), "refused exec bcnhelper") {
+	if res := ioCall(t, node, address, "spawn"); res[0] != false || !strings.Contains(res[1].(string), "refused exec bcnhelper") || res[2] != "grant_denied" {
 		t.Fatalf("spawn = %v", res)
+	}
+}
+
+// .io failures reach Lua as bcn.error tables whose code is classified from the Go
+// error chain, never from the message.
+func TestIOErrorsCarryCodes(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/missing" {
+			http.Error(w, "nope", http.StatusNotFound)
+			return
+		}
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	closed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	closedURL := closed.URL
+	closed.Close()
+	node, address, workspace := ioNode(t, map[string]string{"read": "secret"})
+	os.WriteFile(filepath.Join(workspace, "secret.txt"), []byte("no"), 0o600)
+	res := ioCall(t, node, address, "codes", server.URL, server.URL+"/missing", closedURL)
+	lines := strings.Split(res[0].(string), "\n")
+	want := []string{
+		"not_found|",
+		"invalid_argument|io: command must be a bare executable name",
+		"not_found|",
+		"grant_denied|refused read",
+		"timeout|io: timed out after 100ms",
+		"transport|",
+		"http_status|status=404|io: download answered 404",
+		"closed|",
+	}
+	if len(lines) != len(want) {
+		t.Fatalf("codes = %q", lines)
+	}
+	for i, w := range want {
+		if !strings.HasPrefix(lines[i], w) {
+			t.Fatalf("codes[%d] = %q, want prefix %q (all %q)", i, lines[i], w, lines)
+		}
+	}
+	// the default logger records info and above, so debug is skipped in Lua
+	if res[1] != false || res[2] != true || res[3] != true || res[4] != false {
+		t.Fatalf("log enabled = %v", res[1:])
+	}
+}
+
+func TestProcessTrimNewline(t *testing.T) {
+	node, address, _ := ioNode(t, nil)
+	res := ioCall(t, node, address, "trimmed")
+	if res[0] != "ready" || res[1] != "[echo:a][echo:b][echo:]" || res[2] != int64(3) {
+		t.Fatalf("trimmed = %q", res)
 	}
 }
 
@@ -341,7 +438,7 @@ func TestHTTPRequestAndGrant(t *testing.T) {
 	if res := ioCall(t, node, address, "get", server.URL); res[0] != int64(200) || res[1] != "hello" || res[2] != "1" {
 		t.Fatalf("get = %v", res)
 	}
-	if res := ioCall(t, node, address, "slow", server.URL+"/slow"); res[0] != false || !strings.Contains(res[1].(string), "timed out") {
+	if res := ioCall(t, node, address, "slow", server.URL+"/slow"); res[0] != false || !strings.Contains(res[1].(string), "timed out") || res[2] != "timeout" {
 		t.Fatalf("slow = %v", res)
 	}
 

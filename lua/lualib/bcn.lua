@@ -181,7 +181,18 @@ spacenet.register_protocol {
 	end,
 }
 
+-- The node passes the lowest level its logger records as bcn_log_level ("debug",
+-- "info", "warning", "error" or "off"), read once here; without it every level logs.
+local LOG_LEVELS = { debug = 1, info = 2, warning = 3, error = 4, off = 5 }
+local min_log_level = LOG_LEVELS[spacenet.getenv("bcn_log_level") or "debug"] or 1
+
+-- a disabled level returns before formatting the message or reading the caller
+local function noop() end
+
 local function log(level)
+	if LOG_LEVELS[level] < min_log_level then
+		return noop
+	end
 	return function(fmt, ...)
 		local message = select("#", ...) > 0 and string.format(fmt, ...) or tostring(fmt)
 		local info = debug.getinfo(2, "Sl")
@@ -194,6 +205,12 @@ bcn.log = {
 	info = log "info",
 	warning = log "warning",
 	error = log "error",
+	-- enabled(level) is whether level ("debug", "info", "warning", "error") is logged,
+	-- so a caller can skip building log arguments that would be discarded.
+	enabled = function(level)
+		local n = LOG_LEVELS[level]
+		return n ~= nil and n < 5 and n >= min_log_level
+	end,
 }
 
 bcn.audit = {

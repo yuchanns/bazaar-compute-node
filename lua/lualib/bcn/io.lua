@@ -1,20 +1,27 @@
 -- The plugin side of .io: requests, and the events .io sends about open handles,
 -- queued per handle and kind until a coroutine takes them.
 local spacenet = require "spacenet"
+local bcn = require "bcn"
 local core = require "bcn.io.core"
 
 local io = {}
 
 local handles = {}
 
+-- .io answers ("ok", values...) or ("error", message, code[, opts]); a failure is
+-- raised as bcn.error(code, message, opts), so callers branch on e.code rather than the message.
 local function unwrap(status, ...)
 	if status ~= "ok" then
-		error(..., 3)
+		local message, code, opts = ...
+		if code ~= nil then
+			bcn.error(code, message, opts)
+		end
+		error(message, 3)
 	end
 	return ...
 end
 
--- io.call(op, ...) runs one .io operation, raising its error.
+-- io.call(op, ...) runs one .io operation, raising its structured error.
 function io.call(op, ...)
 	return unwrap(spacenet.call(".io", "lua", op, ...))
 end

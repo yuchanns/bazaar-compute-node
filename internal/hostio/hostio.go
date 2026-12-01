@@ -6,7 +6,6 @@ package hostio
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync"
 
 	"github.com/yuchanns/moelua"
@@ -133,13 +132,13 @@ func (s *service) Dispatch(_ *runtime.Actor, msg *runtime.Message) error {
 	}
 	args, err := runtime.UnpackGoValues(msg.Data)
 	if err != nil || len(args) == 0 {
-		s.reply(msg.Source, msg.Session, nil, errors.New("io: malformed request"))
+		s.reply(msg.Source, msg.Session, nil, codef(CodeInvalidArgument, "io: malformed request"))
 		return nil
 	}
 	reg, _ := plugin.From(s.node)
 	instance, grant, ok := reg.Running(msg.Source)
 	if !ok {
-		s.reply(msg.Source, msg.Session, nil, errors.New("io: only plugin instances use .io"))
+		s.reply(msg.Source, msg.Session, nil, codef(CodeGrantDenied, "io: only plugin instances use .io"))
 		return nil
 	}
 	c := caller{instance, grant, msg.Source}
@@ -149,7 +148,7 @@ func (s *service) Dispatch(_ *runtime.Actor, msg *runtime.Message) error {
 	op, _ := args[0].(string)
 	run, ok := ops[op]
 	if !ok {
-		s.reply(msg.Source, msg.Session, nil, fmt.Errorf("io: unknown operation %q", op))
+		s.reply(msg.Source, msg.Session, nil, codef(CodeInvalidArgument, "io: unknown operation %q", op))
 		return nil
 	}
 	run(s, c, msg.Session, args[1:])
@@ -221,7 +220,7 @@ func (s *service) async(c caller, session int32, timeoutMs int64, fn func(ctx co
 		}
 		out, err := fn(run)
 		if cause := context.Cause(run); err != nil && errors.Is(cause, context.DeadlineExceeded) {
-			err = fmt.Errorf("io: timed out after %dms", timeoutMs)
+			err = codef(CodeTimeout, "io: timed out after %dms", timeoutMs)
 		}
 		s.reply(c.source, session, out, err)
 	}()
@@ -240,17 +239,24 @@ func (s *service) event(owner uint32, id int64, kind string, values ...any) {
 	s.node.Send(nil, s.handle, owner, PType, 0, data)
 }
 
+// reply answers a call with ("ok", values...) or ("error", message, code[, opts]);
+// code is one of the Code constants.
 func (s *service) reply(dest uint32, session int32, out []any, err error) {
 	if session == 0 {
 		return
 	}
 	values := append([]any{"ok"}, out...)
 	if err != nil {
-		values = []any{"error", err.Error()}
+		code, opts := errorDetail(err)
+		if len(opts) > 0 {
+			values = []any{"error", err.Error(), code, opts}
+		} else {
+			values = []any{"error", err.Error(), code}
+		}
 	}
 	data, packErr := runtime.PackGoValues(values...)
 	if packErr != nil {
-		data, _ = runtime.PackGoValues("error", packErr.Error())
+		data, _ = runtime.PackGoValues("error", packErr.Error(), CodeIOFailed)
 	}
 	s.node.Send(nil, s.handle, dest, runtime.PTypeResponse, session, data)
 }

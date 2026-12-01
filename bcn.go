@@ -224,12 +224,28 @@ func New(opts ...Option) (*Node, error) {
 		spacenet.WithEnv("bcn_native", strings.Join(native, " ")),
 		spacenet.WithEnv("bcn_db", dbEnabled),
 		spacenet.WithEnv("bcn_supervisor", supervisor),
+		spacenet.WithEnv("bcn_log_level", logLevel(cfg.logger)),
 		spacenet.WithStart("bcn"),
 	)
 	if err != nil {
 		return nil, err
 	}
 	return &Node{sn: sn}, nil
+}
+
+// logLevel is the lowest level logger records, named as bcn.log names levels; Lua
+// services read it once at start and skip formatting messages below it.
+func logLevel(logger *slog.Logger) string {
+	ctx := context.Background()
+	for _, l := range []struct {
+		level slog.Level
+		name  string
+	}{{slog.LevelDebug, "debug"}, {slog.LevelInfo, "info"}, {slog.LevelWarn, "warning"}, {slog.LevelError, "error"}} {
+		if logger.Enabled(ctx, l.level) {
+			return l.name
+		}
+	}
+	return "off"
 }
 
 // services are the template every Lua service starts from with its scripts, and the
