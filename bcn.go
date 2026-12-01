@@ -196,12 +196,12 @@ func New(opts ...Option) (*Node, error) {
 	contribs = append(contribs, plugin.Contrib(cfg.plugins), hostio.Contrib(), bcc.Contrib(endpoint))
 	native = append(native, plugin.ServiceName, hostio.ServiceName, bcc.ServiceName)
 	dbEnabled := "off"
-	workspaces := ""
+	conversationWorkspaces := ""
 	if cfg.home != "" {
-		workspaces = filepath.Join(cfg.home, "workspaces")
+		conversationWorkspaces = filepath.Join(cfg.home, "workspaces")
 	}
 	if cfg.resolver != nil {
-		ops := slices.Concat(messages.Ops, reminders.Ops, conversation.Ops(workspaces))
+		ops := slices.Concat(messages.Ops, reminders.Ops, conversation.Ops(conversationWorkspaces))
 		contribs = append(contribs, db.Contrib(cfg.resolver, cfg.dialect, ops))
 		native = append(native, db.ServiceName)
 		dbEnabled = "on"
@@ -216,7 +216,7 @@ func New(opts ...Option) (*Node, error) {
 		if err != nil {
 			return nil, err
 		}
-		contribs = append(contribs, nodeconfig.Contrib(cfg.source, initial, workspaces))
+		contribs = append(contribs, nodeconfig.Contrib(cfg.source, initial, filepath.Join(cfg.home, "workspaces")))
 		native, supervisor = append(native, nodeconfig.ServiceName), "on"
 	}
 	var ipcOpts []ipc.ServerOption

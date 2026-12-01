@@ -308,7 +308,7 @@ function Reminders:handle_list(scope, actor, req)
 			end
 		end
 	end
-	return { ok = true, result = { reminders = listed } }
+	return { ok = true, result = { reminders = bcn.json.array(listed) } }
 end
 
 function Reminders:handle_snooze(scope, actor, req, now_ms, sk)

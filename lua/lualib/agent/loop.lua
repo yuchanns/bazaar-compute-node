@@ -8,6 +8,7 @@ local scope_mod = require "agent.scope"
 
 local loop_mod = {}
 local EMPTY = {}
+local db_enabled = bcn.getenv("bcn_db") == "on"
 
 local APPROVAL_SCOPE_ORDER = { "once", "session", "always" }
 local STEER_QUIET_MS = 3000
@@ -553,7 +554,7 @@ end
 -- recover wakes unread notifying conversations on startup (once channels & harnesses are up)
 -- or for a specific thread after contact review approval.
 function AgentLoop:recover(thread, scope)
-	if self.stopping then
+	if self.stopping or not db_enabled then
 		return
 	end
 	if thread == nil and not self.channels:has_running() then

@@ -251,11 +251,11 @@ bcn.start({
 	end,
 	-- messages_request handles bcc message/inbox/thread commands routed via .supervisor
 	messages_request = function(payload)
-		return msg_service:dispatch(payload)
+		return bcn.json.encode(msg_service:dispatch(payload))
 	end,
 	-- reminder_request handles bcc reminder commands routed via .supervisor
 	reminder_request = function(payload)
-		return rem_service:dispatch(payload)
+		return bcn.json.encode(rem_service:dispatch(payload))
 	end,
 	-- reminder_due is dispatched by .reminder when scheduled reminders reach their fire instant
 	reminder_due = function(snapshots, scope)

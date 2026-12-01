@@ -159,11 +159,11 @@ end
 
 local function agent_request(command, payload)
 	if type(payload) ~= "table" or type(payload.agent_id) ~= "string" or payload.agent_id == "" then
-		return { ok = false, code = "AGENT_REQUIRED", error = "agent_id must be a non-empty string" }
+		return bcn.json.encode({ ok = false, code = "AGENT_REQUIRED", error = "agent_id must be a non-empty string" })
 	end
 	local running = agents[payload.agent_id]
 	if not running then
-		return { ok = false, code = "AGENT_NOT_AVAILABLE", error = "Agent is not available" }
+		return bcn.json.encode({ ok = false, code = "AGENT_NOT_AVAILABLE", error = "Agent is not available" })
 	end
 	return bcn.call(running.address, command, payload)
 end
@@ -312,6 +312,7 @@ local remotes = {
 	messages = {
 		request = {
 			params = { "request" },
+			raw_json = true,
 			fn = function(payload)
 				return agent_request("messages_request", payload)
 			end,
@@ -320,6 +321,7 @@ local remotes = {
 	reminder = {
 		request = {
 			params = { "request" },
+			raw_json = true,
 			fn = function(payload)
 				return agent_request("reminder_request", payload)
 			end,

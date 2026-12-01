@@ -2,7 +2,10 @@ package bcn
 
 import (
 	"context"
+	"encoding/json/v2"
+	"fmt"
 	"log/slog"
+	"path/filepath"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -280,5 +283,61 @@ func TestNodeClosePropagatesQuitFailure(t *testing.T) {
 	err = node.Close()
 	if err == nil || !strings.Contains(err.Error(), "graceful quit failed") {
 		t.Fatalf("node.Close err = %v, want graceful quit failure", err)
+	}
+}
+
+func TestConfigSourceWithoutHomePreservesWorkspacesDefault(t *testing.T) {
+	t.Chdir(t.TempDir())
+	agentID := uuid.NewV7().String()
+	cfgTOML := fmt.Sprintf(`version = "6"
+
+[[agents]]
+id = %q
+name = "NoHomeBot"
+mode = "session"
+
+[[agents.channel]]
+kind = "telegram"
+
+[[agents.harness]]
+kind = "codex"
+`, agentID)
+
+	ch := newBCCTestChannel("bot-nohome")
+	h := newTestHarness()
+	node, err := New(
+		WithConfigSource(&memory{data: []byte(cfgTOML)}),
+		WithPlugin(ch.plugin("telegram")),
+		WithPlugin(h.plugin("codex")),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(func() { cancel(); _ = node.Close() })
+	go func() { _ = node.Run(ctx) }()
+
+	var raw string
+	waitFor(t, func() bool {
+		c, done := context.WithTimeout(t.Context(), time.Second)
+		defer done()
+		res, err := node.sn.Call(c, ".supervisor", "remote", "agent-configuration", "list", []any{}, int64(0), nil)
+		if err != nil || len(res) < 2 || res[0] != "ok_json" {
+			return false
+		}
+		raw, _ = res[1].(string)
+		return strings.Contains(raw, agentID)
+	})
+
+	var agents []struct {
+		ID        string `json:"id"`
+		Workspace string `json:"workspace"`
+	}
+	if err := json.Unmarshal([]byte(raw), &agents); err != nil {
+		t.Fatalf("unmarshal agent list %q: %v", raw, err)
+	}
+	wantWS := filepath.Join("workspaces", agentID)
+	if len(agents) != 1 || agents[0].ID != agentID || agents[0].Workspace != wantWS {
+		t.Fatalf("agents = %+v, want workspace %q", agents, wantWS)
 	}
 }

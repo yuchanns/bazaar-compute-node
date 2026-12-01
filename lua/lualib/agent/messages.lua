@@ -277,7 +277,7 @@ local function serialize_message(m, projections)
 		target_kind = m.target_kind,
 		mentions_agent = m.mentions_agent,
 		notifies_runtime = m.notifies_runtime,
-		attachments = attachments,
+		attachments = bcn.json.array(attachments),
 		body = m.body,
 		reply_to_message_id = m.reply_to_message_id,
 		edit_of_message_id = m.edit_of_message_id,
@@ -295,7 +295,7 @@ local function serialize_messages(list, projections)
 			out[i] = serialize_message(m, projections)
 		end
 	end
-	return out
+	return bcn.json.array(out)
 end
 
 -- from_receipt mirrors 0.3's delivery.py:9-121.
@@ -890,7 +890,7 @@ function Messages:handle_inbox_check(scope, actor)
 	return {
 		ok = true,
 		result = {
-			targets = res.targets or {},
+			targets = bcn.json.array(res.targets or {}),
 		},
 	}
 end
@@ -937,9 +937,11 @@ function Messages:handle_search(scope, actor, req)
 		offset = req.offset,
 		query_budget = req.query_budget,
 	}, scope_actor, "approved")
-	if res.messages ~= nil then
-		for _, hit in ipairs(res.messages) do
-			hit.actor_id = self.agent.mode == "session" and hit.thread_id or self.agent.id
+	res.messages = bcn.json.array(res.messages or {})
+	for _, hit in ipairs(res.messages) do
+		hit.actor_id = self.agent.mode == "session" and hit.thread_id or self.agent.id
+		if type(hit.parts) == "table" then
+			bcn.json.array(hit.parts)
 		end
 	end
 	self:publish("tool.bcc.message.search.completed", "completed", self:correlation({

@@ -501,5 +501,83 @@ func TestActivityAgentsEmptyMapAndStructuredRemoteErrors(t *testing.T) {
 	}
 }
 
+func TestMessagesAndReminderIPCRequestsPreserveEmptyArrays(t *testing.T) {
+	ch := newBCCTestChannel("bot-ipc-arrays")
+	h := newTestHarness()
+	socket, node, _ := startNode(t, &memory{},
+		WithPlugin(ch.plugin("telegram")),
+		WithPlugin(h.plugin("codex")),
+	)
+	if _, err := remote(socket, "agent-configuration", "add", map[string]any{
+		"name":    "ipc-empty-arrays",
+		"mode":    "dangerous_individual",
+		"channel": []any{map[string]any{"kind": "telegram"}},
+		"harness": []any{map[string]any{"kind": "codex"}},
+	}); err != nil {
+		t.Fatalf("add agent: %v", err)
+	}
+	id := agentIDFor(t, socket)
+	if _, err := nodeCall(t, node, ".agent."+id, "bind_session", "agent:"+id, map[string]any{
+		"session_id": "sess-empty-arrays",
+		"capability": "cap-empty-arrays",
+	}); err != nil {
+		t.Fatalf("bind_session: %v", err)
+	}
+
+	req := func(resource, command string, extra map[string]any) map[string]any {
+		t.Helper()
+		payload := map[string]any{
+			"kind":               "command",
+			"resource":           resource,
+			"command":            command,
+			"agent_id":           id,
+			"actor_id":           id,
+			"runtime_session_id": "sess-empty-arrays",
+			"session_capability": "cap-empty-arrays",
+		}
+		for k, v := range extra {
+			payload[k] = v
+		}
+		svc := "messages"
+		if resource == "reminder" {
+			svc = "reminder"
+		}
+		res, err := remote(socket, svc, "request", payload)
+		if err != nil {
+			t.Fatalf("%s.%s IPC error: %v", resource, command, err)
+		}
+		env, ok := res.(map[string]any)
+		if !ok || env["ok"] != true {
+			t.Fatalf("%s.%s response = %#v, want ok=true", resource, command, res)
+		}
+		body, ok := env["result"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s.%s result = %#v (%T), want object", resource, command, env["result"], env["result"])
+		}
+		return body
+	}
+
+	assertEmptyArray := func(label string, v any) {
+		t.Helper()
+		list, ok := v.([]any)
+		if !ok || len(list) != 0 {
+			t.Fatalf("%s = %#v (%T), want empty []any", label, v, v)
+		}
+	}
+
+	checkRes := req("message", "check", nil)
+	assertEmptyArray("message.check.messages", checkRes["messages"])
+	assertEmptyArray("message.check.referenced_messages", checkRes["referenced_messages"])
+
+	inboxRes := req("inbox", "check", nil)
+	assertEmptyArray("inbox.check.targets", inboxRes["targets"])
+
+	searchRes := req("message", "search", map[string]any{"query": "nothing-matches"})
+	assertEmptyArray("message.search.messages", searchRes["messages"])
+
+	remRes := req("reminder", "list", nil)
+	assertEmptyArray("reminder.list.reminders", remRes["reminders"])
+}
+
 func strp(s string) *string { return &s }
 func intp(i int64) *int64   { return &i }
