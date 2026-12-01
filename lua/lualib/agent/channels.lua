@@ -61,32 +61,36 @@ function channels.new(agent, db)
 	}, Channels)
 end
 
-function Channels:remember_scope(thread, scope)
+-- intern_scope returns the cached canonical scope table (or nil for default scope)
+-- and its canonical scope key, copying scope only on cache miss.
+function Channels:intern_scope(scope, sk)
 	if type(scope) ~= "table" or next(scope) == nil then
-		if thread ~= nil then
-			local by_scope = self.thread_scopes[thread]
-			if by_scope == nil then
-				self.thread_scopes[thread] = { [""] = false }
-			else
-				by_scope[""] = false
-			end
-		end
-		return
+		return nil, ""
 	end
-	local copy, key = scope_mod.copy_and_key(scope)
-	local canonical = self.scopes[key]
+	if sk == nil then
+		sk = scope_mod.key(scope)
+	end
+	local canonical = self.scopes[sk]
 	if canonical == nil then
-		canonical = copy
-		self.scopes[key] = canonical
+		canonical = scope_mod.copy(scope)
+		self.scopes[sk] = canonical
 	end
+	return canonical, sk
+end
+
+function Channels:remember_scope(thread, scope, sk)
+	local canonical
+	canonical, sk = self:intern_scope(scope, sk)
 	if thread ~= nil then
+		local val = canonical or false
 		local by_scope = self.thread_scopes[thread]
 		if by_scope == nil then
-			self.thread_scopes[thread] = { [key] = canonical }
+			self.thread_scopes[thread] = { [sk] = val }
 		else
-			by_scope[key] = canonical
+			by_scope[sk] = val
 		end
 	end
+	return canonical, sk
 end
 
 -- single_thread_scope returns the unique remembered scope for thread, or nil if none
@@ -524,8 +528,8 @@ function Channels:flush_buffered(connection)
 	end)
 end
 
-local function accept_inbound(self, inbound, connection)
-	local ok, err = pcall(self.accept, self, inbound, connection)
+local function accept_inbound(self, inbound, connection, sk)
+	local ok, err = pcall(self.accept, self, inbound, connection, sk)
 	self.pending = self.pending - 1
 	if not ok then
 		bcn.log.error("agent could not accept inbound message: %s", tostring(err))
@@ -536,13 +540,14 @@ function Channels:dispatch_inbound(connection, inbound)
 	inbound.channel_session_id = self:local_id("channel-session", inbound.channel_session_id)
 	inbound.thread_id = self:local_id("bcn-session", inbound.thread_id)
 	self.pending = self.pending + 1
-	local ik = scope_mod.scoped(scope_mod.key(inbound.channel_metadata), inbound.thread_id)
+	local sk = scope_mod.key(inbound.channel_metadata)
+	local ik = scope_mod.scoped(sk, inbound.thread_id)
 	local q = self.ingress[ik]
 	if q == nil then
 		q = bcn.newqueue()
 		self.ingress[ik] = q
 	end
-	q(accept_inbound, self, inbound, connection)
+	q(accept_inbound, self, inbound, connection, sk)
 end
 
 local function delivered(message)
@@ -551,9 +556,10 @@ end
 
 -- accept is loop.py's: record the message, keep a conversation not let in from
 -- reaching the runtime, fetch the attachments of one let in, then wake.
-function Channels:accept(inbound, connection)
+function Channels:accept(inbound, connection, sk)
 	local identity = connection.identity
-	local scope = inbound.channel_metadata
+	local scope
+	scope, sk = self:intern_scope(inbound.channel_metadata, sk)
 	bcn.audit.publish("channel.received", {
 		agent_id = self.agent.id, channel = connection.kind, connection = connection.key,
 		target_kind = inbound.target.kind, thread_id = inbound.thread_id, message_id = inbound.id,
@@ -613,9 +619,9 @@ function Channels:accept(inbound, connection)
 	}
 	connection.received_at_ms = message.received_at_ms
 	local thread = bcn.actor.thread(message.thread_id)
-	local recorded = bcn.queue(scope_mod.scoped(scope_mod.key(scope), thread))(self.record, self, scope, message)
+	local recorded = bcn.queue(scope_mod.scoped(sk, thread))(self.record, self, scope, message)
 	if recorded ~= nil then
-		self:remember_scope(thread, scope)
+		self:remember_scope(thread, scope, sk)
 	end
 	if recorded == nil or not recorded.message_created then
 		return
@@ -641,7 +647,7 @@ function Channels:accept(inbound, connection)
 	end
 	self:download(scope, message, inbound, connection)
 	if message.notifies_runtime then
-		self.wake(message, connection, nil, scope)
+		self.wake(message, connection, nil, scope, sk)
 	end
 end
 

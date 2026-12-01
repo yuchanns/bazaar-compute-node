@@ -11,6 +11,8 @@ import (
 
 	"github.com/yuchanns/spacenet/runtime"
 	"github.com/yuchanns/spacenet/runtime/contrib"
+
+	"github.com/yuchanns/bazaar-compute-node/internal/lualib"
 )
 
 // ServiceName is the native service that starts and stops plugin instances; it
@@ -439,7 +441,7 @@ func (s *service) options(id string, options any) (any, error) {
 	in, _ := options.(map[any]any)
 	out := make(map[string]any, len(in))
 	for k, v := range in {
-		out[fmt.Sprint(k)] = packableValue(v)
+		out[fmt.Sprint(k)] = lualib.PackableValue(v)
 	}
 	for key, value := range out {
 		field, ok := strings.CutSuffix(key, "_env")

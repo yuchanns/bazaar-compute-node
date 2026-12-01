@@ -28,6 +28,7 @@ local bcn = {
 	newservice = spacenet.newservice,
 	kill = spacenet.kill,
 	register = spacenet.register,
+	localname = spacenet.localname,
 	getenv = spacenet.getenv,
 	newqueue = newqueue,
 }

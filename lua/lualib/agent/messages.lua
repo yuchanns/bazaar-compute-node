@@ -100,7 +100,7 @@ end
 -- ActorLoop calls this on session start/turn change without clobbering sessions
 -- running on other metadata scopes for the same actor.
 function Messages:bind_session(actor, binding)
-	local sk = scope_mod.key(binding.scope)
+	local sk = binding.scope_key or scope_mod.key(binding.scope)
 	local by_scope = self.bindings[actor]
 	if by_scope == nil then
 		by_scope = {}
@@ -174,8 +174,8 @@ function Messages:stop()
 	end
 end
 
-function Messages:observe_freshness(scope, thread_id, seq)
-	local key = scope_mod.scoped(scope_mod.key(scope), thread_id)
+function Messages:observe_freshness(scope, thread_id, seq, sk)
+	local key = scope_mod.scoped(sk or scope_mod.key(scope), thread_id)
 	local prev = self.freshness[key]
 	if prev == nil or seq > prev then
 		self.freshness[key] = seq
@@ -482,8 +482,8 @@ function Messages:audit_freshness_hold(thread_id, canonical_target, hold)
 	})
 end
 
-function Messages:hold(scope, hold, target)
-	self:observe_freshness(scope, target.thread.id, hold.current_inbound_seq)
+function Messages:hold(scope, hold, target, sk)
+	self:observe_freshness(scope, target.thread.id, hold.current_inbound_seq, sk)
 	self:audit_freshness_hold(target.thread.id, target.canonical_target, hold)
 	local out = copy_table(hold)
 	out.target = target.display_target
@@ -742,8 +742,8 @@ local function with_thread_queues(sk, thread_ids, fn)
 	return run(1)
 end
 
-function Messages:deliver(scope, staged, session, raw_target)
-	local sk = scope_mod.key(scope)
+function Messages:deliver(scope, staged, session, raw_target, sk)
+	sk = sk or scope_mod.key(scope)
 	local ids = {}
 	for i, item in ipairs(staged) do
 		ids[i] = item.target.thread.id
@@ -762,7 +762,7 @@ function Messages:deliver(scope, staged, session, raw_target)
 			local mat = self.db(scope, "materialize", bcn.actor.thread(item.target.thread.id),
 				item.expected_seq, item.payload, bcn.now())
 			if mat.hold ~= nil then
-				return nil, self:hold(scope, mat.hold, item.target)
+				return nil, self:hold(scope, mat.hold, item.target, sk)
 			end
 			require_approved(mat.channel_session, raw_target or item.target.canonical_target)
 			prepared[i] = {
@@ -828,7 +828,8 @@ local function finish_send_deliveries(deliveries)
 	fail(failure.code, failure.message, { next_action = failure.next_action })
 end
 
-function Messages:handle_check(scope, actor)
+function Messages:handle_check(scope, actor, sk)
+	sk = sk or scope_mod.key(scope)
 	local scope_actor = bcn.actor.is_thread(actor) and actor or nil
 	local thread_ids = self.db(scope, "thread_ids", scope_actor)
 	local drained = self.db(scope, "check", thread_ids, bcn.now())
@@ -839,7 +840,7 @@ function Messages:handle_check(scope, actor)
 	for i, res in ipairs(drained) do
 		local tid = bcn.actor.id(thread_ids[i])
 		raw_thread_ids[i] = tid
-		self:observe_freshness(scope, tid, res.snapshot_seq)
+		self:observe_freshness(scope, tid, res.snapshot_seq, sk)
 		if res.target_projections ~= nil then
 			for k, v in pairs(res.target_projections) do
 				projections[k] = v
@@ -894,10 +895,10 @@ function Messages:handle_inbox_check(scope, actor)
 	}
 end
 
-function Messages:handle_read(scope, actor, req)
+function Messages:handle_read(scope, actor, req, sk)
 	local res = self.db(scope, "read_history", req.target, req.around_message_id or "", req.limit, "approved")
 	self:require_in_reach(actor, res.thread.id, req.target)
-	self:observe_freshness(scope, res.thread.id, res.snapshot_seq)
+	self:observe_freshness(scope, res.thread.id, res.snapshot_seq, sk)
 	self:publish("tool.bcc.message.read.completed", "completed", self:correlation({ thread_id = res.thread.id }), {
 		kind = "tool_call",
 		operation = "bcc.message.read",
@@ -966,12 +967,12 @@ function Messages:handle_search(scope, actor, req)
 	return { ok = true, result = res }
 end
 
-function Messages:handle_unfollow(scope, actor, req)
+function Messages:handle_unfollow(scope, actor, req, sk)
 	local target = self.db(scope, "resolve_target", req.target)
 	local thread_id = target.thread.id
 	self:require_in_reach(actor, thread_id, req.target)
 	require_approved(target.channel_session, req.target)
-	local session, changed, canonical_target, display_target = bcn.queue(scope_mod.scoped(scope_mod.key(scope), bcn.actor.thread(thread_id)))(function()
+	local session, changed, canonical_target, display_target = bcn.queue(scope_mod.scoped(sk or scope_mod.key(scope), bcn.actor.thread(thread_id)))(function()
 		local current = self.db(scope, "resolve_target", target.canonical_target)
 		require_approved(current.channel_session, req.target)
 		if not self.db(scope, "has_inbound", bcn.actor.thread(thread_id), current.canonical_target) then
@@ -1009,7 +1010,7 @@ function Messages:handle_unfollow(scope, actor, req)
 	}
 end
 
-function Messages:handle_send(scope, actor, req, session)
+function Messages:handle_send(scope, actor, req, session, sk)
 	local attachments = {}
 	if #req.attachment_paths > 0 and not req.send_draft then
 		attachments = bcn.native(".bcc", "attachments.resolve", self.agent.workspace, req.attachment_paths)
@@ -1059,7 +1060,7 @@ function Messages:handle_send(scope, actor, req, session)
 		sorted_ids[i] = target.thread.id
 	end
 	table.sort(sorted_ids)
-	local sk = scope_mod.key(scope)
+	sk = sk or scope_mod.key(scope)
 	local draft_key = scope_mod.scoped(sk, table.concat(sorted_ids, "\0"))
 
 	local draft
@@ -1096,7 +1097,7 @@ function Messages:handle_send(scope, actor, req, session)
 			local current_seq, h = self.db(scope, "check_freshness", bcn.actor.thread(tid),
 				self.freshness[fresh_key], payload, draft_replaced)
 			if h ~= nil then
-				return nil, self:hold(scope, h, current)
+				return nil, self:hold(scope, h, current, sk)
 			end
 			return current_seq, nil
 		end)
@@ -1114,7 +1115,7 @@ function Messages:handle_send(scope, actor, req, session)
 		return { ok = true, result = { text = format_hold(first_hold) } }
 	end
 
-	local delivered, hold = self:deliver(scope, staged, session, req.target)
+	local delivered, hold = self:deliver(scope, staged, session, req.target, sk)
 	if hold ~= nil then
 		if #targets > 1 then
 			hold = copy_table(hold)
@@ -1176,7 +1177,7 @@ function Messages:validate_binding(actor, raw)
 	if type(cap) ~= "string" or not bcn.constant_time_equal(cap, binding.capability) then
 		fail("SESSION_BINDING_FAILED", "session capability is invalid")
 	end
-	return { id = binding.session_id, turn_id = binding.turn_id, scope = scope }
+	return { id = binding.session_id, turn_id = binding.turn_id, scope = scope, scope_key = binding.scope_key }
 end
 
 local function parse_route_request(resource, command, raw, actor)
@@ -1392,20 +1393,20 @@ function Messages:dispatch_inner(raw)
 	local actor = self:resolve_actor(raw.actor_id)
 	local session = self:validate_binding(actor, raw)
 	local req = parse_route_request(raw.resource, raw.command, raw, actor)
-	local scope = session.scope
+	local scope, sk = session.scope, session.scope_key
 
 	if raw.resource == "message" and raw.command == "check" then
-		return self:handle_check(scope, actor)
+		return self:handle_check(scope, actor, sk)
 	elseif raw.resource == "message" and raw.command == "read" then
-		return self:handle_read(scope, actor, req)
+		return self:handle_read(scope, actor, req, sk)
 	elseif raw.resource == "message" and raw.command == "search" then
 		return self:handle_search(scope, actor, req)
 	elseif raw.resource == "message" and raw.command == "send" then
-		return self:handle_send(scope, actor, req, session)
+		return self:handle_send(scope, actor, req, session, sk)
 	elseif raw.resource == "inbox" and raw.command == "check" then
 		return self:handle_inbox_check(scope, actor)
 	elseif raw.resource == "thread" and raw.command == "unfollow" then
-		return self:handle_unfollow(scope, actor, req)
+		return self:handle_unfollow(scope, actor, req, sk)
 	end
 	error("validated command route has no handler")
 end

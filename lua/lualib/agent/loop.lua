@@ -381,14 +381,7 @@ function AgentLoop:working_summary()
 	return working, turns
 end
 
-local function restore_notified(notified, thread_id, updated, seq, prev)
-	if updated and notified[thread_id] == seq then
-		notified[thread_id] = prev
-	end
-	return false
-end
-
-function AgentLoop:wake(message, connection, runtime, scope)
+function AgentLoop:wake(message, connection, runtime, scope, sk)
 	if self.stopping then
 		return false
 	end
@@ -402,27 +395,22 @@ function AgentLoop:wake(message, connection, runtime, scope)
 	if runtime == nil then
 		return false
 	end
-	if scope == nil then
+	if scope == nil and sk == nil then
 		scope = self:thread_scope(message.thread_id)
 	end
-	local norm_scope, sk = scope_mod.copy_and_key(scope)
-	scope = norm_scope
+	scope, sk = self.channels:intern_scope(scope, sk)
 	local seq = tonumber(message.seq) or 0
 	local thread_id = message.thread_id
 	local notified_key = scope_mod.scoped(sk, thread_id)
-	local prev = self.notified[notified_key]
-	local updated_notified = (prev == nil or seq > prev)
-	if updated_notified then
-		self.notified[notified_key] = seq
-	end
+	local is_recovery = connection == nil
 	local anchor = self.rem_db(scope, "resolve_anchor", self.self_actor, message)
 	if anchor == nil then
-		return restore_notified(self.notified, notified_key, updated_notified, seq, prev)
+		return false
 	end
 	if connection == nil then
 		local session = self.db(scope, "get_channel_session", anchor.channel_session_id)
 		if session == nil then
-			return restore_notified(self.notified, notified_key, updated_notified, seq, prev)
+			return false
 		end
 		for _, item in pairs(self.channels.connections) do
 			if item.state == "running"
@@ -434,8 +422,20 @@ function AgentLoop:wake(message, connection, runtime, scope)
 			end
 		end
 		if connection == nil then
-			return restore_notified(self.notified, notified_key, updated_notified, seq, prev)
+			return false
 		end
+	end
+	if self.stopping then
+		return false
+	end
+	-- Commit the notified watermark only after all yielding DB lookups succeed (matching 0.3
+	-- loop.py:343), so transient DB errors never poison future recovery retries.
+	local prev = self.notified[notified_key]
+	if is_recovery and prev ~= nil and seq <= prev then
+		return true
+	end
+	if prev == nil or seq > prev then
+		self.notified[notified_key] = seq
 	end
 	local actor = self:actor_for_thread(thread_id)
 	local loop_key = scope_mod.scoped(sk, actor)
@@ -491,6 +491,29 @@ function AgentLoop:wake(message, connection, runtime, scope)
 	return true
 end
 
+function AgentLoop:recover_message(message, scope)
+	if self.stopping or not self.channels:has_running() then
+		return false
+	end
+	if type(message) ~= "table" or type(message.thread_id) ~= "string" then
+		return false
+	end
+	local sc, sk = self.channels:intern_scope(scope)
+	local notified_key = scope_mod.scoped(sk, message.thread_id)
+	local prev = self.notified[notified_key]
+	if prev ~= nil and (tonumber(message.seq) or 0) <= prev then
+		return true
+	end
+	self.channels:remember_scope(bcn.actor.thread(message.thread_id), sc, sk)
+	local ok, woken = pcall(self.wake, self, message, nil, nil, sc, sk)
+	if not ok then
+		bcn.log.error("recover_unread wake failed (agent=%s thread=%s): %s",
+			self.agent.id, message.thread_id, tostring(woken))
+		return false
+	end
+	return woken == true
+end
+
 local function recover_scope(self, sc, sk, thread_id, runtime)
 	local ok, owners = pcall(self.db, sc, "unread_owners")
 	if not ok then
@@ -511,8 +534,8 @@ local function recover_scope(self, sc, sk, thread_id, runtime)
 				local notified_key = scope_mod.scoped(sk, msg.thread_id)
 				local prev = self.notified[notified_key] or -1
 				if (msg.seq or 0) > prev then
-					self.channels:remember_scope(bcn.actor.thread(msg.thread_id), sc)
-					local wake_ok, woken = pcall(self.wake, self, msg, nil, runtime, sc)
+					self.channels:remember_scope(bcn.actor.thread(msg.thread_id), sc, sk)
+					local wake_ok, woken = pcall(self.wake, self, msg, nil, runtime, sc, sk)
 					if not wake_ok then
 						all_ok = false
 						bcn.log.error("agent unread recovery wake failed (agent=%s thread=%s): %s",
@@ -541,7 +564,7 @@ function AgentLoop:recover(thread, scope)
 		return
 	end
 	if thread ~= nil then
-		local sc, sk = scope_mod.copy_and_key(scope)
+		local sc, sk = self.channels:intern_scope(scope)
 		recover_scope(self, sc, sk, bcn.actor.id(thread), runtime)
 		return
 	end
@@ -551,7 +574,7 @@ function AgentLoop:recover(thread, scope)
 		if self.stopping then
 			return
 		end
-		local sc, sk = scope_mod.copy_and_key(scopes[i] or nil)
+		local sc, sk = self.channels:intern_scope(scopes[i] or nil)
 		if not self.recovered_scopes[sk] and not self.recover_in_progress[sk] then
 			self.recover_in_progress[sk] = true
 			local ok = recover_scope(self, sc, sk, nil, runtime)
@@ -720,6 +743,7 @@ function AgentLoop:start_session(loop, runtime, connection, scope)
 		capability = capability,
 		turn_id = nil,
 		scope = scope,
+		scope_key = loop.scope_key,
 	})
 
 	local ok, result = pcall(bcn.call, runtime.address, "start_session", request, DEFAULT_TIMEOUT_MS, scope)
@@ -1433,6 +1457,7 @@ function AgentLoop:turn(loop, batch, turn_state)
 					capability = binding.capability,
 					turn_id = turn.id,
 					scope = scope,
+					scope_key = loop.scope_key,
 				})
 			end
 			for tid, item in pairs(participants) do
@@ -1668,6 +1693,7 @@ function AgentLoop:turn(loop, batch, turn_state)
 					capability = binding.capability,
 					turn_id = nil,
 					scope = scope,
+					scope_key = loop.scope_key,
 				})
 			end
 			if not turn_ok then

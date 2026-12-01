@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/yuchanns/moelua"
 )
 
 // The test binary stands in for a harness CLI: BCN_IO_HELPER picks what it does.
@@ -283,6 +284,19 @@ bcn.start({
 		bcn.sleep(80)
 		local after_close = ws:receive()
 		return first, waiter_done, waiter_val == nil, after_close == nil
+	end,
+	io_late_event_during_concurrent_open = function(url_a, url_b)
+		local websocket = require "bcn.websocket"
+		local ws_a = websocket.connect(url_a)
+		local first = ws_a:receive()
+		-- Close ws_a before starting ws_b; while ws_b is blocked in connect's handshake,
+		-- server A attempts to write a late frame, then server B accepts and sends "from-b".
+		ws_a:close()
+		local ws_b = websocket.connect(url_b)
+		local after_close = ws_a:receive()
+		local from_b = ws_b:receive()
+		ws_b:close()
+		return first, after_close == nil, from_b
 	end,
 	abandoned_process_close = function(beat_scoped, beat_close)
 		local process = require "bcn.process"
@@ -814,4 +828,141 @@ func TestWebSocketCloseDropsLateEventsAndProcessGC(t *testing.T) {
 		t.Fatalf("abandoned_process_close = %#v", procRes)
 	}
 	waitFor(t, func() bool { return !beating(beatClose) && !beating(beatScoped) })
+}
+
+func TestClosedHandleDropsLateEventsDuringConcurrentOpen(t *testing.T) {
+	bHandshakeStarted := make(chan struct{})
+	lateFrameSent := make(chan struct{})
+
+	serverA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		_ = conn.Write(r.Context(), websocket.MessageText, []byte("hello-a"))
+		// Wait until client has forgotten A and started opening B, then emit a late frame on A.
+		select {
+		case <-bHandshakeStarted:
+		case <-r.Context().Done():
+			return
+		}
+		_ = conn.Write(r.Context(), websocket.MessageText, []byte("late-a"))
+		close(lateFrameSent)
+		// Keep connection A open until client closes it so close-EOF doesn't race with the late frame.
+		_, _, _ = conn.Read(r.Context())
+	}))
+	defer serverA.Close()
+
+	serverB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(bHandshakeStarted)
+		select {
+		case <-lateFrameSent:
+		case <-r.Context().Done():
+			return
+		}
+		// Give .io time to deliver the late event for A to the actor mailbox while B's open is still in flight.
+		time.Sleep(60 * time.Millisecond)
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		_ = conn.Write(r.Context(), websocket.MessageText, []byte("from-b"))
+		_, _, _ = conn.Read(r.Context())
+	}))
+	defer serverB.Close()
+
+	node, address, _ := ioNode(t, nil)
+	urlA := "ws" + strings.TrimPrefix(serverA.URL, "http")
+	urlB := "ws" + strings.TrimPrefix(serverB.URL, "http")
+	res := ioCall(t, node, address, "io_late_event_during_concurrent_open", urlA, urlB)
+	if res[0] != "hello-a" || res[1] != true || res[2] != "from-b" {
+		t.Fatalf("io_late_event_during_concurrent_open = %#v, want [hello-a true from-b]", res)
+	}
+}
+
+func TestIOLuaDropsLateEventForForgottenHandleDuringConcurrentOpen(t *testing.T) {
+	src, err := os.ReadFile(filepath.Join("lua", "lualib", "bcn", "io.lua"))
+	if err != nil {
+		t.Fatalf("read io.lua: %v", err)
+	}
+	s := moelua.New()
+	defer s.Close()
+
+	// Stub spacenet / bcn / bcn.io.core so we can drive the exact R4 interleaving:
+	// 1. open id_a -> forget id_a (no concurrent open in flight)
+	// 2. start concurrent io.open for id_b (yields mid-call)
+	// 3. late io.event(id_a, "message", "late-a") arrives while id_b's open is in flight
+	// 4. id_b's open completes -> id_a must NOT have a recreated handle or queued event,
+	//    and id_b must receive its subsequent events normally.
+	if _, err := s.DoString(`
+		local next_id = 0
+		local open_waiter = nil
+		local stub_spacenet = {
+			call = function(addr, proto, op, ...)
+				assert(addr == ".io" and proto == "lua")
+				next_id = next_id + 1
+				local id = next_id
+				if op == "slow_open" then
+					open_waiter = id
+					coroutine.yield("in_open")
+				end
+				return "ok", id
+			end,
+			send = function() end,
+			register_protocol = function() end,
+			unpack = function(...) return ... end,
+			wait = function() coroutine.yield("wait") end,
+			wakeup = function() end,
+		}
+		package.loaded["spacenet"] = stub_spacenet
+		package.loaded["bcn"] = {
+			error = function(code, msg) error(tostring(code) .. ":" .. tostring(msg), 0) end,
+		}
+		package.loaded["bcn.io.core"] = { protocol = 200 }
+	`); err != nil {
+		t.Fatalf("setup stubs: %v", err)
+	}
+
+	vals, err := s.DoString(string(src))
+	if err != nil {
+		t.Fatalf("load io.lua: %v", err)
+	}
+	if err := s.Globals().SetString("bcn_io", vals[0]); err != nil {
+		t.Fatalf("set bcn_io: %v", err)
+	}
+
+	if _, err := s.DoString(`
+		local id_a = bcn_io.open("fast_open")
+		bcn_io.event(id_a, "message", "hello-a")
+		assert(bcn_io.next(id_a, "message") == "hello-a")
+
+		-- Forget id_a while no other io.open is active.
+		bcn_io.forget(id_a)
+
+		-- Start a concurrent io.open in a coroutine; it yields mid-open.
+		local id_b
+		local co = coroutine.create(function()
+			id_b = bcn_io.open("slow_open")
+		end)
+		local ok, tag = coroutine.resume(co)
+		assert(ok and tag == "in_open", "expected coroutine to yield inside io.open")
+
+		-- Late event for already-forgotten id_a arrives while id_b's open is in flight.
+		bcn_io.event(id_a, "message", "late-a")
+		assert(not bcn_io.peek(id_a, "message"), "late event for forgotten handle must not be queued during concurrent open")
+
+		-- Finish id_b's open and verify id_a stays gone while id_b receives normally.
+		local ok2 = coroutine.resume(co)
+		assert(ok2 and id_b ~= nil and id_b ~= id_a)
+		assert(not bcn_io.peek(id_a, "message"), "forgotten handle must stay absent after concurrent open finishes")
+		assert(bcn_io.next(id_a, "message") == nil, "next on forgotten handle must return nil")
+
+		bcn_io.event(id_b, "message", "from-b")
+		assert(bcn_io.peek(id_b, "message"), "new handle must queue events")
+		assert(bcn_io.next(id_b, "message") == "from-b", "new handle must deliver events")
+	`); err != nil {
+		t.Fatalf("io.lua R4 interleaving failed: %v", err)
+	}
 }

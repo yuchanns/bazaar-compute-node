@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -135,19 +136,27 @@ func metadataKey(m map[string]string) string {
 	if len(m) == 0 {
 		return ""
 	}
+	if len(m) == 1 {
+		for k, v := range m {
+			return strconv.Itoa(len(k)) + ":" + k + "=" + strconv.Itoa(len(v)) + ":" + v + ";"
+		}
+	}
 	keys := make([]string, 0, len(m))
 	for k := range m {
 		keys = append(keys, k)
 	}
 	slices.Sort(keys)
 	var b strings.Builder
-	for i, k := range keys {
-		if i > 0 {
-			b.WriteByte(0)
-		}
+	for _, k := range keys {
+		v := m[k]
+		b.WriteString(strconv.Itoa(len(k)))
+		b.WriteByte(':')
 		b.WriteString(k)
 		b.WriteByte('=')
-		b.WriteString(m[k])
+		b.WriteString(strconv.Itoa(len(v)))
+		b.WriteByte(':')
+		b.WriteString(v)
+		b.WriteByte(';')
 	}
 	return b.String()
 }

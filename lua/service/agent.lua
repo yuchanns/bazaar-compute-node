@@ -77,7 +77,7 @@ end
 
 local function resolve_thread_scope(thread, explicit_scope)
 	if explicit_scope ~= nil then
-		local scope = scope_mod.copy_and_key(explicit_scope)
+		local scope = scope_mod.copy(explicit_scope)
 		local ok, found = pcall(db, scope, "get_thread", thread)
 		if ok and found ~= nil then
 			if agent then
@@ -221,8 +221,8 @@ bcn.start({
 			rem_service = reminders.new(info, db, rem_db, agent, msg_service)
 			actor_loop = loop_mod.new(info, db, rem_db, agent, runtimes, msg_service, candidate_scopes)
 			activity = activity_mod.new(info, agent, runtimes, actor_loop)
-			agent.wake = function(message, connection, runtime, scope)
-				return actor_loop:wake(message, connection, runtime, scope)
+			agent.wake = function(message, connection, runtime, scope, sk)
+				return actor_loop:wake(message, connection, runtime, scope, sk)
 			end
 		else
 			agent.agent.name = values.name
@@ -263,16 +263,7 @@ bcn.start({
 	end,
 	-- recover_unread is dispatched at startup for threads with unread notifying messages
 	recover_unread = function(message, scope)
-		if agent and type(message) == "table" and type(message.thread_id) == "string" then
-			agent:remember_scope(bcn.actor.thread(message.thread_id), scope)
-			local ok, woken = pcall(agent.wake, message, nil, nil, scope)
-			if not ok then
-				bcn.log.error("recover_unread wake failed (agent=%s thread=%s): %s", id, message.thread_id, tostring(woken))
-				return false
-			end
-			return woken == true
-		end
-		return false
+		return actor_loop ~= nil and actor_loop:recover_message(message, scope) or false
 	end,
 	-- bind_session / unbind_session track active runtime sessions for bcc verification
 	bind_session = function(actor, binding)
@@ -393,7 +384,7 @@ bcn.start({
 								agent:remember_scope(bcn.actor.thread(target.thread_id), scope)
 							end
 							if meta_copy ~= nil then
-								target.metadata = scope_mod.copy_and_key(meta_copy)
+								target.metadata = scope_mod.copy(meta_copy)
 							else
 								target.metadata = {}
 							end

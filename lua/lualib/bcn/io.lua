@@ -7,8 +7,6 @@ local core = require "bcn.io.core"
 local io = {}
 
 local handles = {}
-local opening = 0
-local closed = {}
 
 -- .io answers ("ok", values...) or ("error", message, code[, opts]); a failure is
 -- raised as bcn.error(code, message, opts), so callers branch on e.code rather than the message.
@@ -34,34 +32,20 @@ function io.send(op, ...)
 end
 
 -- io.open(op, ...) opens a handle and starts queueing its events.
+-- Native .io handlers always enqueue the open reply onto this actor's FIFO mailbox before
+-- spawning any event-producing goroutine, and SpaceNet resumes io.call synchronously on
+-- PTYPE_RESPONSE before dispatching later mailbox events, so handles[id] is always
+-- registered before any event for id can arrive.
 function io.open(op, ...)
-	opening = opening + 1
-	local ok, id = pcall(io.call, op, ...)
-	opening = opening - 1
-	if not ok then
-		if opening == 0 and next(closed) ~= nil then
-			closed = {}
-		end
-		error(id, 0)
-	end
-	handles[id] = handles[id] or { queues = {}, waiting = {} }
-	if opening == 0 and next(closed) ~= nil then
-		closed = {}
-	end
+	local id = io.call(op, ...)
+	handles[id] = { queues = {}, waiting = {} }
 	return id
 end
 
 function io.event(id, kind, ...)
 	local h = handles[id]
 	if not h then
-		-- Buffer early events only while an io.open is in flight and this id was not
-		-- forgotten; drop late events for already-closed/forgotten handles without
-		-- allocating or retaining any entry.
-		if opening == 0 or closed[id] then
-			return
-		end
-		h = { queues = {}, waiting = {} }
-		handles[id] = h
+		return
 	end
 	local q = h.queues[kind]
 	if not q then
@@ -174,9 +158,6 @@ end
 function io.forget(id)
 	local h = handles[id]
 	handles[id] = nil
-	if opening > 0 then
-		closed[id] = true
-	end
 	if h then
 		for kind, co in pairs(h.waiting) do
 			h.waiting[kind] = nil

@@ -1752,3 +1752,100 @@ kind = "codex"
 	// Recovery must retry after the initial DB failures and wake the unread message.
 	waitForTimeout(t, 15*time.Second, func() bool { return h.turnsFinished() >= 1 })
 }
+
+type failOnceDialect struct {
+	dbtest.Dialect
+	match   string
+	failed  atomic.Int32
+	failFor int32
+}
+
+func (d *failOnceDialect) Rebind(query string) string {
+	if strings.Contains(query, d.match) && d.failed.Add(1) <= d.failFor {
+		return "SELECT * FROM nonexistent_transient_fault_table"
+	}
+	return d.Dialect.Rebind(query)
+}
+
+func TestStartupUnreadRecoveryWakeDBErrorDoesNotPoisonNotified(t *testing.T) {
+	storeDB, baseDialect := dbtest.Open(t, dbtest.Schemas{SQLite: v03SQLite, Postgres: v03Postgres, MySQL: v03MySQL})
+	home, err := os.MkdirTemp("", "bcn-recover-wake-err")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(home) })
+
+	agentID := uuid.NewV7().String()
+	ws := filepath.Join(home, "workspaces", agentID)
+	if err := os.MkdirAll(ws, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-seed one approved unread message in the database before the node boots.
+	tx, err := storeDB.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := messages.NewStore(t.Context(), tx, baseDialect, actor.Agent(agentID), "RecoverWakeBot")
+	now := time.Now().UnixMilli()
+	if _, err := st.RecordInbound(messages.Message{
+		Direction: messages.Inbound, MessageID: uuid.NewV7().String(), ThreadID: "th-recover-wake",
+		ChannelSessionID: "cs-recover-wake", Target: "dm:cs-recover-wake", Body: "wake after wake db error",
+		MessageType: "text", TargetKind: messages.KindDM, Channel: strp("telegram"),
+		ChannelIdentity: strp("bot-rec-wake"), ProviderThreadID: strp("dm:rec-wake"),
+		ProviderMessageID: strp("pm-rec-wake"), ReceivedAtMs: intp(now),
+		Sender: &messages.Sender{ID: strp("u1"), Name: strp("alice")},
+		NotifiesRuntime: true, Metadata: map[string]any{"sender_kind": messages.SenderHuman},
+	}, now, messages.ReviewApproved); err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgTOML := fmt.Sprintf(`version = "6"
+
+[[agents]]
+id = %q
+name = "RecoverWakeBot"
+mode = "session"
+workspace = %q
+
+[[agents.channel]]
+kind = "telegram"
+
+[[agents.harness]]
+kind = "codex"
+`, agentID, ws)
+
+	// Allow unread_owners to succeed immediately, but fail get_channel_session inside wake
+	// on the first two attempts (covering both initial agent recovery and .reminder recovery).
+	// Neither self.notified nor .reminder's recovered_scopes may be poisoned by the error.
+	faultDialect := &failOnceDialect{
+		Dialect: baseDialect,
+		match:   "FROM channel_sessions WHERE agent_id = ? AND id = ?",
+		failFor: 2,
+	}
+
+	ch := newBCCTestChannel("bot-rec-wake")
+	h := newTestHarness()
+	node, err := New(
+		WithHome(home),
+		WithConfigSource(&memory{data: []byte(cfgTOML)}),
+		WithDatabase(&flakyResolver{db: storeDB}, faultDialect),
+		WithPlugin(ch.plugin("telegram")),
+		WithPlugin(h.plugin("codex")),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(func() { cancel(); _ = node.Close() })
+	go func() { _ = node.Run(ctx) }()
+
+	waitForTimeout(t, 15*time.Second, func() bool { return h.turnsFinished() >= 1 })
+	if got := faultDialect.failed.Load(); got < 3 {
+		t.Fatalf("expected at least 2 injected get_channel_session failures plus 1 success, got %d calls", got)
+	}
+}

@@ -375,3 +375,63 @@ func TestWritesToDifferentDatabasesRunInParallel(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+type blockingKeyResolver struct {
+	a, b    *sql.DB
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (r *blockingKeyResolver) Resolve(ctx context.Context, metadata map[string]string) (*sql.DB, error) {
+	if metadata["a"] == "b\x00c=d" {
+		r.once.Do(func() { close(r.started) })
+		select {
+		case <-r.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return r.a, nil
+	}
+	return r.b, nil
+}
+
+func TestDelimiterContainingMetadataMapsDoNotCollideWriteLanes(t *testing.T) {
+	a1, dialect := open(t)
+	b1, _ := open(t)
+	resolver := &blockingKeyResolver{
+		a:       a1,
+		b:       b1,
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	node := start(t, resolver, dialect)
+
+	slowDone := make(chan error, 1)
+	go func() {
+		res, err := call(t, node, "append", map[string]any{"a": "b\x00c=d"}, "nul-val", int64(0))
+		if err == nil && res[0] != "ok" {
+			err = fmt.Errorf("%v", res)
+		}
+		slowDone <- err
+	}()
+	select {
+	case <-resolver.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocked scope resolver did not start")
+	}
+
+	began := time.Now()
+	res, err := call(t, node, "append", map[string]any{"a": "b", "c": "d"}, "split-kv", int64(0))
+	if err != nil || res[0] != "ok" {
+		t.Fatalf("write to {a:b,c:d} failed while {a:b\\x00c=d} blocked: %v, %v", res, err)
+	}
+	if waited := time.Since(began); waited > 500*time.Millisecond {
+		t.Fatalf("write to {a:b,c:d} was head-of-line blocked for %v by {a:b\\x00c=d}", waited)
+	}
+
+	close(resolver.release)
+	if err := <-slowDone; err != nil {
+		t.Fatalf("slow write failed: %v", err)
+	}
+}

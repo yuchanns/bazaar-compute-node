@@ -146,26 +146,58 @@ local function publish_pending_recovery()
 				pending_any = true
 				bcn.log.error("unread recovery scan failed: %s", tostring(owners))
 			else
-				recovered_scopes[sk] = true
+				local scope_ok = true
 				if type(owners) == "table" then
+					local req <close> = bcn.request()
+					local calls = {}
 					for _, owner in ipairs(owners) do
 						if stopping then
 							return false
 						end
 						if type(owner) == "table" and type(owner.agent) == "string" and owner.trigger_message ~= nil then
 							local aid = bcn.actor.id(owner.agent)
-							local sent, err = pcall(bcn.send, ".agent." .. aid, "recover_unread", owner.trigger_message, scope)
-							if not sent then
+							local addr = bcn.localname(".agent." .. aid)
+							if addr == nil then
 								local waiting = pending_recovery_agents[aid]
 								if waiting == nil then
 									waiting = {}
 									pending_recovery_agents[aid] = waiting
 								end
 								waiting[sk] = true
-								bcn.log.warning("unread recovery agent unavailable (agent=%s): %s", tostring(aid), tostring(err))
+							else
+								local added, call = pcall(req.add, req, addr, "recover_unread", owner.trigger_message, scope)
+								if added then
+									calls[call] = aid
+								else
+									scope_ok = false
+									had_error = true
+									pending_any = true
+									bcn.log.warning("unread recovery request failed (agent=%s): %s", tostring(aid), tostring(call))
+								end
 							end
 						end
 					end
+					if next(calls) ~= nil then
+						for call, answer in req:select() do
+							local aid = calls[call]
+							if answer == false then
+								scope_ok = false
+								had_error = true
+								pending_any = true
+								bcn.log.warning("unread recovery agent failed (agent=%s)", tostring(aid))
+							elseif answer[1] ~= true then
+								scope_ok = false
+								had_error = true
+								pending_any = true
+							end
+						end
+					end
+				end
+				if stopping then
+					return false
+				end
+				if scope_ok then
+					recovered_scopes[sk] = true
 				end
 			end
 		end
