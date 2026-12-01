@@ -1008,4 +1008,148 @@ kind = "codex"
 			t.Fatalf("expected %s to be deleted by startup reconcile, err=%v", name, err)
 		}
 	}
+
+	// Subsequent hot-reload configure after channels started must NOT run reconciliation
+	// or delete an active .bcn-*.part download staging file.
+	livePart := filepath.Join(attDir, ".bcn-inflight.part")
+	if err := os.WriteFile(livePart, []byte("downloading"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	socket := ipc.Endpoint(home)
+	waitFor(t, func() bool { _, err := remote(socket, "agent-configuration", "list"); return err == nil })
+	if _, err := remote(socket, "agent-configuration", "edit", agentID, map[string]any{
+		"name": "ReconcileBotRenamed", "mode": "session", "workspace": ws,
+		"channel": []any{map[string]any{"kind": "telegram"}},
+		"harness": []any{map[string]any{"kind": "codex"}},
+	}); err != nil {
+		t.Fatalf("hot-reload edit: %v", err)
+	}
+	if _, err := os.Lstat(livePart); err != nil {
+		t.Fatalf("in-flight staging file deleted by post-startup configure: %v", err)
+	}
+}
+
+func TestMultiScopeAmbiguousContactReviewRequiresMetadata(t *testing.T) {
+	home, err := os.MkdirTemp("", "bcn-ambig-review")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(home) })
+	dbAlpha, dialect := dbtest.Open(t, dbtest.Schemas{SQLite: v03SQLite, Postgres: v03Postgres, MySQL: v03MySQL})
+	dbBeta, _ := dbtest.Open(t, dbtest.Schemas{SQLite: v03SQLite, Postgres: v03Postgres, MySQL: v03MySQL})
+	ch := &testChannel{prepared: map[string]map[any]any{}}
+	node, err := New(
+		WithHome(home),
+		WithConfigSource(&memory{}),
+		WithDatabase(tenantResolver{dbs: map[string]*sql.DB{"alpha": dbAlpha, "beta": dbBeta}}, dialect),
+		WithBackgroundMetadata(func(string) []map[string]string {
+			return []map[string]string{{"tenant": "alpha"}, {"tenant": "beta"}}
+		}),
+		WithPlugin(ch.plugin("telegram")),
+		WithPlugin(newTestHarness().plugin("claudecode")),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(func() { cancel(); _ = node.Close() })
+	go func() { _ = node.Run(ctx) }()
+	socket := ipc.Endpoint(home)
+	waitFor(t, func() bool { _, err := remote(socket, "agent-configuration", "list"); return err == nil })
+
+	if _, err := remote(socket, "agent-configuration", "add", agentValues); err != nil {
+		t.Fatal(err)
+	}
+	id := agentIDFor(t, socket)
+	waitFor(t, ch.ready)
+
+	// Same provider thread arrives in both alpha and beta scopes.
+	for _, tenant := range []string{"alpha", "beta"} {
+		msg := inbound("m-"+tenant, "pending from "+tenant)
+		msg["channel_metadata"] = map[string]any{"tenant": tenant}
+		ch.bring(t, msg)
+	}
+
+	var threadID string
+	var seenTenants map[string]bool
+	waitFor(t, func() bool {
+		pending, err := remote(socket, "collaboration", "pending_contacts", id)
+		if err != nil {
+			return false
+		}
+		list, ok := pending.([]any)
+		if !ok || len(list) != 2 {
+			return false
+		}
+		seenTenants = map[string]bool{}
+		for _, item := range list {
+			m, ok := item.(map[string]any)
+			if !ok {
+				return false
+			}
+			tid, _ := m["thread_id"].(string)
+			meta, _ := m["metadata"].(map[string]any)
+			tenant, _ := meta["tenant"].(string)
+			if tid == "" || tenant == "" {
+				return false
+			}
+			threadID = tid
+			seenTenants[tenant] = true
+		}
+		return seenTenants["alpha"] && seenTenants["beta"]
+	})
+
+	// Unscoped review_contact on an ambiguous thread must be rejected without mutating either DB.
+	_, err = remote(socket, "collaboration", "review_contact", threadID, "approved")
+	var remErr *ipc.RemoteError
+	if !errors.As(err, &remErr) || remErr.Type != "AMBIGUOUS_THREAD" {
+		t.Fatalf("ambiguous review_contact err = %#v, want RemoteError{Type: AMBIGUOUS_THREAD}", err)
+	}
+
+	// Scoped review_contact approves ONLY beta, leaving alpha pending.
+	review, err := remoteReq(socket, ipc.Request{
+		Service: "collaboration", Method: "review_contact",
+		Args:   []any{threadID, "approved"},
+		Kwargs: map[string]any{"metadata": map[string]any{"tenant": "beta"}},
+	})
+	if err != nil || review != "approved" {
+		t.Fatalf("scoped review_contact(beta) = %v %v", review, err)
+	}
+	pendingAfter, err := remote(socket, "collaboration", "pending_contacts", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listAfter := pendingAfter.([]any)
+	if len(listAfter) != 1 || listAfter[0].(map[string]any)["metadata"].(map[string]any)["tenant"] != "alpha" {
+		t.Fatalf("pending_contacts after reviewing beta = %#v, want only alpha", listAfter)
+	}
+
+	// Explicitly deny alpha via metadata and verify DB states independently.
+	review, err = remoteReq(socket, ipc.Request{
+		Service: "collaboration", Method: "review_contact",
+		Args:   []any{threadID, "denied"},
+		Kwargs: map[string]any{"metadata": map[string]any{"tenant": "alpha"}},
+	})
+	if err != nil || review != "denied" {
+		t.Fatalf("scoped review_contact(alpha) = %v %v", review, err)
+	}
+	checkReview := func(d *sql.DB, msgID, want string) {
+		t.Helper()
+		tx, err := d.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		st := messages.NewStore(t.Context(), tx, dialect, actor.Agent(id), "kana")
+		m, ok, err := st.FindMessage("telegram", "dm:erin", msgID, nil, messages.Inbound)
+		if err != nil || !ok {
+			t.Fatalf("FindMessage(%s) = %+v %v %v", msgID, m, ok, err)
+		}
+		cs, ok, err := st.GetChannelSession(m.ChannelSessionID)
+		if err != nil || !ok || cs.Review != want {
+			t.Fatalf("channel session(%s) review = %+v %v %v, want %q", msgID, cs, ok, err, want)
+		}
+	}
+	checkReview(dbAlpha, "m-alpha", "denied")
+	checkReview(dbBeta, "m-beta", "approved")
 }

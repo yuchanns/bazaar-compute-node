@@ -21,7 +21,7 @@ local rem_service
 local wrapper_mode
 local wrapper_dir
 local bcn_endpoint
-local reconciled = false
+local channels_started = false
 
 -- db runs a storage operation as the agent, in the databases the channel metadata
 -- scope resolves to, or the default one when scope is nil.
@@ -75,37 +75,58 @@ local function candidate_scopes()
 	return list
 end
 
-local function resolve_thread_scope(thread)
-	if agent then
-		local by_scope = agent.thread_scopes[thread]
-		if by_scope ~= nil then
-			for _, cached in pairs(by_scope) do
-				local scope = cached or nil
-				local ok, found = pcall(db, scope, "get_thread", thread)
-				if ok and found ~= nil then
-					return true, scope
-				end
-			end
-		end
-	end
-	local scopes = candidate_scopes()
-	for i = 1, #scopes do
-		local scope = scopes[i] or nil
+local function resolve_thread_scope(thread, explicit_scope)
+	if explicit_scope ~= nil then
+		local scope = scope_mod.copy_and_key(explicit_scope)
 		local ok, found = pcall(db, scope, "get_thread", thread)
 		if ok and found ~= nil then
 			if agent then
 				agent:remember_scope(thread, scope)
 			end
-			return true, scope
+			return true, scope, false
+		end
+		return false, nil, false
+	end
+	local checked, matches = {}, {}
+	local function probe(scope)
+		local norm, sk = scope_mod.copy_and_key(scope)
+		if checked[sk] then
+			return
+		end
+		checked[sk] = true
+		local ok, found = pcall(db, norm, "get_thread", thread)
+		if ok and found ~= nil then
+			if agent then
+				agent:remember_scope(thread, norm)
+			end
+			matches[#matches + 1] = norm or false
 		end
 	end
-	return false, nil
+	if agent then
+		local by_scope = agent.thread_scopes[thread]
+		if by_scope ~= nil then
+			for _, cached in pairs(by_scope) do
+				probe(cached or nil)
+			end
+		end
+	end
+	local scopes = candidate_scopes()
+	for i = 1, #scopes do
+		probe(scopes[i] or nil)
+	end
+	if #matches == 0 then
+		return false, nil, false
+	end
+	if #matches > 1 then
+		return true, nil, true
+	end
+	return true, matches[1] or nil, false
 end
 
 -- reconcile_attachments removes orphaned managed files from <workspace>/attachments
--- once at startup before channels begin downloading new attachments.
+-- once during startup strictly before channels have ever started downloading.
 local function reconcile_attachments(workspace)
-	if reconciled or bcn.getenv("bcn_db") ~= "on" then
+	if channels_started or bcn.getenv("bcn_db") ~= "on" then
 		return
 	end
 	if type(workspace) ~= "string" or workspace == "" then
@@ -155,7 +176,6 @@ local function reconcile_attachments(workspace)
 		bcn.log.error("attachments reconcile cleanup failed (agent=%s): %s", id, tostring(err))
 		return
 	end
-	reconciled = true
 end
 
 local quit = bcn.quit
@@ -216,7 +236,10 @@ bcn.start({
 			wrapper_mode = values.mode
 		end
 		actor_loop:set_config(values, wrapper_dir, bcn_endpoint)
-		reconcile_attachments(values.workspace)
+		if not channels_started then
+			reconcile_attachments(values.workspace)
+			channels_started = true
+		end
 		agent:apply(values.channel or {})
 		runtimes:apply(values.harness or {}, function()
 			bcn.fork(function()
@@ -341,9 +364,9 @@ bcn.start({
 		end
 		agent:plugin(instance, address)
 	end,
-	owns = function(thread)
-		local owned = resolve_thread_scope(thread)
-		return owned
+	owns = function(thread, scope)
+		local owned, _, ambiguous = resolve_thread_scope(thread, scope)
+		return owned, ambiguous
 	end,
 	pending_contacts = function()
 		local scopes = candidate_scopes()
@@ -358,7 +381,7 @@ bcn.start({
 			if ok and type(catalog) == "table" then
 				any_ok = true
 				if catalog.targets ~= nil then
-					local sk = scope_mod.key(scope)
+					local meta_copy, sk = scope_mod.copy_and_key(scope)
 					for _, target in ipairs(catalog.targets) do
 						local key = target.thread_id or target.target
 						local skey = key ~= nil and scope_mod.scoped(sk, key) or nil
@@ -368,6 +391,11 @@ bcn.start({
 							end
 							if agent and target.thread_id ~= nil then
 								agent:remember_scope(bcn.actor.thread(target.thread_id), scope)
+							end
+							if meta_copy ~= nil then
+								target.metadata = scope_mod.copy_and_key(meta_copy)
+							else
+								target.metadata = {}
 							end
 							merged[#merged + 1] = target
 						end
@@ -382,10 +410,13 @@ bcn.start({
 		end
 		return merged
 	end,
-	review_contact = function(thread, decision)
-		local owned, scope = resolve_thread_scope(thread)
+	review_contact = function(thread, decision, explicit_scope)
+		local owned, scope, ambiguous = resolve_thread_scope(thread, explicit_scope)
+		if ambiguous then
+			bcn.error("AMBIGUOUS_THREAD", "thread exists in multiple metadata scopes; specify metadata to review it")
+		end
 		if not owned then
-			scope = nil
+			scope = explicit_scope
 		end
 		return thread_queue(scope, thread)(function()
 			local session, previous = db(scope, "review_contact", thread, decision, bcn.now())

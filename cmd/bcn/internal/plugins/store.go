@@ -91,23 +91,31 @@ func (s Store) lock() (func(), error) {
 }
 
 // Stage copies a package from r into the store, ready for Install to take.
-// It holds a per-stage file lock until Install or Discard finishes so Prune
-// never removes an actively staged archive from another process.
+// It creates the staging archive and acquires its per-stage file lock under
+// .store.lock so Prune never races with an un-locked newly created archive.
 func (s Store) Stage(r io.Reader) (*Package, error) {
 	dir := filepath.Join(s.Dir, ".staging")
+	unlock, err := s.lock()
+	if err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
+		unlock()
 		return nil, err
 	}
 	f, err := os.CreateTemp(dir, "*.zip")
 	if err != nil {
+		unlock()
 		return nil, err
 	}
 	stageLock := flock.New(f.Name() + ".lock")
 	if err := stageLock.Lock(); err != nil {
 		f.Close()
 		os.Remove(f.Name())
+		unlock()
 		return nil, err
 	}
+	unlock()
 	releaseLock := func() {
 		_ = stageLock.Unlock()
 		_ = os.Remove(stageLock.Path())
@@ -187,12 +195,13 @@ func (s Store) List() ([]Installed, error) {
 // does waits as pending until Approve. A plugin stays bound to the source and kind it
 // was first installed with.
 func (s Store) Install(pkg *Package, source string, approve bool) (Receipt, error) {
-	defer s.Discard(pkg)
 	unlock, err := s.lock()
 	if err != nil {
+		s.Discard(pkg)
 		return Receipt{}, err
 	}
 	defer unlock()
+	defer s.Discard(pkg)
 	return s.install(pkg, source, approve)
 }
 

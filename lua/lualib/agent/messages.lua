@@ -971,7 +971,7 @@ function Messages:handle_unfollow(scope, actor, req)
 	local thread_id = target.thread.id
 	self:require_in_reach(actor, thread_id, req.target)
 	require_approved(target.channel_session, req.target)
-	local session, changed, canonical_target, display_target = bcn.queue(bcn.actor.thread(thread_id))(function()
+	local session, changed, canonical_target, display_target = bcn.queue(scope_mod.scoped(scope_mod.key(scope), bcn.actor.thread(thread_id)))(function()
 		local current = self.db(scope, "resolve_target", target.canonical_target)
 		require_approved(current.channel_session, req.target)
 		if not self.db(scope, "has_inbound", bcn.actor.thread(thread_id), current.canonical_target) then

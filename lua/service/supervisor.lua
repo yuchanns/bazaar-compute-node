@@ -89,9 +89,13 @@ local function listing()
 end
 
 -- the agent that owns thread answers; the others return nothing
-local function owner(thread)
+local function owner(thread, scope)
 	for _, running in pairs(agents) do
-		if bcn.call(running.address, "owns", thread) then
+		local owned, ambiguous = bcn.call(running.address, "owns", thread, scope)
+		if ambiguous then
+			bcn.error("AMBIGUOUS_THREAD", "thread exists in multiple metadata scopes; specify metadata to review it")
+		end
+		if owned then
 			return running
 		end
 	end
@@ -284,10 +288,12 @@ local remotes = {
 			end,
 		},
 		review_contact = {
-			params = { "thread_id", "decision" },
-			fn = function(thread_id, decision)
+			params = { "thread_id", "decision", "metadata" },
+			required = 2,
+			fn = function(thread_id, decision, metadata)
+				local scope = validate_metadata(metadata)
 				local thread = bcn.actor.thread(thread_id)
-				return bcn.call(owner(thread).address, "review_contact", thread, decision)
+				return bcn.call(owner(thread, scope).address, "review_contact", thread, decision, scope)
 			end,
 		},
 		setting = {

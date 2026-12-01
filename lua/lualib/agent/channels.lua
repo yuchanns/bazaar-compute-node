@@ -613,7 +613,7 @@ function Channels:accept(inbound, connection)
 	}
 	connection.received_at_ms = message.received_at_ms
 	local thread = bcn.actor.thread(message.thread_id)
-	local recorded = bcn.queue(thread)(self.record, self, scope, message)
+	local recorded = bcn.queue(scope_mod.scoped(scope_mod.key(scope), thread))(self.record, self, scope, message)
 	if recorded ~= nil then
 		self:remember_scope(thread, scope)
 	end
