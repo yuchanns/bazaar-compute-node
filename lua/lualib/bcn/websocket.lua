@@ -8,8 +8,11 @@ local websocket = {}
 
 -- websocket.connect(url, {headers, timeout_ms}) opens a connection.
 function websocket.connect(url, opts)
-	opts = opts or {}
-	local id = io.open("websocket.connect", { url = url, headers = opts.headers, timeout_ms = opts.timeout_ms })
+	local id = io.open("websocket.connect", {
+		url = url,
+		headers = opts and opts.headers or nil,
+		timeout_ms = opts and opts.timeout_ms or nil,
+	})
 	return setmetatable({ id = id }, Socket)
 end
 

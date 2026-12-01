@@ -2,6 +2,7 @@
 -- the safe part of Lua, the plugin template and the host modules its grant allows;
 -- the node's own services and libraries stay out of reach.
 local bcn = require "bcn"
+local audit_core = require "bcn.audit.core"
 local sandbox = require "bcn.sandbox"
 
 local id = ...
@@ -88,12 +89,13 @@ for _, name in ipairs {
 end
 env._G = env
 env._VERSION = _VERSION
-function env.print(...)
-	local parts = table.pack(...)
-	for i = 1, parts.n do
-		parts[i] = tostring(parts[i])
+if bcn.log.enabled("info") then
+	function env.print(...)
+		local info = debug.getinfo(2, "Sl")
+		audit_core.print(SERVICE_NAME, info and info.short_src or "", info and info.currentline or 0, ...)
 	end
-	bcn.log.info(table.concat(parts, "\t", 1, parts.n))
+else
+	function env.print() end
 end
 
 local function run(path, ...)

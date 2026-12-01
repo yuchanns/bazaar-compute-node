@@ -78,6 +78,12 @@ func MarkArray(s *moelua.State, tbl *moelua.Table) error {
 	return tbl.SetMetatable(mt)
 }
 
+// IsArray reports whether tbl was marked as a JSON array by MarkArray.
+func IsArray(s *moelua.State, tbl *moelua.Table) bool {
+	mt, want := tbl.Metatable(), s.GetMetatableByName(ArrayMetatableName)
+	return mt != nil && want != nil && mt.Raw() == want.Raw()
+}
+
 // Arg returns args[idx], or nil past the end.
 func Arg(args []moelua.Value, idx int) moelua.Value {
 	if idx < 0 || idx >= len(args) {

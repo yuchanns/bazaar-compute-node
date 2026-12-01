@@ -20,6 +20,10 @@ import (
 // ServiceName is the native service that registers itself as .audit.
 const ServiceName = "bcn_audit"
 
+// CoreModule is required by bcn.lua and plugin.lua to push audit events and logs
+// directly to .audit as typed messages without Lua JSON encoding or c.pack.
+const CoreModule = "bcn.audit.core"
+
 const extKey = "bcn.audit"
 
 // Error marks an event as a failure.
@@ -45,6 +49,12 @@ type (
 		address uint32
 		cancel  bool
 	}
+	logEntry struct {
+		level     slog.Level
+		publisher string
+		message   string
+		source    string
+	}
 )
 
 type service struct {
@@ -55,11 +65,14 @@ type service struct {
 	subscribers map[uint32]struct{}
 }
 
-// Contrib provides the .audit service, which writes to logger.
+// Contrib provides the .audit service, which writes to logger, and the bcn.audit.core preload.
 func Contrib(logger *slog.Logger) *contrib.Contrib {
-	return contrib.New("audit", contrib.WithService(ServiceName, func() runtime.ServiceHandler {
-		return &service{logger: logger}
-	}))
+	return contrib.New("audit",
+		contrib.WithService(ServiceName, func() runtime.ServiceHandler {
+			return &service{logger: logger}
+		}),
+		contrib.WithPreload(CoreModule, newPreload(logger)),
+	)
 }
 
 func (s *service) Init(actor *runtime.Actor, _ string) error {
@@ -75,6 +88,8 @@ func (s *service) Dispatch(actor *runtime.Actor, msg *runtime.Message) error {
 	switch p := msg.Payload.(type) {
 	case publish:
 		s.publish(actor, Event(p))
+	case logEntry:
+		s.logger.Log(context.Background(), p.level, p.message, "publisher", p.publisher, "source", p.source)
 	case subscribe:
 		s.subscribe(p)
 	default:
@@ -195,6 +210,14 @@ func From(node *runtime.Node) (*Audit, bool) {
 // Publish records ev.
 func (a *Audit) Publish(ev Event) {
 	a.node.PushTypedMessage(a.handle, runtime.Message{Type: runtime.PTypeClient, Payload: publish(ev)})
+}
+
+// Log writes a service log entry through the .audit mailbox.
+func (a *Audit) Log(lvl slog.Level, publisher, message, source string) {
+	a.node.PushTypedMessage(a.handle, runtime.Message{
+		Type:    runtime.PTypeClient,
+		Payload: logEntry{level: lvl, publisher: publisher, message: message, source: source},
+	})
 }
 
 // Subscribe delivers audit(record) to address for every event; cancel stops it.

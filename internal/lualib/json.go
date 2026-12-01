@@ -83,7 +83,7 @@ func (j luaJSON) table(enc *jsontext.Encoder, tbl *moelua.Table) error {
 	if err != nil {
 		return err
 	}
-	if (sequence && len(fields) > 0 && int64(len(fields)) == n) || isArray(j.s, tbl) {
+	if (sequence && len(fields) > 0 && int64(len(fields)) == n) || IsArray(j.s, tbl) {
 		if err := enc.WriteToken(jsontext.BeginArray); err != nil {
 			return err
 		}
@@ -107,11 +107,6 @@ func (j luaJSON) table(enc *jsontext.Encoder, tbl *moelua.Table) error {
 		}
 	}
 	return enc.WriteToken(jsontext.EndObject)
-}
-
-func isArray(s *moelua.State, tbl *moelua.Table) bool {
-	mt, want := tbl.Metatable(), s.GetMetatableByName(ArrayMetatableName)
-	return mt != nil && want != nil && mt.Raw() == want.Raw()
 }
 
 // UnmarshalJSONFrom builds the Lua value: arrays come back array-marked, null as

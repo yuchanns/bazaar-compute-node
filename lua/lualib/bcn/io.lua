@@ -41,12 +41,27 @@ function io.event(id, kind, ...)
 	end
 	local q = h.queues[kind]
 	if not q then
-		q = { head = 1, tail = 0 }
+		q = { head = 1, tail = 0, n = {}, v1 = {}, v2 = {} }
 		h.queues[kind] = q
 	end
 	local tail = q.tail + 1
 	q.tail = tail
-	q[tail] = table.pack(...)
+	local argc = select("#", ...)
+	q.n[tail] = argc
+	if argc == 1 then
+		q.v1[tail] = ...
+	elseif argc == 2 then
+		local a, b = ...
+		q.v1[tail] = a
+		q.v2[tail] = b
+	elseif argc > 2 then
+		local extra = q.extra
+		if not extra then
+			extra = {}
+			q.extra = extra
+		end
+		extra[tail] = table.pack(...)
+	end
 	local co = h.waiting[kind]
 	if co then
 		h.waiting[kind] = nil
@@ -72,14 +87,44 @@ function io.next(id, kind)
 		local q = h.queues[kind]
 		if q and q.head <= q.tail then
 			local head = q.head
-			local e = q[head]
-			q[head] = nil
-			if head == q.tail then
-				q.head, q.tail = 1, 0
+			local argc = q.n[head]
+			q.n[head] = nil
+			if argc == 0 then
+				if head == q.tail then
+					q.head, q.tail = 1, 0
+				else
+					q.head = head + 1
+				end
+				return
+			elseif argc == 1 then
+				local a = q.v1[head]
+				q.v1[head] = nil
+				if head == q.tail then
+					q.head, q.tail = 1, 0
+				else
+					q.head = head + 1
+				end
+				return a
+			elseif argc == 2 then
+				local a, b = q.v1[head], q.v2[head]
+				q.v1[head], q.v2[head] = nil, nil
+				if head == q.tail then
+					q.head, q.tail = 1, 0
+				else
+					q.head = head + 1
+				end
+				return a, b
 			else
-				q.head = head + 1
+				local extra = q.extra
+				local e = extra[head]
+				extra[head] = nil
+				if head == q.tail then
+					q.head, q.tail = 1, 0
+				else
+					q.head = head + 1
+				end
+				return table.unpack(e, 1, e.n)
 			end
-			return table.unpack(e, 1, e.n)
 		end
 		h.waiting[kind] = co
 		spacenet.wait(co)

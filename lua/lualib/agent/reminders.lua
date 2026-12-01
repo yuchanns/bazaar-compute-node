@@ -44,34 +44,45 @@ end
 
 local function copy_table(t)
 	local out = {}
-	for k, v in pairs(t or {}) do
-		out[k] = v
+	if t ~= nil then
+		for k, v in pairs(t) do
+			out[k] = v
+		end
 	end
 	return out
 end
 
-local function is_id_error(msg)
-	local lowered = tostring(msg):lower()
-	return lowered:find("id reference", 1, true) ~= nil or lowered:find("uuid", 1, true) ~= nil
-end
-
-local schedule_error_codes = {
-	{ "title", "REMINDER_TITLE_REQUIRED" },
-	{ "timezone", "REMINDER_TIMEZONE_INVALID" },
-	{ "repeat", "REMINDER_REPEAT_INVALID" },
-	{ "weekday", "REMINDER_REPEAT_INVALID" },
-	{ "id reference", "REMINDER_ANCHOR_NOT_FOUND" },
-	{ "uuid", "REMINDER_ANCHOR_NOT_FOUND" },
-}
-
-local function schedule_error_code(msg)
-	local lowered = tostring(msg):lower()
-	for _, pair in ipairs(schedule_error_codes) do
-		if lowered:find(pair[1], 1, true) ~= nil then
-			return pair[2]
+local function trim_ascii_ws(s, i, j)
+	while i <= j do
+		local b = string.byte(s, i)
+		if b == 32 or (b >= 9 and b <= 13) then
+			i = i + 1
+		else
+			break
 		end
 	end
-	return "REMINDER_TIME_REQUIRED"
+	while j >= i do
+		local b = string.byte(s, j)
+		if b == 32 or (b >= 9 and b <= 13) then
+			j = j - 1
+		else
+			break
+		end
+	end
+	if i > j then
+		return ""
+	end
+	if i == 1 and j == #s then
+		return s
+	end
+	return string.sub(s, i, j)
+end
+
+local function compare_wake(a, b)
+	if a.thread_id ~= b.thread_id then
+		return a.thread_id < b.thread_id
+	end
+	return (a.seq or 0) < (b.seq or 0)
 end
 
 local function serialize_reminder(r)
@@ -162,7 +173,10 @@ function Reminders:resolve_anchor(scope, actor, message_id)
 	for _, thread in ipairs(self:threads_in_reach(scope, actor)) do
 		local ok, anchor = pcall(self.msg_db, scope, "resolve_message", thread, message_id, "inbound", false)
 		if not ok then
-			fail("REMINDER_ANCHOR_NOT_FOUND", tostring(anchor))
+			if type(anchor) == "table" and anchor.code == "REMINDER_ID_INVALID" then
+				fail("REMINDER_ANCHOR_NOT_FOUND", anchor.message)
+			end
+			error(anchor, 0)
 		end
 		if anchor ~= nil then
 			return thread, anchor
@@ -175,7 +189,10 @@ function Reminders:resolve_reminder(scope, actor, reminder_id)
 	for _, thread in ipairs(self:threads_in_reach(scope, actor)) do
 		local ok, r = pcall(self.rem_db, scope, "get", self.actor, thread, reminder_id)
 		if not ok then
-			fail("REMINDER_NOT_FOUND", tostring(r))
+			if type(r) == "table" and r.code == "REMINDER_ID_INVALID" then
+				fail("REMINDER_NOT_FOUND", r.message)
+			end
+			error(r, 0)
 		end
 		if r ~= nil then
 			return thread, r
@@ -205,8 +222,11 @@ local function parse_listed_statuses(all_flag, status_text)
 		return { "fired", "scheduled" }
 	end
 	local seen, out = {}, {}
-	for part in (status_text .. ","):gmatch("([^,]*),") do
-		local trimmed = part:match("^%s*(.-)%s*$")
+	local pos, len = 1, #status_text
+	while pos <= len + 1 do
+		local comma = string.find(status_text, ",", pos, true)
+		local stop = comma and (comma - 1) or len
+		local trimmed = trim_ascii_ws(status_text, pos, stop)
 		if trimmed ~= "" then
 			if not valid_statuses[trimmed] then
 				fail("INVALID_COMMAND", "invalid Reminder status list: " .. status_text)
@@ -216,11 +236,17 @@ local function parse_listed_statuses(all_flag, status_text)
 				out[#out + 1] = trimmed
 			end
 		end
+		if not comma then
+			break
+		end
+		pos = comma + 1
 	end
 	if #out == 0 then
 		fail("INVALID_COMMAND", "--status must contain at least one Reminder status")
 	end
-	table.sort(out)
+	if #out > 1 then
+		table.sort(out)
+	end
 	return out
 end
 
@@ -239,9 +265,9 @@ function Reminders:handle_schedule(scope, actor, req, now_ms)
 	if canonical_msg_id == nil then
 		fail("REMINDER_ANCHOR_NOT_FOUND", id_err)
 	end
-	local sched, sched_err = core.resolve_schedule(now_ms, req.delay_seconds, req.fire_at, req.repeat_rule, req.timezone)
+	local sched, sched_err, sched_code = core.resolve_schedule(now_ms, req.delay_seconds, req.fire_at, req.repeat_rule, req.timezone)
 	if sched == nil then
-		fail(schedule_error_code(sched_err), sched_err)
+		fail(sched_code or "REMINDER_TIME_REQUIRED", sched_err)
 	end
 	local owner_thread, anchor = self:resolve_anchor(scope, actor, canonical_msg_id)
 	local saved = bcn.queue(owner_thread)(function()
@@ -271,8 +297,10 @@ function Reminders:handle_list(scope, actor, req)
 	local listed = {}
 	for _, thread in ipairs(self:threads_in_reach(scope, actor)) do
 		local items = self.rem_db(scope, "list", self.actor, thread, statuses)
-		for _, r in ipairs(items or {}) do
-			listed[#listed + 1] = serialize_reminder(r)
+		if items ~= nil then
+			for _, r in ipairs(items) do
+				listed[#listed + 1] = serialize_reminder(r)
+			end
 		end
 	end
 	return { ok = true, result = { reminders = listed } }
@@ -283,9 +311,9 @@ function Reminders:handle_snooze(scope, actor, req, now_ms)
 	if canonical_id == nil then
 		fail("REMINDER_NOT_FOUND", id_err)
 	end
-	local dur, dur_err = core.parse_duration(req.by)
+	local dur, dur_err, dur_code = core.parse_duration(req.by)
 	if dur == nil then
-		fail(is_id_error(dur_err) and "REMINDER_NOT_FOUND" or "INVALID_COMMAND", dur_err)
+		fail(dur_code or "INVALID_COMMAND", dur_err)
 	end
 	local owner_thread = self:resolve_reminder(scope, actor, canonical_id)
 	local updated, anchor = bcn.queue(owner_thread)(function()
@@ -481,111 +509,106 @@ function Reminders:handle_due(snapshots, scope)
 	error(result, 0)
 end
 
+local function fire_due_item(self, scope, thread, snap, to_wake)
+	local owned = self.rem_db(scope, "get_owned", self.actor, thread, snap.reminder_id)
+	if owned == nil then
+		return 1
+	end
+	local current = owned.reminder
+	if current.state ~= "scheduled"
+		or current.revision ~= snap.revision
+		or current.next_fire_at_ms ~= snap.next_fire_at_ms then
+		return 1
+	end
+	local scheduled_for_ms = current.next_fire_at_ms
+	if scheduled_for_ms == nil then
+		return 1
+	end
+	local fired_at_ms = bcn.now()
+	if fired_at_ms < scheduled_for_ms or fired_at_ms < current.updated_at_ms then
+		return 0
+	end
+	local next_fire_at_ms = nil
+	if current.repeat_rule ~= nil then
+		local next_ms = core.next_recurrence_ms(scheduled_for_ms, current.repeat_rule, current.timezone)
+		if next_ms == nil then
+			self:cancel_unusable(scope, current, "reminder recurrence is invalid", fired_at_ms)
+			return 1
+		end
+		next_fire_at_ms = next_ms
+	end
+	local anchor = self.msg_db(scope, "resolve_message", thread, current.anchor_message_id, "inbound", false)
+	if anchor == nil then
+		self:cancel_unusable(scope, current, "reminder anchor is missing", fired_at_ms)
+		return 1
+	end
+	local fired = copy_table(current)
+	fired.state = current.repeat_rule ~= nil and "scheduled" or "fired"
+	fired.next_fire_at_ms = next_fire_at_ms
+	fired.revision = current.revision + 1
+	fired.last_occurrence_no = current.last_occurrence_no + 1
+	fired.updated_at_ms = fired_at_ms
+	fired.last_fired_at_ms = fired_at_ms
+	local body, body_err = core.render_fire_body(
+		fired.reminder_id, fired.title, fired.repeat_rule, anchor.target, next_fire_at_ms)
+	if body == nil then
+		self:cancel_unusable(scope, current, "reminder body could not be rendered: " .. tostring(body_err), fired_at_ms)
+		return 1
+	end
+	local system_message = {
+		direction = "inbound",
+		seq = 0,
+		message_id = bcn.uuid.v7(),
+		thread_id = current.owner_thread_id,
+		channel_session_id = anchor.channel_session_id,
+		channel = anchor.channel,
+		provider_thread_id = anchor.provider_thread_id,
+		received_at_ms = fired_at_ms,
+		sender = { name = "system" },
+		message_type = "text",
+		target = anchor.target,
+		target_kind = anchor.target_kind,
+		body = body,
+		mentions_agent = false,
+		notifies_runtime = true,
+		metadata = {
+			sender_kind = "system",
+			system_message_kind = "reminder",
+			reminder_id = current.reminder_id,
+		},
+	}
+	local materialized = self.rem_db(scope, "materialize_message", current.revision, self.actor, fired, system_message)
+	if materialized == nil then
+		return 1
+	end
+	self:append_audit("reminder.fired", "completed", fired, anchor,
+		{ scheduled_for_ms = scheduled_for_ms }, nil, nil, materialized.message_id)
+	to_wake[#to_wake + 1] = materialized
+	return 1
+end
+
 function Reminders:handle_due_inner(snapshots, scope)
 	local to_wake = {}
 	local advanced = 0
-	for _, item in ipairs(snapshots or {}) do
-		local snap = item.reminder
-		if type(snap) == "table" and type(snap.owner_thread_id) == "string" then
-			local thread = bcn.actor.thread(snap.owner_thread_id)
-			self.channels:remember_scope(thread, scope)
-			local ok, err = pcall(function()
-				bcn.queue(thread)(function()
-					local owned = self.rem_db(scope, "get_owned", self.actor, thread, snap.reminder_id)
-					if owned == nil then
-						advanced = advanced + 1
-						return
-					end
-					local current = owned.reminder
-					if current.state ~= "scheduled"
-						or current.revision ~= snap.revision
-						or current.next_fire_at_ms ~= snap.next_fire_at_ms then
-						advanced = advanced + 1
-						return
-					end
-					local scheduled_for_ms = current.next_fire_at_ms
-					if scheduled_for_ms == nil then
-						advanced = advanced + 1
-						return
-					end
-					local fired_at_ms = bcn.now()
-					if fired_at_ms < scheduled_for_ms or fired_at_ms < current.updated_at_ms then
-						return
-					end
-					local next_fire_at_ms = nil
-					if current.repeat_rule ~= nil then
-						local next_ms, rec_err = core.next_recurrence_ms(scheduled_for_ms, current.repeat_rule, current.timezone)
-						if next_ms == nil then
-							self:cancel_unusable(scope, current, "reminder recurrence is invalid", fired_at_ms)
-							advanced = advanced + 1
-							return
-						end
-						next_fire_at_ms = next_ms
-					end
-					local anchor = self.msg_db(scope, "resolve_message", thread, current.anchor_message_id, "inbound", false)
-					if anchor == nil then
-						self:cancel_unusable(scope, current, "reminder anchor is missing", fired_at_ms)
-						advanced = advanced + 1
-						return
-					end
-					local fired = copy_table(current)
-					fired.state = current.repeat_rule ~= nil and "scheduled" or "fired"
-					fired.next_fire_at_ms = next_fire_at_ms
-					fired.revision = current.revision + 1
-					fired.last_occurrence_no = current.last_occurrence_no + 1
-					fired.updated_at_ms = fired_at_ms
-					fired.last_fired_at_ms = fired_at_ms
-					local body, body_err = core.render_fire_body(
-						fired.reminder_id, fired.title, fired.repeat_rule, anchor.target, next_fire_at_ms)
-					if body == nil then
-						self:cancel_unusable(scope, current, "reminder body could not be rendered: " .. tostring(body_err), fired_at_ms)
-						advanced = advanced + 1
-						return
-					end
-					local system_message = {
-						direction = "inbound",
-						seq = 0,
-						message_id = bcn.uuid.v7(),
-						thread_id = current.owner_thread_id,
-						channel_session_id = anchor.channel_session_id,
-						channel = anchor.channel,
-						provider_thread_id = anchor.provider_thread_id,
-						received_at_ms = fired_at_ms,
-						sender = { name = "system" },
-						message_type = "text",
-						target = anchor.target,
-						target_kind = anchor.target_kind,
-						body = body,
-						mentions_agent = false,
-						notifies_runtime = true,
-						metadata = {
-							sender_kind = "system",
-							system_message_kind = "reminder",
-							reminder_id = current.reminder_id,
-						},
-					}
-					local materialized = self.rem_db(scope, "materialize_message", current.revision, self.actor, fired, system_message)
-					advanced = advanced + 1
-					if materialized == nil then
-						return
-					end
-					self:append_audit("reminder.fired", "completed", fired, anchor,
-						{ scheduled_for_ms = scheduled_for_ms }, nil, nil, materialized.message_id)
-					to_wake[#to_wake + 1] = materialized
-				end)
-			end)
-			if not ok then
-				bcn.log.error("reminder fire failed (agent=%s reminder=%s): %s",
-					self.agent.id, tostring(snap.reminder_id), tostring(err))
+	if snapshots ~= nil then
+		for _, item in ipairs(snapshots) do
+			local snap = item.reminder
+			if type(snap) == "table" and type(snap.owner_thread_id) == "string" then
+				local thread = bcn.actor.thread(snap.owner_thread_id)
+				self.channels:remember_scope(thread, scope)
+				local ok, delta = pcall(bcn.queue(thread), fire_due_item, self, scope, thread, snap, to_wake)
+				if ok then
+					advanced = advanced + delta
+				else
+					bcn.log.error("reminder fire failed (agent=%s reminder=%s): %s",
+						self.agent.id, tostring(snap.reminder_id), tostring(delta))
+				end
 			end
 		end
 	end
-	table.sort(to_wake, function(a, b)
-		if a.thread_id ~= b.thread_id then
-			return a.thread_id < b.thread_id
-		end
-		return (a.seq or 0) < (b.seq or 0)
-	end)
+	if #to_wake > 1 then
+		table.sort(to_wake, compare_wake)
+	end
 	for _, message in ipairs(to_wake) do
 		local ok, err = pcall(self.channels.wake, message, nil, nil, scope)
 		if not ok then

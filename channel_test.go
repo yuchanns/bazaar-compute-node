@@ -725,6 +725,33 @@ bcn.start({
 		end)
 		return ok, tostring(err), part_calls, table.concat(cb_released, ",")
 	end,
+	run_bcn_error = function()
+		local ch = {
+			prepare = function()
+				bcn.error("CHANNEL_STOPPING", "Channel is stopping")
+			end,
+			part = function() end,
+			release = function() end,
+		}
+		local receipt = sender.send(ch, { body = "hi" }, {
+			timeout = 100, max_attempts = 1, initial_backoff = 10, maximum_backoff = 10,
+		})
+		local detail = receipt.receipt and receipt.receipt.error or {}
+		return receipt.status, receipt.error_kind, detail.phase, detail.delivery, detail.retryable
+	end,
+	run_timeout_string_error = function()
+		local ch = {
+			prepare = function()
+				error("timeout", 0)
+			end,
+			part = function() end,
+			release = function() end,
+		}
+		local receipt = sender.send(ch, { body = "hi" }, {
+			timeout = 100, max_attempts = 1, initial_backoff = 10, maximum_backoff = 10,
+		})
+		return receipt.status, receipt.error_kind
+	end,
 }, function()
 	bcn.launch("bcn_timer")
 	bcn.launch("bcn_audit")
@@ -766,6 +793,20 @@ end)
 	}
 	if cbRes[0] != false || !strings.Contains(cbRes[1].(string), "persist failed") || cbRes[2] != int64(1) || cbRes[3] != "send-cb-err" {
 		t.Fatalf("run_callback_error = %v", cbRes)
+	}
+	bcnErrRes, err := callProbe("run_bcn_error")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bcnErrRes[0] != "failed" || bcnErrRes[1] != "channel_error" || bcnErrRes[2] != "prepare" || bcnErrRes[3] != "not_sent" || bcnErrRes[4] != false {
+		t.Fatalf("run_bcn_error = %v", bcnErrRes)
+	}
+	timeoutStrRes, err := callProbe("run_timeout_string_error")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if timeoutStrRes[0] != "failed" || timeoutStrRes[1] != "channel_error" {
+		t.Fatalf("run_timeout_string_error = %v", timeoutStrRes)
 	}
 }
 

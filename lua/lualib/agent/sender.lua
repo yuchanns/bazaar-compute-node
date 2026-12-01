@@ -4,6 +4,8 @@
 local bcn = require "bcn"
 
 local sender = {}
+local TIMEOUT = {}
+local EMPTY = {}
 
 -- 0.3's ChannelRetryPolicy, in milliseconds.
 sender.policy = { timeout = 30000, max_attempts = 3, initial_backoff = 250, maximum_backoff = 4000 }
@@ -12,13 +14,13 @@ local function detail(kind, message, phase, delivery, retryable)
 	return { kind = kind, message = message, phase = phase, delivery = delivery, retryable = retryable }
 end
 
-local function within(ms, on_late, fn, ...)
-	local args = table.pack(...)
-	local done, waiting, result = false, false, nil
+local function within_call(ms, on_late, late_ctx, fn, a1, a2, a3, a4)
+	local done, waiting = false, false
+	local ok, v1, v2
 	local co = coroutine.running()
 	local deadline = bcn.timeout(ms, function()
 		if not done then
-			done, result = true, table.pack(false, "timeout")
+			done, ok, v1 = true, false, TIMEOUT
 			if waiting then
 				waiting = false
 				bcn.wakeup(co)
@@ -27,15 +29,15 @@ local function within(ms, on_late, fn, ...)
 	end)
 	if not done then
 		bcn.fork(function()
-			local r = table.pack(pcall(fn, table.unpack(args, 1, args.n)))
+			local call_ok, r1, r2 = pcall(fn, a1, a2, a3, a4)
 			if not done then
-				done, result = true, r
+				done, ok, v1, v2 = true, call_ok, r1, r2
 				if waiting then
 					waiting = false
 					bcn.wakeup(co)
 				end
-			elseif on_late then
-				pcall(on_late, table.unpack(r, 1, r.n))
+			elseif on_late ~= nil then
+				pcall(on_late, late_ctx, call_ok, r1, r2)
 			end
 		end)
 		if not done then
@@ -44,22 +46,62 @@ local function within(ms, on_late, fn, ...)
 		end
 	end
 	deadline.cancel()
-	return table.unpack(result, 1, result.n)
+	return ok, v1, v2
 end
 
 -- within runs fn(...) in its own coroutine and returns its pcall results, or false and
 -- a timeout once ms have passed, as 0.3's wait_for on the timer.
 function sender.within(ms, fn, ...)
-	return within(ms, nil, fn, ...)
+	local args = select("#", ...) > 0 and table.pack(...) or nil
+	local done, waiting, timed_out, result = false, false, false, nil
+	local co = coroutine.running()
+	local deadline = bcn.timeout(ms, function()
+		if not done then
+			done, timed_out = true, true
+			if waiting then
+				waiting = false
+				bcn.wakeup(co)
+			end
+		end
+	end)
+	if not done then
+		bcn.fork(function()
+			local r
+			if args ~= nil then
+				r = table.pack(pcall(fn, table.unpack(args, 1, args.n)))
+			else
+				r = table.pack(pcall(fn))
+			end
+			if not done then
+				done, result = true, r
+				if waiting then
+					waiting = false
+					bcn.wakeup(co)
+				end
+			end
+		end)
+		if not done then
+			waiting = true
+			bcn.wait(co)
+		end
+	end
+	deadline.cancel()
+	if timed_out then
+		return false, "timeout"
+	end
+	return table.unpack(result, 1, result.n)
 end
 
 -- failure is 0.3's _error: what went wrong at phase, as an error detail.
 local function failure(cause, phase, delivery)
-	if type(cause) == "table" then
-		return cause
-	end
-	if cause == "timeout" then
+	if cause == TIMEOUT then
 		return detail("channel_timeout", "channel operation timed out", phase, delivery, true)
+	end
+	if type(cause) == "table" then
+		if cause.kind ~= nil then
+			return cause
+		end
+		return detail("channel_error", tostring(cause.message or cause), phase, delivery, false)
 	end
 	return detail("channel_error", tostring(cause), phase, delivery, false)
 end
@@ -76,6 +118,22 @@ local function accepted_status(status)
 	return status == "confirmed" or status == "queued"
 end
 
+local release_guard_mt = {
+	__close = function(self)
+		if self.id ~= nil then
+			local id = self.id
+			self.id = nil
+			pcall(self.channel.release, self.channel, id)
+		end
+	end,
+}
+
+local function release_late_prepare(channel, late_ok, late_id)
+	if late_ok and late_id ~= nil then
+		channel:release(late_id)
+	end
+end
+
 -- send(channel, request, policy, on_message) delivers request through channel, a table
 -- with prepare(request), part(send_id, index, attempt) and release(send_id) that each
 -- return their values or nil and an error detail. It is 0.3's ChannelSender.send and
@@ -84,34 +142,23 @@ function sender.send(channel, request, policy, on_message)
 	policy = policy or sender.policy
 	local records, accepted = {}, {}
 	local err, terminal
-	local prepared_id, parts
-	local release_guard <close> = setmetatable({}, {
-		__close = function()
-			if prepared_id ~= nil then
-				local id = prepared_id
-				prepared_id = nil
-				pcall(channel.release, channel, id)
-			end
-		end,
-	})
-	local ok, first, second = within(policy.timeout, function(late_ok, late_id)
-		if late_ok and late_id ~= nil then
-			channel:release(late_id)
-		end
-	end, channel.prepare, channel, request)
+	local parts
+	local release_guard <close> = setmetatable({ channel = channel, id = nil }, release_guard_mt)
+	local ok, first, second = within_call(policy.timeout, release_late_prepare, channel, channel.prepare, channel, request)
 	if not ok then
 		err = failure(first, "prepare", "not_sent")
-		parts = {}
+		parts = EMPTY
 	elseif first == nil then
 		err = failure(second, "prepare", "not_sent")
-		parts = {}
+		parts = EMPTY
 	else
-		prepared_id = first
-		parts = second or {}
+		release_guard.id = first
+		parts = second or EMPTY
 	end
 	if err == nil and #parts == 0 then
 		err = detail("channel_error", "channel prepared no delivery operations", "prepare", "not_sent", false)
 	end
+	local prepared_id = release_guard.id
 	for index, part in ipairs(parts) do
 		local id = bcn.uuid.v7()
 		local attempts = {}
@@ -121,7 +168,7 @@ function sender.send(channel, request, policy, on_message)
 		local kind = part.message ~= nil and "message" or "upload"
 		for number = 1, policy.max_attempts do
 			local attempt = { id = id, number = number, timeout_ms = policy.timeout }
-			local called, result, problem = sender.within(policy.timeout, channel.part, channel, prepared_id, index, attempt)
+			local called, result, problem = within_call(policy.timeout, nil, nil, channel.part, channel, prepared_id, index, attempt)
 			local cause
 			if not called then
 				cause = result
@@ -179,13 +226,13 @@ function sender.send(channel, request, policy, on_message)
 			end
 		end
 	end
-	if prepared_id ~= nil then
-		local id = prepared_id
-		prepared_id = nil
+	if release_guard.id ~= nil then
+		local id = release_guard.id
+		release_guard.id = nil
 		channel:release(id)
 	end
 	local last = terminal or accepted[#accepted]
-	local metadata = last and copy(last.receipt or {}) or {}
+	local metadata = (last ~= nil and last.receipt ~= nil) and copy(last.receipt) or {}
 	metadata.parts = records
 	local status
 	if err ~= nil then

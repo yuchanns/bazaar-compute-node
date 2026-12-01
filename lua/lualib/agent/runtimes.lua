@@ -219,33 +219,32 @@ function Runtimes:select(binding, exclude)
 		and (binding.runtime.banned_until_ms or 0) <= now_ms then
 		return binding.runtime
 	end
-	local candidates = {}
+	local best_unbanned = nil
+	local best_banned = nil
 	for _, runtime in pairs(self.runtimes) do
 		if runtime.state == "running" and (exclude == nil or not exclude[runtime]) then
-			candidates[#candidates + 1] = runtime
+			local banned_until = runtime.banned_until_ms or 0
+			if banned_until <= now_ms then
+				if best_unbanned == nil
+					or runtime.priority < best_unbanned.priority
+					or (runtime.priority == best_unbanned.priority and runtime.key < best_unbanned.key) then
+					best_unbanned = runtime
+				end
+			elseif best_unbanned == nil then
+				if best_banned == nil then
+					best_banned = runtime
+				else
+					local prev_ban = best_banned.banned_until_ms or 0
+					if banned_until < prev_ban
+						or (banned_until == prev_ban and (runtime.priority < best_banned.priority
+							or (runtime.priority == best_banned.priority and runtime.key < best_banned.key))) then
+						best_banned = runtime
+					end
+				end
+			end
 		end
 	end
-	if #candidates == 0 then
-		return nil
-	end
-	table.sort(candidates, function(a, b)
-		if a.priority ~= b.priority then
-			return a.priority < b.priority
-		end
-		return a.key < b.key
-	end)
-	for _, runtime in ipairs(candidates) do
-		if (runtime.banned_until_ms or 0) <= now_ms then
-			return runtime
-		end
-	end
-	local soonest = candidates[1]
-	for i = 2, #candidates do
-		if (candidates[i].banned_until_ms or 0) < (soonest.banned_until_ms or 0) then
-			soonest = candidates[i]
-		end
-	end
-	return soonest
+	return best_unbanned or best_banned
 end
 
 return runtimes

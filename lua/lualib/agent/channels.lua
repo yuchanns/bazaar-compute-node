@@ -7,6 +7,18 @@ local bcn = require "bcn"
 local sender = require "agent.sender"
 
 local channels = {}
+local EMPTY = {}
+
+local function by_priority_key(a, b)
+	if a.priority ~= b.priority then
+		return a.priority < b.priority
+	end
+	return a.key < b.key
+end
+
+local function by_priority(a, b)
+	return a.priority < b.priority
+end
 
 -- handle is an address as bcn.caller() gives it: .plugins answers ":0000001a".
 local function handle(address)
@@ -26,22 +38,41 @@ local function push_buffer(buf, msg)
 	buf[tail] = msg
 end
 
+local function scope_equal(cached, scope)
+	local count = 0
+	for k, v in pairs(scope) do
+		local ks = type(k) == "string" and k or tostring(k)
+		local vs = type(v) == "string" and v or tostring(v)
+		if cached[ks] ~= vs then
+			return false
+		end
+		count = count + 1
+	end
+	for _ in pairs(cached) do
+		count = count - 1
+	end
+	return count == 0
+end
+
 local function scope_key(scope)
 	if type(scope) ~= "table" or next(scope) == nil then
 		return nil, ""
 	end
 	local keys, copy = {}, {}
 	for k, v in pairs(scope) do
-		local ks, vs = tostring(k), tostring(v)
+		local ks = type(k) == "string" and k or tostring(k)
+		local vs = type(v) == "string" and v or tostring(v)
 		keys[#keys + 1] = ks
 		copy[ks] = vs
 	end
-	table.sort(keys)
-	local parts = {}
-	for i = 1, #keys do
-		parts[i] = keys[i] .. "=" .. copy[keys[i]]
+	if #keys > 1 then
+		table.sort(keys)
 	end
-	return copy, table.concat(parts, "\0")
+	for i = 1, #keys do
+		local ks = keys[i]
+		keys[i] = ks .. "=" .. copy[ks]
+	end
+	return copy, table.concat(keys, "\0")
 end
 
 local Channels = {}
@@ -67,12 +98,26 @@ function channels.new(agent, db)
 end
 
 function Channels:remember_scope(thread, scope)
-	local copy, key = scope_key(scope)
-	if thread ~= nil then
-		self.thread_scopes[thread] = copy or false
+	if type(scope) ~= "table" or next(scope) == nil then
+		if thread ~= nil then
+			self.thread_scopes[thread] = false
+		end
+		return
 	end
-	if copy ~= nil then
-		self.scopes[key] = copy
+	if thread ~= nil then
+		local cached = self.thread_scopes[thread]
+		if type(cached) == "table" and scope_equal(cached, scope) then
+			return
+		end
+	end
+	local copy, key = scope_key(scope)
+	local canonical = self.scopes[key]
+	if canonical == nil then
+		canonical = copy
+		self.scopes[key] = canonical
+	end
+	if thread ~= nil then
+		self.thread_scopes[thread] = canonical
 	end
 end
 
@@ -241,17 +286,20 @@ end
 
 -- running picks the connection of kind whose bot is identity, as routing.py's select.
 function Channels:select(kind, identity, allow_draining)
-	local matches = {}
+	local match = nil
 	for _, connection in pairs(self.connections) do
 		if (connection.state == "running" or allow_draining) and connection.kind == kind
 			and connection.identity and connection.identity.id == identity then
-			matches[#matches + 1] = connection
+			if match ~= nil then
+				bcn.error("CHANNEL_UNAVAILABLE", "Channel is unavailable or ambiguous: " .. tostring(kind))
+			end
+			match = connection
 		end
 	end
-	if #matches ~= 1 then
+	if match == nil then
 		bcn.error("CHANNEL_UNAVAILABLE", "Channel is unavailable or ambiguous: " .. tostring(kind))
 	end
-	return matches[1]
+	return match
 end
 
 function Channels:identity()
@@ -280,12 +328,9 @@ function Channels:bot_names()
 			running[#running + 1] = connection
 		end
 	end
-	table.sort(running, function(a, b)
-		if a.priority ~= b.priority then
-			return a.priority < b.priority
-		end
-		return a.key < b.key
-	end)
+	if #running > 1 then
+		table.sort(running, by_priority_key)
+	end
 	local names, seen = {}, {}
 	for _, connection in ipairs(running) do
 		local name = connection.identity.name
@@ -315,9 +360,9 @@ function Channels:dm_address(request)
 				candidates[#candidates + 1] = connection
 			end
 		end
-		table.sort(candidates, function(a, b)
-			return a.priority < b.priority
-		end)
+		if #candidates > 1 then
+			table.sort(candidates, by_priority)
+		end
 	end
 	for _, connection in ipairs(candidates) do
 		local address = bcn.call(connection.address, "dm_address", request)
@@ -439,7 +484,13 @@ function Channels:reviewed(event)
 end
 
 local function basename(name)
-	return (name or ""):match("([^/\\]*)$")
+	if name == nil or name == "" then
+		return ""
+	end
+	if not string.find(name, "/", 1, true) and not string.find(name, "\\", 1, true) then
+		return name
+	end
+	return name:match("([^/\\]*)$")
 end
 
 -- inbound is a message a channel instance brought in: its ids are scoped to the agent
@@ -488,6 +539,14 @@ function Channels:flush_buffered(connection)
 	end)
 end
 
+local function accept_inbound(self, inbound, connection)
+	local ok, err = pcall(self.accept, self, inbound, connection)
+	self.pending = self.pending - 1
+	if not ok then
+		bcn.log.error("agent could not accept inbound message: %s", tostring(err))
+	end
+end
+
 function Channels:dispatch_inbound(connection, inbound)
 	inbound.channel_session_id = self:local_id("channel-session", inbound.channel_session_id)
 	inbound.thread_id = self:local_id("bcn-session", inbound.thread_id)
@@ -497,13 +556,7 @@ function Channels:dispatch_inbound(connection, inbound)
 		q = bcn.newqueue()
 		self.ingress[inbound.thread_id] = q
 	end
-	q(function()
-		local ok, err = pcall(self.accept, self, inbound, connection)
-		self.pending = self.pending - 1
-		if not ok then
-			bcn.log.error("agent could not accept inbound message: %s", tostring(err))
-		end
-	end)
+	q(accept_inbound, self, inbound, connection)
 end
 
 local function delivered(message)
@@ -521,20 +574,24 @@ function Channels:accept(inbound, connection)
 		sender_id = inbound.sender.id,
 	}, inbound, inbound.occurred_at_ms)
 	local attachments = {}
-	for i, source in ipairs(inbound.attachments or {}) do
-		local name = basename(source.name)
-		attachments[i] = {
-			attachment_id = bcn.uuid.v7(),
-			name = name ~= "" and name or "attachment.bin",
-			kind = source.kind or "file",
-			state = (source.state or "ready") == "ready" and "downloading" or "failed",
-			media_type = source.media_type,
-			error = source.error,
-		}
+	if inbound.attachments ~= nil then
+		for i, source in ipairs(inbound.attachments) do
+			local name = basename(source.name)
+			attachments[i] = {
+				attachment_id = bcn.uuid.v7(),
+				name = name ~= "" and name or "attachment.bin",
+				kind = source.kind or "file",
+				state = (source.state or "ready") == "ready" and "downloading" or "failed",
+				media_type = source.media_type,
+				error = source.error,
+			}
+		end
 	end
 	local metadata = {}
-	for k, v in pairs(inbound.metadata or {}) do
-		metadata[k] = v
+	if inbound.metadata ~= nil then
+		for k, v in pairs(inbound.metadata) do
+			metadata[k] = v
+		end
 	end
 	if metadata.sender_kind == nil then
 		metadata.sender_kind = inbound.sender.kind or "human"
@@ -570,9 +627,7 @@ function Channels:accept(inbound, connection)
 	}
 	connection.received_at_ms = message.received_at_ms
 	local thread = bcn.actor.thread(message.thread_id)
-	local recorded = bcn.queue(thread)(function()
-		return self:record(scope, message)
-	end)
+	local recorded = bcn.queue(thread)(self.record, self, scope, message)
 	if recorded ~= nil then
 		self:remember_scope(thread, scope)
 	end
@@ -581,15 +636,16 @@ function Channels:accept(inbound, connection)
 	end
 	message = recorded.message
 	if recorded.channel_session.review ~= "approved" then
-		local changed = {}
-		for _, attachment in ipairs(message.attachments or {}) do
-			if attachment.state == "downloading" then
-				attachment.state = "failed"
-				attachment.error = "Attachment download requires an approved conversation."
+		local msg_atts = message.attachments
+		if msg_atts ~= nil and #msg_atts > 0 then
+			local changed = {}
+			for _, attachment in ipairs(msg_atts) do
+				if attachment.state == "downloading" then
+					attachment.state = "failed"
+					attachment.error = "Attachment download requires an approved conversation."
+				end
+				changed[#changed + 1] = attachment
 			end
-			changed[#changed + 1] = attachment
-		end
-		if #changed > 0 then
 			self.db(scope, "update_attachments", message.message_id, changed)
 		end
 		if inbound.notifies_runtime ~= false then
@@ -628,8 +684,10 @@ function Channels:record(scope, message)
 	if recorded.message_created then
 		local m, session = recorded.message, recorded.channel_session
 		local attachments = {}
-		for i, a in ipairs(m.attachments or {}) do
-			attachments[i] = { name = a.name, media_type = a.media_type, size_bytes = a.size_bytes }
+		if m.attachments ~= nil then
+			for i, a in ipairs(m.attachments) do
+				attachments[i] = { name = a.name, media_type = a.media_type, size_bytes = a.size_bytes }
+			end
 		end
 		self:publish("channel.inbound.persisted", "completed", {
 			channel = m.channel, channel_session_id = m.channel_session_id, thread_id = m.thread_id,
@@ -663,7 +721,7 @@ function Channels:publish(event_name, state, correlation, metadata, error_kind, 
 	correlation.node_id = self.agent.id
 	local payload = {
 		event_name = event_name, state = state, created_at_ms = at_ms,
-		correlation = correlation, metadata = metadata or {},
+		correlation = correlation, metadata = metadata or EMPTY,
 	}
 	if error_kind == nil and error_message ~= nil then
 		payload.error_message = error_message
@@ -728,7 +786,10 @@ end
 -- channel that fails one answers why and only that attachment fails; anything
 -- else drops the downloads still out, fails what is left and carries on.
 function Channels:download(scope, message, inbound, connection)
-	local attachments = message.attachments or {}
+	local attachments = message.attachments
+	if attachments == nil or #attachments == 0 then
+		return
+	end
 	local request <close> = bcn.request()
 	local calls = {}
 	for i, attachment in ipairs(attachments) do

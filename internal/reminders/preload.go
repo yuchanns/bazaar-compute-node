@@ -1,6 +1,7 @@
 package reminders
 
 import (
+	"errors"
 	"fmt"
 	"math"
 
@@ -48,6 +49,14 @@ func luaErrPair(s *moelua.State, err error) ([]moelua.Value, error) {
 	msg, strErr := s.TryString(err.Error())
 	if strErr != nil {
 		return nil, strErr
+	}
+	var ce *codedError
+	if errors.As(err, &ce) && ce.code != "" {
+		code, codeErr := s.TryString(ce.code)
+		if codeErr != nil {
+			return nil, codeErr
+		}
+		return []moelua.Value{moelua.Nil(), msg, code}, nil
 	}
 	return []moelua.Value{moelua.Nil(), msg}, nil
 }

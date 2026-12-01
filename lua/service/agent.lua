@@ -36,48 +36,56 @@ local function thread_queue(thread)
 	return bcn.queue(thread)
 end
 
+local DEFAULT_ONLY = { false }
+
 local function scope_key(scope)
 	if type(scope) ~= "table" or next(scope) == nil then
 		return ""
 	end
 	local keys = {}
 	for k in pairs(scope) do
-		keys[#keys + 1] = tostring(k)
+		keys[#keys + 1] = type(k) == "string" and k or tostring(k)
 	end
-	table.sort(keys)
-	local parts = {}
+	if #keys > 1 then
+		table.sort(keys)
+	end
 	for i = 1, #keys do
-		parts[i] = keys[i] .. "=" .. tostring(scope[keys[i]])
+		local ks = keys[i]
+		keys[i] = ks .. "=" .. tostring(scope[ks])
 	end
-	return table.concat(parts, "\0")
+	return table.concat(keys, "\0")
 end
 
 -- candidate_scopes lists every known database metadata scope for this agent:
--- observed inbound scopes, embedder background scopes (if configured), and nil (default).
+-- observed inbound scopes, embedder background scopes (if configured), and false (default nil).
 local function candidate_scopes()
-	local list, seen = {}, {}
-	local function add(scope)
-		local key = scope_key(scope)
-		if seen[key] then
-			return
-		end
-		seen[key] = true
-		list[#list + 1] = { scope = key ~= "" and scope or nil }
+	local has_observed = agent ~= nil and next(agent.scopes) ~= nil
+	if not has_observed and bcn.background == nil then
+		return DEFAULT_ONLY
 	end
-	if agent then
-		for _, scope in pairs(agent.scopes) do
-			add(scope)
+	local list, seen = {}, {}
+	if has_observed then
+		for key, scope in pairs(agent.scopes) do
+			seen[key] = true
+			list[#list + 1] = scope
 		end
 	end
 	if bcn.background then
 		local ok, sets = pcall(bcn.background, "unread.recover")
 		if ok and type(sets) == "table" then
-			for _, scope in ipairs(sets) do
-				add(scope)
+			for i = 1, #sets do
+				local scope = sets[i]
+				local key = scope_key(scope)
+				if not seen[key] then
+					seen[key] = true
+					list[#list + 1] = key ~= "" and scope or false
+				end
 			end
 		end
 	end
-	add(nil)
+	if not seen[""] then
+		list[#list + 1] = false
+	end
 	return list
 end
 
@@ -92,13 +100,15 @@ local function resolve_thread_scope(thread)
 			end
 		end
 	end
-	for _, entry in ipairs(candidate_scopes()) do
-		local ok, found = pcall(db, entry.scope, "get_thread", thread)
+	local scopes = candidate_scopes()
+	for i = 1, #scopes do
+		local scope = scopes[i] or nil
+		local ok, found = pcall(db, scope, "get_thread", thread)
 		if ok and found ~= nil then
 			if agent then
-				agent:remember_scope(thread, entry.scope)
+				agent:remember_scope(thread, scope)
 			end
-			return true, entry.scope
+			return true, scope
 		end
 	end
 	return false, nil
@@ -253,11 +263,11 @@ bcn.start({
 	-- inspect_harnesses runs optional inspect on each running harness instance
 	inspect_harnesses = function(timeout_ms)
 		local out = {}
-		if runtimes == nil then
+		if runtimes == nil or runtimes.configured == nil then
 			return out
 		end
 		local timeout = timeout_ms or 60000
-		for _, entry in ipairs(runtimes.configured or {}) do
+		for _, entry in ipairs(runtimes.configured) do
 			local runtime = runtimes.runtimes[entry.key]
 			if runtime ~= nil and runtime.state == "running" and runtime.address ~= nil then
 				local ok, res = pcall(bcn.call, runtime.address, "inspect", config.workspace, timeout)
@@ -286,25 +296,28 @@ bcn.start({
 	end,
 	pending_contacts = function()
 		local scopes = candidate_scopes()
-		if #scopes == 1 and scopes[1].scope == nil then
+		if #scopes == 1 and scopes[1] == false then
 			return db(nil, "inbox_catalog", nil, 0, "pending").targets
 		end
 		local merged, seen = {}, {}
 		local any_ok, first_err = false, nil
-		for _, entry in ipairs(scopes) do
-			local ok, catalog = pcall(db, entry.scope, "inbox_catalog", nil, 0, "pending")
+		for i = 1, #scopes do
+			local scope = scopes[i] or nil
+			local ok, catalog = pcall(db, scope, "inbox_catalog", nil, 0, "pending")
 			if ok and type(catalog) == "table" then
 				any_ok = true
-				for _, target in ipairs(catalog.targets or {}) do
-					local key = target.thread_id or target.target
-					if key == nil or not seen[key] then
-						if key ~= nil then
-							seen[key] = true
+				if catalog.targets ~= nil then
+					for _, target in ipairs(catalog.targets) do
+						local key = target.thread_id or target.target
+						if key == nil or not seen[key] then
+							if key ~= nil then
+								seen[key] = true
+							end
+							if agent and target.thread_id ~= nil then
+								agent:remember_scope(bcn.actor.thread(target.thread_id), scope)
+							end
+							merged[#merged + 1] = target
 						end
-						if agent and target.thread_id ~= nil then
-							agent:remember_scope(bcn.actor.thread(target.thread_id), entry.scope)
-						end
-						merged[#merged + 1] = target
 					end
 				end
 			elseif first_err == nil then

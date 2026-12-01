@@ -3,6 +3,7 @@ local spacenet = require "spacenet"
 require "spacenet.manager"
 local newqueue = require "spacenet.queue"
 local core = require "bcn.core"
+local audit_core = require "bcn.audit.core"
 
 local bcn = {
 	json = core.json,
@@ -135,6 +136,26 @@ function bcn.sleep(ms)
 	spacenet.wait(t)
 end
 
+local function cancel_timeout(self)
+	local t = self[1]
+	if timeouts[t] then
+		timeouts[t] = nil
+		spacenet.send(".timer", "lua", "cancel", t)
+	end
+end
+
+local function timeout_index(self, key)
+	if key == "cancel" then
+		return self
+	end
+end
+
+local timeout_mt = {
+	__call = cancel_timeout,
+	__index = timeout_index,
+	__metatable = false,
+}
+
 -- bcn.timeout(ms, fn) runs fn in its own coroutine after ms unless the handle is canceled.
 function bcn.timeout(ms, fn)
 	local delay = check_delay(ms)
@@ -145,14 +166,7 @@ function bcn.timeout(ms, fn)
 		timeouts[t] = nil
 		bcn.error("TIMER_ERROR", err)
 	end
-	return {
-		cancel = function()
-			if timeouts[t] then
-				timeouts[t] = nil
-				spacenet.send(".timer", "lua", "cancel", t)
-			end
-		end,
-	}
+	return setmetatable({ t }, timeout_mt)
 end
 
 local function expire(t)
@@ -194,9 +208,9 @@ local function log(level)
 		return noop
 	end
 	return function(fmt, ...)
-		local message = select("#", ...) > 0 and string.format(fmt, ...) or tostring(fmt)
+		local message = select("#", ...) > 0 and string.format(fmt, ...) or fmt
 		local info = debug.getinfo(2, "Sl")
-		spacenet.send(".audit", "lua", "log", level, SERVICE_NAME, message, info.short_src .. ":" .. info.currentline)
+		audit_core.log(level, SERVICE_NAME, info and info.short_src or "", info and info.currentline or 0, message)
 	end
 end
 
@@ -214,13 +228,7 @@ bcn.log = {
 }
 
 bcn.audit = {
-	publish = function(name, context, payload, occurred_at_ms, err)
-		spacenet.send(".audit", "lua", "publish_json", name,
-			context ~= nil and core.json.encode(context) or "",
-			payload ~= nil and core.json.encode(payload) or "",
-			occurred_at_ms,
-			err ~= nil and core.json.encode(err) or "")
-	end,
+	publish = audit_core.publish,
 	subscribe = function()
 		spacenet.call(".audit", "lua", "subscribe")
 	end,
