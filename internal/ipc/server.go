@@ -15,6 +15,7 @@ import (
 	"github.com/yuchanns/spacenet/runtime"
 	"github.com/yuchanns/spacenet/runtime/contrib"
 
+	"github.com/yuchanns/bazaar-compute-node/internal/lualib"
 	"github.com/yuchanns/bazaar-compute-node/internal/timer"
 )
 
@@ -190,7 +191,7 @@ func (s *server) serve(conn net.Conn) {
 				continue
 			}
 			var f frame
-			if err := unmarshalJSON(line, &f); err != nil {
+			if err := json.Unmarshal(line, &f, lualib.Int64Numbers); err != nil {
 				continue
 			}
 			if f.Kind == "cancel" {
@@ -215,12 +216,6 @@ func (s *server) serve(conn net.Conn) {
 					},
 				}
 				continue
-			}
-			for i, v := range f.Request.Args {
-				f.Request.Args[i] = normalizeJSONNumbers(v)
-			}
-			for k, v := range f.Request.Kwargs {
-				f.Request.Kwargs[k] = normalizeJSONNumbers(v)
 			}
 			callCtx, stop := context.WithCancel(ctx)
 			calls[f.ID] = stop
@@ -347,48 +342,17 @@ func (s *server) handleRequest(ctx context.Context, r Request) Response {
 		if !ok {
 			return Response{Kind: "error", Type: "ValueError", Message: "ipc: invalid json response"}
 		}
-		var value any
-		if err := unmarshalJSON([]byte(raw), &value); err != nil {
+		value, err := lualib.UnmarshalJSONAny([]byte(raw))
+		if err != nil {
 			return Response{Kind: "error", Type: "ValueError", Message: "ipc: invalid json response: " + err.Error()}
 		}
-		return Response{Kind: "result", Value: normalizeJSONNumbers(value)}
+		return Response{Kind: "result", Value: value}
 	}
 	var value any
 	if len(out) > 1 {
-		value = plain(out[1])
+		value = lualib.UnpackToGo(out[1])
 	}
 	return Response{Kind: "result", Value: value}
-}
-
-// plain turns an unpacked Lua value into JSON-shaped Go values; an empty table is an
-// empty list.
-func plain(v any) any {
-	t, ok := v.(map[any]any)
-	if !ok {
-		return v
-	}
-	if len(t) == 0 {
-		return []any{}
-	}
-	{
-		items := make([]any, len(t))
-		for i := range items {
-			item, ok := t[int64(i+1)]
-			if !ok {
-				items = nil
-				break
-			}
-			items[i] = plain(item)
-		}
-		if items != nil {
-			return items
-		}
-	}
-	obj := make(map[string]any, len(t))
-	for k, item := range t {
-		obj[fmt.Sprint(k)] = plain(item)
-	}
-	return obj
 }
 
 func marshalWireResponse(resp Response) ([]byte, error) {
@@ -464,22 +428,16 @@ func (s *server) dispatchCall(source uint32, session int32, args []any) {
 	}
 	var reqArgs []any
 	if rawArgs := argAt[string](args, 2); rawArgs != "" {
-		if err := unmarshalJSON([]byte(rawArgs), &reqArgs); err != nil {
+		if err := json.Unmarshal([]byte(rawArgs), &reqArgs, lualib.Int64Numbers); err != nil {
 			s.replyLua(source, session, "error", "ipc: invalid args json: "+err.Error())
 			return
-		}
-		for i, v := range reqArgs {
-			reqArgs[i] = normalizeJSONNumbers(v)
 		}
 	}
 	var reqKwargs map[string]any
 	if rawKwargs := argAt[string](args, 3); rawKwargs != "" {
-		if err := unmarshalJSON([]byte(rawKwargs), &reqKwargs); err != nil {
+		if err := json.Unmarshal([]byte(rawKwargs), &reqKwargs, lualib.Int64Numbers); err != nil {
 			s.replyLua(source, session, "error", "ipc: invalid kwargs json: "+err.Error())
 			return
-		}
-		for k, v := range reqKwargs {
-			reqKwargs[k] = normalizeJSONNumbers(v)
 		}
 	}
 	timeoutMs := argAt[int64](args, 4)

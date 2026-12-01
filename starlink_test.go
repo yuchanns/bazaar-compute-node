@@ -3,6 +3,7 @@ package bcn
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json/v2"
 	"errors"
@@ -674,7 +675,10 @@ bcn.start({
 		if len(rems) != 1 || rems[0].Title != "跟进检查结果" {
 			t.Fatalf("unexpected reminders: %+v", rems)
 		}
-		snap, _ := json.Marshal(map[string]any{"page": page, "detail": detail, "hist": hist, "tl": tl, "found": found, "rems": rems}, json.Deterministic(true))
+		snap, err := json.Marshal(map[string]any{"page": page, "detail": detail, "hist": hist, "tl": tl, "found": found, "rems": rems}, json.Deterministic(true))
+		if err != nil {
+			t.Fatal(err)
+		}
 		return snap
 	}
 
@@ -713,5 +717,172 @@ token = "unused"
 	}
 	if len(list.([]any)) != 0 {
 		t.Fatalf("expected empty agent list, got %#v", list)
+	}
+}
+
+func TestConversationRemoteMetadataRouting(t *testing.T) {
+	dbAlpha, dialect := dbtest.Open(t, dbtest.Schemas{SQLite: v03SQLite, Postgres: v03Postgres, MySQL: v03MySQL})
+	dbBeta, _ := dbtest.Open(t, dbtest.Schemas{SQLite: v03SQLite, Postgres: v03Postgres, MySQL: v03MySQL})
+	resolver := tenantResolver{dbs: map[string]*sql.DB{"alpha": dbAlpha, "beta": dbBeta}}
+
+	home, err := os.MkdirTemp("", "bcn-conv-meta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(home) })
+
+	agentID := uuid.NewV7().String()
+	ws := filepath.Join(home, "workspaces", agentID)
+	if err := os.MkdirAll(filepath.Join(ws, "attachments"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	seedTenant := func(d *sql.DB, tag string) (threadID, attID string) {
+		t.Helper()
+		attID = uuid.NewV7().String()
+		relPath := "attachments/" + attID + ".txt"
+		if err := os.WriteFile(filepath.Join(ws, relPath), []byte("payload-"+tag), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		tx, err := d.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		st := messages.NewStore(t.Context(), tx, dialect, actor.Agent(agentID), "MultiTenantBot")
+		now := time.Now().UnixMilli()
+		msgID := uuid.NewV7().String()
+		res, err := st.RecordInbound(messages.Message{
+			Direction: messages.Inbound, MessageID: msgID, ThreadID: "th-" + tag, ChannelSessionID: "cs-" + tag,
+			Target: "dm:cs-" + tag, Body: "hello from tenant " + tag, MessageType: "text", TargetKind: messages.KindDM,
+			Channel: strp("telegram"), ChannelIdentity: strp("bot-1"), ProviderThreadID: strp("chat-" + tag),
+			ProviderMessageID: strp("pm-" + tag), ReceivedAtMs: intp(now),
+			Sender: &messages.Sender{ID: strp("u-" + tag), Name: strp("user-" + tag)},
+			NotifiesRuntime: true, Metadata: map[string]any{"sender_kind": messages.SenderHuman},
+			Attachments: []messages.Attachment{{
+				AttachmentID: &attID, Name: tag + ".txt", Kind: "file",
+				MediaType: strp("text/plain"), SizeBytes: intp(int64(len("payload-" + tag))),
+				State: "ready", RelativePath: strp(relPath),
+			}},
+		}, now, messages.ReviewApproved)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rs := reminders.NewStore(t.Context(), tx, dialect, actor.Agent(agentID))
+		if _, err := rs.SaveNewReminder(reminders.Reminder{
+			OwnerThreadID: res.Thread.ID, AnchorMessageID: msgID,
+			Title: "rem-" + tag, State: reminders.StateScheduled, NextFireAtMs: intp(now + 60_000),
+			Timezone: "UTC", Revision: 1, CreatedAtMs: now, UpdatedAtMs: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		return res.Thread.ID, attID
+	}
+
+	thAlpha, attAlpha := seedTenant(dbAlpha, "alpha")
+	thBeta, attBeta := seedTenant(dbBeta, "beta")
+
+	node, err := New(
+		WithHome(home),
+		WithConfigSource(&memory{}),
+		WithDatabase(resolver, dialect),
+		WithBackgroundMetadata(func(string) []map[string]string {
+			return []map[string]string{{"tenant": "alpha"}, {"tenant": "beta"}}
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(func() { cancel(); _ = node.Close() })
+	go func() { _ = node.Run(ctx) }()
+	socket := ipc.Endpoint(home)
+	waitFor(t, func() bool { _, err := remote(socket, "agent-configuration", "list"); return err == nil })
+
+	callConv := func(method string, args []any, kwargs map[string]any) []byte {
+		t.Helper()
+		res, err := remoteReq(socket, ipc.Request{Service: "conversation", Method: method, Args: args, Kwargs: kwargs})
+		if err != nil {
+			t.Fatalf("conversation.%s(%v, %v): %v", method, args, kwargs, err)
+		}
+		raw, err := json.Marshal(res)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+
+	for _, tc := range []struct {
+		tag    string
+		thread string
+		attID  string
+	}{
+		{"alpha", thAlpha, attAlpha},
+		{"beta", thBeta, attBeta},
+	} {
+		meta := map[string]any{"tenant": tc.tag}
+		var page conversation.Page
+		if err := json.Unmarshal(callConv("conversations", []any{agentID, "approved"}, map[string]any{"metadata": meta}), &page); err != nil {
+			t.Fatal(err)
+		}
+		if len(page.Conversations) != 1 || page.Conversations[0].ThreadID != tc.thread {
+			t.Fatalf("[%s] conversations = %+v, want thread %s", tc.tag, page, tc.thread)
+		}
+		var detail conversation.Detail
+		if err := json.Unmarshal(callConv("conversation", []any{agentID, tc.thread}, map[string]any{"metadata": meta}), &detail); err != nil {
+			t.Fatal(err)
+		}
+		if detail.Conversation.ThreadID != tc.thread || detail.MessageCount != 1 {
+			t.Fatalf("[%s] conversation = %+v", tc.tag, detail)
+		}
+		var hist conversation.History
+		if err := json.Unmarshal(callConv("history", []any{agentID, tc.thread}, map[string]any{"metadata": meta}), &hist); err != nil {
+			t.Fatal(err)
+		}
+		if len(hist.Messages) != 1 || !strings.Contains(hist.Messages[0].Body, tc.tag) {
+			t.Fatalf("[%s] history = %+v", tc.tag, hist)
+		}
+		var tl conversation.History
+		if err := json.Unmarshal(callConv("timeline", []any{agentID, tc.thread}, map[string]any{"metadata": meta}), &tl); err != nil {
+			t.Fatal(err)
+		}
+		if len(tl.Messages) != 1 || !strings.Contains(tl.Messages[0].Body, tc.tag) {
+			t.Fatalf("[%s] timeline = %+v", tc.tag, tl)
+		}
+		var found conversation.Found
+		if err := json.Unmarshal(callConv("search", []any{agentID, tc.tag, "time"}, map[string]any{"metadata": meta}), &found); err != nil {
+			t.Fatal(err)
+		}
+		if found.Total != 1 || len(found.Messages) != 1 || found.Messages[0].ThreadID != tc.thread || !strings.Contains(found.Messages[0].Snippet, tc.tag) {
+			t.Fatalf("[%s] search = %+v", tc.tag, found)
+		}
+		var seg conversation.Segment
+		if err := json.Unmarshal(callConv("attachment", []any{agentID, tc.attID, 0}, map[string]any{"metadata": meta}), &seg); err != nil {
+			t.Fatal(err)
+		}
+		gotBytes, err := base64.StdEncoding.DecodeString(seg.Data)
+		if err != nil || string(gotBytes) != "payload-"+tc.tag {
+			t.Fatalf("[%s] attachment = %q %v", tc.tag, gotBytes, err)
+		}
+		var rems []conversation.Reminder
+		if err := json.Unmarshal(callConv("reminders", []any{agentID}, map[string]any{"metadata": meta}), &rems); err != nil {
+			t.Fatal(err)
+		}
+		if len(rems) != 1 || rems[0].Title != "rem-"+tc.tag {
+			t.Fatalf("[%s] reminders = %+v", tc.tag, rems)
+		}
+	}
+
+	// Non-string metadata values must be rejected with structured INVALID_ARGUMENTS.
+	_, err = remoteReq(socket, ipc.Request{
+		Service: "conversation", Method: "conversations",
+		Args:   []any{agentID, "approved"},
+		Kwargs: map[string]any{"metadata": map[string]any{"tenant": 123}},
+	})
+	var remErr *ipc.RemoteError
+	if !errors.As(err, &remErr) || remErr.Type != "INVALID_ARGUMENTS" {
+		t.Fatalf("bad metadata err = %#v, want RemoteError{Type: INVALID_ARGUMENTS}", err)
 	}
 }

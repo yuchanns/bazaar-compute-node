@@ -7,6 +7,8 @@ local core = require "bcn.io.core"
 local io = {}
 
 local handles = {}
+local opening = 0
+local closed = {}
 
 -- .io answers ("ok", values...) or ("error", message, code[, opts]); a failure is
 -- raised as bcn.error(code, message, opts), so callers branch on e.code rather than the message.
@@ -26,16 +28,38 @@ function io.call(op, ...)
 	return unwrap(spacenet.call(".io", "lua", op, ...))
 end
 
+-- io.send(op, ...) sends a non-yielding fire-and-forget .io operation (safe in __gc).
+function io.send(op, ...)
+	spacenet.send(".io", "lua", op, ...)
+end
+
 -- io.open(op, ...) opens a handle and starts queueing its events.
 function io.open(op, ...)
-	local id = io.call(op, ...)
+	opening = opening + 1
+	local ok, id = pcall(io.call, op, ...)
+	opening = opening - 1
+	if not ok then
+		if opening == 0 and next(closed) ~= nil then
+			closed = {}
+		end
+		error(id, 0)
+	end
 	handles[id] = handles[id] or { queues = {}, waiting = {} }
+	if opening == 0 and next(closed) ~= nil then
+		closed = {}
+	end
 	return id
 end
 
 function io.event(id, kind, ...)
 	local h = handles[id]
 	if not h then
+		-- Buffer early events only while an io.open is in flight and this id was not
+		-- forgotten; drop late events for already-closed/forgotten handles without
+		-- allocating or retaining any entry.
+		if opening == 0 or closed[id] then
+			return
+		end
 		h = { queues = {}, waiting = {} }
 		handles[id] = h
 	end
@@ -79,11 +103,15 @@ spacenet.register_protocol {
 	end,
 }
 
--- io.next(id, kind) waits for the next event of kind on id and returns its values.
+-- io.next(id, kind) waits for the next event of kind on id and returns its values,
+-- or nil once the handle has been forgotten.
 function io.next(id, kind)
-	local h = handles[id]
 	local co = coroutine.running()
 	while true do
+		local h = handles[id]
+		if not h then
+			return nil
+		end
 		local q = h.queues[kind]
 		if q and q.head <= q.tail then
 			local head = q.head
@@ -133,12 +161,28 @@ end
 
 -- io.peek(id, kind) reports whether an event of kind is waiting on id.
 function io.peek(id, kind)
-	local q = handles[id].queues[kind]
+	local h = handles[id]
+	if not h then
+		return false
+	end
+	local q = h.queues[kind]
 	return q ~= nil and q.head <= q.tail
 end
 
+-- io.forget(id) releases all queued events for id, wakes any waiting coroutines,
+-- and prevents late events from recreating an entry.
 function io.forget(id)
+	local h = handles[id]
 	handles[id] = nil
+	if opening > 0 then
+		closed[id] = true
+	end
+	if h then
+		for kind, co in pairs(h.waiting) do
+			h.waiting[kind] = nil
+			spacenet.wakeup(co)
+		end
+	end
 end
 
 return io

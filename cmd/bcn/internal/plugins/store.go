@@ -10,6 +10,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
+
+	"github.com/gofrs/flock"
 
 	bcn "github.com/yuchanns/bazaar-compute-node"
 )
@@ -76,7 +79,20 @@ func (s Store) Get(name string) (Installed, error) {
 
 func (s Store) file(name, sha string) string { return filepath.Join(s.dir(name), sha+".zip") }
 
+func (s Store) lock() (func(), error) {
+	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
+		return nil, err
+	}
+	fl := flock.New(filepath.Join(s.Dir, ".store.lock"))
+	if err := fl.Lock(); err != nil {
+		return nil, err
+	}
+	return func() { _ = fl.Unlock() }, nil
+}
+
 // Stage copies a package from r into the store, ready for Install to take.
+// It holds a per-stage file lock until Install or Discard finishes so Prune
+// never removes an actively staged archive from another process.
 func (s Store) Stage(r io.Reader) (*Package, error) {
 	dir := filepath.Join(s.Dir, ".staging")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -86,26 +102,48 @@ func (s Store) Stage(r io.Reader) (*Package, error) {
 	if err != nil {
 		return nil, err
 	}
+	stageLock := flock.New(f.Name() + ".lock")
+	if err := stageLock.Lock(); err != nil {
+		f.Close()
+		os.Remove(f.Name())
+		return nil, err
+	}
+	releaseLock := func() {
+		_ = stageLock.Unlock()
+		_ = os.Remove(stageLock.Path())
+	}
 	_, err = io.Copy(f, r)
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
 	}
 	if err != nil {
 		os.Remove(f.Name())
+		releaseLock()
 		return nil, err
 	}
 	pkg, err := OpenFile(f.Name())
 	if err != nil {
 		os.Remove(f.Name())
+		releaseLock()
 		return nil, err
 	}
+	pkg.stageLock = stageLock
 	return pkg, nil
 }
 
-// Discard drops a staged package Install did not take.
+// Discard drops a staged package Install did not take and releases its stage lock.
 func (s Store) Discard(pkg *Package) {
+	if pkg == nil {
+		return
+	}
 	if filepath.Dir(pkg.path) == filepath.Join(s.Dir, ".staging") {
 		os.Remove(pkg.path)
+	}
+	if pkg.stageLock != nil {
+		path := pkg.stageLock.Path()
+		_ = pkg.stageLock.Unlock()
+		_ = os.Remove(path)
+		pkg.stageLock = nil
 	}
 }
 
@@ -120,7 +158,7 @@ func (s Store) List() ([]Installed, error) {
 	}
 	var out []Installed
 	for _, e := range entries {
-		if !e.IsDir() {
+		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
 		i, err := s.Get(e.Name())
@@ -149,9 +187,13 @@ func (s Store) List() ([]Installed, error) {
 // does waits as pending until Approve. A plugin stays bound to the source and kind it
 // was first installed with.
 func (s Store) Install(pkg *Package, source string, approve bool) (Receipt, error) {
-	r, err := s.install(pkg, source, approve)
-	s.Discard(pkg)
-	return r, err
+	defer s.Discard(pkg)
+	unlock, err := s.lock()
+	if err != nil {
+		return Receipt{}, err
+	}
+	defer unlock()
+	return s.install(pkg, source, approve)
 }
 
 func (s Store) install(pkg *Package, source string, approve bool) (Receipt, error) {
@@ -184,6 +226,11 @@ func (s Store) install(pkg *Package, source string, approve bool) (Receipt, erro
 
 // Approve runs the upgrade waiting for approval.
 func (s Store) Approve(name string) (Receipt, error) {
+	unlock, err := s.lock()
+	if err != nil {
+		return Receipt{}, err
+	}
+	defer unlock()
 	current, err := s.Get(name)
 	if err != nil {
 		return Receipt{}, err
@@ -204,7 +251,15 @@ func (s Store) Approve(name string) (Receipt, error) {
 // Remove uninstalls name by removing its receipt; package archives remain on disk
 // until Prune so running instances can still read from them while shutting down.
 func (s Store) Remove(name string) error {
-	err := os.Remove(filepath.Join(s.dir(name), "receipt.json"))
+	if _, err := os.Stat(s.Dir); errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%s: %w", name, ErrNotInstalled)
+	}
+	unlock, err := s.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	err = os.Remove(filepath.Join(s.dir(name), "receipt.json"))
 	if errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("%s: %w", name, ErrNotInstalled)
 	}
@@ -233,13 +288,17 @@ func (s Store) write(r Receipt, pkg *Package) error {
 	return replace(filepath.Join(dir, "receipt.json"), data)
 }
 
-// replace writes data aside, flushes it to disk and only then moves it over path,
-// so a crash leaves either the old receipt or the new one, never a torn file.
+// replace writes data to a unique temporary file, flushes it to disk and moves it
+// over path, so a crash leaves either the old receipt or the new one, never a torn file.
 func replace(path string, data []byte) error {
-	tmp := path + ".tmp"
-	defer os.Remove(tmp)
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	f, err := os.CreateTemp(filepath.Dir(path), ".receipt-*.tmp")
 	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
 		return err
 	}
 	if _, err := f.Write(data); err != nil {
@@ -266,10 +325,18 @@ func replace(path string, data []byte) error {
 }
 
 // Prune deletes uninstalled plugin directories, packages no receipt names any more,
-// and abandoned staging; the node does it when it starts, before any instance reads
-// a package.
+// and abandoned staging archives (preserving any archive actively locked by Stage);
+// the node runs it when it starts, serialized with store mutations via .store.lock.
 func (s Store) Prune() error {
-	if err := os.RemoveAll(filepath.Join(s.Dir, ".staging")); err != nil {
+	if _, err := os.Stat(s.Dir); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	unlock, err := s.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := s.pruneStaging(); err != nil {
 		return err
 	}
 	dirs, err := os.ReadDir(s.Dir)
@@ -280,7 +347,7 @@ func (s Store) Prune() error {
 		return err
 	}
 	for _, d := range dirs {
-		if !d.IsDir() {
+		if !d.IsDir() || strings.HasPrefix(d.Name(), ".") {
 			continue
 		}
 		i, err := s.Get(d.Name())
@@ -307,6 +374,50 @@ func (s Store) Prune() error {
 					return err
 				}
 			}
+		}
+	}
+	return nil
+}
+
+func (s Store) pruneStaging() error {
+	staging := filepath.Join(s.Dir, ".staging")
+	entries, err := os.ReadDir(staging)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		name := e.Name()
+		full := filepath.Join(staging, name)
+		if e.IsDir() {
+			if err := os.RemoveAll(full); err != nil {
+				return err
+			}
+			continue
+		}
+		if strings.HasSuffix(name, ".lock") {
+			zipPath := strings.TrimSuffix(full, ".lock")
+			if _, statErr := os.Stat(zipPath); errors.Is(statErr, fs.ErrNotExist) {
+				fl := flock.New(full)
+				if locked, lockErr := fl.TryLock(); lockErr == nil && locked {
+					_ = fl.Unlock()
+					_ = os.Remove(full)
+				}
+			}
+			continue
+		}
+		fl := flock.New(full + ".lock")
+		locked, lockErr := fl.TryLock()
+		if lockErr != nil || !locked {
+			continue
+		}
+		remErr := os.Remove(full)
+		_ = fl.Unlock()
+		_ = os.Remove(fl.Path())
+		if remErr != nil && !errors.Is(remErr, fs.ErrNotExist) {
+			return remErr
 		}
 	}
 	return nil

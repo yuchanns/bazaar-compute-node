@@ -344,16 +344,25 @@ func (s *service) inspect(c caller, session int32, args []any) {
 		defer s.push(forget{c.source, pendingID})
 		defer cancel()
 		out := map[string]any{"inside": false, "symlink": false, "regular": false}
-		root, err := filepath.EvalSymlinks(c.Workspace)
+		cleanWS, err := filepath.Abs(c.Workspace)
+		if err != nil {
+			s.reply(c.source, session, nil, err)
+			return
+		}
+		root, err := filepath.EvalSymlinks(cleanWS)
 		if err != nil {
 			s.reply(c.source, session, nil, err)
 			return
 		}
 		full := path
 		if !filepath.IsAbs(full) {
-			full = filepath.Join(c.Workspace, full)
+			full = filepath.Join(root, full)
 		}
-		rel, err := filepath.Rel(c.Workspace, filepath.Clean(full))
+		cleanFull := filepath.Clean(full)
+		rel, err := filepath.Rel(root, cleanFull)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			rel, err = filepath.Rel(cleanWS, cleanFull)
+		}
 		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			s.reply(c.source, session, []any{out}, nil)
 			return

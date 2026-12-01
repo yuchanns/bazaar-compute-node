@@ -148,3 +148,21 @@ func TestGoContextIsCanceledByTheWheel(t *testing.T) {
 	case <-time.After(150 * time.Millisecond):
 	}
 }
+
+func TestGoTimersReturnErrorAfterStop(t *testing.T) {
+	node := newNode(t)
+	call(t, node, "fired")
+	timers, ok := timer.From(node.Runtime())
+	if !ok {
+		t.Fatal(".timer did not start")
+	}
+	if err := node.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := timers.After(10*time.Millisecond, func() {}); err == nil {
+		t.Fatal("After after node.Close returned nil error")
+	}
+	if _, _, err := timers.Context(t.Context(), 10*time.Millisecond); err == nil {
+		t.Fatal("Context after node.Close returned nil error")
+	}
+}

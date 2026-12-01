@@ -5,6 +5,7 @@
 -- answer_unreviewed.
 local bcn = require "bcn"
 local sender = require "agent.sender"
+local scope_mod = require "agent.scope"
 
 local channels = {}
 local EMPTY = {}
@@ -38,43 +39,6 @@ local function push_buffer(buf, msg)
 	buf[tail] = msg
 end
 
-local function scope_equal(cached, scope)
-	local count = 0
-	for k, v in pairs(scope) do
-		local ks = type(k) == "string" and k or tostring(k)
-		local vs = type(v) == "string" and v or tostring(v)
-		if cached[ks] ~= vs then
-			return false
-		end
-		count = count + 1
-	end
-	for _ in pairs(cached) do
-		count = count - 1
-	end
-	return count == 0
-end
-
-local function scope_key(scope)
-	if type(scope) ~= "table" or next(scope) == nil then
-		return nil, ""
-	end
-	local keys, copy = {}, {}
-	for k, v in pairs(scope) do
-		local ks = type(k) == "string" and k or tostring(k)
-		local vs = type(v) == "string" and v or tostring(v)
-		keys[#keys + 1] = ks
-		copy[ks] = vs
-	end
-	if #keys > 1 then
-		table.sort(keys)
-	end
-	for i = 1, #keys do
-		local ks = keys[i]
-		keys[i] = ks .. "=" .. copy[ks]
-	end
-	return copy, table.concat(keys, "\0")
-end
-
 local Channels = {}
 Channels.__index = Channels
 
@@ -88,8 +52,8 @@ function channels.new(agent, db)
 		connections = {}, -- key → connection
 		addresses = {}, -- instance address → connection
 		turns = {}, -- session_id → { turn_id → { thread_id → { key, target } } }
-		ingress = setmetatable({}, { __mode = "v" }), -- thread_id → ingress queue
-		thread_scopes = {}, -- actor thread → scope table or false (default)
+		ingress = setmetatable({}, { __mode = "v" }), -- scoped thread_id → ingress queue
+		thread_scopes = {}, -- actor thread → { [scope_key] = canonical scope table or false }
 		scopes = {}, -- canonical key → scope table
 		pending = 0,
 		-- wake(message, connection, runtime, scope) is the ActorLoop's, once it runs
@@ -100,25 +64,46 @@ end
 function Channels:remember_scope(thread, scope)
 	if type(scope) ~= "table" or next(scope) == nil then
 		if thread ~= nil then
-			self.thread_scopes[thread] = false
+			local by_scope = self.thread_scopes[thread]
+			if by_scope == nil then
+				self.thread_scopes[thread] = { [""] = false }
+			else
+				by_scope[""] = false
+			end
 		end
 		return
 	end
-	if thread ~= nil then
-		local cached = self.thread_scopes[thread]
-		if type(cached) == "table" and scope_equal(cached, scope) then
-			return
-		end
-	end
-	local copy, key = scope_key(scope)
+	local copy, key = scope_mod.copy_and_key(scope)
 	local canonical = self.scopes[key]
 	if canonical == nil then
 		canonical = copy
 		self.scopes[key] = canonical
 	end
 	if thread ~= nil then
-		self.thread_scopes[thread] = canonical
+		local by_scope = self.thread_scopes[thread]
+		if by_scope == nil then
+			self.thread_scopes[thread] = { [key] = canonical }
+		else
+			by_scope[key] = canonical
+		end
 	end
+end
+
+-- single_thread_scope returns the unique remembered scope for thread, or nil if none
+-- or ambiguous across multiple scopes.
+function Channels:single_thread_scope(thread)
+	local by_scope = self.thread_scopes[thread]
+	if by_scope == nil then
+		return nil
+	end
+	local k, v = next(by_scope)
+	if k == nil or next(by_scope, k) ~= nil then
+		return nil
+	end
+	if v == false then
+		return nil
+	end
+	return v
 end
 
 -- local_id is routing.py's: an id of the provider's, scoped to this agent.
@@ -551,10 +536,11 @@ function Channels:dispatch_inbound(connection, inbound)
 	inbound.channel_session_id = self:local_id("channel-session", inbound.channel_session_id)
 	inbound.thread_id = self:local_id("bcn-session", inbound.thread_id)
 	self.pending = self.pending + 1
-	local q = self.ingress[inbound.thread_id]
+	local ik = scope_mod.scoped(scope_mod.key(inbound.channel_metadata), inbound.thread_id)
+	local q = self.ingress[ik]
 	if q == nil then
 		q = bcn.newqueue()
-		self.ingress[inbound.thread_id] = q
+		self.ingress[ik] = q
 	end
 	q(accept_inbound, self, inbound, connection)
 end

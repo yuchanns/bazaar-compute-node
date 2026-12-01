@@ -19,13 +19,15 @@ end
 -- receive() is the next message and whether it is binary, or nil and the reason once
 -- the connection has closed.
 function Socket:receive()
-	if self.reason then
-		return nil, self.reason
+	if self.reason ~= nil or self.closed then
+		return nil, self.reason or "closed"
 	end
 	local data, binary = io.next(self.id, "message")
 	if data == nil then
-		self.reason = binary
+		self.closed = true
+		self.reason = binary or self.reason or "closed"
 		io.forget(self.id)
+		return nil, self.reason
 	end
 	return data, binary
 end
@@ -35,7 +37,24 @@ function Socket:send(data, binary)
 end
 
 function Socket:close()
+	if self.closed then
+		return
+	end
+	self.closed = true
+	self.reason = self.reason or "closed"
+	io.forget(self.id)
 	io.call("close", self.id)
+end
+
+Socket.__close = Socket.close
+
+function Socket:__gc()
+	if not self.closed then
+		self.closed = true
+		self.reason = self.reason or "closed"
+		io.forget(self.id)
+		io.send("close", self.id)
+	end
 end
 
 return websocket

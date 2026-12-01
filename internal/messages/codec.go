@@ -3,9 +3,12 @@ package messages
 import (
 	"database/sql"
 	"encoding/json/v2"
+	"fmt"
 	"strings"
 
 	"golang.org/x/text/cases"
+
+	"github.com/yuchanns/bazaar-compute-node/internal/lualib"
 )
 
 var folder = cases.Fold()
@@ -15,23 +18,29 @@ func casefold(s string) string { return folder.String(s) }
 
 // encodeMetadata is 0.3's encode_metadata: compact JSON with sorted keys and unescaped
 // non-ASCII.
-func encodeMetadata(m map[string]any) string {
+func encodeMetadata(m map[string]any) (string, error) {
 	if m == nil {
 		m = map[string]any{}
 	}
 	data, err := json.Marshal(m, json.Deterministic(true))
 	if err != nil {
-		return "{}"
+		return "", fmt.Errorf("messages: metadata must be JSON serializable: %w", err)
 	}
-	return string(data)
+	return string(data), nil
 }
 
-func decodeMetadata(raw sql.NullString) map[string]any {
-	out := map[string]any{}
-	if raw.Valid && raw.String != "" {
-		_ = json.Unmarshal([]byte(raw.String), &out)
+func decodeMetadata(raw sql.NullString) (map[string]any, error) {
+	if !raw.Valid || raw.String == "" {
+		return map[string]any{}, nil
 	}
-	return out
+	var out map[string]any
+	if err := json.Unmarshal([]byte(raw.String), &out, lualib.Int64Numbers); err != nil {
+		return nil, fmt.Errorf("messages: metadata_json contains invalid JSON: %w", err)
+	}
+	if out == nil {
+		return nil, fmt.Errorf("messages: metadata_json must contain a JSON object")
+	}
+	return out, nil
 }
 
 func nullString(n sql.NullString) *string {
@@ -82,19 +91,25 @@ func (r *sessionRaw) fields() []any {
 		&r.c.TargetKind, &r.following, &r.c.Review, &r.lastIn, &r.lastOut, &r.display, &r.handle, &r.handleKey, &r.extra}
 }
 
-func (r *sessionRaw) session() ChannelSession {
+func (r *sessionRaw) session() (ChannelSession, error) {
 	c := r.c
 	c.ChannelIdentity, c.TargetDisplayName, c.TargetHandle, c.TargetHandleKey = nullString(r.identity), nullString(r.display), nullString(r.handle), nullString(r.handleKey)
 	c.LastInboundAtMs, c.LastOutboundAtMs = nullInt(r.lastIn), nullInt(r.lastOut)
 	c.Following = r.following != 0
-	c.Metadata = decodeMetadata(r.extra)
-	return c
+	var err error
+	c.Metadata, err = decodeMetadata(r.extra)
+	if err != nil {
+		return ChannelSession{}, err
+	}
+	return c, nil
 }
 
 func scanChannelSession(row scanner) (ChannelSession, error) {
 	var raw sessionRaw
-	err := row.Scan(raw.fields()...)
-	return raw.session(), err
+	if err := row.Scan(raw.fields()...); err != nil {
+		return ChannelSession{}, err
+	}
+	return raw.session()
 }
 
 const threadColumns = `id, channel_session_id, workspace_id, created_at_ms, updated_at_ms, last_activity_at_ms, metadata_json`
@@ -108,7 +123,10 @@ func scanThread(row scanner, extra ...any) (Thread, error) {
 		return t, err
 	}
 	t.LastActivityAtMs = nullInt(lastActivity)
-	t.Metadata = decodeMetadata(metadata)
+	t.Metadata, err = decodeMetadata(metadata)
+	if err != nil {
+		return Thread{}, err
+	}
 	return t, nil
 }
 
@@ -134,7 +152,10 @@ func scanMessage(row scanner, extra ...any) (Message, error) {
 	}
 	m.Channel, m.ProviderThreadID = &channel, &providerThread
 	m.ProviderMessageID, m.ReplyToMessageID = nullString(providerMessage), nullString(replyTo)
-	m.Metadata = decodeMetadata(metadata)
+	m.Metadata, err = decodeMetadata(metadata)
+	if err != nil {
+		return Message{}, err
+	}
 	if sender.Valid || senderID.Valid {
 		if m.Metadata["sender_kind"] == SenderSystem {
 			m.Sender = &Sender{ID: ptr("system"), Name: ptr("system")}
@@ -155,9 +176,11 @@ func scanMessage(row scanner, extra ...any) (Message, error) {
 	m.DeliveryState, m.ProviderReceiptRef = nullString(delivery), nullString(receipt)
 	m.CreatedAtMs, m.AttemptedAtMs, m.CompletedAtMs = nullInt(created), nullInt(attempted), nullInt(completed)
 	m.ErrorKind, m.ErrorMessage = nullString(errKind), nullString(errMessage)
-	if attachments.Valid {
+	if attachments.Valid && attachments.String != "" {
 		var list []outboundAttachment
-		_ = json.Unmarshal([]byte(attachments.String), &list)
+		if err := json.Unmarshal([]byte(attachments.String), &list); err != nil {
+			return Message{}, fmt.Errorf("messages: attachments_json contains invalid JSON: %w", err)
+		}
 		for _, a := range list {
 			m.Attachments = append(m.Attachments, Attachment{Name: a.Name, Kind: "file", State: "ready",
 				RelativePath: a.RelativePath, MediaType: a.MediaType, SizeBytes: a.SizeBytes, SHA256: a.SHA256})

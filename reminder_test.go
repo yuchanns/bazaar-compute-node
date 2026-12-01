@@ -3,7 +3,7 @@ package bcn
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
+	"encoding/json/v2"
 	"log/slog"
 	"os"
 	"regexp"
@@ -704,10 +704,18 @@ func TestReminderMultiTenantBackgroundFrontier(t *testing.T) {
 
 	// Verify tenant isolation: alpha system message only in dbAlpha, beta only in dbBeta.
 	var alphaSys, betaSys, crossA, crossB int
-	_ = dbAlpha.QueryRow(`SELECT COUNT(*) FROM messages WHERE sender = 'system' AND body LIKE '%Alpha followup%'`).Scan(&alphaSys)
-	_ = dbBeta.QueryRow(`SELECT COUNT(*) FROM messages WHERE sender = 'system' AND body LIKE '%Beta followup%'`).Scan(&betaSys)
-	_ = dbAlpha.QueryRow(`SELECT COUNT(*) FROM messages WHERE body LIKE '%Beta followup%'`).Scan(&crossA)
-	_ = dbBeta.QueryRow(`SELECT COUNT(*) FROM messages WHERE body LIKE '%Alpha followup%'`).Scan(&crossB)
+	if err := dbAlpha.QueryRow(`SELECT COUNT(*) FROM messages WHERE sender = 'system' AND body LIKE '%Alpha followup%'`).Scan(&alphaSys); err != nil {
+		t.Fatalf("query alphaSys: %v", err)
+	}
+	if err := dbBeta.QueryRow(`SELECT COUNT(*) FROM messages WHERE sender = 'system' AND body LIKE '%Beta followup%'`).Scan(&betaSys); err != nil {
+		t.Fatalf("query betaSys: %v", err)
+	}
+	if err := dbAlpha.QueryRow(`SELECT COUNT(*) FROM messages WHERE body LIKE '%Beta followup%'`).Scan(&crossA); err != nil {
+		t.Fatalf("query crossA: %v", err)
+	}
+	if err := dbBeta.QueryRow(`SELECT COUNT(*) FROM messages WHERE body LIKE '%Alpha followup%'`).Scan(&crossB); err != nil {
+		t.Fatalf("query crossB: %v", err)
+	}
 	if alphaSys != 1 || betaSys != 1 || crossA != 0 || crossB != 0 {
 		t.Fatalf("tenant isolation counts: alphaSys=%d betaSys=%d crossA=%d crossB=%d", alphaSys, betaSys, crossA, crossB)
 	}

@@ -5,12 +5,15 @@ package bcc
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"mime"
 	"os"
 	"path/filepath"
 	"strings"
+	"uuid"
 )
 
 func invalidAttachment(format string, args ...any) error {
@@ -122,6 +125,56 @@ func ResolveAttachments(workspace string, paths []string) ([]map[string]any, err
 		out = append(out, item)
 	}
 	return out, nil
+}
+
+// ReconcileAttachments removes unreferenced managed files (UUID-stemmed files and
+// abandoned .bcn-*.part staging files) from <workspace>/attachments while preserving
+// referenced ready attachments, user-created files, directories, and symlinks,
+// matching 0.3's AttachmentMaterializer.reconcile.
+func ReconcileAttachments(workspace string, referenced []string) error {
+	if workspace == "" {
+		return nil
+	}
+	root := filepath.Join(workspace, "attachments")
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return err
+	}
+	keep := make(map[string]struct{}, len(referenced))
+	for _, rel := range referenced {
+		keep[rel] = struct{}{}
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		full := filepath.Join(root, name)
+		info, err := os.Lstat(full)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		isPart := strings.HasPrefix(name, ".bcn-") && strings.HasSuffix(name, ".part")
+		if !isPart {
+			stem := strings.TrimSuffix(name, filepath.Ext(name))
+			if _, err := uuid.Parse(stem); err != nil {
+				continue
+			}
+		}
+		if _, ok := keep["attachments/"+name]; ok {
+			continue
+		}
+		if err := os.Remove(full); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
 }
 
 func relativeWithin(base, target string) (string, bool) {

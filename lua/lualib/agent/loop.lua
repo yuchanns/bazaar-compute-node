@@ -4,6 +4,7 @@
 -- deferral, and error feedback. Translated from 0.3's agent loop.py, events.py, and states.py.
 local bcn = require "bcn"
 local core = require "bcn.agent.core"
+local scope_mod = require "agent.scope"
 
 local loop_mod = {}
 local EMPTY = {}
@@ -14,6 +15,8 @@ local RUNTIME_BAN_MS = 3600000
 local DEFAULT_TIMEOUT_MS = 600000
 local RECONCILE_TIMEOUT_MS = 60000
 local SHUTDOWN_STOP_TIMEOUT_MS = 5000
+local RECOVER_RETRY_MS = 500
+local RECOVER_MAX_BACKOFF_MS = 30000
 local ERROR_SEND_POLICY = { timeout = 600000, max_attempts = 3, initial_backoff = 250, maximum_backoff = 4000 }
 
 local function copy_shallow(t)
@@ -80,24 +83,6 @@ end
 
 local function approval_key(session_id, turn_id)
 	return tostring(session_id) .. "\0" .. tostring(turn_id)
-end
-
-local function scope_key(scope)
-	if type(scope) ~= "table" or next(scope) == nil then
-		return ""
-	end
-	local keys = {}
-	for k in pairs(scope) do
-		keys[#keys + 1] = type(k) == "string" and k or tostring(k)
-	end
-	if #keys > 1 then
-		table.sort(keys)
-	end
-	for i = 1, #keys do
-		local ks = keys[i]
-		keys[i] = ks .. "=" .. tostring(scope[ks])
-	end
-	return table.concat(keys, "\0")
 end
 
 local function channel_target_for(anchor)
@@ -316,11 +301,14 @@ function loop_mod.new(agent, db, rem_db, channels, runtimes, msg_service, candid
 		sandbox_policy = "workspace-write",
 		wrapper_dir = nil,
 		endpoint = "",
-		actor_loops = {}, -- actor -> ActorLoop
+		actor_loops = {}, -- scoped actor -> ActorLoop
 		streams = {}, -- stream_id -> Stream
 		approvals = {}, -- session_id\0turn_id -> ApprovalRoute
-		notified = {}, -- thread_id -> max seq
-		recovered = false,
+		notified = {}, -- scoped thread_id -> max seq
+		recovered_scopes = {}, -- scope_key -> true once startup recovery succeeded
+		recover_in_progress = {}, -- scope_key -> true while startup recovery is running
+		recover_timer = nil,
+		recover_backoff_ms = RECOVER_RETRY_MS,
 		stopping = false,
 		active_loops = 0,
 		loop_waiters = {},
@@ -370,11 +358,7 @@ function AgentLoop:thread_scope(thread_id)
 	if thread_id == nil then
 		return nil
 	end
-	local cached = self.channels.thread_scopes[bcn.actor.thread(thread_id)]
-	if cached == false or cached == nil then
-		return nil
-	end
-	return cached
+	return self.channels:single_thread_scope(bcn.actor.thread(thread_id))
 end
 
 function AgentLoop:working_summary()
@@ -421,21 +405,24 @@ function AgentLoop:wake(message, connection, runtime, scope)
 	if scope == nil then
 		scope = self:thread_scope(message.thread_id)
 	end
+	local norm_scope, sk = scope_mod.copy_and_key(scope)
+	scope = norm_scope
 	local seq = tonumber(message.seq) or 0
 	local thread_id = message.thread_id
-	local prev = self.notified[thread_id]
+	local notified_key = scope_mod.scoped(sk, thread_id)
+	local prev = self.notified[notified_key]
 	local updated_notified = (prev == nil or seq > prev)
 	if updated_notified then
-		self.notified[thread_id] = seq
+		self.notified[notified_key] = seq
 	end
 	local anchor = self.rem_db(scope, "resolve_anchor", self.self_actor, message)
 	if anchor == nil then
-		return restore_notified(self.notified, thread_id, updated_notified, seq, prev)
+		return restore_notified(self.notified, notified_key, updated_notified, seq, prev)
 	end
 	if connection == nil then
 		local session = self.db(scope, "get_channel_session", anchor.channel_session_id)
 		if session == nil then
-			return restore_notified(self.notified, thread_id, updated_notified, seq, prev)
+			return restore_notified(self.notified, notified_key, updated_notified, seq, prev)
 		end
 		for _, item in pairs(self.channels.connections) do
 			if item.state == "running"
@@ -447,14 +434,18 @@ function AgentLoop:wake(message, connection, runtime, scope)
 			end
 		end
 		if connection == nil then
-			return restore_notified(self.notified, thread_id, updated_notified, seq, prev)
+			return restore_notified(self.notified, notified_key, updated_notified, seq, prev)
 		end
 	end
 	local actor = self:actor_for_thread(thread_id)
-	local loop = self.actor_loops[actor]
+	local loop_key = scope_mod.scoped(sk, actor)
+	local loop = self.actor_loops[loop_key]
 	if loop == nil then
 		loop = {
+			key = loop_key,
 			actor = actor,
+			scope = scope,
+			scope_key = sk,
 			queue = new_queue(),
 			state = { kind = "dormant" },
 			busy_turn = false,
@@ -465,7 +456,7 @@ function AgentLoop:wake(message, connection, runtime, scope)
 			working_on = nil,
 			monitor_wake = nil,
 		}
-		self.actor_loops[actor] = loop
+		self.actor_loops[loop_key] = loop
 		self.active_loops = self.active_loops + 1
 		bcn.fork(function()
 			local ok, err = pcall(self.run, self, loop)
@@ -473,7 +464,7 @@ function AgentLoop:wake(message, connection, runtime, scope)
 				local cap = loop.state.kind ~= "dormant" and loop.state.binding and loop.state.binding.capability or nil
 				bcn.log.error("actor loop failed (agent=%s actor=%s): %s", self.agent.id, actor, redact_literal(tostring(err), cap))
 			end
-			self.actor_loops[actor] = nil
+			self.actor_loops[loop_key] = nil
 			self.active_loops = self.active_loops - 1
 			if self.active_loops == 0 and #self.loop_waiters > 0 then
 				local waiters = self.loop_waiters
@@ -495,27 +486,45 @@ function AgentLoop:wake(message, connection, runtime, scope)
 		connection = connection,
 		wake_id = wake_id,
 		scope = scope,
-		scope_key = scope_key(scope),
+		scope_key = sk,
 	})
 	return true
 end
 
-local function recover_scope(self, sc, thread_id, runtime)
+local function recover_scope(self, sc, sk, thread_id, runtime)
 	local ok, owners = pcall(self.db, sc, "unread_owners")
-	if ok and type(owners) == "table" then
-		for _, owner in ipairs(owners) do
-			local msg = owner.trigger_message
-			if owner.agent == self.self_actor and type(msg) == "table" then
-				if thread_id == nil or msg.thread_id == thread_id then
-					local prev = self.notified[msg.thread_id] or -1
-					if (msg.seq or 0) > prev then
-						self.channels:remember_scope(bcn.actor.thread(msg.thread_id), sc)
-						pcall(self.wake, self, msg, nil, runtime, sc)
+	if not ok then
+		bcn.log.error("agent unread recovery scan failed (agent=%s): %s", self.agent.id, tostring(owners))
+		return false
+	end
+	if type(owners) ~= "table" then
+		return true
+	end
+	local all_ok = true
+	for _, owner in ipairs(owners) do
+		if self.stopping then
+			return false
+		end
+		local msg = owner.trigger_message
+		if owner.agent == self.self_actor and type(msg) == "table" and type(msg.thread_id) == "string" then
+			if thread_id == nil or msg.thread_id == thread_id then
+				local notified_key = scope_mod.scoped(sk, msg.thread_id)
+				local prev = self.notified[notified_key] or -1
+				if (msg.seq or 0) > prev then
+					self.channels:remember_scope(bcn.actor.thread(msg.thread_id), sc)
+					local wake_ok, woken = pcall(self.wake, self, msg, nil, runtime, sc)
+					if not wake_ok then
+						all_ok = false
+						bcn.log.error("agent unread recovery wake failed (agent=%s thread=%s): %s",
+							self.agent.id, msg.thread_id, tostring(woken))
+					elseif not woken then
+						all_ok = false
 					end
 				end
 			end
 		end
 	end
+	return all_ok
 end
 
 -- recover wakes unread notifying conversations on startup (once channels & harnesses are up)
@@ -524,23 +533,53 @@ function AgentLoop:recover(thread, scope)
 	if self.stopping then
 		return
 	end
-	if thread == nil and (self.recovered or not self.channels:has_running()) then
+	if thread == nil and not self.channels:has_running() then
 		return
 	end
 	local runtime = self.runtimes:select()
 	if runtime == nil then
 		return
 	end
-	if thread == nil then
-		self.recovered = true
-	end
 	if thread ~= nil then
-		recover_scope(self, scope, bcn.actor.id(thread), runtime)
+		local sc, sk = scope_mod.copy_and_key(scope)
+		recover_scope(self, sc, sk, bcn.actor.id(thread), runtime)
 		return
 	end
 	local scopes = self.candidate_scopes()
+	local any_failed = false
 	for i = 1, #scopes do
-		recover_scope(self, scopes[i] or nil, nil, runtime)
+		if self.stopping then
+			return
+		end
+		local sc, sk = scope_mod.copy_and_key(scopes[i] or nil)
+		if not self.recovered_scopes[sk] and not self.recover_in_progress[sk] then
+			self.recover_in_progress[sk] = true
+			local ok = recover_scope(self, sc, sk, nil, runtime)
+			self.recover_in_progress[sk] = nil
+			if ok then
+				self.recovered_scopes[sk] = true
+			else
+				any_failed = true
+			end
+		end
+	end
+	if any_failed then
+		if not self.stopping and self.recover_timer == nil then
+			local delay = self.recover_backoff_ms
+			self.recover_backoff_ms = math.min(delay * 2, RECOVER_MAX_BACKOFF_MS)
+			local handle
+			handle = bcn.timeout(delay, function()
+				if self.recover_timer == handle then
+					self.recover_timer = nil
+				end
+				if not self.stopping then
+					self:recover()
+				end
+			end)
+			self.recover_timer = handle
+		end
+	else
+		self.recover_backoff_ms = RECOVER_RETRY_MS
 	end
 end
 
@@ -876,6 +915,7 @@ function AgentLoop:establish(loop, runtime, connection, scope)
 	if binding == nil
 		or binding.runtime ~= runtime
 		or binding.sandbox_policy ~= self.sandbox_policy
+		or not scope_mod.equal(binding.scope, scope)
 		or (binding.validity == "expired" and not self:background(loop)) then
 		self:close_session(loop)
 	end
@@ -1647,6 +1687,9 @@ end
 
 function AgentLoop:run(loop)
 	local pending = {}
+	local active_batch = nil
+	local active_joined = nil
+	local active_quiet_handle = nil
 	local ok, run_err = pcall(function()
 		while not self.stopping do
 			if #pending == 0 then
@@ -1698,6 +1741,8 @@ function AgentLoop:run(loop)
 				end
 				pending = remaining
 				local joined = {}
+				active_batch = batch
+				active_joined = joined
 
 				loop.busy_turn = true
 				loop.working_since_ms = bcn.now()
@@ -1767,17 +1812,20 @@ function AgentLoop:run(loop)
 								if quiet_handle ~= nil then
 									quiet_handle.cancel()
 									quiet_handle = nil
+									active_quiet_handle = nil
 								end
 								quiet_due = false
 								local handle = bcn.timeout(STEER_QUIET_MS, function()
 									if quiet_seq == seq then
 										quiet_handle = nil
+										active_quiet_handle = nil
 										quiet_due = true
 										wake_monitor()
 									end
 								end)
 								if quiet_seq == seq and not turn_state.done then
 									quiet_handle = handle
+									active_quiet_handle = handle
 								else
 									handle.cancel()
 								end
@@ -1822,8 +1870,11 @@ function AgentLoop:run(loop)
 				if quiet_handle ~= nil then
 					quiet_handle.cancel()
 					quiet_handle = nil
+					active_quiet_handle = nil
 				end
 				loop.queue:drain_into(pending)
+				active_batch = nil
+				active_joined = nil
 				for _, item in ipairs(batch) do
 					item.runtime.pending = item.runtime.pending - 1
 				end
@@ -1851,6 +1902,27 @@ function AgentLoop:run(loop)
 		end
 	end)
 
+	loop.queue:set_notify(nil)
+	loop.monitor_wake = nil
+	if active_quiet_handle ~= nil then
+		active_quiet_handle.cancel()
+		active_quiet_handle = nil
+	end
+	loop.busy_turn = false
+	loop.working_since_ms = nil
+	loop.working_on = nil
+	if active_batch ~= nil then
+		for _, item in ipairs(active_batch) do
+			item.runtime.pending = item.runtime.pending - 1
+		end
+		active_batch = nil
+	end
+	if active_joined ~= nil then
+		for _, item in ipairs(active_joined) do
+			item.runtime.pending = item.runtime.pending - 1
+		end
+		active_joined = nil
+	end
 	loop.queue:drain_into(pending)
 	for _, item in ipairs(pending) do
 		item.runtime.pending = item.runtime.pending - 1
@@ -1863,6 +1935,10 @@ end
 
 function AgentLoop:stop()
 	self.stopping = true
+	if self.recover_timer ~= nil then
+		self.recover_timer.cancel()
+		self.recover_timer = nil
+	end
 	for _, loop in pairs(self.actor_loops) do
 		loop.queue:close()
 		if loop.sleep_waiter ~= nil and loop.sleep_waiter.waiting then

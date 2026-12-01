@@ -4,7 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +18,7 @@ import (
 	"testing"
 	"testing/fstest"
 	"time"
+	"uuid"
 
 	"github.com/yuchanns/spacenet"
 	"github.com/yuchanns/spacenet/runtime/contrib"
@@ -237,7 +238,7 @@ func newLuaPlatform(t *testing.T, failures int) *luaPlatform {
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		var body map[string]any
-		json.NewDecoder(r.Body).Decode(&body)
+		_ = json.UnmarshalRead(r.Body, &body)
 		switch {
 		case r.URL.Path == "/connected":
 			p.connected = true
@@ -897,5 +898,114 @@ func TestScopedInboundContactListAndReview(t *testing.T) {
 	cs, ok, err := store.GetChannelSession(m.ChannelSessionID)
 	if err != nil || !ok || cs.Review != "approved" {
 		t.Fatalf("channel session after review = %+v %v %v", cs, ok, err)
+	}
+}
+
+func TestStartupAttachmentReconciliationMultiScope(t *testing.T) {
+	home, err := os.MkdirTemp("", "bcn-reconcile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(home) })
+
+	dbAlpha, dialect := dbtest.Open(t, dbtest.Schemas{SQLite: v03SQLite, Postgres: v03Postgres, MySQL: v03MySQL})
+	dbBeta, _ := dbtest.Open(t, dbtest.Schemas{SQLite: v03SQLite, Postgres: v03Postgres, MySQL: v03MySQL})
+
+	agentID := uuid.NewV7().String()
+	ws := filepath.Join(home, "workspaces", agentID)
+	attDir := filepath.Join(ws, "attachments")
+	if err := os.MkdirAll(attDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	alphaAtt := uuid.NewV7().String()
+	betaAtt := uuid.NewV7().String()
+	orphanAtt := uuid.NewV7().String()
+	alphaFile := alphaAtt + ".png"
+	betaFile := betaAtt + ".pdf"
+	orphanFile := orphanAtt + ".bin"
+	partFile := ".bcn-abandoned.part"
+	userFile := "keep-notes.txt"
+	for _, name := range []string{alphaFile, betaFile, orphanFile, partFile, userFile} {
+		if err := os.WriteFile(filepath.Join(attDir, name), []byte("data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	seedReady := func(d *sql.DB, attID, filename, tag string) {
+		t.Helper()
+		tx, err := d.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		st := messages.NewStore(t.Context(), tx, dialect, actor.Agent(agentID), "ReconcileBot")
+		now := time.Now().UnixMilli()
+		relPath := "attachments/" + filename
+		size := int64(4)
+		if _, err := st.RecordInbound(messages.Message{
+			Direction: messages.Inbound, MessageID: uuid.NewV7().String(), ThreadID: "th-" + tag,
+			ChannelSessionID: "cs-" + tag, Target: "dm:cs-" + tag, Body: "att " + tag,
+			MessageType: "text", TargetKind: messages.KindDM, Channel: strp("telegram"),
+			ChannelIdentity: strp("bot-r"), ProviderThreadID: strp("chat-" + tag),
+			ProviderMessageID: strp("pm-" + tag), ReceivedAtMs: intp(now),
+			NotifiesRuntime: false, Metadata: map[string]any{"sender_kind": messages.SenderHuman},
+			Attachments: []messages.Attachment{{
+				AttachmentID: &attID, Name: filename, Kind: "file", State: "ready",
+				RelativePath: &relPath, SizeBytes: &size,
+			}},
+		}, now, messages.ReviewApproved); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedReady(dbAlpha, alphaAtt, alphaFile, "alpha")
+	seedReady(dbBeta, betaAtt, betaFile, "beta")
+
+	cfgTOML := fmt.Sprintf(`version = "6"
+
+[[agents]]
+id = %q
+name = "ReconcileBot"
+mode = "session"
+workspace = %q
+
+[[agents.channel]]
+kind = "telegram"
+
+[[agents.harness]]
+kind = "codex"
+`, agentID, ws)
+
+	ch := &testChannel{prepared: map[string]map[any]any{}}
+	node, err := New(
+		WithHome(home),
+		WithConfigSource(&memory{data: []byte(cfgTOML)}),
+		WithDatabase(tenantResolver{dbs: map[string]*sql.DB{"alpha": dbAlpha, "beta": dbBeta}}, dialect),
+		WithBackgroundMetadata(func(string) []map[string]string {
+			return []map[string]string{{"tenant": "alpha"}, {"tenant": "beta"}}
+		}),
+		WithPlugin(ch.plugin("telegram")),
+		WithPlugin(newTestHarness().plugin("codex")),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(func() { cancel(); _ = node.Close() })
+	go func() { _ = node.Run(ctx) }()
+	waitFor(t, ch.ready)
+
+	for _, name := range []string{alphaFile, betaFile, userFile} {
+		if _, err := os.Lstat(filepath.Join(attDir, name)); err != nil {
+			t.Fatalf("expected %s to survive multi-scope startup reconcile: %v", name, err)
+		}
+	}
+	for _, name := range []string{orphanFile, partFile} {
+		if _, err := os.Lstat(filepath.Join(attDir, name)); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be deleted by startup reconcile, err=%v", name, err)
+		}
 	}
 }

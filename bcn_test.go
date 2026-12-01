@@ -3,6 +3,7 @@ package bcn
 import (
 	"context"
 	"log/slog"
+	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -251,5 +252,33 @@ bcn.start({
 		if got := len(auditLog.byName(event)); got != 1 {
 			t.Fatalf("%s = %d, want 1", event, got)
 		}
+	}
+}
+
+func TestNodeClosePropagatesQuitFailure(t *testing.T) {
+	node, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() { _ = node.Run(ctx) }()
+
+	waitFor(t, func() bool {
+		c, done := context.WithTimeout(t.Context(), time.Second)
+		defer done()
+		res, err := node.sn.Call(c, ".bcn", "ping")
+		return err == nil && len(res) == 1 && res[0] == "pong"
+	})
+
+	// Stop .bcn ahead of Node.Close so graceful quit fails inside Close.
+	qCtx, qCancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer qCancel()
+	if _, err := node.sn.Call(qCtx, ".bcn", "quit"); err != nil {
+		t.Fatalf("pre-quit .bcn: %v", err)
+	}
+	err = node.Close()
+	if err == nil || !strings.Contains(err.Error(), "graceful quit failed") {
+		t.Fatalf("node.Close err = %v, want graceful quit failure", err)
 	}
 }

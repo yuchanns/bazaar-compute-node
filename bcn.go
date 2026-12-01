@@ -6,6 +6,7 @@ import (
 	"embed"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"io/fs"
 	"log/slog"
 	"maps"
@@ -14,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yuchanns/moelua"
@@ -175,6 +177,7 @@ const (
 // Node is a running Bazaar Compute Node.
 type Node struct {
 	sn        *spacenet.Node
+	started   atomic.Bool
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -213,7 +216,7 @@ func New(opts ...Option) (*Node, error) {
 		if err != nil {
 			return nil, err
 		}
-		contribs = append(contribs, nodeconfig.Contrib(cfg.source, initial, filepath.Join(cfg.home, "workspaces")))
+		contribs = append(contribs, nodeconfig.Contrib(cfg.source, initial, workspaces))
 		native, supervisor = append(native, nodeconfig.ServiceName), "on"
 	}
 	var ipcOpts []ipc.ServerOption
@@ -314,6 +317,7 @@ func (n *Node) Run(ctx context.Context) error {
 	if err := n.sn.Start(); err != nil {
 		return err
 	}
+	n.started.Store(true)
 	<-ctx.Done()
 	return nil
 }
@@ -330,17 +334,35 @@ func (n *Node) Apply(ctx context.Context, plugins ...Plugin) error {
 
 // Close stops the node gracefully, waiting for services and plugins to finish
 // cleanup and flushing pending audit events before tearing down the runtime.
+// Any graceful-quit, audit-flush, or runtime-close error is returned.
 func (n *Node) Close() error {
 	n.closeOnce.Do(func() {
-		quitCtx, cancelQuit := context.WithTimeout(context.Background(), shutdownTimeout)
-		_, _ = n.sn.Call(quitCtx, ".bcn", "quit")
-		cancelQuit()
+		var errs []error
+		if n.started.Load() {
+			quitCtx, cancelQuit := context.WithTimeout(context.Background(), shutdownTimeout)
+			if _, err := n.sn.Call(quitCtx, ".bcn", "quit"); err != nil {
+				if errors.Is(err, context.DeadlineExceeded) {
+					errs = append(errs, fmt.Errorf("bcn: graceful quit timed out after %s: %w", shutdownTimeout, err))
+				} else {
+					errs = append(errs, fmt.Errorf("bcn: graceful quit failed: %w", err))
+				}
+			}
+			cancelQuit()
 
-		flushCtx, cancelFlush := context.WithTimeout(context.Background(), auditFlushTimeout)
-		_, _ = n.sn.Call(flushCtx, ".audit", "flush")
-		cancelFlush()
-
-		n.closeErr = n.sn.Close()
+			flushCtx, cancelFlush := context.WithTimeout(context.Background(), auditFlushTimeout)
+			if _, err := n.sn.Call(flushCtx, ".audit", "flush"); err != nil {
+				if errors.Is(err, context.DeadlineExceeded) {
+					errs = append(errs, fmt.Errorf("bcn: audit flush timed out after %s: %w", auditFlushTimeout, err))
+				} else {
+					errs = append(errs, fmt.Errorf("bcn: audit flush failed: %w", err))
+				}
+			}
+			cancelFlush()
+		}
+		if err := n.sn.Close(); err != nil {
+			errs = append(errs, err)
+		}
+		n.closeErr = errors.Join(errs...)
 	})
 	return n.closeErr
 }

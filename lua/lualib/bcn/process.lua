@@ -71,10 +71,32 @@ function Process:wait()
 	return self.code
 end
 
+-- close() releases the Lua event queues idempotently and kills the process if it
+-- has not exited yet.
+function Process:close()
+	if self.forgotten then
+		return
+	end
+	self.forgotten = true
+	self.stdout_done = true
+	self.stderr_done = true
+	io.forget(self.id)
+	if self.code == nil then
+		pcall(io.call, "process.kill", self.id)
+	end
+end
+
+Process.__close = Process.close
+
 function Process:__gc()
-	if self.code ~= nil and not self.forgotten then
+	if not self.forgotten then
 		self.forgotten = true
+		self.stdout_done = true
+		self.stderr_done = true
 		io.forget(self.id)
+		if self.code == nil then
+			io.send("process.kill", self.id)
+		end
 	end
 end
 

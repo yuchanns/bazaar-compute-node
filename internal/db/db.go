@@ -7,6 +7,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -93,19 +95,19 @@ func WithTimeout(ctx context.Context, d time.Duration) (context.Context, func(),
 }
 
 type service struct {
-	resolver       Resolver
-	dialect        Dialect
-	ops            map[string]Op
-	node           *runtime.Node
-	handle         uint32
-	timers         *timer.Timers
-	ctx            context.Context
-	cancel         context.CancelFunc
-	lastWriteReady chan struct{}
+	resolver Resolver
+	dialect  Dialect
+	ops      map[string]Op
+	node     *runtime.Node
+	handle   uint32
+	timers   *timer.Timers
+	ctx      context.Context
+	cancel   context.CancelFunc
 
-	mu      sync.Mutex
-	closed  bool
-	writers map[*sql.DB]*writeQueue
+	mu         sync.Mutex
+	closed     bool
+	writeOrder map[string]chan struct{}
+	writers    map[*sql.DB]*writeQueue
 }
 
 // Contrib provides the .db service running ops against the databases resolver picks.
@@ -123,14 +125,37 @@ func (s *service) Init(actor *runtime.Actor, _ string) error {
 	s.node, s.handle = actor.Node(), actor.Handle()
 	s.timers, _ = timer.From(s.node)
 	s.ctx, s.cancel = context.WithCancel(context.Background())
+	s.writeOrder = map[string]chan struct{}{}
 	s.writers = map[*sql.DB]*writeQueue{}
 	s.node.Command(actor, "REG", ".db")
 	return nil
 }
 
+func metadataKey(m map[string]string) string {
+	if len(m) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	var b strings.Builder
+	for i, k := range keys {
+		if i > 0 {
+			b.WriteByte(0)
+		}
+		b.WriteString(k)
+		b.WriteByte('=')
+		b.WriteString(m[k])
+	}
+	return b.String()
+}
+
 // Dispatch takes name(metadata, args...) from Lua and runs it off the service, so a
-// slow resolver or query never holds up other requests. Writes preserve arrival order
-// per resolved database; reads run in parallel.
+// slow resolver or query for one scope never holds up requests for other scopes.
+// Writes preserve arrival order per metadata scope and run sequentially per resolved
+// database; reads run in parallel.
 func (s *service) Dispatch(_ *runtime.Actor, msg *runtime.Message) error {
 	if msg.Type != runtime.PTypeLua {
 		return nil
@@ -172,14 +197,22 @@ func (s *service) Dispatch(_ *runtime.Actor, msg *runtime.Message) error {
 		source:   msg.Source,
 		session:  msg.Session,
 	}
-	prev := s.lastWriteReady
+	scopeKey := metadataKey(metadata)
 	ready := make(chan struct{})
-	s.lastWriteReady = ready
-	go func(req writeReq, prev, ready chan struct{}) {
+	s.mu.Lock()
+	prev := s.writeOrder[scopeKey]
+	s.writeOrder[scopeKey] = ready
+	s.mu.Unlock()
+	go func(req writeReq, scopeKey string, prev, ready chan struct{}) {
 		var closed bool
 		closeReady := func() {
 			if !closed {
 				closed = true
+				s.mu.Lock()
+				if s.writeOrder[scopeKey] == ready {
+					delete(s.writeOrder, scopeKey)
+				}
+				s.mu.Unlock()
 				close(ready)
 			}
 		}
@@ -187,7 +220,13 @@ func (s *service) Dispatch(_ *runtime.Actor, msg *runtime.Message) error {
 
 		db, err := s.resolve(req.metadata)
 		if prev != nil {
-			<-prev
+			select {
+			case <-prev:
+			case <-s.ctx.Done():
+				closeReady()
+				s.reply(req.source, req.session, nil, errors.New("db: service closed"))
+				return
+			}
 		}
 		if err != nil {
 			closeReady()
@@ -196,7 +235,7 @@ func (s *service) Dispatch(_ *runtime.Actor, msg *runtime.Message) error {
 		}
 		s.enqueueWrite(db, req)
 		closeReady()
-	}(req, prev, ready)
+	}(req, scopeKey, prev, ready)
 	return nil
 }
 

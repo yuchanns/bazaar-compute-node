@@ -3,7 +3,10 @@ package ipc
 import (
 	"bufio"
 	"context"
+	"encoding/json/v2"
 	"uuid"
+
+	"github.com/yuchanns/bazaar-compute-node/internal/lualib"
 )
 
 // Call sends one request to the node on endpoint and waits for its answer; canceling
@@ -35,13 +38,13 @@ func Call(ctx context.Context, endpoint string, r Request) (any, error) {
 	scanner.Buffer(make([]byte, 64<<10), 64<<20)
 	for scanner.Scan() {
 		var rep reply
-		if err := unmarshalJSON(scanner.Bytes(), &rep); err != nil || rep.ID != id {
+		if err := json.Unmarshal(scanner.Bytes(), &rep, lualib.Int64Numbers); err != nil || rep.ID != id {
 			continue
 		}
 		if rep.Response.Kind == "error" {
 			return nil, &RemoteError{Type: rep.Response.Type, Message: rep.Response.Message}
 		}
-		return normalizeJSONNumbers(rep.Response.Value), nil
+		return rep.Response.Value, nil
 	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()

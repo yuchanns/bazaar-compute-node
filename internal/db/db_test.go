@@ -109,8 +109,11 @@ func start(t *testing.T, resolver db.Resolver, dialect db.Dialect) *spacenet.Nod
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		if _, err := call(t, node, "latest", map[string]any{"tenant": "a"}); err == nil || time.Now().After(deadline) {
+		if _, err := call(t, node, "latest", map[string]any{"tenant": "a"}); err == nil {
 			return node
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("db probe service did not become ready in time")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -197,29 +200,32 @@ func TestMetadataPicksTheDatabaseAndErrorsComeBack(t *testing.T) {
 type gatedResolver struct {
 	base    tenants
 	mu      sync.Mutex
-	seen    int
+	active  bool
+	calls   int
 	waitFor int
 	release chan struct{}
 }
 
 func (g *gatedResolver) Resolve(ctx context.Context, metadata map[string]string) (*sql.DB, error) {
-	switch metadata["gate"] {
-	case "hold":
-		g.mu.Lock()
-		release := g.release
-		g.mu.Unlock()
+	g.mu.Lock()
+	active := g.active
+	var n int
+	var release chan struct{}
+	if active {
+		g.calls++
+		n = g.calls
+		release = g.release
+		if n > 1 && n-1 == g.waitFor {
+			close(g.release)
+		}
+	}
+	g.mu.Unlock()
+	if active && n == 1 {
 		select {
 		case <-release:
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
-	case "pass":
-		g.mu.Lock()
-		g.seen++
-		if g.seen == g.waitFor {
-			close(g.release)
-		}
-		g.mu.Unlock()
 	}
 	return g.base.Resolve(ctx, metadata)
 }
@@ -233,18 +239,26 @@ func TestWritesPreserveArrivalOrderDespiteResolverLatency(t *testing.T) {
 	}
 	node := start(t, resolver, dialect)
 
-	// Send three writes in strict arrival order (first -> second -> third) from one
-	// actor turn. The resolver holds "first" until both "second" and "third" have
-	// already resolved, ensuring out-of-order resolver completion still executes
-	// writes in arrival order.
+	// Send three writes to the same scope in strict arrival order (first -> second -> third)
+	// from one actor turn. The resolver holds the first Resolve until both later writes
+	// have already entered Resolve, ensuring out-of-order resolver completion still
+	// executes writes for the same scope in arrival order.
+	resolver.mu.Lock()
+	resolver.active = true
+	resolver.mu.Unlock()
+
 	res, err := call(t, node, "__batch", []any{
-		[]any{"append", map[string]any{"tenant": "a", "gate": "hold"}, "first", int64(20)},
-		[]any{"append", map[string]any{"tenant": "a", "gate": "pass"}, "second", int64(0)},
-		[]any{"append", map[string]any{"tenant": "a", "gate": "pass"}, "third", int64(0)},
+		[]any{"append", map[string]any{"tenant": "a"}, "first", int64(20)},
+		[]any{"append", map[string]any{"tenant": "a"}, "second", int64(0)},
+		[]any{"append", map[string]any{"tenant": "a"}, "third", int64(0)},
 	})
 	if err != nil || res[0] != "ok" {
 		t.Fatalf("batch = %v, %v", res, err)
 	}
+	resolver.mu.Lock()
+	resolver.active = false
+	resolver.mu.Unlock()
+
 	latest, err := call(t, node, "latest", map[string]any{"tenant": "a"})
 	if err != nil || latest[0] != "ok" || latest[1] != "first,second,third" {
 		t.Fatalf("latest = %v, %v; want first,second,third", latest, err)
@@ -252,21 +266,87 @@ func TestWritesPreserveArrivalOrderDespiteResolverLatency(t *testing.T) {
 
 	// A delayed failing Resolve on an earlier write must not block later writes.
 	resolver.mu.Lock()
-	resolver.seen = 0
+	resolver.active = true
+	resolver.calls = 0
 	resolver.waitFor = 1
 	resolver.release = make(chan struct{})
 	resolver.mu.Unlock()
 
 	res, err = call(t, node, "__batch", []any{
-		[]any{"append", map[string]any{"tenant": "missing", "gate": "hold"}, "never", int64(0)},
-		[]any{"append", map[string]any{"tenant": "a", "gate": "pass"}, "fourth", int64(0)},
+		[]any{"append", map[string]any{"tenant": "missing"}, "never", int64(0)},
+		[]any{"append", map[string]any{"tenant": "a"}, "fourth", int64(0)},
 	})
 	if err != nil || res[0] != "ok" {
 		t.Fatalf("batch after resolve error = %v, %v", res, err)
 	}
+	resolver.mu.Lock()
+	resolver.active = false
+	resolver.mu.Unlock()
+
 	latest, err = call(t, node, "latest", map[string]any{"tenant": "a"})
 	if err != nil || latest[0] != "ok" || latest[1] != "first,second,third,fourth" {
 		t.Fatalf("latest after resolve error = %v, %v", latest, err)
+	}
+}
+
+type blockingTenantResolver struct {
+	base    tenants
+	hold    string
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (r *blockingTenantResolver) Resolve(ctx context.Context, metadata map[string]string) (*sql.DB, error) {
+	if metadata["tenant"] == r.hold {
+		r.once.Do(func() { close(r.started) })
+		select {
+		case <-r.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return r.base.Resolve(ctx, metadata)
+}
+
+func TestSlowResolverOnOneScopeDoesNotBlockOtherScopeWrites(t *testing.T) {
+	a1, dialect := open(t)
+	b1, _ := open(t)
+	resolver := &blockingTenantResolver{
+		base:    tenants{"a": a1, "b": b1},
+		hold:    "slow",
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	resolver.base["slow"] = a1
+	node := start(t, resolver, dialect)
+
+	slowDone := make(chan error, 1)
+	go func() {
+		res, err := call(t, node, "append", map[string]any{"tenant": "slow"}, "slow-write", int64(0))
+		if err == nil && res[0] != "ok" {
+			err = fmt.Errorf("%v", res)
+		}
+		slowDone <- err
+	}()
+	select {
+	case <-resolver.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("slow resolver did not start")
+	}
+
+	began := time.Now()
+	res, err := call(t, node, "append", map[string]any{"tenant": "b"}, "fast-write", int64(0))
+	if err != nil || res[0] != "ok" {
+		t.Fatalf("write to tenant b failed while tenant slow resolver blocked: %v, %v", res, err)
+	}
+	if waited := time.Since(began); waited > 500*time.Millisecond {
+		t.Fatalf("write to tenant b was head-of-line blocked for %v by slow resolver", waited)
+	}
+
+	close(resolver.release)
+	if err := <-slowDone; err != nil {
+		t.Fatalf("slow write failed: %v", err)
 	}
 }
 

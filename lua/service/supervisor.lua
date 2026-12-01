@@ -170,6 +170,28 @@ local function require_db()
 	end
 end
 
+local function validate_metadata(meta)
+	if meta == nil or meta == bcn.json.null then
+		return nil
+	end
+	if type(meta) ~= "table" then
+		bcn.error("INVALID_ARGUMENTS", "metadata must be an object")
+	end
+	for k, v in pairs(meta) do
+		if type(k) ~= "string" or type(v) ~= "string" then
+			bcn.error("INVALID_ARGUMENTS", "metadata keys and values must be strings")
+		end
+	end
+	return meta
+end
+
+local function format_error(err)
+	if type(err) == "table" and type(err.code) == "string" and err.code ~= "" then
+		return "error", tostring(err.message or err), err.code
+	end
+	return "error", tostring(err)
+end
+
 local function starlink_options(cfg)
 	local opts = {}
 	for k, v in pairs(cfg) do
@@ -252,8 +274,13 @@ local remotes = {
 	collaboration = {
 		pending_contacts = {
 			params = { "agent_id" },
+			raw_json = true,
 			fn = function(id)
-				return bcn.call(agent(id).address, "pending_contacts")
+				local items = bcn.call(agent(id).address, "pending_contacts")
+				if type(items) ~= "table" then
+					items = {}
+				end
+				return bcn.json.encode(bcn.json.array(items))
 			end,
 		},
 		review_contact = {
@@ -295,6 +322,7 @@ local remotes = {
 	["agent-activity"] = {
 		agents = {
 			params = {},
+			raw_json = true,
 			fn = function()
 				local result = {}
 				local req <close> = bcn.request()
@@ -303,80 +331,93 @@ local remotes = {
 					calls[req:add(running.address, "activity", true)] = id
 				end
 				if next(calls) == nil then
-					return result
+					return bcn.json.encode(result)
 				end
 				for call, answer in req:select() do
 					local id = calls[call]
 					if answer ~= false and type(answer) == "table" and answer[1] ~= nil then
-						result[id] = answer[1]
+						local snap = answer[1]
+						if type(snap) == "table" then
+							if type(snap.turns) == "table" then bcn.json.array(snap.turns) end
+							if type(snap.channels) == "table" then bcn.json.array(snap.channels) end
+							if type(snap.runtimes) == "table" then
+								bcn.json.array(snap.runtimes)
+								for _, rt in ipairs(snap.runtimes) do
+									if type(rt) == "table" and type(rt.quota) == "table" and type(rt.quota.windows) == "table" then
+										bcn.json.array(rt.quota.windows)
+									end
+								end
+							end
+						end
+						result[id] = snap
 					end
 				end
-				return result
+				return bcn.json.encode(result)
 			end,
 		},
 	},
 	conversation = {
 		conversations = {
-			params = { "agent_id", "review", "offset", "limit" },
+			params = { "agent_id", "review", "offset", "limit", "metadata" },
 			required = 2,
 			raw_json = true,
-			fn = function(agent_id, review, offset, limit)
+			fn = function(agent_id, review, offset, limit, metadata)
 				require_db()
-				return bcn.db.conversation.page(nil, agent_id, review, offset, limit)
+				return bcn.db.conversation.page(validate_metadata(metadata), agent_id, review, offset, limit)
 			end,
 		},
 		conversation = {
-			params = { "agent_id", "thread_id" },
+			params = { "agent_id", "thread_id", "metadata" },
 			required = 2,
 			raw_json = true,
-			fn = function(agent_id, thread_id)
+			fn = function(agent_id, thread_id, metadata)
 				require_db()
-				return bcn.db.conversation.detail(nil, agent_id, thread_id)
+				return bcn.db.conversation.detail(validate_metadata(metadata), agent_id, thread_id)
 			end,
 		},
 		history = {
-			params = { "agent_id", "thread_id", "around", "limit" },
+			params = { "agent_id", "thread_id", "around", "limit", "metadata" },
 			required = 2,
 			raw_json = true,
-			fn = function(agent_id, thread_id, around, limit)
+			fn = function(agent_id, thread_id, around, limit, metadata)
 				require_db()
-				return bcn.db.conversation.history(nil, agent_id, thread_id, around, limit)
+				return bcn.db.conversation.history(validate_metadata(metadata), agent_id, thread_id, around, limit)
 			end,
 		},
 		timeline = {
-			params = { "agent_id", "thread_id", "position", "side", "limit", "around" },
+			params = { "agent_id", "thread_id", "position", "side", "limit", "around", "metadata" },
 			required = 2,
 			raw_json = true,
-			fn = function(agent_id, thread_id, position, side, limit, around)
+			fn = function(agent_id, thread_id, position, side, limit, around, metadata)
 				require_db()
-				return bcn.db.conversation.timeline(nil, agent_id, thread_id, position, side, limit, around)
+				return bcn.db.conversation.timeline(validate_metadata(metadata), agent_id, thread_id, position, side, limit, around)
 			end,
 		},
 		search = {
-			params = { "agent_id", "query", "sort", "thread_id", "sender", "after_ms", "before_ms", "offset", "limit" },
+			params = { "agent_id", "query", "sort", "thread_id", "sender", "after_ms", "before_ms", "offset", "limit", "metadata" },
 			required = 3,
 			raw_json = true,
-			fn = function(agent_id, query, sort, thread_id, sender, after_ms, before_ms, offset, limit)
+			fn = function(agent_id, query, sort, thread_id, sender, after_ms, before_ms, offset, limit, metadata)
 				require_db()
-				return bcn.db.conversation.search(nil, agent_id, query, sort, thread_id, sender, after_ms, before_ms, offset, limit)
+				return bcn.db.conversation.search(validate_metadata(metadata), agent_id, query, sort, thread_id, sender, after_ms, before_ms, offset, limit)
 			end,
 		},
 		attachment = {
-			params = { "agent_id", "attachment_id", "offset" },
+			params = { "agent_id", "attachment_id", "offset", "metadata" },
 			required = 2,
 			raw_json = true,
-			fn = function(agent_id, attachment_id, offset)
+			fn = function(agent_id, attachment_id, offset, metadata)
 				require_db()
-				return bcn.db.conversation.attachment(nil, agent_id, attachment_id, offset)
+				return bcn.db.conversation.attachment(validate_metadata(metadata), agent_id, attachment_id, offset)
 			end,
 		},
 		reminders = {
-			params = { "agent_id", "thread_id" },
+			params = { "agent_id", "thread_id", "metadata" },
 			required = 1,
 			raw_json = true,
-			fn = function(agent_id, thread_id)
+			fn = function(agent_id, thread_id, metadata)
 				require_db()
-				return bcn.db.conversation.reminders(nil, agent_id, thread_id)
+				return bcn.db.conversation.reminders(validate_metadata(metadata), agent_id, thread_id)
 			end,
 		},
 	},
@@ -418,7 +459,7 @@ bcn.start({
 		end
 		local ok, bound, n = pcall(bind_args, spec, pos_args, pos_n, kwargs)
 		if not ok then
-			return "error", tostring(bound)
+			return format_error(bound)
 		end
 		local call_ok, value
 		if n == 0 then
@@ -429,7 +470,7 @@ bcn.start({
 			call_ok, value = pcall(spec.fn, table.unpack(bound, 1, n))
 		end
 		if not call_ok then
-			return "error", tostring(value)
+			return format_error(value)
 		end
 		if spec.raw_json then
 			return "ok_json", value

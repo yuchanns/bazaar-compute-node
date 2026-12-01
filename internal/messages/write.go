@@ -40,7 +40,11 @@ func (s *Store) FindKnownSender(token string) (KnownSender, bool, error) {
 		if !ok || (!sender.Valid && !senderID.Valid) {
 			continue
 		}
-		kind, _ := decodeMetadata(metadata)["sender_kind"].(string)
+		decodedMeta, err := decodeMetadata(metadata)
+		if err != nil {
+			return KnownSender{}, false, err
+		}
+		kind, _ := decodedMeta["sender_kind"].(string)
 		if kind == "" {
 			kind = SenderUnknown
 		}
@@ -71,8 +75,13 @@ func (s *Store) ListReadyAttachmentPaths() ([]string, error) {
 	rows, err := s.query(`SELECT attachment.relative_path FROM inbound_attachments AS attachment
 		JOIN messages AS message ON message.message_id = attachment.message_id
 		WHERE message.agent_id = ? AND message.direction = 'inbound' AND attachment.state = 'ready'
+			AND attachment.relative_path IS NOT NULL
 		ORDER BY attachment.attachment_id`, s.agent)
-	return all(rows, err, func(r scanner) (string, error) { var p string; return p, r.Scan(&p) })
+	return all(rows, err, func(r scanner) (string, error) {
+		var p string
+		err := r.Scan(&p)
+		return p, err
+	})
 }
 
 // UnreadOwner is a thread with unread notifying messages and the latest of them.
@@ -334,6 +343,10 @@ func (s *Store) insertInbound(m Message) error {
 	if m.EditVersion != nil {
 		version = *m.EditVersion
 	}
+	encodedMeta, err := encodeMetadata(m.Metadata)
+	if err != nil {
+		return err
+	}
 	if err := s.exec(`INSERT INTO messages (message_id, seq, direction, agent_id, thread_id, channel_session_id, channel,
 		provider_thread_id, provider_message_id, edit_version, edit_of_message_id, provider_time_ms, received_at_ms,
 		sender, sender_id, sender_display_name, message_type, target, target_kind, reply_to_message_id, body,
@@ -342,7 +355,7 @@ func (s *Store) insertInbound(m Message) error {
 		m.MessageID, m.Seq, m.Direction, s.agent, m.ThreadID, m.ChannelSessionID, m.Channel,
 		m.ProviderThreadID, m.ProviderMessageID, version, m.EditOfMessageID, m.ProviderTimeMs, m.ReceivedAtMs,
 		sender, senderID, display, m.MessageType, m.Target, m.TargetKind, m.ReplyToMessageID, m.Body,
-		boolInt(m.MentionsAgent), boolInt(m.NotifiesRuntime), m.ProviderPayloadRef, encodeMetadata(m.Metadata)); err != nil {
+		boolInt(m.MentionsAgent), boolInt(m.NotifiesRuntime), m.ProviderPayloadRef, encodedMeta); err != nil {
 		return err
 	}
 	for ordinal, a := range m.Attachments {
@@ -440,6 +453,10 @@ func (s *Store) insertOutbound(m Message, session ChannelSession) (Message, erro
 	if err != nil {
 		return m, err
 	}
+	encodedMeta, err := encodeMetadata(m.Metadata)
+	if err != nil {
+		return m, err
+	}
 	return m, s.exec(`INSERT INTO messages (message_id, seq, direction, agent_id, thread_id, channel_session_id, channel,
 		provider_thread_id, provider_message_id, sender, sender_id, sender_display_name, message_type, target,
 		target_kind, reply_to_message_id, body, delivery_state, provider_receipt_ref, created_at_ms,
@@ -448,7 +465,7 @@ func (s *Store) insertOutbound(m Message, session ChannelSession) (Message, erro
 		m.MessageID, m.Seq, m.Direction, s.agent, m.ThreadID, m.ChannelSessionID, m.Channel,
 		m.ProviderThreadID, m.ProviderMessageID, m.Sender.Name, m.Sender.ID, m.Sender.DisplayName, m.MessageType, m.Target,
 		m.TargetKind, m.ReplyToMessageID, m.Body, m.DeliveryState, m.ProviderReceiptRef, m.CreatedAtMs,
-		m.AttemptedAtMs, m.CompletedAtMs, m.ErrorKind, m.ErrorMessage, encodeMetadata(m.Metadata), string(encoded))
+		m.AttemptedAtMs, m.CompletedAtMs, m.ErrorKind, m.ErrorMessage, encodedMeta, string(encoded))
 }
 
 func sameOutboundAttachments(a, b []Attachment) bool {
@@ -516,9 +533,13 @@ func (s *Store) updateOutbound(existing, m Message) (Message, error) {
 	next.ErrorKind = or(m.ErrorKind, next.ErrorKind)
 	next.ErrorMessage = or(m.ErrorMessage, next.ErrorMessage)
 	next.Metadata = m.Metadata
+	encodedMeta, err := encodeMetadata(next.Metadata)
+	if err != nil {
+		return m, err
+	}
 	return next, s.exec(`UPDATE messages SET delivery_state = ?, provider_message_id = ?, provider_receipt_ref = ?,
 		provider_attempted_at_ms = ?, completed_at_ms = ?, error_kind = ?, error_message = ?, metadata_json = ?
 		WHERE agent_id = ? AND direction = 'outbound' AND message_id = ?`,
 		next.DeliveryState, next.ProviderMessageID, next.ProviderReceiptRef, next.AttemptedAtMs, next.CompletedAtMs,
-		next.ErrorKind, next.ErrorMessage, encodeMetadata(next.Metadata), s.agent, next.MessageID)
+		next.ErrorKind, next.ErrorMessage, encodedMeta, s.agent, next.MessageID)
 }

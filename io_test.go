@@ -268,6 +268,35 @@ bcn.start({
 		local ok3, err3 = pcall(attachments.upload, { path = path, url = url, field = "file", stamp = facts.stamp })
 		return r1.status, r2.status, ok3, tostring(err3)
 	end,
+	ws_close_drops_late = function(url)
+		local websocket = require "bcn.websocket"
+		local ws = websocket.connect(url)
+		local first = ws:receive()
+		local waiter_done = false
+		local waiter_val = "unset"
+		bcn.fork(function()
+			waiter_val = ws:receive()
+			waiter_done = true
+		end)
+		bcn.sleep(30)
+		ws:close()
+		bcn.sleep(80)
+		local after_close = ws:receive()
+		return first, waiter_done, waiter_val == nil, after_close == nil
+	end,
+	abandoned_process_close = function(beat_scoped, beat_close)
+		local process = require "bcn.process"
+		local p_close = process.spawn { command = "bcnhelper", env = { BCN_IO_HELPER = "tree", BCN_IO_BEAT = beat_close } }
+		local line1 = p_close:read_line()
+		p_close:close()
+		p_close:close()
+		local line2
+		do
+			local p <close> = process.spawn { command = "bcnhelper", env = { BCN_IO_HELPER = "tree", BCN_IO_BEAT = beat_scoped } }
+			line2 = p:read_line()
+		end
+		return line1, line2
+	end,
 })
 `
 
@@ -755,4 +784,34 @@ func TestInspectStampRetryAndRelease(t *testing.T) {
 	if tooLarge[3] != true || tooLarge[4] != false {
 		t.Fatalf("too_large inspect = %v", tooLarge)
 	}
+}
+
+func TestWebSocketCloseDropsLateEventsAndProcessGC(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		_ = conn.Write(r.Context(), websocket.MessageText, []byte("hello"))
+		// Hold the socket open while the client blocks in ws:receive() and calls ws:close().
+		time.Sleep(120 * time.Millisecond)
+		_ = conn.Write(r.Context(), websocket.MessageText, []byte("late"))
+	}))
+	defer server.Close()
+
+	node, address, workspace := ioNode(t, nil)
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+	res := ioCall(t, node, address, "ws_close_drops_late", wsURL)
+	if res[0] != "hello" || res[1] != true || res[2] != true || res[3] != true {
+		t.Fatalf("ws_close_drops_late = %#v, want [hello true true true]", res)
+	}
+
+	beatScoped := filepath.Join(workspace, "scoped-beat")
+	beatClose := filepath.Join(workspace, "close-beat")
+	procRes := ioCall(t, node, address, "abandoned_process_close", beatScoped, beatClose)
+	if procRes[0] != "started\n" || procRes[1] != "started\n" {
+		t.Fatalf("abandoned_process_close = %#v", procRes)
+	}
+	waitFor(t, func() bool { return !beating(beatClose) && !beating(beatScoped) })
 }

@@ -3,8 +3,13 @@
 -- and serialize.py.
 local bcn = require "bcn"
 local core = require "bcn.reminder.core"
+local scope_mod = require "agent.scope"
 
 local reminders = {}
+
+local function thread_queue(scope, thread)
+	return bcn.queue(scope_mod.scoped(scope_mod.key(scope), thread))
+end
 
 local Reminders = {}
 Reminders.__index = Reminders
@@ -270,7 +275,7 @@ function Reminders:handle_schedule(scope, actor, req, now_ms)
 		fail(sched_code or "REMINDER_TIME_REQUIRED", sched_err)
 	end
 	local owner_thread, anchor = self:resolve_anchor(scope, actor, canonical_msg_id)
-	local saved = bcn.queue(owner_thread)(function()
+	local saved = thread_queue(scope, owner_thread)(function()
 		local created_ms = bcn.now()
 		return self.rem_db(scope, "save_new", self.actor, {
 			reminder_id = "pending",
@@ -316,7 +321,7 @@ function Reminders:handle_snooze(scope, actor, req, now_ms)
 		fail(dur_code or "INVALID_COMMAND", dur_err)
 	end
 	local owner_thread = self:resolve_reminder(scope, actor, canonical_id)
-	local updated, anchor = bcn.queue(owner_thread)(function()
+	local updated, anchor = thread_queue(scope, owner_thread)(function()
 		local current = self:held_reminder(scope, owner_thread, canonical_id)
 		if now_ms < current.updated_at_ms then
 			fail("REMINDER_NOT_SCHEDULED", "reminder transition time cannot move backwards", {
@@ -402,7 +407,7 @@ function Reminders:handle_update(scope, actor, req, now_ms)
 		new_title = req.title
 	end
 	local owner_thread = self:resolve_reminder(scope, actor, canonical_id)
-	local updated, anchor = bcn.queue(owner_thread)(function()
+	local updated, anchor = thread_queue(scope, owner_thread)(function()
 		local current = self:held_reminder(scope, owner_thread, canonical_id)
 		if current.state ~= "scheduled" then
 			local next_action = current.state == "fired"
@@ -443,7 +448,7 @@ function Reminders:handle_cancel(scope, actor, req, now_ms)
 		fail("REMINDER_NOT_FOUND", id_err)
 	end
 	local owner_thread = self:resolve_reminder(scope, actor, canonical_id)
-	local updated, anchor = bcn.queue(owner_thread)(function()
+	local updated, anchor = thread_queue(scope, owner_thread)(function()
 		local current = self:held_reminder(scope, owner_thread, canonical_id)
 		if current.state ~= "scheduled" then
 			fail("REMINDER_NOT_SCHEDULED",
@@ -596,7 +601,7 @@ function Reminders:handle_due_inner(snapshots, scope)
 			if type(snap) == "table" and type(snap.owner_thread_id) == "string" then
 				local thread = bcn.actor.thread(snap.owner_thread_id)
 				self.channels:remember_scope(thread, scope)
-				local ok, delta = pcall(bcn.queue(thread), fire_due_item, self, scope, thread, snap, to_wake)
+				local ok, delta = pcall(thread_queue(scope, thread), fire_due_item, self, scope, thread, snap, to_wake)
 				if ok then
 					advanced = advanced + delta
 				else

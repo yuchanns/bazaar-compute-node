@@ -7,6 +7,7 @@ local loop_mod = require "agent.loop"
 local activity_mod = require "agent.activity"
 local messages = require "agent.messages"
 local reminders = require "agent.reminders"
+local scope_mod = require "agent.scope"
 
 local id = ...
 local self = bcn.actor.agent(id)
@@ -20,6 +21,7 @@ local rem_service
 local wrapper_mode
 local wrapper_dir
 local bcn_endpoint
+local reconciled = false
 
 -- db runs a storage operation as the agent, in the databases the channel metadata
 -- scope resolves to, or the default one when scope is nil.
@@ -32,38 +34,22 @@ local function rem_db(scope, name, ...)
 end
 
 -- each thread's operations run in arrival order, as 0.3's per-thread locks keep them
-local function thread_queue(thread)
-	return bcn.queue(thread)
+local function thread_queue(scope, thread)
+	return bcn.queue(scope_mod.scoped(scope_mod.key(scope), thread))
 end
 
 local DEFAULT_ONLY = { false }
 
-local function scope_key(scope)
-	if type(scope) ~= "table" or next(scope) == nil then
-		return ""
-	end
-	local keys = {}
-	for k in pairs(scope) do
-		keys[#keys + 1] = type(k) == "string" and k or tostring(k)
-	end
-	if #keys > 1 then
-		table.sort(keys)
-	end
-	for i = 1, #keys do
-		local ks = keys[i]
-		keys[i] = ks .. "=" .. tostring(scope[ks])
-	end
-	return table.concat(keys, "\0")
-end
-
 -- candidate_scopes lists every known database metadata scope for this agent:
--- observed inbound scopes, embedder background scopes (if configured), and false (default nil).
+-- observed inbound scopes plus embedder background scopes (when configured),
+-- falling back to false (default nil scope) only when no background scopes are configured.
 local function candidate_scopes()
 	local has_observed = agent ~= nil and next(agent.scopes) ~= nil
 	if not has_observed and bcn.background == nil then
 		return DEFAULT_ONLY
 	end
 	local list, seen = {}, {}
+	local has_background = false
 	if has_observed then
 		for key, scope in pairs(agent.scopes) do
 			seen[key] = true
@@ -73,17 +59,17 @@ local function candidate_scopes()
 	if bcn.background then
 		local ok, sets = pcall(bcn.background, "unread.recover")
 		if ok and type(sets) == "table" then
+			has_background = true
 			for i = 1, #sets do
-				local scope = sets[i]
-				local key = scope_key(scope)
+				local copy, key = scope_mod.copy_and_key(sets[i])
 				if not seen[key] then
 					seen[key] = true
-					list[#list + 1] = key ~= "" and scope or false
+					list[#list + 1] = copy or false
 				end
 			end
 		end
 	end
-	if not seen[""] then
+	if not has_background and not seen[""] then
 		list[#list + 1] = false
 	end
 	return list
@@ -91,12 +77,14 @@ end
 
 local function resolve_thread_scope(thread)
 	if agent then
-		local cached = agent.thread_scopes[thread]
-		if cached ~= nil then
-			local scope = cached or nil
-			local ok, found = pcall(db, scope, "get_thread", thread)
-			if ok and found ~= nil then
-				return true, scope
+		local by_scope = agent.thread_scopes[thread]
+		if by_scope ~= nil then
+			for _, cached in pairs(by_scope) do
+				local scope = cached or nil
+				local ok, found = pcall(db, scope, "get_thread", thread)
+				if ok and found ~= nil then
+					return true, scope
+				end
 			end
 		end
 	end
@@ -112,6 +100,62 @@ local function resolve_thread_scope(thread)
 		end
 	end
 	return false, nil
+end
+
+-- reconcile_attachments removes orphaned managed files from <workspace>/attachments
+-- once at startup before channels begin downloading new attachments.
+local function reconcile_attachments(workspace)
+	if reconciled or bcn.getenv("bcn_db") ~= "on" then
+		return
+	end
+	if type(workspace) ~= "string" or workspace == "" then
+		return
+	end
+	local scopes = DEFAULT_ONLY
+	if bcn.background ~= nil then
+		local ok, sets = pcall(bcn.background, "attachments.reconcile")
+		if not ok then
+			bcn.log.error("attachments reconcile scopes failed (agent=%s): %s", id, tostring(sets))
+			return
+		end
+		if sets ~= nil then
+			if type(sets) ~= "table" or #sets == 0 then
+				return
+			end
+			local list, seen = {}, {}
+			for i = 1, #sets do
+				local copy, key = scope_mod.copy_and_key(sets[i])
+				if not seen[key] then
+					seen[key] = true
+					list[#list + 1] = copy or false
+				end
+			end
+			scopes = list
+		end
+	end
+	local referenced, seen = {}, {}
+	for i = 1, #scopes do
+		local scope = scopes[i] or nil
+		local ok, paths = pcall(db, scope, "ready_attachment_paths")
+		if not ok then
+			bcn.log.error("attachments reconcile query failed (agent=%s): %s", id, tostring(paths))
+			return
+		end
+		if type(paths) == "table" then
+			for _, p in ipairs(paths) do
+				if type(p) == "string" and p ~= "" and not seen[p] then
+					seen[p] = true
+					referenced[#referenced + 1] = p
+				end
+			end
+		end
+	end
+	local ok, err = pcall(bcn.native, ".bcc", "attachments.reconcile", workspace, referenced)
+	if not ok then
+		bcn.log.error("attachments reconcile cleanup failed (agent=%s): %s", id, tostring(err))
+		return
+	end
+	reconciled = true
 end
 
 local quit = bcn.quit
@@ -172,6 +216,7 @@ bcn.start({
 			wrapper_mode = values.mode
 		end
 		actor_loop:set_config(values, wrapper_dir, bcn_endpoint)
+		reconcile_attachments(values.workspace)
 		agent:apply(values.channel or {})
 		runtimes:apply(values.harness or {}, function()
 			bcn.fork(function()
@@ -197,15 +242,21 @@ bcn.start({
 	recover_unread = function(message, scope)
 		if agent and type(message) == "table" and type(message.thread_id) == "string" then
 			agent:remember_scope(bcn.actor.thread(message.thread_id), scope)
-			pcall(agent.wake, message, nil, nil, scope)
+			local ok, woken = pcall(agent.wake, message, nil, nil, scope)
+			if not ok then
+				bcn.log.error("recover_unread wake failed (agent=%s thread=%s): %s", id, message.thread_id, tostring(woken))
+				return false
+			end
+			return woken == true
 		end
+		return false
 	end,
 	-- bind_session / unbind_session track active runtime sessions for bcc verification
 	bind_session = function(actor, binding)
 		msg_service:bind_session(actor, binding)
 	end,
-	unbind_session = function(actor, session_id)
-		msg_service:unbind_session(actor, session_id)
+	unbind_session = function(actor, session_id, scope)
+		msg_service:unbind_session(actor, session_id, scope)
 	end,
 	-- inbound(message) comes from a channel instance of this agent
 	inbound = function(message)
@@ -307,11 +358,13 @@ bcn.start({
 			if ok and type(catalog) == "table" then
 				any_ok = true
 				if catalog.targets ~= nil then
+					local sk = scope_mod.key(scope)
 					for _, target in ipairs(catalog.targets) do
 						local key = target.thread_id or target.target
-						if key == nil or not seen[key] then
-							if key ~= nil then
-								seen[key] = true
+						local skey = key ~= nil and scope_mod.scoped(sk, key) or nil
+						if skey == nil or not seen[skey] then
+							if skey ~= nil then
+								seen[skey] = true
 							end
 							if agent and target.thread_id ~= nil then
 								agent:remember_scope(bcn.actor.thread(target.thread_id), scope)
@@ -330,11 +383,11 @@ bcn.start({
 		return merged
 	end,
 	review_contact = function(thread, decision)
-		return thread_queue(thread)(function()
-			local owned, scope = resolve_thread_scope(thread)
-			if not owned then
-				scope = nil
-			end
+		local owned, scope = resolve_thread_scope(thread)
+		if not owned then
+			scope = nil
+		end
+		return thread_queue(scope, thread)(function()
 			local session, previous = db(scope, "review_contact", thread, decision, bcn.now())
 			local target = db(scope, "resolve_target", session.canonical_target)
 			agent:publish("channel.session.reviewed", "completed", {

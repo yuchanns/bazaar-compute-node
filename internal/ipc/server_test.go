@@ -3,6 +3,7 @@ package ipc
 import (
 	"bufio"
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"net"
 	"os"
@@ -13,6 +14,8 @@ import (
 
 	"github.com/yuchanns/spacenet"
 	"github.com/yuchanns/spacenet/runtime/contrib"
+
+	"github.com/yuchanns/bazaar-compute-node/internal/lualib"
 )
 
 const ipcProbeLua = `
@@ -122,7 +125,7 @@ func TestDuplicateInFlightRequestIDIsRejectedWithoutPanicking(t *testing.T) {
 		t.Fatalf("expected duplicate-id error reply, err=%v", scanner.Err())
 	}
 	var dupReply reply
-	if err := unmarshalJSON(scanner.Bytes(), &dupReply); err != nil {
+	if err := json.Unmarshal(scanner.Bytes(), &dupReply, lualib.Int64Numbers); err != nil {
 		t.Fatal(err)
 	}
 	if dupReply.ID != "dup-1" || dupReply.Response.Kind != "error" || !strings.Contains(dupReply.Response.Message, "duplicate") {
@@ -139,7 +142,7 @@ func TestDuplicateInFlightRequestIDIsRejectedWithoutPanicking(t *testing.T) {
 		t.Fatalf("expected original call reply, err=%v", scanner.Err())
 	}
 	var firstReply reply
-	if err := unmarshalJSON(scanner.Bytes(), &firstReply); err != nil {
+	if err := json.Unmarshal(scanner.Bytes(), &firstReply, lualib.Int64Numbers); err != nil {
 		t.Fatal(err)
 	}
 	if firstReply.ID != "dup-1" || firstReply.Response.Kind != "result" || firstReply.Response.Value != "released:k1" {
