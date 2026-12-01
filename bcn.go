@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -63,8 +64,10 @@ func WithConfigSource(source ConfigSource) Option {
 	return func(c *config) { c.source = source }
 }
 
-// WithHome is the node's directory: it serves bcn and bcc on the endpoint home names,
-// home/bcn.sock, or a named pipe on Windows.
+// WithHome is the node's directory: it stores default agent workspaces under
+// home/workspaces and serves bcn and bcc on the endpoint home names (home/bcn.sock,
+// or a named pipe on Windows). When omitted or empty, New defaults to ~/.bcn via
+// os.UserHomeDir.
 func WithHome(home string) Option {
 	return func(c *config) { c.home = home }
 }
@@ -189,19 +192,21 @@ func New(opts ...Option) (*Node, error) {
 		opt(&cfg)
 	}
 	contribs, native := services(cfg.logger, cfg.background)
-	endpoint := ""
-	if cfg.home != "" {
-		endpoint = ipc.Endpoint(cfg.home)
+	home := strings.TrimSpace(cfg.home)
+	if home == "" {
+		dir, err := os.UserHomeDir()
+		if err != nil {
+			return nil, fmt.Errorf("bcn: resolve home directory: %w", err)
+		}
+		home = filepath.Join(dir, ".bcn")
 	}
+	endpoint := ipc.Endpoint(home)
+	workspaces := filepath.Join(home, "workspaces")
 	contribs = append(contribs, plugin.Contrib(cfg.plugins), hostio.Contrib(), bcc.Contrib(endpoint))
 	native = append(native, plugin.ServiceName, hostio.ServiceName, bcc.ServiceName)
 	dbEnabled := "off"
-	conversationWorkspaces := ""
-	if cfg.home != "" {
-		conversationWorkspaces = filepath.Join(cfg.home, "workspaces")
-	}
 	if cfg.resolver != nil {
-		ops := slices.Concat(messages.Ops, reminders.Ops, conversation.Ops(conversationWorkspaces))
+		ops := slices.Concat(messages.Ops, reminders.Ops, conversation.Ops(workspaces))
 		contribs = append(contribs, db.Contrib(cfg.resolver, cfg.dialect, ops))
 		native = append(native, db.ServiceName)
 		dbEnabled = "on"
@@ -216,19 +221,16 @@ func New(opts ...Option) (*Node, error) {
 		if err != nil {
 			return nil, err
 		}
-		contribs = append(contribs, nodeconfig.Contrib(cfg.source, initial, filepath.Join(cfg.home, "workspaces")))
+		contribs = append(contribs, nodeconfig.Contrib(cfg.source, initial, workspaces))
 		native, supervisor = append(native, nodeconfig.ServiceName), "on"
 	}
-	var ipcOpts []ipc.ServerOption
-	if cfg.home != "" {
-		ipcOpts = append(ipcOpts,
-			ipc.WithHTTP(func(invoke ipc.Invoke) http.Handler { return bcc.HTTPHandler(bcc.Invoker(invoke)) }),
-			ipc.WithInternalRemote("bcc", func(invoke ipc.Invoke) ipc.Handler {
-				return func(ctx context.Context, r ipc.Request) (any, error) {
-					return bcc.HandleRemote(ctx, r.Method, r.Args, bcc.Invoker(invoke))
-				}
-			}),
-		)
+	ipcOpts := []ipc.ServerOption{
+		ipc.WithHTTP(func(invoke ipc.Invoke) http.Handler { return bcc.HTTPHandler(bcc.Invoker(invoke)) }),
+		ipc.WithInternalRemote("bcc", func(invoke ipc.Invoke) ipc.Handler {
+			return func(ctx context.Context, r ipc.Request) (any, error) {
+				return bcc.HandleRemote(ctx, r.Method, r.Args, bcc.Invoker(invoke))
+			}
+		}),
 	}
 	contribs = append(contribs, ipc.Contrib(endpoint, route, cfg.remotes, ipcOpts...))
 	native = append(native, ipc.ServiceName)

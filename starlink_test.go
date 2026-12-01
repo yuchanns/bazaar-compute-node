@@ -304,6 +304,7 @@ token_env = "BCN_TEST_STARLINK_TOKEN"
 	src := &memory{data: []byte(cfg)}
 
 	node, err := New(
+		WithHome(testHome(t)),
 		WithConfigSource(src),
 		WithPlugin(makePlugin("rev-1"), channelCheck),
 		WithRemote("probe", probeRemote),

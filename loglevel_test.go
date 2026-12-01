@@ -43,6 +43,7 @@ bcn.start({
 			Revision: "1",
 		}
 		node, err := New(
+			WithHome(testHome(t)),
 			WithLogger(slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: lvl}))),
 			WithPlugin(pkg),
 		)
