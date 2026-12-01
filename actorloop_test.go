@@ -2,6 +2,7 @@ package bcn
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -15,6 +16,7 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/yuchanns/bazaar-compute-node/internal/dbtest"
 	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
 	"github.com/yuchanns/bazaar-compute-node/internal/messages"
 )
@@ -1183,3 +1185,292 @@ func (denyAllGrant) Exec(Command) error            { return fmt.Errorf("denied e
 func (denyAllGrant) Read(path string) error        { return fmt.Errorf("denied read %s", path) }
 func (denyAllGrant) Call(svc, method string) error { return fmt.Errorf("denied call %s.%s", svc, method) }
 func (denyAllGrant) Env(field string) error        { return fmt.Errorf("denied env %s", field) }
+
+func TestActorLoopSandboxChangeCancelUnavailableRedactionAndScopePartition(t *testing.T) {
+	t.Run("sandbox_policy_change_recreates_session", func(t *testing.T) {
+		ch := newBCCTestChannel("bot-1")
+		h := newTestHarness()
+		socket, _, _ := startNode(t, &memory{}, WithPlugin(ch.plugin("telegram")), WithPlugin(h.plugin("codex")))
+		if _, err := remote(socket, "agent-configuration", "add", map[string]any{
+			"name": "SandboxBot", "mode": "session", "sandbox": "danger-full-access",
+			"channel": []any{map[string]any{"kind": "telegram"}},
+			"harness": []any{map[string]any{"kind": "codex"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, ch.ready)
+
+		now := time.Now().UnixMilli()
+		ch.bring(t, map[string]any{
+			"id": uuid.NewV7().String(), "provider_message_id": "sb1", "channel_session_id": "dm-sb", "thread_id": "dm-sb",
+			"target": map[string]any{"kind": "dm", "thread_id": "dm:sb"},
+			"sender": map[string]any{"id": "u1", "name": "erin", "kind": "human"},
+			"body":   "first", "occurred_at_ms": now, "received_at_ms": now,
+			"attachments": []any{}, "metadata": map[string]any{"review": "approved"},
+		})
+		waitFor(t, func() bool { return h.turnsFinished() >= 1 })
+
+		// Edit sandbox from danger-full-access to workspace-write without touching harness options.
+		if _, err := remote(socket, "agent-configuration", "edit", "SandboxBot", map[string]any{
+			"name": "SandboxBot", "mode": "session", "sandbox": "workspace-write",
+			"channel": []any{map[string]any{"kind": "telegram"}},
+			"harness": []any{map[string]any{"kind": "codex"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		ch.bring(t, map[string]any{
+			"id": uuid.NewV7().String(), "provider_message_id": "sb2", "channel_session_id": "dm-sb", "thread_id": "dm-sb",
+			"target": map[string]any{"kind": "dm", "thread_id": "dm:sb"},
+			"sender": map[string]any{"id": "u1", "name": "erin", "kind": "human"},
+			"body":   "second", "occurred_at_ms": now + 100, "received_at_ms": now + 100,
+			"attachments": []any{}, "metadata": map[string]any{"review": "approved"},
+		})
+		waitFor(t, func() bool { return h.turnsFinished() >= 2 })
+
+		h.mu.Lock()
+		sessions := append([]recordedSession(nil), h.sessions...)
+		h.mu.Unlock()
+		if len(sessions) != 2 || sessions[0].SandboxPolicy != "danger-full-access" || sessions[1].SandboxPolicy != "workspace-write" {
+			t.Fatalf("expected session recreated on sandbox change, got %+v", sessions)
+		}
+	})
+
+	t.Run("stop_during_start_turn_does_not_hang_on_stream", func(t *testing.T) {
+		ch := newBCCTestChannel("bot-1")
+		h := newTestHarness()
+		inStartTurn := make(chan struct{})
+		releaseStartTurn := make(chan struct{})
+		h.onStartTurn = func(h *testHarness, inst Instance, peer Peer, session, turn map[any]any, streamID string) (map[string]any, error) {
+			close(inStartTurn)
+			<-releaseStartTurn
+			// Deliberately never push turn_event — if consume() fails to check cancellation first, remove() hangs!
+			return map[string]any{"ok": true}, nil
+		}
+		socket, _, _ := startNode(t, &memory{}, WithPlugin(ch.plugin("telegram")), WithPlugin(h.plugin("codex")))
+		added, err := remote(socket, "agent-configuration", "add", map[string]any{
+			"name": "CancelBot", "mode": "session",
+			"channel": []any{map[string]any{"kind": "telegram"}},
+			"harness": []any{map[string]any{"kind": "codex"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := added.(map[string]any)["id"].(string)
+		waitFor(t, ch.ready)
+
+		now := time.Now().UnixMilli()
+		ch.bring(t, map[string]any{
+			"id": uuid.NewV7().String(), "provider_message_id": "c1", "channel_session_id": "dm-c", "thread_id": "dm-c",
+			"target": map[string]any{"kind": "dm", "thread_id": "dm:c"},
+			"sender": map[string]any{"id": "u1", "name": "erin", "kind": "human"},
+			"body":   "cancel me", "occurred_at_ms": now, "received_at_ms": now,
+			"attachments": []any{}, "metadata": map[string]any{"review": "approved"},
+		})
+		select {
+		case <-inStartTurn:
+		case <-time.After(5 * time.Second):
+			t.Fatal("start_turn did not start")
+		}
+		removed := make(chan error, 1)
+		go func() {
+			_, err := remote(socket, "agent-configuration", "remove", id)
+			removed <- err
+		}()
+		time.Sleep(100 * time.Millisecond)
+		close(releaseStartTurn)
+		select {
+		case err := <-removed:
+			if err != nil {
+				t.Fatalf("remove failed: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("remove hung waiting on cancelled stream")
+		}
+	})
+
+	t.Run("unavailable_audit_redacts_capability", func(t *testing.T) {
+		auditLog := &auditEventCollector{}
+		ch := newBCCTestChannel("bot-1")
+		h := newTestHarness()
+		var secret string
+		h.onStartTurn = func(h *testHarness, inst Instance, peer Peer, session, turn map[any]any, streamID string) (map[string]any, error) {
+			h.mu.Lock()
+			if len(h.sessions) > 0 {
+				secret = h.sessions[0].Environment["BCN_COMMAND_CAPABILITY"]
+			}
+			h.mu.Unlock()
+			return map[string]any{"unavailable": true, "message": "dead cap=" + secret}, nil
+		}
+		socket, _, _ := startNode(t, &memory{},
+			WithLogger(slog.New(auditLog)),
+			WithPlugin(ch.plugin("telegram")),
+			WithPlugin(h.plugin("codex")),
+		)
+		if _, err := remote(socket, "agent-configuration", "add", map[string]any{
+			"name": "RedactUnavailBot", "mode": "session",
+			"channel": []any{map[string]any{"kind": "telegram"}},
+			"harness": []any{map[string]any{"kind": "codex"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, ch.ready)
+
+		now := time.Now().UnixMilli()
+		ch.bring(t, map[string]any{
+			"id": uuid.NewV7().String(), "provider_message_id": "u1", "channel_session_id": "dm-u", "thread_id": "dm-u",
+			"target": map[string]any{"kind": "dm", "thread_id": "dm:u"},
+			"sender": map[string]any{"id": "u1", "name": "erin", "kind": "human"},
+			"body":   "trigger unavailable", "occurred_at_ms": now, "received_at_ms": now,
+			"attachments": []any{}, "metadata": map[string]any{"review": "approved"},
+		})
+		waitForTimeout(t, 15*time.Second, func() bool {
+			return len(auditLog.byName("harness.turn.unavailable")) >= 1
+		})
+		for _, ev := range auditLog.byName("harness.turn.unavailable") {
+			raw, _ := json.Marshal(ev)
+			if secret == "" || strings.Contains(string(raw), secret) {
+				t.Fatalf("capability leaked in harness.turn.unavailable audit: %s", string(raw))
+			}
+			failMsg := ev["payload"].(map[string]any)["failure"].(map[string]any)["message"]
+			errMsg := ev["error"].(map[string]any)["message"]
+			if failMsg != "dead cap=<redacted>" || errMsg != "dead cap=<redacted>" {
+				t.Fatalf("expected redacted unavailable message, got fail=%v err=%v", failMsg, errMsg)
+			}
+		}
+	})
+
+	t.Run("multi_scope_batches_stay_partitioned", func(t *testing.T) {
+		dbAlpha, dialect := dbtest.Open(t, dbtest.Schemas{SQLite: v03SQLite, Postgres: v03Postgres, MySQL: v03MySQL})
+		dbBeta, _ := dbtest.Open(t, dbtest.Schemas{SQLite: v03SQLite, Postgres: v03Postgres, MySQL: v03MySQL})
+		resolver := tenantResolver{dbs: map[string]*sql.DB{"alpha": dbAlpha, "beta": dbBeta}}
+
+		home, err := os.MkdirTemp("", "bcn-scope-part")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.RemoveAll(home) })
+		ch := newBCCTestChannel("bot-mt")
+		h := newTestHarness()
+		firstStarted := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var mu sync.Mutex
+		turnScopes := []string{}
+		h.onStartTurn = func(h *testHarness, inst Instance, peer Peer, session, turn map[any]any, streamID string) (map[string]any, error) {
+			sid, _ := session["id"].(string)
+			tid, _ := turn["id"].(string)
+			mu.Lock()
+			turnIdx := len(turnScopes)
+			if len(h.turns) > 0 {
+				turnScopes = append(turnScopes, h.turns[len(h.turns)-1].Scope["tenant"])
+			}
+			mu.Unlock()
+			go func() {
+				if turnIdx == 0 {
+					close(firstStarted)
+					<-releaseFirst
+				}
+				target := ".agent." + inst.Agent
+				_ = peer.Send(target, "turn_event", streamID, map[string]any{
+					"session_id": sid, "turn_id": tid, "provider": "codex",
+					"payload": map[string]any{"type": "started", "event_name": "codex.turn.started"},
+				})
+				_ = peer.Send(target, "turn_event", streamID, map[string]any{
+					"session_id": sid, "turn_id": tid, "provider": "codex",
+					"payload": map[string]any{"type": "completed", "event_name": "codex.turn.completed"},
+				})
+				_ = peer.Send(target, "turn_event", streamID, nil)
+				h.mu.Lock()
+				h.turnsDone++
+				h.mu.Unlock()
+			}()
+			return map[string]any{"ok": true}, nil
+		}
+
+		node, err := New(
+			WithHome(home),
+			WithConfigSource(&memory{}),
+			WithDatabase(resolver, dialect),
+			WithBackgroundMetadata(func(job string) []map[string]string {
+				return []map[string]string{{"tenant": "alpha"}, {"tenant": "beta"}}
+			}),
+			WithPlugin(ch.plugin("telegram")),
+			WithPlugin(h.plugin("codex")),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(func() { cancel(); _ = node.Close() })
+		go node.Run(ctx)
+		socket := ipc.Endpoint(home)
+		waitFor(t, func() bool { _, err := remote(socket, "agent-configuration", "list"); return err == nil })
+
+		if _, err := remote(socket, "agent-configuration", "add", map[string]any{
+			"name": "MultiScope", "mode": "dangerous_individual",
+			"channel": []any{map[string]any{"kind": "telegram"}},
+			"harness": []any{map[string]any{"kind": "codex"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, ch.ready)
+
+		now := time.Now().UnixMilli()
+		mAlpha := uuid.NewV7().String()
+		mBeta := uuid.NewV7().String()
+		mAlpha2 := uuid.NewV7().String()
+		ch.bring(t, map[string]any{
+			"id": mAlpha, "provider_message_id": "ma1", "channel_session_id": "s-a", "thread_id": "s-a",
+			"target": map[string]any{"kind": "dm", "thread_id": "dm:a"},
+			"sender": map[string]any{"id": "u1", "name": "alice", "kind": "human"},
+			"body":   "alpha 1", "occurred_at_ms": now, "received_at_ms": now,
+			"attachments": []any{}, "metadata": map[string]any{"review": "approved"},
+			"channel_metadata": map[string]any{"tenant": "alpha"},
+		})
+		select {
+		case <-firstStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("first turn did not start")
+		}
+		// Queue both beta and a second alpha notification while turn 1 is active, then release turn 1.
+		ch.bring(t, map[string]any{
+			"id": mBeta, "provider_message_id": "mb1", "channel_session_id": "s-b", "thread_id": "s-b",
+			"target": map[string]any{"kind": "dm", "thread_id": "dm:b"},
+			"sender": map[string]any{"id": "u2", "name": "bob", "kind": "human"},
+			"body":   "beta 1", "occurred_at_ms": now + 10, "received_at_ms": now + 10,
+			"attachments": []any{}, "metadata": map[string]any{"review": "approved"},
+			"channel_metadata": map[string]any{"tenant": "beta"},
+		})
+		ch.bring(t, map[string]any{
+			"id": mAlpha2, "provider_message_id": "ma2", "channel_session_id": "s-a", "thread_id": "s-a",
+			"target": map[string]any{"kind": "dm", "thread_id": "dm:a"},
+			"sender": map[string]any{"id": "u1", "name": "alice", "kind": "human"},
+			"body":   "alpha 2", "occurred_at_ms": now + 20, "received_at_ms": now + 20,
+			"attachments": []any{}, "metadata": map[string]any{"review": "approved"},
+			"channel_metadata": map[string]any{"tenant": "alpha"},
+		})
+		waitFor(t, func() bool {
+			var b, a2 string
+			_ = dbBeta.QueryRow(dialect.Rebind(`SELECT message_id FROM messages WHERE message_id = ?`), mBeta).Scan(&b)
+			_ = dbAlpha.QueryRow(dialect.Rebind(`SELECT message_id FROM messages WHERE message_id = ?`), mAlpha2).Scan(&a2)
+			return b == mBeta && a2 == mAlpha2
+		})
+		close(releaseFirst)
+		// Turn 2 must handle beta and turn 3 must handle alpha 2 separately (or vice-versa, never merged into one scope!).
+		waitForTimeout(t, 15*time.Second, func() bool { return h.turnsFinished() >= 3 })
+		h.mu.Lock()
+		turns := append([]recordedTurn(nil), h.turns...)
+		h.mu.Unlock()
+		sawAlpha, sawBeta := 0, 0
+		for _, turn := range turns {
+			switch turn.Scope["tenant"] {
+			case "alpha":
+				sawAlpha++
+			case "beta":
+				sawBeta++
+			}
+		}
+		if sawAlpha < 2 || sawBeta < 1 {
+			t.Fatalf("expected partitioned turns across alpha and beta scopes, got %+v", turns)
+		}
+	})
+}

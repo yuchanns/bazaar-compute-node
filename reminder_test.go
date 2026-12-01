@@ -658,7 +658,20 @@ func TestReminderMultiTenantBackgroundFrontier(t *testing.T) {
 	waitFor(t, func() bool {
 		var b string
 		_ = dbBeta.QueryRow(dialect.Rebind(`SELECT message_id FROM messages WHERE message_id = ?`), anchorBeta).Scan(&b)
-		return b == anchorBeta && h.turnsFinished() >= 2
+		if b != anchorBeta || h.turnsFinished() < 2 {
+			return false
+		}
+		// Wait for ActorLoop to finish post-turn session rebinding so it cannot race scheduleForTenant.
+		act, err := remote(socket, "agent-activity", "agents")
+		if err != nil {
+			return false
+		}
+		entry, _ := act.(map[string]any)[agentID].(map[string]any)
+		if entry == nil {
+			return false
+		}
+		turns, _ := entry["turns"].([]any)
+		return len(turns) == 0 && entry["working"] == nil
 	})
 
 	// Schedule one reminder on alpha and one on beta via real bcc with scoped bindings.

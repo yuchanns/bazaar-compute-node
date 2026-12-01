@@ -72,6 +72,22 @@ local function approval_key(session_id, turn_id)
 	return tostring(session_id) .. "\0" .. tostring(turn_id)
 end
 
+local function scope_key(scope)
+	if type(scope) ~= "table" or next(scope) == nil then
+		return ""
+	end
+	local keys = {}
+	for k in pairs(scope) do
+		keys[#keys + 1] = tostring(k)
+	end
+	table.sort(keys)
+	local parts = {}
+	for i = 1, #keys do
+		parts[i] = keys[i] .. "=" .. tostring(scope[keys[i]])
+	end
+	return table.concat(parts, "\0")
+end
+
 local function channel_target_for(anchor)
 	return {
 		kind = anchor.target_kind,
@@ -303,12 +319,21 @@ function AgentLoop:set_config(values, wrapper_dir, endpoint)
 		idle = 0
 	end
 	self.idle_timeout_ms = math.floor(idle * 1000)
+	local prev_policy = self.sandbox_policy
 	if values.mode == "dangerous_individual" then
 		self.sandbox_policy = "danger-full-access"
 	elseif type(values.sandbox) == "string" and values.sandbox ~= "" then
 		self.sandbox_policy = values.sandbox
 	else
 		self.sandbox_policy = "workspace-write"
+	end
+	if self.sandbox_policy ~= prev_policy then
+		for _, loop in pairs(self.actor_loops) do
+			local binding = loop.state.kind ~= "dormant" and loop.state.binding or nil
+			if binding ~= nil then
+				binding.validity = "expired"
+			end
+		end
 	end
 	if wrapper_dir ~= nil then
 		self.wrapper_dir = wrapper_dir
@@ -626,6 +651,7 @@ function AgentLoop:start_session(loop, runtime, connection, scope)
 		capability = capability,
 		validity = "valid",
 		scope = scope,
+		sandbox_policy = self.sandbox_policy,
 	}
 	loop.state = { kind = "recovering", binding = binding }
 	self.msg_service:bind_session(loop.actor, {
@@ -827,6 +853,7 @@ function AgentLoop:establish(loop, runtime, connection, scope)
 	local binding = state.kind ~= "dormant" and state.binding or nil
 	if binding == nil
 		or binding.runtime ~= runtime
+		or binding.sandbox_policy ~= self.sandbox_policy
 		or (binding.validity == "expired" and not self:background(loop)) then
 		self:close_session(loop)
 	end
@@ -1122,12 +1149,25 @@ function AgentLoop:consume(loop, active, stream, turn_state)
 	local binding = loop.state.kind ~= "dormant" and loop.state.binding or nil
 	assert(binding ~= nil, "consume requires an active binding")
 	active.stream = stream
+	if turn_state.cancelled or self.stopping then
+		turn_state.cancelled = true
+		stream:close()
+	end
 
 	local ok, outcome = pcall(function()
 		while true do
+			if turn_state.cancelled or self.stopping then
+				turn_state.cancelled = true
+				return {
+					session_id = active.session.id,
+					turn_id = active.turn.id,
+					payload = { type = "cancelled", event_name = "runtime turn cancelled" },
+				}
+			end
 			local event = stream:next()
 			if event == nil then
-				if turn_state.cancelled then
+				if turn_state.cancelled or self.stopping then
+					turn_state.cancelled = true
 					return {
 						session_id = active.session.id,
 						turn_id = active.turn.id,
@@ -1150,7 +1190,7 @@ function AgentLoop:consume(loop, active, stream, turn_state)
 				}
 				loop.state = { kind = "recovering", binding = binding, failure = failure }
 				active.state = "finished"
-				self:forward(active.context, lost, false)
+				self:forward(active.context, lost, false, binding.capability)
 				return lost
 			end
 			if event.session_id ~= active.session.id or event.turn_id ~= active.turn.id then
@@ -1306,6 +1346,7 @@ function AgentLoop:turn(loop, batch, turn_state)
 			}
 			loop.active = active
 			if binding ~= nil then
+				binding.scope = scope
 				self.msg_service:bind_session(loop.actor, {
 					session_id = session.id,
 					capability = binding.capability,
@@ -1369,6 +1410,10 @@ function AgentLoop:turn(loop, batch, turn_state)
 						local stream = nil
 						local start_failure = nil
 						for unavailable = 0, 1 do
+							if turn_state.cancelled or self.stopping then
+								turn_state.cancelled = true
+								break
+							end
 							bcn.audit.publish("harness.turn.requested", context, turn)
 							local stream_id = bcn.uuid.v7()
 							local candidate = new_stream(stream_id, runtime, session.id, turn.id)
@@ -1381,16 +1426,16 @@ function AgentLoop:turn(loop, batch, turn_state)
 							end
 							if type(start_res) == "table" and start_res.unavailable then
 								self.streams[stream_id] = nil
-								start_failure = {
+								start_failure = redact_failure({
 									reason = "unavailable",
 									message = start_res.message or "runtime session unavailable",
 									needs_reconciliation = false,
-								}
+								}, binding and binding.capability or nil)
 								bcn.audit.publish("harness.turn.unavailable", context, {
 									attempt = unavailable + 1,
 									failure = start_failure,
 								}, nil, { kind = start_failure.reason, message = start_failure.message })
-								if unavailable == 1 then
+								if unavailable == 1 or turn_state.cancelled or self.stopping then
 									break
 								end
 								loop.state = { kind = "recovering", binding = binding }
@@ -1412,24 +1457,33 @@ function AgentLoop:turn(loop, batch, turn_state)
 							end
 						end
 						if stream == nil then
-							outcome = {
-								session_id = session.id,
-								turn_id = turn.id,
-								payload = {
-									type = "failed",
-									event_name = "runtime turn failed to start",
-									failure = start_failure or {
-										reason = "unavailable",
-										message = "runtime turn failed to start",
-										needs_reconciliation = false,
+							if turn_state.cancelled or self.stopping then
+								turn_state.cancelled = true
+								outcome = {
+									session_id = session.id,
+									turn_id = turn.id,
+									payload = { type = "cancelled", event_name = "runtime turn cancelled" },
+								}
+							else
+								outcome = {
+									session_id = session.id,
+									turn_id = turn.id,
+									payload = {
+										type = "failed",
+										event_name = "runtime turn failed to start",
+										failure = start_failure or {
+											reason = "unavailable",
+											message = "runtime turn failed to start",
+											needs_reconciliation = false,
+										},
 									},
-								},
-							}
-							self:forward(context, outcome, false, binding and binding.capability or nil)
+								}
+								self:forward(context, outcome, false, binding and binding.capability or nil)
+							end
 						else
 							outcome = self:consume(loop, active, stream, turn_state)
 						end
-						while stream ~= nil and loop.state.kind == "recovering" and not turn_state.cancelled do
+						while stream ~= nil and loop.state.kind == "recovering" and not turn_state.cancelled and not self.stopping do
 							stream = self:reconcile(loop, active, true)
 							if stream == nil then
 								if (loop.state.kind == "recovering" or loop.state.kind == "failed")
@@ -1589,8 +1643,16 @@ function AgentLoop:run(loop)
 				for _, extra in ipairs(loop.queue:drain()) do
 					pending[#pending + 1] = extra
 				end
-				local batch = pending
-				pending = {}
+				local batch_scope = scope_key(pending[1].scope)
+				local batch, remaining = {}, {}
+				for _, item in ipairs(pending) do
+					if scope_key(item.scope) == batch_scope then
+						batch[#batch + 1] = item
+					else
+						remaining[#remaining + 1] = item
+					end
+				end
+				pending = remaining
 				local joined = {}
 
 				loop.busy_turn = true
@@ -1646,47 +1708,57 @@ function AgentLoop:run(loop)
 						arrived = false
 						local drained = loop.queue:drain()
 						if #drained > 0 then
+							local same_scope_arrived = false
 							for _, extra in ipairs(drained) do
 								pending[#pending + 1] = extra
-							end
-							quiet_seq = quiet_seq + 1
-							local seq = quiet_seq
-							if quiet_handle ~= nil then
-								quiet_handle.cancel()
-								quiet_handle = nil
-							end
-							quiet_due = false
-							local handle = bcn.timeout(STEER_QUIET_MS, function()
-								if quiet_seq == seq then
-									quiet_handle = nil
-									quiet_due = true
-									wake_monitor()
+								if scope_key(extra.scope) == batch_scope then
+									same_scope_arrived = true
 								end
-							end)
-							if quiet_seq == seq and not turn_state.done then
-								quiet_handle = handle
-							else
-								handle.cancel()
+							end
+							if same_scope_arrived then
+								quiet_seq = quiet_seq + 1
+								local seq = quiet_seq
+								if quiet_handle ~= nil then
+									quiet_handle.cancel()
+									quiet_handle = nil
+								end
+								quiet_due = false
+								local handle = bcn.timeout(STEER_QUIET_MS, function()
+									if quiet_seq == seq then
+										quiet_handle = nil
+										quiet_due = true
+										wake_monitor()
+									end
+								end)
+								if quiet_seq == seq and not turn_state.done then
+									quiet_handle = handle
+								else
+									handle.cancel()
+								end
 							end
 						end
 					end
 					if quiet_due and not turn_state.done then
 						quiet_due = false
 						if #pending > 0 then
-							local snapshot = {}
-							for i = 1, #pending do
-								snapshot[i] = pending[i]
+							local snapshot, others = {}, {}
+							local old_len = #pending
+							for i = 1, old_len do
+								local item = pending[i]
+								if scope_key(item.scope) == batch_scope then
+									snapshot[#snapshot + 1] = item
+								else
+									others[#others + 1] = item
+								end
 							end
-							local count = #snapshot
-							if self:steer(loop, snapshot) then
-								for i = 1, count do
+							if #snapshot > 0 and self:steer(loop, snapshot) then
+								for i = 1, #snapshot do
 									joined[#joined + 1] = snapshot[i]
 								end
-								local rest = {}
-								for i = count + 1, #pending do
-									rest[#rest + 1] = pending[i]
+								for i = old_len + 1, #pending do
+									others[#others + 1] = pending[i]
 								end
-								pending = rest
+								pending = others
 							end
 						end
 					end

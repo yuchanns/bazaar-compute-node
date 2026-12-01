@@ -8,6 +8,8 @@ import (
 	"embed"
 	"errors"
 	"fmt"
+	"io/fs"
+	"path"
 	"slices"
 	"strings"
 	"text/template"
@@ -17,7 +19,31 @@ import (
 //go:embed templates/*
 var templateFS embed.FS
 
-var templates = template.Must(template.ParseFS(templateFS, "templates/*"))
+var templates = mustParseTemplates()
+
+func mustParseTemplates() *template.Template {
+	root := template.New("").Option("missingkey=error")
+	entries, err := fs.ReadDir(templateFS, "templates")
+	if err != nil {
+		panic(fmt.Errorf("agentprompt: read templates: %w", err))
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		raw, err := fs.ReadFile(templateFS, path.Join("templates", name))
+		if err != nil {
+			panic(fmt.Errorf("agentprompt: read template %s: %w", name, err))
+		}
+		// Normalize CRLF checkouts on Windows so rendered output uses LF consistently.
+		src := strings.ReplaceAll(string(raw), "\r\n", "\n")
+		if _, err := root.New(name).Parse(src); err != nil {
+			panic(fmt.Errorf("agentprompt: parse template %s: %w", name, err))
+		}
+	}
+	return root
+}
 
 // DeveloperInstructionInput holds the parameters for developer_instructions.md.
 type DeveloperInstructionInput struct {
