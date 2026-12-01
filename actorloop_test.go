@@ -615,15 +615,33 @@ func TestActorLoopMidTurnSteering(t *testing.T) {
 		t.Fatal("turn did not start")
 	}
 
-	// Send mid-turn message; after 3s quiet period on .timer, steer_turn must fire!
-	midID := uuid.NewV7().String()
+	// Send mid-turn message 1; wait 1.5s (steer must NOT fire yet), then send mid-turn message 2
+	// to reset the 3s quiet-period debounce window; wait 1.8s (3.3s since msg 1, 1.8s since msg 2,
+	// steer STILL must NOT fire), then verify both messages coalesce into ONE steer_turn after 3s!
+	midID1 := uuid.NewV7().String()
 	ch.bring(t, map[string]any{
-		"id": midID, "provider_message_id": "sp2", "channel_session_id": "dm-s", "thread_id": "dm-s",
+		"id": midID1, "provider_message_id": "sp2", "channel_session_id": "dm-s", "thread_id": "dm-s",
 		"target": map[string]any{"kind": "dm", "thread_id": "dm:s"},
 		"sender": map[string]any{"id": "u1", "name": "erin", "kind": "human"},
 		"body":   "keep it brief", "occurred_at_ms": now + 100, "received_at_ms": now + 100,
 		"attachments": []any{}, "metadata": map[string]any{"review": "approved"},
 	})
+	time.Sleep(1500 * time.Millisecond)
+	if len(auditLog.byName("harness.turn.steer.accepted")) != 0 {
+		t.Fatal("steer fired before 3s quiet period elapsed")
+	}
+	midID2 := uuid.NewV7().String()
+	ch.bring(t, map[string]any{
+		"id": midID2, "provider_message_id": "sp3", "channel_session_id": "dm-s", "thread_id": "dm-s",
+		"target": map[string]any{"kind": "dm", "thread_id": "dm:s"},
+		"sender": map[string]any{"id": "u1", "name": "erin", "kind": "human"},
+		"body":   "also add examples", "occurred_at_ms": now + 1600, "received_at_ms": now + 1600,
+		"attachments": []any{}, "metadata": map[string]any{"review": "approved"},
+	})
+	time.Sleep(1800 * time.Millisecond)
+	if len(auditLog.byName("harness.turn.steer.accepted")) != 0 {
+		t.Fatal("steer did not refresh 3s quiet period when second message arrived")
+	}
 
 	waitForTimeout(t, 15*time.Second, func() bool {
 		return len(auditLog.byName("harness.turn.steer.accepted")) >= 1
@@ -635,7 +653,7 @@ func TestActorLoopMidTurnSteering(t *testing.T) {
 	steers := append([]string(nil), h.steers...)
 	turnCount := len(h.turns)
 	h.mu.Unlock()
-	if len(steers) != 1 || !strings.Contains(steers[0], midID[:8]) || strings.HasSuffix(steers[0], "\n]") {
+	if len(steers) != 1 || !strings.Contains(steers[0], midID1[:8]) || !strings.Contains(steers[0], midID2[:8]) || strings.HasSuffix(steers[0], "\n]") {
 		t.Fatalf("unexpected steer text: %q", steers)
 	}
 	// Steered message was consumed into the active turn, so no 2nd turn should start.
@@ -1292,14 +1310,14 @@ func TestActorLoopSandboxChangeCancelUnavailableRedactionAndScopePartition(t *te
 		auditLog := &auditEventCollector{}
 		ch := newBCCTestChannel("bot-1")
 		h := newTestHarness()
-		var secret string
 		h.onStartTurn = func(h *testHarness, inst Instance, peer Peer, session, turn map[any]any, streamID string) (map[string]any, error) {
 			h.mu.Lock()
+			capSecret := ""
 			if len(h.sessions) > 0 {
-				secret = h.sessions[0].Environment["BCN_COMMAND_CAPABILITY"]
+				capSecret = h.sessions[0].Environment["BCN_COMMAND_CAPABILITY"]
 			}
 			h.mu.Unlock()
-			return map[string]any{"unavailable": true, "message": "dead cap=" + secret}, nil
+			return map[string]any{"unavailable": true, "message": "dead cap=" + capSecret}, nil
 		}
 		socket, _, _ := startNode(t, &memory{},
 			WithLogger(slog.New(auditLog)),
@@ -1326,6 +1344,9 @@ func TestActorLoopSandboxChangeCancelUnavailableRedactionAndScopePartition(t *te
 		waitForTimeout(t, 15*time.Second, func() bool {
 			return len(auditLog.byName("harness.turn.unavailable")) >= 1
 		})
+		h.mu.Lock()
+		secret := h.sessions[0].Environment["BCN_COMMAND_CAPABILITY"]
+		h.mu.Unlock()
 		for _, ev := range auditLog.byName("harness.turn.unavailable") {
 			raw, _ := json.Marshal(ev)
 			if secret == "" || strings.Contains(string(raw), secret) {

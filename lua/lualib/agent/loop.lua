@@ -569,7 +569,7 @@ function AgentLoop:background(loop)
 	local ok, busy = pcall(bcn.call, binding.runtime.address, "has_background_job", binding.session, DEFAULT_TIMEOUT_MS, binding.scope)
 	if not ok then
 		bcn.log.error("runtime background job check failed (agent=%s session=%s): %s",
-			self.agent.id, binding.session.id, tostring(busy))
+			self.agent.id, binding.session.id, redact_literal(tostring(busy), binding.capability))
 		return true
 	end
 	return busy == true
@@ -584,7 +584,10 @@ function AgentLoop:retire_runtime(runtime)
 				has_binding = true
 				if not loop.busy_turn and loop.queue:empty() then
 					if self.stopping or not self:background(loop) then
-						self:close_session(loop, self.stopping and SHUTDOWN_STOP_TIMEOUT_MS or DEFAULT_TIMEOUT_MS)
+						local current = loop.state.kind ~= "dormant" and loop.state.binding or nil
+						if current == binding and (self.stopping or (not loop.busy_turn and loop.queue:empty())) then
+							self:close_session(loop, self.stopping and SHUTDOWN_STOP_TIMEOUT_MS or DEFAULT_TIMEOUT_MS)
+						end
 					end
 				end
 			end
@@ -727,10 +730,10 @@ function AgentLoop:close_session(loop, timeout_ms)
 	self.teardowns = self.teardowns + 1
 	local stop_timeout = timeout_ms or DEFAULT_TIMEOUT_MS
 	bcn.fork(function()
-		local ok, err = pcall(self.close_runtime, self, runtime, session, context, stop_timeout, binding.scope)
+		local ok, err = pcall(self.close_runtime, self, runtime, session, context, stop_timeout, binding.scope, binding.capability)
 		if not ok then
 			bcn.log.error("Harness teardown failed (agent=%s session=%s): %s",
-				self.agent.id, session.id, tostring(err))
+				self.agent.id, session.id, redact_literal(tostring(err), binding.capability))
 		end
 		runtime.pending = runtime.pending - 1
 		self.teardowns = self.teardowns - 1
@@ -744,7 +747,7 @@ function AgentLoop:close_session(loop, timeout_ms)
 	end)
 end
 
-function AgentLoop:close_runtime(runtime, session, context, timeout_ms, scope)
+function AgentLoop:close_runtime(runtime, session, context, timeout_ms, scope, capability)
 	if runtime.address == nil then
 		bcn.audit.publish("harness.session.stopped", context, {
 			status = "confirmed",
@@ -755,7 +758,7 @@ function AgentLoop:close_runtime(runtime, session, context, timeout_ms, scope)
 	end
 	local ok, result = pcall(bcn.call, runtime.address, "stop_session", session, timeout_ms, scope)
 	if not ok then
-		local msg = tostring(result)
+		local msg = redact_literal(tostring(result), capability)
 		bcn.log.error("Harness session stop failed (agent=%s session=%s): %s",
 			self.agent.id, session.id, msg)
 		bcn.audit.publish("harness.session.stop.failed", context, {
@@ -766,7 +769,7 @@ function AgentLoop:close_runtime(runtime, session, context, timeout_ms, scope)
 		return
 	end
 	local status = type(result) == "table" and result.status or "confirmed"
-	local failure = type(result) == "table" and result.failure or nil
+	local failure = redact_failure(type(result) == "table" and result.failure or nil, capability)
 	bcn.audit.publish(
 		status == "confirmed" and "harness.session.stopped" or ("harness.session.stop." .. tostring(status)),
 		context,
@@ -1628,10 +1631,14 @@ function AgentLoop:run(loop)
 				elseif delay ~= nil and timed_out then
 					loop.idle_remaining_ms = loop.idle_remaining_ms - delay
 					if loop.idle_remaining_ms <= 0 then
+						local idle_binding = loop.state.kind ~= "dormant" and loop.state.binding or nil
 						if self:background(loop) then
 							loop.idle_remaining_ms = self.idle_timeout_ms
 						else
-							self:close_session(loop)
+							local current = loop.state.kind ~= "dormant" and loop.state.binding or nil
+							if current == idle_binding and loop.queue:empty() then
+								self:close_session(loop)
+							end
 						end
 					end
 				end
