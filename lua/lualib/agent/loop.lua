@@ -390,9 +390,6 @@ function AgentLoop:wake(message, connection, runtime, scope)
 	end
 	local wake_id = connection == nil and bcn.uuid.v7() or nil
 	if runtime == nil then
-		if not self.runtimes:has_primary() then
-			return false
-		end
 		runtime = self.runtimes:select()
 	end
 	if runtime == nil then
@@ -455,7 +452,8 @@ function AgentLoop:wake(message, connection, runtime, scope)
 		bcn.fork(function()
 			local ok, err = pcall(self.run, self, loop)
 			if not ok then
-				bcn.log.error("actor loop failed (agent=%s actor=%s): %s", self.agent.id, actor, tostring(err))
+				local cap = loop.state.kind ~= "dormant" and loop.state.binding and loop.state.binding.capability or nil
+				bcn.log.error("actor loop failed (agent=%s actor=%s): %s", self.agent.id, actor, redact_literal(tostring(err), cap))
 			end
 			self.actor_loops[actor] = nil
 			self.active_loops = self.active_loops - 1
@@ -965,11 +963,12 @@ function AgentLoop:steer(loop, pending)
 		msgs[i] = item.message
 	end
 	local text = core.render_inbox_notice(msgs, total, false, upgrade_version, installed_version)
+	local steer_cap = loop.state.kind ~= "dormant" and loop.state.binding and loop.state.binding.capability or nil
 	local ok, accepted = pcall(bcn.call, active.runtime.address, "steer_turn",
 		active.session, active.turn, text, DEFAULT_TIMEOUT_MS, active.scope)
 	if not ok then
 		bcn.log.error("runtime turn steer failed (agent=%s session=%s): %s",
-			self.agent.id, active.session.id, tostring(accepted))
+			self.agent.id, active.session.id, redact_literal(tostring(accepted), steer_cap))
 		accepted = false
 	end
 	accepted = accepted == true
@@ -1308,13 +1307,14 @@ function AgentLoop:turn(loop, batch, turn_state)
 			if ok_est then
 				established = est_res == true
 			else
-				bcn.log.error("runtime session failed (agent=%s): %s", self.agent.id, tostring(est_res))
 				local binding = loop.state.kind ~= "dormant" and loop.state.binding or nil
+				local msg = redact_literal(tostring(est_res), binding and binding.capability or nil)
+				bcn.log.error("runtime session failed (agent=%s): %s", self.agent.id, msg)
 				loop.state = {
 					kind = "failed",
 					failure = {
 						reason = "internal",
-						message = tostring(est_res),
+						message = msg,
 						needs_reconciliation = false,
 					},
 					binding = binding,
@@ -1697,8 +1697,9 @@ function AgentLoop:run(loop)
 				bcn.fork(function()
 					local turn_ok, turn_err = pcall(self.turn, self, loop, batch, turn_state)
 					if not turn_ok and not turn_state.cancelled then
+						local cap = loop.state.kind ~= "dormant" and loop.state.binding and loop.state.binding.capability or nil
 						bcn.log.error("agent turn failed (agent=%s actor=%s): %s",
-							self.agent.id, loop.actor, tostring(turn_err))
+							self.agent.id, loop.actor, redact_literal(tostring(turn_err), cap))
 					end
 					turn_state.done = true
 					wake_monitor()
@@ -1803,7 +1804,12 @@ function AgentLoop:run(loop)
 					and binding.runtime.state ~= "running"
 					and #pending == 0
 					and loop.queue:empty() then
-					self:close_session(loop)
+					if self.stopping or not self:background(loop) then
+						local current = loop.state.kind ~= "dormant" and loop.state.binding or nil
+						if current == binding and #pending == 0 and loop.queue:empty() then
+							self:close_session(loop, self.stopping and SHUTDOWN_STOP_TIMEOUT_MS or DEFAULT_TIMEOUT_MS)
+						end
+					end
 				end
 			end
 		end

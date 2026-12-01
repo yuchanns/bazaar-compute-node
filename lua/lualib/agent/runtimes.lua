@@ -207,15 +207,6 @@ function Runtimes:stop(on_retire)
 	end
 end
 
-function Runtimes:has_primary()
-	for _, runtime in pairs(self.runtimes) do
-		if runtime.priority == 0 and runtime.state == "running" then
-			return true
-		end
-	end
-	return false
-end
-
 -- select mirrors 0.3's AgentLoop.select: prefer the actor loop's bound runtime if still
 -- running and not banned/excluded; otherwise pick the lowest-priority running unbanned
 -- candidate, or if all candidates are banned, the one whose ban expires soonest.
