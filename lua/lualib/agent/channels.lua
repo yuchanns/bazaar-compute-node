@@ -4,8 +4,11 @@
 -- receive and accept, routing.py, and collaboration's record_inbound and
 -- answer_unreviewed.
 local bcn = require "bcn"
+local provider_util = require "agent.provider"
 local sender = require "agent.sender"
 local scope_mod = require "agent.scope"
+
+local handle, same, options = provider_util.handle, provider_util.same, provider_util.options
 
 local channels = {}
 local EMPTY = {}
@@ -19,14 +22,6 @@ end
 
 local function by_priority(a, b)
 	return a.priority < b.priority
-end
-
--- handle is an address as bcn.caller() gives it: .plugins answers ":0000001a".
-local function handle(address)
-	if type(address) == "string" then
-		return tonumber(address:sub(2), 16)
-	end
-	return address
 end
 
 local function new_buffer()
@@ -113,33 +108,6 @@ end
 -- local_id is routing.py's: an id of the provider's, scoped to this agent.
 function Channels:local_id(kind, id)
 	return bcn.uuid.v5(bcn.uuid.url, "bcn:" .. self.agent.id .. ":" .. kind .. ":" .. id)
-end
-
-local function same(a, b)
-	if type(a) ~= "table" or type(b) ~= "table" then
-		return a == b
-	end
-	for k, v in pairs(a) do
-		if not same(v, b[k]) then
-			return false
-		end
-	end
-	for k in pairs(b) do
-		if a[k] == nil then
-			return false
-		end
-	end
-	return true
-end
-
-local function options(provider)
-	local out = {}
-	for k, v in pairs(provider) do
-		if k ~= "kind" then
-			out[k] = v
-		end
-	end
-	return out
 end
 
 -- apply runs the channels providers names, as 0.3's registry: each provider is

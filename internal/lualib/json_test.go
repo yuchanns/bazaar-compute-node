@@ -290,3 +290,19 @@ func TestScopeLuaInjectivityAndAllocation(t *testing.T) {
 		t.Fatalf("2-key scope.key allocated %.2f bytes/call, want <= 100 (zero intermediate tables)", twoB)
 	}
 }
+
+func BenchmarkUnpackToGoObject(b *testing.B) {
+	record := map[any]any{
+		"agent_id": "agent-1",
+		"thread":   "thread-1",
+		"seq":      int64(42),
+		"ok":       true,
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		out := UnpackToGo(record)
+		if out == nil {
+			b.Fatal("nil output")
+		}
+	}
+}

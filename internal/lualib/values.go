@@ -92,29 +92,38 @@ func PackableValue(v any) any {
 	return normalizeUnpacked(v, false)
 }
 
+func isSequenceMap(t map[any]any) bool {
+	if len(t) == 0 {
+		return false
+	}
+	for i := 1; i <= len(t); i++ {
+		if _, ok := t[int64(i)]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
 func normalizeUnpacked(v any, decodeNull bool) any {
 	if decodeNull && v == NullToken {
 		return nil
 	}
 	switch t := v.(type) {
 	case map[any]any:
-		if len(t) > 0 {
+		if isSequenceMap(t) {
 			items := make([]any, len(t))
 			for i := range items {
-				item, ok := t[int64(i+1)]
-				if !ok {
-					items = nil
-					break
-				}
-				items[i] = normalizeUnpacked(item, decodeNull)
+				items[i] = normalizeUnpacked(t[int64(i+1)], decodeNull)
 			}
-			if items != nil {
-				return items
-			}
+			return items
 		}
 		obj := make(map[string]any, len(t))
 		for k, item := range t {
-			obj[fmt.Sprint(k)] = normalizeUnpacked(item, decodeNull)
+			ks, ok := k.(string)
+			if !ok {
+				ks = fmt.Sprint(k)
+			}
+			obj[ks] = normalizeUnpacked(item, decodeNull)
 		}
 		return obj
 	case map[string]any:
