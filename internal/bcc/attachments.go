@@ -135,11 +135,34 @@ func ReconcileAttachments(workspace string, referenced []string) error {
 	if workspace == "" {
 		return nil
 	}
-	root := filepath.Join(workspace, "attachments")
-	if err := os.MkdirAll(root, 0o700); err != nil {
+	if err := os.MkdirAll(workspace, 0o700); err != nil {
 		return err
 	}
-	entries, err := os.ReadDir(root)
+	rootPath := filepath.Join(workspace, "attachments")
+	rootInfo, err := os.Lstat(rootPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		if mkErr := os.Mkdir(rootPath, 0o700); mkErr != nil && !errors.Is(mkErr, fs.ErrExist) {
+			return mkErr
+		}
+		rootInfo, err = os.Lstat(rootPath)
+	}
+	if err != nil {
+		return err
+	}
+	if rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() {
+		return invalidAttachment("attachments path must be a non-symlink directory")
+	}
+	root, err := os.OpenRoot(rootPath)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	dir, err := root.Open(".")
+	if err != nil {
+		return err
+	}
+	entries, err := dir.ReadDir(-1)
+	_ = dir.Close()
 	if err != nil {
 		return err
 	}
@@ -149,8 +172,7 @@ func ReconcileAttachments(workspace string, referenced []string) error {
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		full := filepath.Join(root, name)
-		info, err := os.Lstat(full)
+		info, err := root.Lstat(name)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
@@ -170,7 +192,7 @@ func ReconcileAttachments(workspace string, referenced []string) error {
 		if _, ok := keep["attachments/"+name]; ok {
 			continue
 		}
-		if err := os.Remove(full); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
 	}

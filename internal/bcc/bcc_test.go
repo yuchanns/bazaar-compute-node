@@ -378,4 +378,23 @@ func TestReconcileAttachments(t *testing.T) {
 			t.Fatalf("expected %s to be deleted by reconcile, err=%v", name, err)
 		}
 	}
+
+	// Reject a symlinked attachments directory without deleting files in its target.
+	if runtime.GOOS != "windows" {
+		extDir := t.TempDir()
+		extFile := filepath.Join(extDir, orphanUUID)
+		if err := os.WriteFile(extFile, []byte("keep-external"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		symWS := t.TempDir()
+		if err := os.Symlink(extDir, filepath.Join(symWS, "attachments")); err != nil {
+			t.Fatal(err)
+		}
+		if err := ReconcileAttachments(symWS, nil); err == nil {
+			t.Fatal("expected ReconcileAttachments to reject symlinked attachments directory")
+		}
+		if _, err := os.Lstat(extFile); err != nil {
+			t.Fatalf("external file behind symlinked attachments dir was touched: %v", err)
+		}
+	}
 }
