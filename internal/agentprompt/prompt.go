@@ -1,0 +1,235 @@
+// Package agentprompt renders the 0.3 agent instruction, inbox notice, approval, and
+// failure templates using Go's text/template and exposes them to Lua via bcn.agent.core.
+package agentprompt
+
+import (
+	"bytes"
+	"cmp"
+	"embed"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"text/template"
+	"time"
+)
+
+//go:embed templates/*
+var templateFS embed.FS
+
+var templates = template.Must(template.ParseFS(templateFS, "templates/*"))
+
+// DeveloperInstructionInput holds the parameters for developer_instructions.md.
+type DeveloperInstructionInput struct {
+	AgentName string
+	BotNames  []string
+	AgentID   string
+	Workspace string
+	Mode      string
+}
+
+type developerInstructionView struct {
+	AgentName string
+	BotNames  []string
+	BotPrefix string
+	Workspace string
+	Mode      string
+}
+
+func validateLine(field, value string) error {
+	if value == "" || strings.ContainsAny(value, "\r\n") {
+		return fmt.Errorf("%s must be a non-empty single line", field)
+	}
+	return nil
+}
+
+func joinBotNames(names []string) string {
+	switch len(names) {
+	case 0:
+		return ""
+	case 1:
+		return names[0]
+	default:
+		return strings.Join(names[:len(names)-1], ", ") + " and " + names[len(names)-1]
+	}
+}
+
+// RenderDeveloperInstructions renders 0.3's developer_instructions.md verbatim.
+func RenderDeveloperInstructions(in DeveloperInstructionInput) (string, error) {
+	if err := validateLine("agent_name", in.AgentName); err != nil {
+		return "", err
+	}
+	if err := validateLine("agent_id", in.AgentID); err != nil {
+		return "", err
+	}
+	if err := validateLine("workspace", in.Workspace); err != nil {
+		return "", err
+	}
+	for _, name := range in.BotNames {
+		if err := validateLine("bot_names", name); err != nil {
+			return "", err
+		}
+	}
+	mode := in.Mode
+	if mode == "" {
+		mode = "session"
+	}
+	if mode != "session" && mode != "dangerous_individual" {
+		return "", fmt.Errorf("invalid agent mode: %q", mode)
+	}
+	return render("developer_instructions.md", developerInstructionView{
+		AgentName: in.AgentName,
+		BotNames:  in.BotNames,
+		BotPrefix: joinBotNames(in.BotNames),
+		Workspace: in.Workspace,
+		Mode:      mode,
+	})
+}
+
+// NoticeMessage is the subset of a message needed to build an inbox notice.
+type NoticeMessage struct {
+	Target         string
+	Seq            int64
+	MessageID      string
+	TargetKind     string
+	MentionsAgent  bool
+	Threaded       bool
+	HasSender      bool
+	SenderLabel    string
+}
+
+type noticeRow struct {
+	Target          string
+	PendingCount    int
+	FirstID         string
+	HasLatestSender bool
+	LatestSender    string
+	LatestID        string
+	Flags           []string
+	latestSeq       int64
+}
+
+type inboxNoticeView struct {
+	Distribution            string
+	TotalUnreadCount        int64
+	Rows                    []noticeRow
+	HasUpgrade              bool
+	UpgradeVersion          string
+	InstalledVersion        string
+	ClosingBracketOnOwnLine bool
+}
+
+// RenderInboxNotice renders 0.3's inbox_notice.tpl with identical grouping, sorting,
+// short message IDs, flags, and optional upgrade offer.
+func RenderInboxNotice(
+	messages []NoticeMessage,
+	totalUnreadCount int64,
+	closingBracketOnOwnLine bool,
+	upgradeVersion string,
+	installedVersion string,
+) (string, error) {
+	if len(messages) == 0 {
+		return "", errors.New("inbox notice requires at least one changed message")
+	}
+	if totalUnreadCount < int64(len(messages)) {
+		return "", errors.New("total unread count cannot be smaller than changed messages")
+	}
+	buckets := map[string][]NoticeMessage{}
+	var order []string
+	for _, m := range messages {
+		if _, exists := buckets[m.Target]; !exists {
+			order = append(order, m.Target)
+		}
+		buckets[m.Target] = append(buckets[m.Target], m)
+	}
+	rows := make([]noticeRow, 0, len(buckets))
+	for _, target := range order {
+		ordered := slices.Clone(buckets[target])
+		slices.SortFunc(ordered, func(a, b NoticeMessage) int {
+			if c := cmp.Compare(a.Seq, b.Seq); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.MessageID, b.MessageID)
+		})
+		first := ordered[0]
+		latest := ordered[len(ordered)-1]
+		flagSet := map[string]bool{}
+		for _, m := range ordered {
+			if m.TargetKind == "dm" {
+				flagSet["dm"] = true
+			}
+			if m.MentionsAgent {
+				flagSet["mention"] = true
+			}
+			if m.Threaded {
+				flagSet["thread"] = true
+			}
+		}
+		flags := make([]string, 0, len(flagSet))
+		for flag := range flagSet {
+			flags = append(flags, flag)
+		}
+		slices.Sort(flags)
+		rows = append(rows, noticeRow{
+			Target:          target,
+			PendingCount:    len(ordered),
+			FirstID:         shortID(first.MessageID),
+			HasLatestSender: latest.HasSender,
+			LatestSender:    latest.SenderLabel,
+			LatestID:        shortID(latest.MessageID),
+			Flags:           flags,
+			latestSeq:       latest.Seq,
+		})
+	}
+	slices.SortFunc(rows, func(a, b noticeRow) int {
+		if c := cmp.Compare(b.latestSeq, a.latestSeq); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Target, b.Target)
+	})
+	return render("inbox_notice.tpl", inboxNoticeView{
+		Distribution:            "bazaar-compute",
+		TotalUnreadCount:        totalUnreadCount,
+		Rows:                    rows,
+		HasUpgrade:              upgradeVersion != "" && installedVersion != "",
+		UpgradeVersion:          upgradeVersion,
+		InstalledVersion:        installedVersion,
+		ClosingBracketOnOwnLine: closingBracketOnOwnLine,
+	})
+}
+
+func shortID(id string) string {
+	if len(id) <= 8 {
+		return id
+	}
+	return id[:8]
+}
+
+// RenderRuntimeFailed renders 0.3's runtime_failed.tpl verbatim.
+func RenderRuntimeFailed(errText string, unknown bool) (string, error) {
+	return render("runtime_failed.tpl", struct {
+		Error   string
+		Unknown bool
+	}{Error: errText, Unknown: unknown})
+}
+
+// RenderApprovalNoPerson renders 0.3's approval_no_person.tpl verbatim.
+func RenderApprovalNoPerson() (string, error) {
+	return render("approval_no_person.tpl", nil)
+}
+
+// LocalDay formats ms (Unix epoch milliseconds) as YYYY-MM-DD in loc (or time.Local).
+func LocalDay(ms int64, loc *time.Location) string {
+	if loc == nil {
+		loc = time.Local
+	}
+	return time.UnixMilli(ms).In(loc).Format("2006-01-02")
+}
+
+func render(name string, data any) (string, error) {
+	var buf bytes.Buffer
+	if err := templates.ExecuteTemplate(&buf, name, data); err != nil {
+		return "", err
+	}
+	return buf.String(), nil
+}

@@ -326,7 +326,10 @@ func TestChannelInboundReviewAndAutoReply(t *testing.T) {
 }
 
 func channelScenario(t *testing.T, channel platform) {
-	socket, node, seed := startNode(t, &memory{}, WithPlugin(channel.plugin("telegram")))
+	socket, node, seed := startNode(t, &memory{},
+		WithPlugin(channel.plugin("telegram")),
+		WithPlugin(newTestHarness().plugin("claudecode")),
+	)
 	values := map[string]any{}
 	for k, v := range agentValues {
 		values[k] = v
@@ -410,7 +413,10 @@ func channelScenario(t *testing.T, channel platform) {
 // conversation with erin in.
 func letIn(t *testing.T, p *luaPlatform) (string, func(fn func(*messages.Store)), *sql.DB) {
 	t.Helper()
-	socket, _, seed, db := startNodeDB(t, &memory{}, WithPlugin(p.plugin("telegram")))
+	socket, _, seed, db := startNodeDB(t, &memory{},
+		WithPlugin(p.plugin("telegram")),
+		WithPlugin(newTestHarness().plugin("claudecode")),
+	)
 	values := map[string]any{}
 	for k, v := range agentValues {
 		values[k] = v
@@ -534,7 +540,10 @@ func TestChannelAttachmentStoreFailure(t *testing.T) {
 
 func TestChannelFailedOpenStopsInstanceAndAllowsRecovery(t *testing.T) {
 	ch := &testChannel{prepared: map[string]map[any]any{}}
-	socket, _, seed := startNode(t, &memory{}, WithPlugin(ch.plugin("telegram")))
+	socket, _, seed := startNode(t, &memory{},
+		WithPlugin(ch.plugin("telegram")),
+		WithPlugin(newTestHarness().plugin("claudecode")),
+	)
 
 	// Failing open on add via an unset *_env variable must stop the started instance so
 	// fixing the configuration can reuse the same instance ID cleanly.
@@ -622,7 +631,10 @@ bcn.start({
 		Files:    fstest.MapFS{"main.lua": {Data: []byte(earlyChannel)}},
 		Revision: "1",
 	}
-	socket, _, seed := startNode(t, &memory{}, WithPlugin(pkg))
+	socket, _, seed := startNode(t, &memory{},
+		WithPlugin(pkg),
+		WithPlugin(newTestHarness().plugin("claudecode")),
+	)
 	if _, err := remote(socket, "agent-configuration", "add", agentValues); err != nil {
 		t.Fatal(err)
 	}
@@ -786,6 +798,7 @@ func TestScopedInboundContactListAndReview(t *testing.T) {
 		WithConfigSource(&memory{}),
 		WithDatabase(tenantResolver{dbs: map[string]*sql.DB{"acme": tenantDB}}, dialect),
 		WithPlugin(ch.plugin("telegram")),
+		WithPlugin(newTestHarness().plugin("claudecode")),
 	)
 	if err != nil {
 		t.Fatal(err)

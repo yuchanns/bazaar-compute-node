@@ -18,6 +18,7 @@ import (
 	"github.com/yuchanns/spacenet"
 	"github.com/yuchanns/spacenet/runtime/contrib"
 
+	"github.com/yuchanns/bazaar-compute-node/internal/agentprompt"
 	"github.com/yuchanns/bazaar-compute-node/internal/audit"
 	"github.com/yuchanns/bazaar-compute-node/internal/bcc"
 	nodeconfig "github.com/yuchanns/bazaar-compute-node/internal/config"
@@ -231,6 +232,7 @@ func services(logger *slog.Logger, background func(job string) []map[string]stri
 			lualib.CoreModule:       lualib.Core,
 			lualib.BackgroundModule: lualib.Background(background),
 			reminders.CoreModule:    reminders.Preload,
+			agentprompt.CoreModule:  agentprompt.Preload,
 		})),
 		timer.Contrib(),
 		audit.Contrib(logger),

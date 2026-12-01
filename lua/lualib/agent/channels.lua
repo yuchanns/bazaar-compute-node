@@ -53,14 +53,15 @@ function channels.new(agent, db)
 	return setmetatable({
 		agent = agent,
 		db = db,
+		configured = {}, -- ordered list of { key, kind, priority }
 		connections = {}, -- key → connection
 		addresses = {}, -- instance address → connection
-		turns = {}, -- session_id → { turn_id → { key → target } }
+		turns = {}, -- session_id → { turn_id → { thread_id → { key, target } } }
 		ingress = setmetatable({}, { __mode = "v" }), -- thread_id → ingress queue
 		thread_scopes = {}, -- actor thread → scope table or false (default)
 		scopes = {}, -- canonical key → scope table
 		pending = 0,
-		-- wake(message, connection) is the ActorLoop's, once it runs
+		-- wake(message, connection, runtime, scope) is the ActorLoop's, once it runs
 		wake = function() end,
 	}, Channels)
 end
@@ -111,13 +112,16 @@ end
 -- <kind>:<position among its kind>; a changed one is replaced, a new order applies in
 -- place.
 function Channels:apply(providers)
-	local wanted, positions = {}, {}
+	local wanted, positions, ordered = {}, {}, {}
 	for priority, provider in ipairs(providers) do
 		local position = positions[provider.kind] or 0
 		positions[provider.kind] = position + 1
 		local key = provider.kind .. ":" .. position
-		wanted[key] = { key = key, kind = provider.kind, options = options(provider), priority = priority - 1 }
+		local entry = { key = key, kind = provider.kind, options = options(provider), priority = priority - 1 }
+		wanted[key] = entry
+		ordered[#ordered + 1] = { key = key, kind = provider.kind, priority = priority - 1 }
 	end
+	self.configured = ordered
 	for key, connection in pairs(self.connections) do
 		local entry = wanted[key]
 		if entry == nil or not same(entry.options, connection.options) then
@@ -189,7 +193,7 @@ function Channels:retire(connection)
 	connection.buffered = nil
 	self.connections[connection.key] = nil
 	self.addresses[handle(connection.address)] = nil
-	bcn.native(".plugins", "stop", self:instance(connection.key))
+	pcall(bcn.native, ".plugins", "stop", self:instance(connection.key))
 end
 
 -- plugin is .plugins telling that an instance was replaced, or stopped when address
@@ -258,6 +262,42 @@ function Channels:identity()
 		end
 	end
 	return best and best.identity
+end
+
+function Channels:has_running()
+	for _, connection in pairs(self.connections) do
+		if connection.state == "running" then
+			return true
+		end
+	end
+	return false
+end
+
+function Channels:bot_names()
+	local running = {}
+	for _, connection in pairs(self.connections) do
+		if connection.state == "running" and connection.identity ~= nil then
+			running[#running + 1] = connection
+		end
+	end
+	table.sort(running, function(a, b)
+		if a.priority ~= b.priority then
+			return a.priority < b.priority
+		end
+		return a.key < b.key
+	end)
+	local names, seen = {}, {}
+	for _, connection in ipairs(running) do
+		local name = connection.identity.name
+		if name == nil or name == "" then
+			name = connection.identity.id
+		end
+		if name ~= nil and name ~= "" and not seen[name] then
+			seen[name] = true
+			names[#names + 1] = name
+		end
+	end
+	return names
 end
 
 function Channels:backfill_provider_thread_id(provider_thread_id, channel, channel_identity)
@@ -350,19 +390,19 @@ function Channels:request_approval(request, timeout_ms)
 	return { request_id = request.approval.request_id, decision = "rejected", reason = "channel_unavailable" }
 end
 
--- bind records which channel target a turn answers, for announce.
-function Channels:bind(session_id, turn_id, key, target)
+-- bind records which channel target a turn answers for thread_id, for announce.
+function Channels:bind(session_id, turn_id, thread_id, key, target)
 	local by_turn = self.turns[session_id]
 	if by_turn == nil then
 		by_turn = {}
 		self.turns[session_id] = by_turn
 	end
-	local targets = by_turn[turn_id]
-	if targets == nil then
-		targets = {}
-		by_turn[turn_id] = targets
+	local routes = by_turn[turn_id]
+	if routes == nil then
+		routes = {}
+		by_turn[turn_id] = routes
 	end
-	targets[key] = target
+	routes[thread_id] = { key = key, target = target }
 end
 
 function Channels:release_turn(session_id, turn_id)
@@ -376,17 +416,17 @@ function Channels:release_turn(session_id, turn_id)
 	end
 end
 
--- announce is CHANNEL_TURN: a turn's progress, to each channel it answers.
+-- announce is CHANNEL_TURN: a turn's progress, to each channel target it answers.
 function Channels:announce(event)
 	local by_turn = self.turns[event.session_id]
-	local targets = by_turn and by_turn[event.turn_id]
-	if targets == nil then
+	local routes = by_turn and by_turn[event.turn_id]
+	if routes == nil then
 		return
 	end
-	for key, target in pairs(targets) do
-		local connection = self.connections[key]
+	for _, route in pairs(routes) do
+		local connection = self.connections[route.key]
 		if connection ~= nil and connection.state ~= "stopped" then
-			bcn.send(connection.address, "turn", target, event)
+			bcn.send(connection.address, "turn", route.target, event)
 		end
 	end
 end
@@ -559,7 +599,7 @@ function Channels:accept(inbound, connection)
 	end
 	self:download(scope, message, inbound, connection)
 	if message.notifies_runtime then
-		self.wake(message, connection)
+		self.wake(message, connection, nil, scope)
 	end
 end
 

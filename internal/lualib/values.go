@@ -2,6 +2,7 @@ package lualib
 
 import (
 	"fmt"
+	"math"
 
 	"github.com/yuchanns/moelua"
 	"github.com/yuchanns/spacenet/runtime"
@@ -93,4 +94,21 @@ func ArgString(s *moelua.State, args []moelua.Value, idx int) (string, error) {
 	}
 	str, _ := s.ToString(v)
 	return str, nil
+}
+
+// ArgInt returns the integral int64 argument at idx, rejecting NaN, ±Inf, non-integers,
+// and out-of-range floats.
+func ArgInt(args []moelua.Value, idx int) (int64, error) {
+	v := Arg(args, idx)
+	if v.IsInt() {
+		return v.Int(), nil
+	}
+	if v.IsFloat() {
+		f := v.Float()
+		if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f || f < float64(math.MinInt64) || f >= 9223372036854775808.0 {
+			return 0, fmt.Errorf("argument %d must be a valid integer", idx+1)
+		}
+		return int64(f), nil
+	}
+	return 0, fmt.Errorf("argument %d must be an integer", idx+1)
 }

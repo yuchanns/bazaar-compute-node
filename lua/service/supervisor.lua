@@ -223,6 +223,29 @@ local remotes = {
 			end,
 		},
 	},
+	["agent-activity"] = {
+		agents = {
+			params = {},
+			fn = function()
+				local result = {}
+				local req <close> = bcn.request()
+				local calls = {}
+				for id, running in pairs(agents) do
+					calls[req:add(running.address, "activity", true)] = id
+				end
+				if next(calls) == nil then
+					return result
+				end
+				for call, answer in req:select() do
+					local id = calls[call]
+					if answer ~= false and type(answer) == "table" and answer[1] ~= nil then
+						result[id] = answer[1]
+					end
+				end
+				return result
+			end,
+		},
+	},
 }
 
 local quit = bcn.quit

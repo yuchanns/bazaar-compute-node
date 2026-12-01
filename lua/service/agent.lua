@@ -1,6 +1,10 @@
--- One agent: its configuration, conversations and everything that answers for them.
+-- One agent: its configuration, conversations, runtimes, ActorLoop, activity and
+-- everything that answers for them.
 local bcn = require "bcn"
 local channels = require "agent.channels"
+local runtimes_mod = require "agent.runtimes"
+local loop_mod = require "agent.loop"
+local activity_mod = require "agent.activity"
 local messages = require "agent.messages"
 local reminders = require "agent.reminders"
 
@@ -8,9 +12,14 @@ local id = ...
 local self = bcn.actor.agent(id)
 local config
 local agent
+local runtimes
+local actor_loop
+local activity
 local msg_service
 local rem_service
 local wrapper_mode
+local wrapper_dir
+local bcn_endpoint
 
 -- db runs a storage operation as the agent, in the databases the channel metadata
 -- scope resolves to, or the default one when scope is nil.
@@ -97,11 +106,24 @@ end
 
 local quit = bcn.quit
 bcn.quit = function()
+	if actor_loop then
+		actor_loop.stopping = true
+	end
 	if msg_service then
 		msg_service:stop()
 	end
 	if rem_service then
 		rem_service:stop()
+	end
+	if actor_loop then
+		actor_loop:stop()
+	end
+	if runtimes then
+		runtimes:stop(function(runtime)
+			if actor_loop then
+				actor_loop:retire_runtime(runtime)
+			end
+		end)
 	end
 	if config and config.workspace and wrapper_mode ~= nil then
 		pcall(bcn.native, ".bcc", "wrapper.remove", config.workspace)
@@ -110,6 +132,7 @@ bcn.quit = function()
 	if agent then
 		agent:stop()
 	end
+	pcall(bcn.audit.unsubscribe)
 	quit()
 end
 
@@ -119,18 +142,34 @@ bcn.start({
 		if not agent then
 			local info = { id = id, name = values.name, mode = values.mode, workspace = values.workspace }
 			agent = channels.new(info, db)
+			runtimes = runtimes_mod.new(info)
 			msg_service = messages.new(info, db, agent)
 			rem_service = reminders.new(info, db, rem_db, agent, msg_service)
+			actor_loop = loop_mod.new(info, db, rem_db, agent, runtimes, msg_service, candidate_scopes)
+			activity = activity_mod.new(info, agent, runtimes, actor_loop)
+			agent.wake = function(message, connection, runtime, scope)
+				return actor_loop:wake(message, connection, runtime, scope)
+			end
 		else
 			agent.agent.name = values.name
 			agent.agent.mode = values.mode
 			agent.agent.workspace = values.workspace
 		end
 		if wrapper_mode ~= values.mode then
-			bcn.native(".bcc", "wrapper.install", values.workspace, id, values.mode)
+			local _, dir, ep = bcn.native(".bcc", "wrapper.install", values.workspace, id, values.mode)
+			wrapper_dir = dir
+			bcn_endpoint = ep or ""
 			wrapper_mode = values.mode
 		end
+		actor_loop:set_config(values, wrapper_dir, bcn_endpoint)
 		agent:apply(values.channel or {})
+		runtimes:apply(values.harness or {}, function()
+			bcn.fork(function()
+				actor_loop:recover()
+			end)
+		end, function(runtime)
+			actor_loop:retire_runtime(runtime)
+		end)
 	end,
 	-- messages_request handles bcc message/inbox/thread commands routed via .supervisor
 	messages_request = function(payload)
@@ -148,7 +187,7 @@ bcn.start({
 	recover_unread = function(message, scope)
 		if agent and type(message) == "table" and type(message.thread_id) == "string" then
 			agent:remember_scope(bcn.actor.thread(message.thread_id), scope)
-			pcall(agent.wake, message, nil)
+			pcall(agent.wake, message, nil, nil, scope)
 		end
 	end,
 	-- bind_session / unbind_session track active runtime sessions for bcc verification
@@ -161,6 +200,20 @@ bcn.start({
 	-- inbound(message) comes from a channel instance of this agent
 	inbound = function(message)
 		agent:inbound(bcn.caller(), message)
+	end,
+	-- turn_event(stream_id, event) comes from a harness instance of this agent
+	turn_event = function(stream_id, event)
+		local runtime = runtimes and runtimes:sender_of(bcn.caller()) or nil
+		if runtime ~= nil and actor_loop ~= nil then
+			actor_loop:handle_turn_event(runtime, stream_id, event)
+		end
+	end,
+	-- harness_expire(session_id) comes from a harness instance when its instructions or skills changed
+	harness_expire = function(session_id)
+		local runtime = runtimes and runtimes:sender_of(bcn.caller()) or nil
+		if runtime ~= nil and actor_loop ~= nil then
+			actor_loop:handle_expire(runtime, session_id)
+		end
 	end,
 	-- channel_session(id) lets a channel read back the review of a conversation it
 	-- named id, and the thread the agent keeps it as
@@ -175,12 +228,56 @@ bcn.start({
 		end
 		return { review = session.review, thread_id = thread_id and agent:local_id("bcn-session", thread_id) }
 	end,
-	-- request_approval(request, timeout_ms) asks the channel the request's bot speaks
-	-- through, and answers what it decided
+	-- request_approval handles both harness ApprovalRequests (via ApprovalRoute) and
+	-- direct ChannelApprovalRequests.
 	request_approval = function(request, timeout_ms)
+		local runtime = runtimes and runtimes:sender_of(bcn.caller()) or nil
+		if runtime ~= nil and actor_loop ~= nil then
+			return actor_loop:handle_approval(runtime, request, timeout_ms)
+		end
 		return agent:request_approval(request, timeout_ms)
 	end,
+	-- audit receives subscribed .audit records for agent-activity tracking
+	audit = function(record)
+		if activity ~= nil then
+			activity:observe(record)
+		end
+	end,
+	-- activity returns this agent's 0.3 Activity snapshot
+	activity = function(include_quota)
+		if activity == nil then
+			return nil
+		end
+		return activity:snapshot(include_quota ~= false)
+	end,
+	-- inspect_harnesses runs optional inspect on each running harness instance
+	inspect_harnesses = function(timeout_ms)
+		local out = {}
+		if runtimes == nil then
+			return out
+		end
+		local timeout = timeout_ms or 60000
+		for _, entry in ipairs(runtimes.configured or {}) do
+			local runtime = runtimes.runtimes[entry.key]
+			if runtime ~= nil and runtime.state == "running" and runtime.address ~= nil then
+				local ok, res = pcall(bcn.call, runtime.address, "inspect", config.workspace, timeout)
+				out[#out + 1] = {
+					kind = entry.kind,
+					connection = entry.key,
+					result = ok and res or { available = false, error = tostring(res) },
+				}
+			end
+		end
+		return out
+	end,
 	plugin = function(instance, address)
+		if runtimes and runtimes:plugin(instance, address, function(runtime, new_addr)
+			if actor_loop then
+				actor_loop:on_runtime_replaced(runtime, new_addr)
+			end
+		end) then
+			return
+		end
 		agent:plugin(instance, address)
 	end,
 	owns = function(thread)
@@ -235,6 +332,11 @@ bcn.start({
 			})
 			if session.review ~= previous then
 				agent:reviewed { agent_id = id, thread_id = bcn.actor.id(thread), review = session.review }
+				if session.review == "approved" and actor_loop ~= nil then
+					bcn.fork(function()
+						actor_loop:recover(thread, scope)
+					end)
+				end
 			end
 			return session.review
 		end)
@@ -249,4 +351,5 @@ bcn.start({
 	end,
 }, function()
 	bcn.register(".agent." .. id)
+	bcn.audit.subscribe()
 end)

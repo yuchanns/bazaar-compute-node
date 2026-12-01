@@ -66,6 +66,7 @@ func spec(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	reg.handles.Store(h, i)
 	return lualib.Namespace(s, map[string]any{
 		"plugin":    i.Plugin,
+		"version":   i.plugin.base().lua.Manifest.Version,
 		"kind":      string(i.Kind),
 		"id":        i.ID,
 		"agent":     i.Agent,
@@ -153,7 +154,7 @@ func callCheck(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	// without requiring host_api approval.
 	if i.Agent != "" && addr == ".agent."+i.Agent {
 		if (i.Kind == Channel && (cmd == "inbound" || cmd == "channel_session")) ||
-			(i.Kind == Harness && (cmd == "request_approval" || cmd == "turn_event")) {
+			(i.Kind == Harness && (cmd == "request_approval" || cmd == "turn_event" || cmd == "harness_expire")) {
 			return moelua.Nil(), nil
 		}
 	}

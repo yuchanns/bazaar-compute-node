@@ -176,9 +176,11 @@ func TestReminderRealShimEndToEnd(t *testing.T) {
 
 	auditLog := &auditCapture{}
 	ch := newMultiAgentChannel("rem-bot")
-	socket, node, stop := startReminderNode(t, home, &memory{}, storeDB, dialect,
+	h := newTestHarness()
+	socket, _, stop := startReminderNode(t, home, &memory{}, storeDB, dialect,
 		WithLogger(slog.New(auditLog)),
 		WithPlugin(ch.plugin("telegram")),
+		WithPlugin(h.plugin("codex")),
 	)
 	t.Cleanup(stop)
 
@@ -250,35 +252,28 @@ func TestReminderRealShimEndToEnd(t *testing.T) {
 		cloudThreadA = queryThread(cloudID, cloudAnchorA)
 		cloudThreadB = queryThread(cloudID, cloudAnchorB)
 		tifaGroupThread = queryThread(tifaID, tifaGroupAnchor)
-		return cloudThreadA != "" && cloudThreadB != "" && tifaGroupThread != ""
+		return cloudThreadA != "" && cloudThreadB != "" && tifaGroupThread != "" &&
+			h.sessionEnv(cloudThreadA) != nil && h.sessionEnv(cloudThreadB) != nil && h.sessionEnv(tifaID) != nil &&
+			h.turnsFinished() >= 3
 	})
 
-	// Bind active runtime sessions for Cloud thread A, Cloud thread B, and Tifa (agent-wide).
-	for _, bind := range []struct {
-		agent, actor, sess, cap string
-	}{
-		{cloudID, "thread:" + cloudThreadA, "s-ca", "cap-ca"},
-		{cloudID, "thread:" + cloudThreadB, "s-cb", "cap-cb"},
-		{tifaID, "agent:" + tifaID, "s-tifa", "cap-tifa"},
-	} {
-		if _, err := nodeCall(t, node, ".agent."+bind.agent, "bind_session", bind.actor, map[string]any{
-			"session_id": bind.sess, "capability": bind.cap,
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-
+	envA := h.sessionEnv(cloudThreadA)
+	envB := h.sessionEnv(cloudThreadB)
+	envT := h.sessionEnv(tifaID)
 	cloudEnvA := map[string]string{
 		"BCN_ENDPOINT": socket, "BCN_ACTOR_ID": cloudThreadA,
-		"BCN_RUNTIME_SESSION_ID": "s-ca", "BCN_COMMAND_CAPABILITY": "cap-ca", "TZ": "UTC",
+		"BCN_RUNTIME_SESSION_ID": envA["BCN_RUNTIME_SESSION_ID"],
+		"BCN_COMMAND_CAPABILITY": envA["BCN_COMMAND_CAPABILITY"], "TZ": "UTC",
 	}
 	cloudEnvB := map[string]string{
 		"BCN_ENDPOINT": socket, "BCN_ACTOR_ID": cloudThreadB,
-		"BCN_RUNTIME_SESSION_ID": "s-cb", "BCN_COMMAND_CAPABILITY": "cap-cb", "TZ": "UTC",
+		"BCN_RUNTIME_SESSION_ID": envB["BCN_RUNTIME_SESSION_ID"],
+		"BCN_COMMAND_CAPABILITY": envB["BCN_COMMAND_CAPABILITY"], "TZ": "UTC",
 	}
 	tifaEnv := map[string]string{
 		"BCN_ENDPOINT": socket, "BCN_ACTOR_ID": tifaID,
-		"BCN_RUNTIME_SESSION_ID": "s-tifa", "BCN_COMMAND_CAPABILITY": "cap-tifa", "TZ": "UTC",
+		"BCN_RUNTIME_SESSION_ID": envT["BCN_RUNTIME_SESSION_ID"],
+		"BCN_COMMAND_CAPABILITY": envT["BCN_COMMAND_CAPABILITY"], "TZ": "UTC",
 	}
 
 	// Drain initial human messages so subsequent `bcc message check` shows only reminder system messages.
@@ -368,8 +363,8 @@ func TestReminderRealShimEndToEnd(t *testing.T) {
 		"command":            "update",
 		"agent_id":           cloudID,
 		"actor_id":           cloudThreadA,
-		"runtime_session_id": "s-ca",
-		"session_capability": "cap-ca",
+		"runtime_session_id": envA["BCN_RUNTIME_SESSION_ID"],
+		"session_capability": envA["BCN_COMMAND_CAPABILITY"],
 		"reminder_id":        firstID,
 		"fire_at":            soon,
 	})
@@ -476,9 +471,11 @@ func TestReminderNodeRestartFrontierRecovery(t *testing.T) {
 	// --- Run 1: schedule an overdue reminder (fires while offline) and a future reminder (fires after restart). ---
 	ch1 := newMultiAgentChannel("restart-bot")
 	audit1 := &auditCapture{}
-	socket1, node1, stop1 := startReminderNode(t, home, source, store, dialect,
+	h1 := newTestHarness()
+	socket1, _, stop1 := startReminderNode(t, home, source, store, dialect,
 		WithLogger(slog.New(audit1)),
 		WithPlugin(ch1.plugin("telegram")),
+		WithPlugin(h1.plugin("codex")),
 	)
 
 	if _, err := remote(socket1, "agent-configuration", "add", map[string]any{
@@ -506,17 +503,14 @@ func TestReminderNodeRestartFrontierRecovery(t *testing.T) {
 	waitFor(t, func() bool {
 		var found string
 		_ = store.QueryRow(dialect.Rebind(`SELECT message_id FROM messages WHERE agent_id = ? AND message_id = ?`), agentID, anchorID).Scan(&found)
-		return found == anchorID
+		return found == anchorID && h1.sessionEnv(agentID) != nil && h1.turnsFinished() >= 1
 	})
 
-	if _, err := nodeCall(t, node1, ".agent."+agentID, "bind_session", "agent:"+agentID, map[string]any{
-		"session_id": "s1", "capability": "c1",
-	}); err != nil {
-		t.Fatal(err)
-	}
+	env1Sess := h1.sessionEnv(agentID)
 	env1 := map[string]string{
 		"BCN_ENDPOINT": socket1, "BCN_ACTOR_ID": agentID,
-		"BCN_RUNTIME_SESSION_ID": "s1", "BCN_COMMAND_CAPABILITY": "c1", "TZ": "UTC",
+		"BCN_RUNTIME_SESSION_ID": env1Sess["BCN_RUNTIME_SESSION_ID"],
+		"BCN_COMMAND_CAPABILITY": env1Sess["BCN_COMMAND_CAPABILITY"], "TZ": "UTC",
 	}
 	if _, errOut, code := runShim(t, ws, env1, "", "message", "check"); code != 0 {
 		t.Fatalf("drain before restart: code=%d err=%q", code, errOut)
@@ -529,8 +523,8 @@ func TestReminderNodeRestartFrontierRecovery(t *testing.T) {
 			"command":            "schedule",
 			"agent_id":           agentID,
 			"actor_id":           agentID,
-			"runtime_session_id": "s1",
-			"session_capability": "c1",
+			"runtime_session_id": env1Sess["BCN_RUNTIME_SESSION_ID"],
+			"session_capability": env1Sess["BCN_COMMAND_CAPABILITY"],
 			"title":              title,
 			"message_id":         anchorID,
 			"delay_seconds":      delaySec,
@@ -559,25 +553,26 @@ func TestReminderNodeRestartFrontierRecovery(t *testing.T) {
 
 	// --- Run 2: restart node on same DB + config; overdue fires immediately, future fires on recovered frontier! ---
 	ch2 := newMultiAgentChannel("restart-bot")
+	h2 := newTestHarness()
 	audit2 := &auditCapture{}
-	socket2, node2, stop2 := startReminderNode(t, home, source, store, dialect,
+	socket2, _, stop2 := startReminderNode(t, home, source, store, dialect,
 		WithLogger(slog.New(audit2)),
 		WithPlugin(ch2.plugin("telegram")),
+		WithPlugin(h2.plugin("codex")),
 	)
 	t.Cleanup(stop2)
 	waitFor(t, func() bool { return ch2.ready(agentID) })
 
-	waitFor(t, func() bool { return len(audit2.find("reminder.fired", overdueID)) >= 1 })
-	waitFor(t, func() bool { return len(audit2.find("reminder.fired", futureID)) >= 1 })
-
-	if _, err := nodeCall(t, node2, ".agent."+agentID, "bind_session", "agent:"+agentID, map[string]any{
-		"session_id": "s2", "capability": "c2",
-	}); err != nil {
-		t.Fatal(err)
-	}
+	waitFor(t, func() bool {
+		return len(audit2.find("reminder.fired", overdueID)) >= 1 &&
+			len(audit2.find("reminder.fired", futureID)) >= 1 &&
+			h2.sessionEnv(agentID) != nil
+	})
+	env2Sess := h2.sessionEnv(agentID)
 	env2 := map[string]string{
 		"BCN_ENDPOINT": socket2, "BCN_ACTOR_ID": agentID,
-		"BCN_RUNTIME_SESSION_ID": "s2", "BCN_COMMAND_CAPABILITY": "c2", "TZ": "UTC",
+		"BCN_RUNTIME_SESSION_ID": env2Sess["BCN_RUNTIME_SESSION_ID"],
+		"BCN_COMMAND_CAPABILITY": env2Sess["BCN_COMMAND_CAPABILITY"], "TZ": "UTC",
 	}
 	out, errOut, code := runShim(t, ws, env2, "", "message", "check")
 	if code != 0 || errOut != "" || !strings.Contains(out, `"offline overdue"`) || !strings.Contains(out, `"recovered future"`) {
@@ -599,6 +594,7 @@ func TestReminderMultiTenantBackgroundFrontier(t *testing.T) {
 	ch := newMultiAgentChannel("mt-bot")
 	source := &memory{}
 
+	h := newTestHarness()
 	node, err := New(
 		WithHome(home),
 		WithConfigSource(source),
@@ -608,6 +604,7 @@ func TestReminderMultiTenantBackgroundFrontier(t *testing.T) {
 		}),
 		WithLogger(slog.New(auditLog)),
 		WithPlugin(ch.plugin("telegram")),
+		WithPlugin(h.plugin("codex")),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -643,6 +640,11 @@ func TestReminderMultiTenantBackgroundFrontier(t *testing.T) {
 		"attachments":         []any{}, "metadata": map[string]any{"review": "approved"},
 		"channel_metadata":    map[string]any{"tenant": "alpha"},
 	})
+	waitFor(t, func() bool {
+		var a string
+		_ = dbAlpha.QueryRow(dialect.Rebind(`SELECT message_id FROM messages WHERE message_id = ?`), anchorAlpha).Scan(&a)
+		return a == anchorAlpha && h.turnsFinished() >= 1
+	})
 	ch.bring(t, agentID, map[string]any{
 		"id": anchorBeta, "provider_message_id": "p-beta",
 		"channel_session_id": "s-beta", "thread_id": "s-beta",
@@ -654,10 +656,9 @@ func TestReminderMultiTenantBackgroundFrontier(t *testing.T) {
 		"channel_metadata":    map[string]any{"tenant": "beta"},
 	})
 	waitFor(t, func() bool {
-		var a, b string
-		_ = dbAlpha.QueryRow(dialect.Rebind(`SELECT message_id FROM messages WHERE message_id = ?`), anchorAlpha).Scan(&a)
+		var b string
 		_ = dbBeta.QueryRow(dialect.Rebind(`SELECT message_id FROM messages WHERE message_id = ?`), anchorBeta).Scan(&b)
-		return a == anchorAlpha && b == anchorBeta
+		return b == anchorBeta && h.turnsFinished() >= 2
 	})
 
 	// Schedule one reminder on alpha and one on beta via real bcc with scoped bindings.
@@ -709,9 +710,11 @@ func TestReminderUnusableAutoRetirement(t *testing.T) {
 
 	auditLog := &auditCapture{}
 	ch := newMultiAgentChannel("retire-bot")
-	socket, node, stop := startReminderNode(t, home, &memory{}, storeDB, dialect,
+	h := newTestHarness()
+	socket, _, stop := startReminderNode(t, home, &memory{}, storeDB, dialect,
 		WithLogger(slog.New(auditLog)),
 		WithPlugin(ch.plugin("telegram")),
+		WithPlugin(h.plugin("codex")),
 	)
 	t.Cleanup(stop)
 
@@ -741,7 +744,7 @@ func TestReminderUnusableAutoRetirement(t *testing.T) {
 	var threadID string
 	waitFor(t, func() bool {
 		_ = storeDB.QueryRow(dialect.Rebind(`SELECT thread_id FROM messages WHERE agent_id = ? AND message_id = ?`), agentID, anchorID).Scan(&threadID)
-		return threadID != ""
+		return threadID != "" && h.sessionEnv(agentID) != nil && h.turnsFinished() >= 1
 	})
 
 	// Insert an unusable scheduled reminder (missing anchor message) due BEFORE a healthy reminder.
@@ -756,14 +759,11 @@ func TestReminderUnusableAutoRetirement(t *testing.T) {
 	}
 
 	// Schedule a healthy reminder (which also pokes .reminder) and verify badID is auto-canceled without blocking healthyID.
-	if _, err := nodeCall(t, node, ".agent."+agentID, "bind_session", "agent:"+agentID, map[string]any{
-		"session_id": "s-ret", "capability": "c-ret",
-	}); err != nil {
-		t.Fatal(err)
-	}
+	retEnv := h.sessionEnv(agentID)
 	env := map[string]string{
 		"BCN_ENDPOINT": socket, "BCN_ACTOR_ID": agentID,
-		"BCN_RUNTIME_SESSION_ID": "s-ret", "BCN_COMMAND_CAPABILITY": "c-ret", "TZ": "UTC",
+		"BCN_RUNTIME_SESSION_ID": retEnv["BCN_RUNTIME_SESSION_ID"],
+		"BCN_COMMAND_CAPABILITY": retEnv["BCN_COMMAND_CAPABILITY"], "TZ": "UTC",
 	}
 	out, errOut, code := runShim(t, ws, env, "", "reminder", "schedule",
 		"--title", "healthy reminder", "--message-id", anchorID, "--delay-seconds", "1")

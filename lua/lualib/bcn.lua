@@ -8,8 +8,16 @@ local bcn = {
 	json = core.json,
 	uuid = core.uuid,
 	now = core.now,
+	monotonic_ms = core.monotonic_ms,
+	monotonic_ns = core.monotonic_ns,
 	sha256 = core.sha256,
 	constant_time_equal = core.constant_time_equal,
+	random_token = core.random_token,
+	random_int = core.random_int,
+	host_path = core.host_path,
+	pathsep = core.pathsep,
+	dirsep = core.dirsep,
+	timer_max_delay_ms = core.timer_max_delay_ms,
 	fork = spacenet.fork,
 	wait = spacenet.wait,
 	wakeup = spacenet.wakeup,
@@ -195,6 +203,12 @@ bcn.audit = {
 			payload ~= nil and core.json.encode(payload) or "",
 			occurred_at_ms,
 			err ~= nil and core.json.encode(err) or "")
+	end,
+	subscribe = function()
+		spacenet.call(".audit", "lua", "subscribe")
+	end,
+	unsubscribe = function()
+		spacenet.call(".audit", "lua", "unsubscribe")
 	end,
 }
 

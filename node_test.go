@@ -142,7 +142,10 @@ var agentValues = map[string]any{
 
 func TestAgentsAreConfiguredThroughTheSocket(t *testing.T) {
 	source := &memory{}
-	socket, _, _ := startNode(t, source, WithPlugin((&testChannel{prepared: map[string]map[any]any{}}).plugin("telegram")))
+	socket, _, _ := startNode(t, source,
+		WithPlugin((&testChannel{prepared: map[string]map[any]any{}}).plugin("telegram")),
+		WithPlugin(newTestHarness().plugin("claudecode")),
+	)
 
 	added, err := remote(socket, "agent-configuration", "add", agentValues)
 	if err != nil {
@@ -187,7 +190,10 @@ func TestAgentsAreConfiguredThroughTheSocket(t *testing.T) {
 }
 
 func TestContactsAreReviewedThroughTheSocket(t *testing.T) {
-	socket, _, seed := startNode(t, &memory{}, WithPlugin((&testChannel{prepared: map[string]map[any]any{}}).plugin("telegram")))
+	socket, _, seed := startNode(t, &memory{},
+		WithPlugin((&testChannel{prepared: map[string]map[any]any{}}).plugin("telegram")),
+		WithPlugin(newTestHarness().plugin("claudecode")),
+	)
 	if _, err := remote(socket, "agent-configuration", "add", agentValues); err != nil {
 		t.Fatal(err)
 	}
@@ -228,7 +234,11 @@ func TestContactsAreReviewedThroughTheSocket(t *testing.T) {
 
 func TestRemoteKwargsIntegerOptionsAndEditRevision(t *testing.T) {
 	source := &memory{}
-	socket, _, seed := startNode(t, source, WithPlugin((&testChannel{prepared: map[string]map[any]any{}}).plugin("telegram")))
+	socket, _, seed := startNode(t, source,
+		WithPlugin((&testChannel{prepared: map[string]map[any]any{}}).plugin("telegram")),
+		WithPlugin(newTestHarness().plugin("claudecode")),
+		WithPlugin(newTestHarness().plugin("codex")),
+	)
 
 	const bigInt int64 = 9007199254740993 // 2^53 + 1: loses precision if decoded as float64
 	withInts := map[string]any{
