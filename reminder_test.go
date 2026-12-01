@@ -7,17 +7,22 @@ import (
 	"log/slog"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/fstest"
 	"time"
 	"uuid"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/actor"
+	"github.com/yuchanns/bazaar-compute-node/internal/db"
 	"github.com/yuchanns/bazaar-compute-node/internal/dbtest"
 	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
 	"github.com/yuchanns/bazaar-compute-node/internal/messages"
 	"github.com/yuchanns/bazaar-compute-node/internal/reminders"
+	"github.com/yuchanns/spacenet"
+	"github.com/yuchanns/spacenet/runtime/contrib"
 )
 
 type auditCapture struct {
@@ -824,4 +829,182 @@ func TestReminderUnusableAutoRetirement(t *testing.T) {
 	if err != nil || !ok || resolved.MessageID != anchorID {
 		t.Fatalf("ResolveReminderAnchor = %+v, ok=%v, err=%v (want %s)", resolved, ok, err, anchorID)
 	}
+}
+
+func TestReminderRecoveryPreservesAgentReadyDuringInflightSelect(t *testing.T) {
+	storeDB, dialect := dbtest.Open(t, dbtest.Schemas{SQLite: v03SQLite, Postgres: v03Postgres, MySQL: v03MySQL})
+
+	slowID := uuid.NewV7().String()
+	lateID := uuid.NewV7().String()
+	laterID := uuid.NewV7().String()
+
+	// Seed three approved unread messages in the same default scope for three distinct agents:
+	// - slowID: registered before .reminder boots; spawns lateID and sends agent_ready(lateID)
+	//   while its own recover_unread reply is still in flight (so .reminder is yielded in req:select()).
+	// - lateID: unregistered on wave 1, becomes ready mid-select; MUST NOT be lost to state overwrite.
+	// - laterID: remains unregistered until after waves 1 & 2 settle; scope must NOT be marked done
+	//   while waiting on laterID, and a later agent_ready(laterID) must recover it.
+	tx, err := storeDB.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UnixMilli()
+	seed := func(agentID, name, threadID, csID, pmsgID string) {
+		st := messages.NewStore(t.Context(), tx, dialect, actor.Agent(agentID), name)
+		if _, err := st.RecordInbound(messages.Message{
+			Direction: messages.Inbound, MessageID: uuid.NewV7().String(), ThreadID: threadID,
+			ChannelSessionID: csID, Target: "dm:" + csID, Body: "unread for " + name,
+			MessageType: "text", TargetKind: messages.KindDM, Channel: strp("telegram"),
+			ChannelIdentity: strp("bot-" + name), ProviderThreadID: strp("dm:" + name),
+			ProviderMessageID: strp(pmsgID), ReceivedAtMs: intp(now),
+			Sender: &messages.Sender{ID: strp("u1"), Name: strp("alice")},
+			NotifiesRuntime: true, Metadata: map[string]any{"sender_kind": messages.SenderHuman},
+		}, now, messages.ReviewApproved); err != nil {
+			_ = tx.Rollback()
+			t.Fatal(err)
+		}
+	}
+	seed(slowID, "SlowBot", "th-slow", "cs-slow", "pm-slow")
+	seed(lateID, "LateBot", "th-late", "cs-late", "pm-late")
+	seed(laterID, "LaterBot", "th-later", "cs-later", "pm-later")
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	const fakeAgentLua = `
+local bcn = require "bcn"
+local aid, mode, late_id = ...
+local hits = 0
+local last_thread = ""
+local triggered = false
+
+bcn.start({
+	recover_unread = function(msg, _scope)
+		hits = hits + 1
+		if type(msg) == "table" and type(msg.thread_id) == "string" then
+			last_thread = msg.thread_id
+		end
+		if mode == "slow" and not triggered then
+			triggered = true
+			-- Spawn & register late_id, then send agent_ready WHILE .reminder is yielded in req:select().
+			bcn.newservice("rem_fake_agent", late_id, "passive", "")
+			bcn.send(".reminder", "agent_ready", late_id)
+			-- Yield so .reminder processes agent_ready before this recover_unread call replies true.
+			bcn.sleep(40)
+		end
+		return true
+	end,
+	stats = function()
+		return hits, last_thread
+	end,
+}, function()
+	bcn.register(".agent." .. aid)
+end)
+`
+
+	const bootLua = `
+local bcn = require "bcn"
+local slow_id = bcn.getenv("test_slow_id")
+local late_id = bcn.getenv("test_late_id")
+local later_id = bcn.getenv("test_later_id")
+local rem_addr
+
+bcn.start({
+	stats = function()
+		local sh, st = bcn.call(".agent." .. slow_id, "stats")
+		local lh, lt = 0, ""
+		if bcn.localname(".agent." .. late_id) ~= nil then
+			lh, lt = bcn.call(".agent." .. late_id, "stats")
+		end
+		local ah, at = 0, ""
+		if bcn.localname(".agent." .. later_id) ~= nil then
+			ah, at = bcn.call(".agent." .. later_id, "stats")
+		end
+		return sh, st, lh, lt, ah, at
+	end,
+	start_later = function()
+		bcn.newservice("rem_fake_agent", later_id, "passive", "")
+		bcn.send(".reminder", "agent_ready", later_id)
+		return true
+	end,
+	shutdown = function()
+		if rem_addr ~= nil then
+			pcall(bcn.call, rem_addr, "quit")
+			rem_addr = nil
+		end
+		return true
+	end,
+}, function()
+	bcn.launch("bcn_timer")
+	bcn.launch("bcn_audit")
+	bcn.launch("bcn_db")
+	bcn.newservice("rem_fake_agent", slow_id, "slow", late_id)
+	rem_addr = bcn.newservice("reminder")
+	bcn.register(".rem_harness")
+end)
+`
+
+	contribs, _ := services(slog.Default(), nil)
+	contribs = append(contribs,
+		db.Contrib(&flakyResolver{db: storeDB}, dialect, slices.Concat(messages.Ops, reminders.Ops)),
+		contrib.New("rem_ready_test", contrib.WithFS(fstest.MapFS{
+			"service/rem_ready_boot.lua": {Data: []byte(bootLua)},
+			"service/rem_fake_agent.lua": {Data: []byte(fakeAgentLua)},
+		})),
+	)
+	sn, err := spacenet.New(
+		spacenet.WithContrib(contribs...),
+		spacenet.WithEnv("bcn_db", "on"),
+		spacenet.WithEnv("bcn_log_level", "error"),
+		spacenet.WithEnv("test_slow_id", slowID),
+		spacenet.WithEnv("test_late_id", lateID),
+		spacenet.WithEnv("test_later_id", laterID),
+		spacenet.WithStart("rem_ready_boot"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_, _ = sn.Call(ctx, ".rem_harness", "shutdown")
+		cancel()
+		_ = sn.Close()
+	})
+	if err := sn.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	callHarness := func(args ...any) ([]any, error) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		return sn.Call(ctx, ".rem_harness", args...)
+	}
+
+	// Wave 1->2: lateID became ready while .reminder was awaiting slowID's recover_unread reply.
+	// .reminder must preserve the ready signal and immediately recover lateID on the next pass.
+	waitForTimeout(t, 5*time.Second, func() bool {
+		res, err := callHarness("stats")
+		if err != nil || len(res) < 6 {
+			return false
+		}
+		sh, _ := res[0].(int64)
+		lh, _ := res[2].(int64)
+		lt, _ := res[3].(string)
+		return sh >= 1 && lh >= 1 && lt == "th-late"
+	})
+
+	// Wave 3: laterID starts only after wave 2 settled. Because the scope was still waiting on
+	// laterID, .reminder must not have marked it complete, and agent_ready(laterID) must recover it.
+	if _, err := callHarness("start_later"); err != nil {
+		t.Fatalf("start_later: %v", err)
+	}
+	waitForTimeout(t, 5*time.Second, func() bool {
+		res, err := callHarness("stats")
+		if err != nil || len(res) < 6 {
+			return false
+		}
+		ah, _ := res[4].(int64)
+		at, _ := res[5].(string)
+		return ah >= 1 && at == "th-later"
+	})
 }
