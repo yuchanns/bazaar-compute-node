@@ -1,11 +1,10 @@
 package bcn
 
 import (
+	"reflect"
 	"runtime/debug"
 	"strings"
 )
-
-const modulePath = "github.com/yuchanns/bazaar-compute-node"
 
 // Version is the kernel version reported by this Bazaar Compute Node build.
 // Tagged Go module builds detect it automatically from Go build info; builds may
@@ -22,17 +21,21 @@ func init() {
 }
 
 func detectBuildVersion() string {
+	modPath := reflect.TypeFor[Node]().PkgPath()
+	if modPath == "" {
+		return ""
+	}
 	info, ok := debug.ReadBuildInfo()
 	if !ok {
 		return ""
 	}
-	if info.Main.Path == modulePath {
+	if info.Main.Path == modPath {
 		if v := cleanBuildVersion(info.Main.Version); v != "" {
 			return v
 		}
 	}
 	for _, dep := range info.Deps {
-		if dep == nil || dep.Path != modulePath {
+		if dep == nil || dep.Path != modPath {
 			continue
 		}
 		ver := dep.Version
