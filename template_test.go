@@ -47,7 +47,7 @@ bcn.start({
 		dropped.cancel()
 		local dropped_colon = bcn.timeout(20, function() fired[#fired + 1] = "dropped_colon" end)
 		dropped_colon:cancel()
-		local async_dropped = bcn.timeout(80, function() fired[#fired + 1] = "async_dropped" end)
+		local async_dropped = bcn.timeout(5000, function() fired[#fired + 1] = "async_dropped" end)
 		local sleep_token = {}
 		local wake_res
 		bcn.fork(function()
@@ -67,6 +67,9 @@ bcn.start({
 		local bad_float, bad_float_err = pcall(bcn.sleep, 1.5)
 		local bad_over, bad_over_err = pcall(bcn.timeout, bcn.timer_max_delay_ms + 1, function() fired[#fired + 1] = "over" end)
 		bcn.sleep(100)
+		local long_timeout = bcn.timeout(5000, function() fired[#fired + 1] = "long_timeout" end)
+		bcn.sleep(10)
+		long_timeout.cancel()
 		return table.concat(fired, ","),
 			bad_sleep, type(bad_sleep_err) == "table" and bad_sleep_err.code or "",
 			bad_timeout, type(bad_timeout_err) == "table" and bad_timeout_err.code or "",
@@ -255,6 +258,9 @@ func TestTemplateTimeoutAndCancel(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("timeouts[%d] = %v (%v), want %v", i, got[i], got, want[i])
 		}
+	}
+	if pending := node.Runtime().Timer().Pending(); pending != 0 {
+		t.Fatalf("Timer().Pending() after canceled/woken Lua timers = %d, want 0", pending)
 	}
 }
 

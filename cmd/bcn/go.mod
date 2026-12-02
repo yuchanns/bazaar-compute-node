@@ -37,7 +37,7 @@ require (
 	github.com/spf13/pflag v1.0.9 // indirect
 	github.com/xo/terminfo v0.0.0-20220910002029-abceb7e1c41e // indirect
 	github.com/yuchanns/moelua v0.1.5 // indirect
-	github.com/yuchanns/spacenet v0.0.0-20261201200847-9ab881c7ffd4 // indirect
+	github.com/yuchanns/spacenet v0.0.0-20261202005923-fdccfef4b0bf // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/text v0.44.0 // indirect

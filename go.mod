@@ -10,7 +10,7 @@ require (
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/spf13/cobra v1.10.2
 	github.com/yuchanns/moelua v0.1.5
-	github.com/yuchanns/spacenet v0.0.0-20261201200847-9ab881c7ffd4
+	github.com/yuchanns/spacenet v0.0.0-20261202005923-fdccfef4b0bf
 	golang.org/x/sys v0.50.0
 	golang.org/x/text v0.44.0
 	modernc.org/sqlite v1.63.0
