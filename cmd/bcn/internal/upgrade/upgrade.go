@@ -19,6 +19,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"strings"
@@ -32,8 +33,7 @@ import (
 )
 
 const (
-	DefaultRepo = "yuchanns/bazaar-compute-node"
-	TagPrefix   = "cmd/bcn/v"
+	TagPrefix = "cmd/bcn/v"
 
 	checksumAssetName = "SHA256SUMS"
 	maxChecksumsBytes = 64 << 10  // 64 KiB
@@ -42,6 +42,21 @@ const (
 	installTimeout    = 10 * time.Minute
 	checkTimeout      = 30 * time.Second
 )
+
+// DefaultRepo is the GitHub owner/repo derived from this package's Go module path.
+var DefaultRepo = defaultRepoFromPkgPath(reflect.TypeFor[Manager]().PkgPath())
+
+func defaultRepoFromPkgPath(pkgPath string) string {
+	rest, ok := strings.CutPrefix(pkgPath, "github.com/")
+	if !ok {
+		return ""
+	}
+	parts := strings.Split(rest, "/")
+	if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
+		return ""
+	}
+	return parts[0] + "/" + parts[1]
+}
 
 var strictVersionPattern = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$`)
 
