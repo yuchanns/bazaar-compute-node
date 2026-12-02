@@ -32,6 +32,7 @@ type Registry struct {
 	instances sync.Map // id → *instance
 	handles   sync.Map // address → *instance
 	exits     atomic.Uint32
+	catalogs  atomic.Pointer[catalogs]
 }
 
 type instance struct {
@@ -104,10 +105,14 @@ func (r *Registry) Apply(ctx context.Context, plugins []Plugin) error {
 
 // Contrib provides .plugins with the node's initial plugins, and the services that run
 // their instances.
-func Contrib(plugins []Plugin) *contrib.Contrib {
+func Contrib(plugins []Plugin, language ...string) *contrib.Contrib {
 	return contrib.New("plugins",
 		contrib.WithService(ServiceName, func() runtime.ServiceHandler {
-			return &service{initial: plugins}
+			lang := ""
+			if len(language) > 0 {
+				lang = language[0]
+			}
+			return &service{initial: plugins, language: lang}
 		}),
 		contrib.WithService(goService, func() runtime.ServiceHandler {
 			return &native{}
@@ -117,13 +122,14 @@ func Contrib(plugins []Plugin) *contrib.Contrib {
 }
 
 type service struct {
-	initial []Plugin
-	reg     *Registry
-	node    *runtime.Node
-	actor   *runtime.Actor
-	handle  uint32
-	plugins map[string]Plugin
-	running map[string]*instance
+	initial  []Plugin
+	language string
+	reg      *Registry
+	node     *runtime.Node
+	actor    *runtime.Actor
+	handle   uint32
+	plugins  map[string]Plugin
+	running  map[string]*instance
 }
 
 func (s *service) Init(actor *runtime.Actor, _ string) error {
@@ -134,6 +140,11 @@ func (s *service) Init(actor *runtime.Actor, _ string) error {
 	if err != nil {
 		return err
 	}
+	catalogs, err := buildCatalogs(s.initial, s.language)
+	if err != nil {
+		return err
+	}
+	s.reg.catalogs.Store(catalogs)
 	s.plugins, s.running = plugins, map[string]*instance{}
 	s.node.Command(actor, "REG", ".plugins")
 	// every service that exits is reported here, so a quitting instance's successor
@@ -218,6 +229,10 @@ func (s *service) start(id, name, agent, workspace string, starter uint32, start
 		return
 	}
 	b := p.base()
+	if b.kind == Locale {
+		started("", fmt.Errorf("plugins: %s is a data-only locale package", name))
+		return
+	}
 	i := &instance{Instance: Instance{Plugin: name, Kind: b.kind, ID: id, Agent: agent, Workspace: workspace},
 		plugin: p, starter: starter, started: started}
 	if g, ok := p.(Granter); ok && b.lua != nil {
@@ -379,6 +394,11 @@ func (s *service) apply(list []Plugin) error {
 	if err != nil {
 		return err
 	}
+	catalogs, err := buildCatalogs(list, s.language)
+	if err != nil {
+		return err
+	}
+	s.reg.catalogs.Store(catalogs)
 	s.plugins = plugins
 	for id, i := range s.running {
 		if i.quitting {

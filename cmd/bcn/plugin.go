@@ -270,7 +270,14 @@ func pluginCommand(n *node) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			m := p.Package.Manifest
+			cfg, _, err := n.load(c.Context())
+			if err != nil {
+				return err
+			}
+			m, err := p.Package.Localized(cfg.Lang)
+			if err != nil {
+				return err
+			}
 			u := out(c)
 			u.println(fmt.Sprintf("%s %s (%s) from %s", m.Name, m.Version, m.Kind, p.Source))
 			if m.Description != "" {

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
@@ -205,6 +206,13 @@ func (s *service) kill(c caller, session int32, args []any) {
 func within(workspace, dir string) (string, error) {
 	if dir == "" {
 		return workspace, nil
+	}
+	if dir == "~" || strings.HasPrefix(dir, "~/") || strings.HasPrefix(dir, `~\`) {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		dir = filepath.Join(home, dir[1:])
 	}
 	if !filepath.IsAbs(dir) {
 		dir = filepath.Join(workspace, dir)

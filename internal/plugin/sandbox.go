@@ -19,6 +19,7 @@ const SandboxModule = "bcn.sandbox"
 func sandbox(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 	module, err := lualib.Namespace(s, map[string]any{
 		"spec":   moelua.GoFunc1(spec),
+		"locale": moelua.GoFunc1(localeAPI),
 		"source": moelua.GoFunc1(source),
 		"module": moelua.GoFunc1(module),
 		"call":   moelua.GoFunc1(callCheck),

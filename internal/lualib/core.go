@@ -27,7 +27,7 @@ func Core(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	module, err := Namespace(s, map[string]any{
+	fields := map[string]any{
 		"json": map[string]any{
 			"encode": moelua.GoFunc1(jsonEncode),
 			"decode": moelua.GoFunc1(jsonDecode),
@@ -47,7 +47,12 @@ func Core(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 		"host_path":           moelua.GoFunc1(hostPath),
 		"pathsep":             string(os.PathListSeparator),
 		"dirsep":              string(os.PathSeparator),
-	})
+	}
+	for name, value := range encodingFields() {
+		fields[name] = value
+	}
+	fields["protobuf"] = map[string]any{"compile": moelua.GoFunc1(protobufCompile)}
+	module, err := Namespace(s, fields)
 	if err != nil {
 		return nil, err
 	}

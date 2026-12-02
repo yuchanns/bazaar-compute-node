@@ -16,6 +16,7 @@ end
 
 local template = {
 	audit = audit_api,
+ locale = sandbox.locale(id),
 	instance = {
 		plugin = spec.plugin,
 		version = spec.version,
@@ -34,6 +35,7 @@ for _, name in ipairs {
 	"start", "fork", "wait", "wakeup", "queue", "newqueue", "sleep", "timeout",
 	"json", "uuid", "now", "monotonic_ms", "monotonic_ns", "timer_max_delay_ms",
 	"sha256", "log", "actor", "self", "exit", "caller", "error", "dirsep",
+	"random_token", "random_int", "constant_time_equal", "base64", "url", "mime", "protobuf", "time",
 } do
 	template[name] = bcn[name]
 end

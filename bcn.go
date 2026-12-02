@@ -50,6 +50,7 @@ type config struct {
 	background func(job string) []map[string]string
 	source     ConfigSource
 	home       string
+	language   string
 	plugins    []Plugin
 	remotes    map[string]Remote
 }
@@ -62,6 +63,9 @@ type ConfigSource = nodeconfig.Source
 func WithConfigSource(source ConfigSource) Option {
 	return func(c *config) { c.source = source }
 }
+
+// WithLanguage overrides the configuration language; empty uses config, then the OS.
+func WithLanguage(language string) Option { return func(c *config) { c.language = language } }
 
 // WithHome is the node's directory: it stores default agent workspaces under
 // home/workspaces and serves bcn and bcc on the endpoint home names (home/bcn.sock,
@@ -119,6 +123,7 @@ const (
 	KindChannel  = plugin.Channel
 	KindHarness  = plugin.Harness
 	KindStarlink = plugin.Starlink
+	KindLocale   = plugin.Locale
 )
 
 // Handler serves one instance of a GoPlugin.
@@ -211,7 +216,7 @@ func New(opts ...Option) (*Node, error) {
 	}
 	endpoint := ipc.Endpoint(home)
 	workspaces := filepath.Join(home, "workspaces")
-	contribs = append(contribs, plugin.Contrib(cfg.plugins), hostio.Contrib(), bcc.Contrib(endpoint))
+	contribs = append(contribs, hostio.Contrib(), bcc.Contrib(endpoint))
 	native = append(native, plugin.ServiceName, hostio.ServiceName, bcc.ServiceName)
 	dbEnabled := "off"
 	if cfg.resolver != nil {
@@ -230,9 +235,13 @@ func New(opts ...Option) (*Node, error) {
 		if err != nil {
 			return nil, err
 		}
+		if cfg.language == "" {
+			cfg.language = initial.Lang
+		}
 		contribs = append(contribs, nodeconfig.Contrib(cfg.source, initial, workspaces))
 		native, supervisor = append(native, nodeconfig.ServiceName), "on"
 	}
+	contribs = append(contribs, plugin.Contrib(cfg.plugins, cfg.language))
 	ipcOpts := []ipc.ServerOption{
 		ipc.WithHTTP(func(invoke ipc.Invoke) http.Handler { return bcc.HTTPHandler(bcc.Invoker(invoke), Version) }),
 		ipc.WithInternalRemote("bcc", func(invoke ipc.Invoke) ipc.Handler {

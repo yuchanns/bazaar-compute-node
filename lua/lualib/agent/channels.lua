@@ -729,6 +729,8 @@ local function collect_downloads(self, scope, message_id, request, calls)
 			update.state = "ready"
 			update.relative_path = result.relative_path
 			update.size_bytes = result.size_bytes
+			update.name = result.name or update.name
+			update.media_type = result.media_type or update.media_type
 		else
 			update.state = "failed"
 			update.error = tostring(problem or "attachment download failed")

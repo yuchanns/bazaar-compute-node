@@ -152,20 +152,23 @@ var ops map[string]func(s *service, c caller, session int32, args []any)
 
 func init() {
 	ops = map[string]func(*service, caller, int32, []any){
-		"process.spawn":        (*service).spawn,
-		"process.write":        (*service).write,
-		"process.close_stdin":  (*service).closeStdin,
-		"process.kill":         (*service).kill,
-		"http.request":         (*service).request,
-		"websocket.connect":    (*service).connect,
-		"websocket.send":       (*service).wsSend,
-		"close":                (*service).closeHandle,
-		"fs.read":              (*service).read,
-		"fs.list":              (*service).list,
-		"fs.stat":              (*service).stat,
-		"attachments.download": (*service).download,
-		"attachments.upload":   (*service).upload,
-		"attachments.inspect":  (*service).inspect,
+		"process.spawn":          (*service).spawn,
+		"process.write":          (*service).write,
+		"process.close_stdin":    (*service).closeStdin,
+		"process.kill":           (*service).kill,
+		"http.request":           (*service).request,
+		"websocket.connect":      (*service).connect,
+		"websocket.send":         (*service).wsSend,
+		"close":                  (*service).closeHandle,
+		"fs.read":                (*service).read,
+		"fs.list":                (*service).list,
+		"fs.sqlite_select":       (*service).sqliteSelect,
+		"attachments.read_chunk": (*service).readChunk,
+		"attachments.copy":       (*service).copyAttachment,
+		"fs.stat":                (*service).stat,
+		"attachments.download":   (*service).download,
+		"attachments.upload":     (*service).upload,
+		"attachments.inspect":    (*service).inspect,
 	}
 }
 

@@ -453,7 +453,7 @@ func (s Store) Plugins() ([]bcn.Plugin, error) {
 	for i, p := range installed {
 		m := p.Package.Manifest
 		out[i] = approved{&bcn.LuaPlugin{
-			Manifest: bcn.Manifest{Name: m.Name, Version: m.Version, Kind: m.Kind, Main: m.Main},
+			Manifest: bcn.Manifest{Name: m.Name, Version: m.Version, Kind: m.Kind, Main: m.Main, Locales: m.Locales},
 			Files:    p.Package.Files,
 			Revision: p.SHA256,
 		}, p.Approved}
