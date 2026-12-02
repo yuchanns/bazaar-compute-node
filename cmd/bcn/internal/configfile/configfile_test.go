@@ -45,8 +45,14 @@ func TestVersions(t *testing.T) {
 	if err != nil || !bytes.Contains(data, []byte(`version = "6"`)) {
 		t.Fatalf("stamped %q %v", data, err)
 	}
-	os.WriteFile(f.Path, []byte("version = \"5\"\n"), 0o600)
-	if _, _, err := f.Load(t.Context()); err == nil || !strings.Contains(err.Error(), "bcn-migrate") {
-		t.Fatalf("0.3 config: %v", err)
+	for _, oldVer := range []string{"1", "2", "3", "4", "5"} {
+		os.WriteFile(f.Path, []byte("version = \""+oldVer+"\"\n"), 0o600)
+		if _, _, err := f.Load(t.Context()); err == nil || !strings.Contains(err.Error(), "bcn-migrate") {
+			t.Fatalf("v%s config: %v", oldVer, err)
+		}
+	}
+	os.WriteFile(f.Path, []byte("version = \"99\"\n"), 0o600)
+	if _, _, err := f.Load(t.Context()); err == nil || !strings.Contains(err.Error(), "unsupported version") {
+		t.Fatalf("v99 config: %v", err)
 	}
 }

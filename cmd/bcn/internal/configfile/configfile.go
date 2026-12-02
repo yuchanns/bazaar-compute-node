@@ -47,8 +47,8 @@ func versioned(data []byte) ([]byte, error) {
 			return nil, fmt.Errorf("config: %w", err)
 		}
 		return buf.Bytes(), nil
-	case "5":
-		return nil, errors.New("config: this is a 0.3 configuration; run bcn-migrate to convert it")
+	case "1", "2", "3", "4", "5":
+		return nil, fmt.Errorf("config: this is a v%s configuration; run bcn-migrate to convert it", doc["version"])
 	}
 	return nil, fmt.Errorf("config: unsupported version %v", doc["version"])
 }
