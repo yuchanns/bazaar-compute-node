@@ -142,6 +142,7 @@ if ($environmentScript -and (Test-Path -LiteralPath $environmentScript)) {
 }
 
 $env:BCN_HOME = {{ .HomeDir }}
+$env:BCN_SYSTEM_SERVICE = '1'
 
 try {
     $exitCode = [BcnNoWindowSupervisor]::RunLoop($executable, $arguments, $logPath)

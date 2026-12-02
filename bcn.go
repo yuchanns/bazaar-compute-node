@@ -176,12 +176,22 @@ const (
 	auditFlushTimeout = 2 * time.Second
 )
 
+type noticeEntry struct {
+	text string
+	seq  int64
+}
+
 // Node is a running Bazaar Compute Node.
 type Node struct {
-	sn        *spacenet.Node
-	started   atomic.Bool
-	closeOnce sync.Once
-	closeErr  error
+	sn            *spacenet.Node
+	hasSupervisor bool
+	noticeMu      sync.Mutex
+	noticeReady   bool
+	noticeSeq     int64
+	notices       map[string]noticeEntry
+	started       atomic.Bool
+	closeOnce     sync.Once
+	closeErr      error
 }
 
 // New assembles a Node.
@@ -224,10 +234,10 @@ func New(opts ...Option) (*Node, error) {
 		native, supervisor = append(native, nodeconfig.ServiceName), "on"
 	}
 	ipcOpts := []ipc.ServerOption{
-		ipc.WithHTTP(func(invoke ipc.Invoke) http.Handler { return bcc.HTTPHandler(bcc.Invoker(invoke)) }),
+		ipc.WithHTTP(func(invoke ipc.Invoke) http.Handler { return bcc.HTTPHandler(bcc.Invoker(invoke), Version) }),
 		ipc.WithInternalRemote("bcc", func(invoke ipc.Invoke) ipc.Handler {
 			return func(ctx context.Context, r ipc.Request) (any, error) {
-				return bcc.HandleRemote(ctx, r.Method, r.Args, bcc.Invoker(invoke))
+				return bcc.HandleRemote(ctx, r.Method, r.Args, bcc.Invoker(invoke), Version)
 			}
 		}),
 	}
@@ -244,7 +254,7 @@ func New(opts ...Option) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Node{sn: sn}, nil
+	return &Node{sn: sn, hasSupervisor: supervisor == "on"}, nil
 }
 
 // logLevel is the lowest level logger records, named as bcn.log names levels; Lua
@@ -318,8 +328,75 @@ func (n *Node) Run(ctx context.Context) error {
 		return err
 	}
 	n.started.Store(true)
+	if n.hasSupervisor {
+		type queuedNotice struct {
+			key  string
+			text string
+			seq  int64
+		}
+		n.noticeMu.Lock()
+		n.noticeReady = true
+		var pending []queuedNotice
+		for k, e := range n.notices {
+			if e.text != "" {
+				pending = append(pending, queuedNotice{key: k, text: e.text, seq: e.seq})
+			}
+		}
+		n.noticeMu.Unlock()
+		for _, p := range pending {
+			n.pushNotice(p.key, p.text, p.seq)
+		}
+	}
 	<-ctx.Done()
 	return nil
+}
+
+// SetNotice pushes an in-memory host notice to the node's running agents. Each
+// distinct non-empty text for key overwrites any prior value for key and is
+// delivered once per actor on its next accepted inbox notice, then removed.
+// Calling SetNotice with an unchanged value is a no-op; calling it with an empty
+// text clears key.
+func (n *Node) SetNotice(key, text string) {
+	if n == nil || !n.hasSupervisor {
+		return
+	}
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return
+	}
+	text = strings.TrimSpace(text)
+	n.noticeMu.Lock()
+	if text == "" {
+		if _, ok := n.notices[key]; !ok {
+			n.noticeMu.Unlock()
+			return
+		}
+		delete(n.notices, key)
+	} else {
+		if prev, ok := n.notices[key]; ok && prev.text == text {
+			n.noticeMu.Unlock()
+			return
+		}
+		if n.notices == nil {
+			n.notices = map[string]noticeEntry{}
+		}
+	}
+	n.noticeSeq++
+	seq := n.noticeSeq
+	if text != "" {
+		n.notices[key] = noticeEntry{text: text, seq: seq}
+	}
+	ready := n.noticeReady
+	n.noticeMu.Unlock()
+	if ready {
+		n.pushNotice(key, text, seq)
+	}
+}
+
+func (n *Node) pushNotice(key, text string, seq int64) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, _ = n.sn.Call(ctx, ".supervisor", "set_notice", key, text, seq)
 }
 
 // Apply replaces the node's plugins with plugins: instances of a plugin that is gone
@@ -337,6 +414,9 @@ func (n *Node) Apply(ctx context.Context, plugins ...Plugin) error {
 // Any graceful-quit, audit-flush, or runtime-close error is returned.
 func (n *Node) Close() error {
 	n.closeOnce.Do(func() {
+		n.noticeMu.Lock()
+		n.noticeReady = false
+		n.noticeMu.Unlock()
 		var errs []error
 		if n.started.Load() {
 			quitCtx, cancelQuit := context.WithTimeout(context.Background(), shutdownTimeout)

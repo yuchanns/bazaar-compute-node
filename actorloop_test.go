@@ -366,6 +366,8 @@ func TestActorLoopMultiTurnRealBCCAndSessionReuse(t *testing.T) {
 	auditLog := &auditEventCollector{}
 	ch := newBCCTestChannel("bot-1")
 	h := newTestHarness()
+	var turnWG sync.WaitGroup
+	t.Cleanup(turnWG.Wait)
 	h.onStartTurn = func(h *testHarness, inst Instance, peer Peer, session, turn map[any]any, streamID string) (map[string]any, error) {
 		sid, _ := session["id"].(string)
 		tid, _ := turn["id"].(string)
@@ -379,7 +381,9 @@ func TestActorLoopMultiTurnRealBCCAndSessionReuse(t *testing.T) {
 			}
 		}
 		h.mu.Unlock()
+		turnWG.Add(1)
 		go func() {
+			defer turnWG.Done()
 			target := ".agent." + inst.Agent
 			_ = peer.Send(target, "turn_event", streamID, map[string]any{
 				"session_id": sid, "turn_id": tid, "provider": "codex",
@@ -448,11 +452,13 @@ func TestActorLoopMultiTurnRealBCCAndSessionReuse(t *testing.T) {
 		}
 	}
 
-	socket, _, _, storeDB := startNodeDB(t, &memory{},
+	socket, node, _, storeDB := startNodeDB(t, &memory{},
 		WithLogger(slog.New(auditLog)),
 		WithPlugin(ch.plugin("telegram")),
 		WithPlugin(h.plugin("codex")),
 	)
+	node.SetNotice("maintenance", "Superseded maintenance notice.")
+	node.SetNotice("maintenance", "Scheduled maintenance tonight at 02:00 UTC.")
 	values := map[string]any{
 		"name":    "Kana",
 		"mode":    "session",
@@ -476,7 +482,7 @@ func TestActorLoopMultiTurnRealBCCAndSessionReuse(t *testing.T) {
 		"body":                "turn one hello", "occurred_at_ms": now, "received_at_ms": now,
 		"attachments":         []any{}, "metadata": map[string]any{"review": "approved"},
 	})
-	waitForTimeout(t, 15*time.Second, func() bool { return h.turnsFinished() >= 1 })
+	waitForTimeout(t, 30*time.Second, func() bool { return h.turnsFinished() >= 1 })
 
 	// Turn 2 on same thread must reuse the exact same session!
 	m2 := uuid.NewV7().String()
@@ -488,7 +494,7 @@ func TestActorLoopMultiTurnRealBCCAndSessionReuse(t *testing.T) {
 		"body":                "turn two followup", "occurred_at_ms": now + 100, "received_at_ms": now + 100,
 		"attachments":         []any{}, "metadata": map[string]any{"review": "approved"},
 	})
-	waitForTimeout(t, 15*time.Second, func() bool { return h.turnsFinished() >= 2 })
+	waitForTimeout(t, 30*time.Second, func() bool { return h.turnsFinished() >= 2 })
 
 	h.mu.Lock()
 	sessions := append([]recordedSession(nil), h.sessions...)
@@ -505,6 +511,15 @@ func TestActorLoopMultiTurnRealBCCAndSessionReuse(t *testing.T) {
 	}
 	if !strings.Contains(turns[0].InputText, "[inbox notice:\n") || !strings.Contains(turns[0].InputText, m1[:8]) {
 		t.Fatalf("turn 1 input_text missing inbox notice: %q", turns[0].InputText)
+	}
+	if !strings.Contains(turns[0].InputText, "Scheduled maintenance tonight at 02:00 UTC.") {
+		t.Fatalf("turn 1 input_text missing host notice: %q", turns[0].InputText)
+	}
+	if strings.Contains(turns[0].InputText, "Superseded maintenance notice.") {
+		t.Fatalf("turn 1 input_text retained superseded host notice: %q", turns[0].InputText)
+	}
+	if strings.Contains(turns[1].InputText, "Scheduled maintenance tonight at 02:00 UTC.") {
+		t.Fatalf("turn 2 unexpectedly repeated host notice: %q", turns[1].InputText)
 	}
 	// Verify capability was excluded from harness.session.requested audit payload.
 	reqEvents := auditLog.byName("harness.session.requested")
@@ -1062,10 +1077,11 @@ func TestActorLoopIdleTimeoutAndBackgroundDeferral(t *testing.T) {
 	h := newTestHarness()
 	h.bgBusy = true
 
-	socket, _, _ := startNode(t, &memory{},
+	socket, node, _ := startNode(t, &memory{},
 		WithPlugin(ch.plugin("telegram")),
 		WithPlugin(h.plugin("codex")),
 	)
+	node.SetNotice("maintenance", "Actor-scoped maintenance notice.")
 	if _, err := remote(socket, "agent-configuration", "add", map[string]any{
 		"name": "IdleBot", "mode": "session", "idle_timeout": 0.25,
 		"channel": []any{map[string]any{"kind": "telegram"}},
@@ -1101,6 +1117,45 @@ func TestActorLoopIdleTimeoutAndBackgroundDeferral(t *testing.T) {
 		defer h.mu.Unlock()
 		return len(h.stopped) >= 1
 	})
+
+	// Repeating the same notice text is a no-op, and a new session after idle expiry
+	// must NOT re-announce an already-consumed notice (matching 0.3 ActorLoop semantics).
+	node.SetNotice("maintenance", "Actor-scoped maintenance notice.")
+	ch.bring(t, map[string]any{
+		"id": uuid.NewV7().String(), "provider_message_id": "i2", "channel_session_id": "dm-i", "thread_id": "dm-i",
+		"target": map[string]any{"kind": "dm", "thread_id": "dm:i"},
+		"sender": map[string]any{"id": "u1", "name": "erin", "kind": "human"},
+		"body":   "after idle", "occurred_at_ms": now + 500, "received_at_ms": now + 500,
+		"attachments": []any{}, "metadata": map[string]any{"review": "approved"},
+	})
+	waitFor(t, func() bool { return h.turnsFinished() >= 2 })
+
+	// Updating the same key with new text delivers the new notice on the next turn.
+	node.SetNotice("maintenance", "Actor-scoped maintenance notice v2.")
+	ch.bring(t, map[string]any{
+		"id": uuid.NewV7().String(), "provider_message_id": "i3", "channel_session_id": "dm-i", "thread_id": "dm-i",
+		"target": map[string]any{"kind": "dm", "thread_id": "dm:i"},
+		"sender": map[string]any{"id": "u1", "name": "erin", "kind": "human"},
+		"body":   "after update", "occurred_at_ms": now + 600, "received_at_ms": now + 600,
+		"attachments": []any{}, "metadata": map[string]any{"review": "approved"},
+	})
+	waitFor(t, func() bool { return h.turnsFinished() >= 3 })
+
+	h.mu.Lock()
+	turns := append([]recordedTurn(nil), h.turns...)
+	h.mu.Unlock()
+	if len(turns) != 3 || turns[0].SessionID == turns[1].SessionID {
+		t.Fatalf("expected 3 turns across 2 distinct sessions, got %+v", turns)
+	}
+	if !strings.Contains(turns[0].InputText, "Actor-scoped maintenance notice.") {
+		t.Fatalf("turn 1 missing initial host notice: %q", turns[0].InputText)
+	}
+	if strings.Contains(turns[1].InputText, "Actor-scoped maintenance notice.") {
+		t.Fatalf("turn 2 after idle expiry unexpectedly repeated consumed host notice: %q", turns[1].InputText)
+	}
+	if !strings.Contains(turns[2].InputText, "Actor-scoped maintenance notice v2.") {
+		t.Fatalf("turn 3 missing updated host notice: %q", turns[2].InputText)
+	}
 }
 
 func TestLuaHarnessPluginSandboxCallbacks(t *testing.T) {

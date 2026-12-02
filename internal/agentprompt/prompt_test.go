@@ -91,7 +91,10 @@ func TestInboxNoticeParity(t *testing.T) {
 		},
 	}
 
-	got, err := RenderInboxNotice(msgs, 5, true, "0.4.1", "0.4.0")
+	got, err := RenderInboxNotice(msgs, 5, true, []string{
+		"Scheduled maintenance tonight at 02:00 UTC.",
+		"Keep replies concise.",
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,13 +102,14 @@ func TestInboxNoticeParity(t *testing.T) {
 		"Inbox update: 5 unread messages total; 2 changed targets\n" +
 		"group:cs-2  pending: 1 message · first msg=019a0000 · latest sender @alice · latest msg=019a0000 · you were mentioned · thread\n" +
 		"dm:cs-1  pending: 2 messages · first msg=019a0000 · latest sender @bob · latest msg=019a0000 · dm\n" +
-		"Upgrade available: bazaar-compute 0.4.1 (installed 0.4.0). Mention it in passing when you reply and offer to upgrade. If the user agrees, run `bcc node upgrade`. If they do not want it, just carry on.\n" +
+		"Scheduled maintenance tonight at 02:00 UTC.\n" +
+		"Keep replies concise.\n" +
 		"]"
 	if got != want {
 		t.Fatalf("inbox notice:\ngot:\n%q\nwant:\n%q", got, want)
 	}
 
-	steer, err := RenderInboxNotice(msgs[:1], 1, false, "", "")
+	steer, err := RenderInboxNotice(msgs[:1], 1, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +135,21 @@ func TestRuntimeFailedAndApprovalNoPersonAndLocalDay(t *testing.T) {
 		t.Fatalf("noPerson = %q %v", noPerson, err)
 	}
 	ts := time.Date(2026, 12, 1, 23, 30, 0, 0, time.UTC).UnixMilli()
-	if day := LocalDay(ts, time.UTC); day != "2026-12-01" {
-		t.Fatalf("LocalDay = %q", day)
+	day, startMs, endMs := LocalDayBounds(ts, time.UTC)
+	if day != "2026-12-01" ||
+		startMs != time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC).UnixMilli() ||
+		endMs != time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC).UnixMilli() {
+		t.Fatalf("LocalDayBounds = (%q, %d, %d)", day, startMs, endMs)
+	}
+	if LocalDay(ts, time.UTC) != "2026-12-01" {
+		t.Fatalf("LocalDay = %q", LocalDay(ts, time.UTC))
+	}
+	if la, err := time.LoadLocation("America/Los_Angeles"); err == nil {
+		// 2026-03-08 is a 23-hour spring-forward DST day in Los Angeles.
+		dstTs := time.Date(2026, 3, 8, 12, 0, 0, 0, la).UnixMilli()
+		d, s, e := LocalDayBounds(dstTs, la)
+		if d != "2026-03-08" || e-s != 23*int64(time.Hour/time.Millisecond) {
+			t.Fatalf("DST LocalDayBounds = (%q, %d, %d), diff=%d", d, s, e, e-s)
+		}
 	}
 }

@@ -297,7 +297,51 @@ function loop_mod.new(agent, db, rem_db, channels, runtimes, msg_service, candid
 		loop_waiters = {},
 		teardowns = 0,
 		teardown_waiters = {},
+		retiring_runtimes = {},
+		host_notices = nil,
+		host_notice_seqs = {},
 	}, AgentLoop)
+end
+
+function AgentLoop:set_notice(key, text, seq)
+	if type(key) ~= "string" or key == "" then
+		return
+	end
+	seq = tonumber(seq) or 0
+	local prev_seq = self.host_notice_seqs[key] or 0
+	if seq > 0 and seq < prev_seq then
+		return
+	end
+	self.host_notice_seqs[key] = seq
+	local next_text = (type(text) == "string" and text ~= "") and text or nil
+	local prev_text = self.host_notices and self.host_notices[key] or nil
+	if next_text == prev_text then
+		return
+	end
+	if next_text ~= nil then
+		if self.host_notices == nil then
+			self.host_notices = {}
+		end
+		self.host_notices[key] = next_text
+	elseif self.host_notices ~= nil then
+		self.host_notices[key] = nil
+		if next(self.host_notices) == nil then
+			self.host_notices = nil
+		end
+	end
+	for _, loop in pairs(self.actor_loops) do
+		if next_text ~= nil then
+			if loop.pending_notices == nil then
+				loop.pending_notices = {}
+			end
+			loop.pending_notices[key] = next_text
+		elseif loop.pending_notices ~= nil then
+			loop.pending_notices[key] = nil
+			if next(loop.pending_notices) == nil then
+				loop.pending_notices = nil
+			end
+		end
+	end
 end
 
 function AgentLoop:set_config(values, wrapper_dir, endpoint)
@@ -434,7 +478,7 @@ function AgentLoop:wake(message, connection, runtime, scope, sk)
 			busy_turn = false,
 			idle_remaining_ms = self.idle_timeout_ms,
 			active = nil,
-			upgrade_announced = nil,
+			pending_notices = self.host_notices ~= nil and copy_shallow(self.host_notices) or nil,
 			working_since_ms = nil,
 			working_on = nil,
 			monitor_wake = nil,
@@ -639,27 +683,82 @@ function AgentLoop:background(loop)
 	return busy == true
 end
 
+local function wake_retire(runtime)
+	if runtime == nil then
+		return
+	end
+	runtime.retire_gen = (runtime.retire_gen or 0) + 1
+	local waiters = runtime.retire_waiters
+	if waiters ~= nil then
+		runtime.retire_waiters = nil
+		for co in pairs(waiters) do
+			bcn.wakeup(co)
+		end
+	end
+end
+
 function AgentLoop:retire_runtime(runtime)
-	while true do
-		local has_binding = false
-		for _, loop in pairs(self.actor_loops) do
-			local binding = loop.state.kind ~= "dormant" and loop.state.binding or nil
-			if binding ~= nil and binding.runtime == runtime then
-				has_binding = true
-				if not loop.busy_turn and loop.queue:empty() then
-					if self.stopping or not self:background(loop) then
-						local current = loop.state.kind ~= "dormant" and loop.state.binding or nil
-						if current == binding and (self.stopping or (not loop.busy_turn and loop.queue:empty())) then
-							self:close_session(loop, self.stopping and SHUTDOWN_STOP_TIMEOUT_MS or DEFAULT_TIMEOUT_MS)
+	local co = coroutine.running()
+	self.retiring_runtimes[runtime] = (self.retiring_runtimes[runtime] or 0) + 1
+	local ok, err = pcall(function()
+		while true do
+			local gen = runtime.retire_gen or 0
+			local has_binding = false
+			local has_bg_busy = false
+			for _, loop in pairs(self.actor_loops) do
+				local binding = loop.state.kind ~= "dormant" and loop.state.binding or nil
+				if binding ~= nil and binding.runtime == runtime then
+					has_binding = true
+					if not loop.busy_turn and loop.queue:empty() then
+						if self.stopping or not self:background(loop) then
+							local current = loop.state.kind ~= "dormant" and loop.state.binding or nil
+							if current == binding and (self.stopping or (not loop.busy_turn and loop.queue:empty())) then
+								self:close_session(loop, self.stopping and SHUTDOWN_STOP_TIMEOUT_MS or DEFAULT_TIMEOUT_MS)
+							end
+						else
+							has_bg_busy = true
 						end
 					end
 				end
 			end
+			if runtime.pending <= 0 and not has_binding then
+				return
+			end
+			if (runtime.retire_gen or 0) == gen then
+				local waiters = runtime.retire_waiters
+				if waiters == nil then
+					waiters = {}
+					runtime.retire_waiters = waiters
+				end
+				waiters[co] = true
+				if has_bg_busy and not self.stopping then
+					bcn.sleep(100, co)
+				else
+					bcn.wait(co)
+				end
+				if runtime.retire_waiters ~= nil then
+					runtime.retire_waiters[co] = nil
+					if next(runtime.retire_waiters) == nil then
+						runtime.retire_waiters = nil
+					end
+				end
+			end
 		end
-		if runtime.pending <= 0 and not has_binding then
-			return
+	end)
+	local count = (self.retiring_runtimes[runtime] or 1) - 1
+	if count <= 0 then
+		self.retiring_runtimes[runtime] = nil
+	else
+		self.retiring_runtimes[runtime] = count
+	end
+	if runtime.retire_waiters ~= nil then
+		runtime.retire_waiters[co] = nil
+		if next(runtime.retire_waiters) == nil then
+			runtime.retire_waiters = nil
 		end
-		bcn.sleep(100)
+	end
+	if not ok then
+		error(err, 0)
 	end
 end
 
@@ -793,6 +892,7 @@ function AgentLoop:close_session(loop, timeout_ms)
 	bcn.audit.publish("harness.session.stopping", context, session)
 	runtime.pending = runtime.pending + 1
 	self.teardowns = self.teardowns + 1
+	wake_retire(runtime)
 	local stop_timeout = timeout_ms or DEFAULT_TIMEOUT_MS
 	bcn.fork(function()
 		local ok, err = pcall(self.close_runtime, self, runtime, session, context, stop_timeout, binding.scope, binding.capability)
@@ -801,6 +901,7 @@ function AgentLoop:close_session(loop, timeout_ms)
 				self.agent.id, session.id, redact_literal(tostring(err), binding.capability))
 		end
 		runtime.pending = runtime.pending - 1
+		wake_retire(runtime)
 		self.teardowns = self.teardowns - 1
 		if self.teardowns == 0 and #self.teardown_waiters > 0 then
 			local waiters = self.teardown_waiters
@@ -966,34 +1067,60 @@ function AgentLoop:establish(loop, runtime, connection, scope)
 	return false
 end
 
-function AgentLoop:upgrade(loop)
-	local ok, status, available = pcall(bcn.call, ".supervisor", "remote", "node", "available", EMPTY, 0, nil)
-	if not ok or status ~= "ok" or available == nil then
-		if ok and status == "ok" and available == nil then
-			loop.upgrade_announced = nil
-		end
+function AgentLoop:snapshot_notices(loop)
+	local pending = loop.pending_notices
+	if pending == nil then
 		return nil, nil
 	end
-	local avail_str = tostring(available)
-	if loop.upgrade_announced == avail_str then
+	local keys = {}
+	for k in pairs(pending) do
+		keys[#keys + 1] = k
+	end
+	if #keys == 0 then
+		loop.pending_notices = nil
 		return nil, nil
 	end
-	local ok2, status2, installed = pcall(bcn.call, ".supervisor", "remote", "node", "version", EMPTY, 0, nil)
-	if not ok2 or status2 ~= "ok" or installed == nil then
-		return nil, nil
+	if #keys > 1 then
+		table.sort(keys)
 	end
-	loop.upgrade_announced = avail_str
-	return avail_str, tostring(installed)
+	local texts = {}
+	local delivered = {}
+	for i = 1, #keys do
+		local key = keys[i]
+		local text = pending[key]
+		texts[i] = text
+		delivered[key] = text
+	end
+	return texts, delivered
 end
 
-function AgentLoop:notice(loop, scope)
+function AgentLoop:consume_notices(loop, delivered)
+	local pending = loop.pending_notices
+	if delivered == nil or pending == nil then
+		return
+	end
+	for key, text in pairs(delivered) do
+		if pending[key] == text then
+			pending[key] = nil
+		end
+	end
+	if next(pending) == nil then
+		loop.pending_notices = nil
+	end
+end
+
+function AgentLoop:unread_summary(loop, scope)
 	local actor_scope = bcn.actor.is_thread(loop.actor) and loop.actor or nil
 	local summary = self.db(scope, "unread_summary", actor_scope, 100)
 	if summary == nil or type(summary.messages) ~= "table" or #summary.messages == 0 then
 		return nil
 	end
-	local upgrade_version, installed_version = self:upgrade(loop)
-	return core.render_inbox_notice(summary.messages, summary.total, true, upgrade_version, installed_version)
+	return summary
+end
+
+function AgentLoop:render_notice(loop, summary)
+	local pending_texts, delivered = self:snapshot_notices(loop)
+	return core.render_inbox_notice(summary.messages, summary.total, true, pending_texts), delivered
 end
 
 function AgentLoop:steer(loop, pending)
@@ -1014,12 +1141,12 @@ function AgentLoop:steer(loop, pending)
 	local actor_scope = bcn.actor.is_thread(loop.actor) and loop.actor or nil
 	local summary = self.db(active.scope, "unread_summary", actor_scope, 0)
 	local total = math.max((summary and summary.total) or 0, #fresh)
-	local upgrade_version, installed_version = self:upgrade(loop)
+	local pending_texts, delivered_notices = self:snapshot_notices(loop)
 	local msgs = {}
 	for i, item in ipairs(fresh) do
 		msgs[i] = item.message
 	end
-	local text = core.render_inbox_notice(msgs, total, false, upgrade_version, installed_version)
+	local text = core.render_inbox_notice(msgs, total, false, pending_texts)
 	local steer_cap = loop.state.kind ~= "dormant" and loop.state.binding and loop.state.binding.capability or nil
 	local ok, accepted = pcall(bcn.call, active.runtime.address, "steer_turn",
 		active.session, active.turn, text, DEFAULT_TIMEOUT_MS, active.scope)
@@ -1033,6 +1160,7 @@ function AgentLoop:steer(loop, pending)
 		accepted = false
 	end
 	if accepted then
+		self:consume_notices(loop, delivered_notices)
 		for _, item in ipairs(fresh) do
 			local tid = item.message.thread_id
 			if active.participants[tid] == nil then
@@ -1346,8 +1474,8 @@ end
 function AgentLoop:turn(loop, batch, turn_state)
 	local wakeup = batch[1]
 	local scope = wakeup.scope
-	local text = self:notice(loop, scope)
-	if text == nil then
+	local summary = self:unread_summary(loop, scope)
+	if summary == nil then
 		return
 	end
 	local message, anchor, connection = wakeup.message, wakeup.anchor, wakeup.connection
@@ -1397,6 +1525,7 @@ function AgentLoop:turn(loop, batch, turn_state)
 			local state = loop.state
 			local binding = state.kind ~= "dormant" and state.binding or nil
 			local session = binding ~= nil and binding.session or { id = bcn.uuid.v7() }
+			local text, delivered_notices = self:render_notice(loop, summary)
 			local turn = { id = turn_id, session_id = session.id, input_text = text }
 			local context = {
 				agent_id = self.agent.id,
@@ -1529,8 +1658,12 @@ function AgentLoop:turn(loop, batch, turn_state)
 								end
 								session = binding.session
 								active.session = session
+								turn.session_id = session.id
+								text, delivered_notices = self:render_notice(loop, summary)
+								turn.input_text = text
 							else
 								stream = candidate
+								self:consume_notices(loop, delivered_notices)
 								break
 							end
 						end
@@ -1674,6 +1807,7 @@ function AgentLoop:turn(loop, batch, turn_state)
 			return turn_res
 		end)
 		attempt.pending = attempt.pending - 1
+		wake_retire(attempt)
 		if not done then
 			error(err, 0)
 		end
@@ -1875,9 +2009,11 @@ function AgentLoop:run(loop)
 				active_joined = nil
 				for _, item in ipairs(batch) do
 					item.runtime.pending = item.runtime.pending - 1
+					wake_retire(item.runtime)
 				end
 				for _, item in ipairs(joined) do
 					item.runtime.pending = item.runtime.pending - 1
+					wake_retire(item.runtime)
 				end
 				loop.busy_turn = false
 				loop.working_since_ms = nil
@@ -1885,6 +2021,9 @@ function AgentLoop:run(loop)
 				loop.idle_remaining_ms = self.idle_timeout_ms
 
 				local binding = loop.state.kind ~= "dormant" and loop.state.binding or nil
+				if binding ~= nil then
+					wake_retire(binding.runtime)
+				end
 				if binding ~= nil
 					and binding.runtime.state ~= "running"
 					and #pending == 0
@@ -1912,18 +2051,21 @@ function AgentLoop:run(loop)
 	if active_batch ~= nil then
 		for _, item in ipairs(active_batch) do
 			item.runtime.pending = item.runtime.pending - 1
+			wake_retire(item.runtime)
 		end
 		active_batch = nil
 	end
 	if active_joined ~= nil then
 		for _, item in ipairs(active_joined) do
 			item.runtime.pending = item.runtime.pending - 1
+			wake_retire(item.runtime)
 		end
 		active_joined = nil
 	end
 	loop.queue:drain_into(pending)
 	for _, item in ipairs(pending) do
 		item.runtime.pending = item.runtime.pending - 1
+		wake_retire(item.runtime)
 	end
 	self:close_session(loop, self.stopping and SHUTDOWN_STOP_TIMEOUT_MS or DEFAULT_TIMEOUT_MS)
 	if not ok then
@@ -1933,6 +2075,9 @@ end
 
 function AgentLoop:stop()
 	self.stopping = true
+	for runtime in pairs(self.retiring_runtimes) do
+		wake_retire(runtime)
+	end
 	if self.recover_timer ~= nil then
 		self.recover_timer.cancel()
 		self.recover_timer = nil

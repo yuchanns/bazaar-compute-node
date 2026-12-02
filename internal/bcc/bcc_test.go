@@ -398,3 +398,37 @@ func TestReconcileAttachments(t *testing.T) {
 		}
 	}
 }
+
+func TestVersionCLI(t *testing.T) {
+	env := map[string]string{
+		"BCN_ENDPOINT":           "/tmp/test.sock",
+		"BCN_AGENT_ID":           "a1",
+		"BCN_AGENT_MODE":         "session",
+		"BCN_ACTOR_ID":           "t1",
+		"BCN_RUNTIME_SESSION_ID": "s1",
+		"BCN_COMMAND_CAPABILITY": "c1",
+	}
+	invoke := func(_ context.Context, _, _ string, _ ...any) (any, error) {
+		t.Fatal("bcc version should not invoke any remote service")
+		return nil, nil
+	}
+
+	verOut := Run(context.Background(), Invocation{Args: []string{"version"}, Env: env, Version: "0.4.0-rc.1"}, invoke)
+	if verOut.ExitCode != 0 || strings.TrimSpace(verOut.Stdout) != "bazaar-compute-node 0.4.0-rc.1" {
+		t.Fatalf("version = %+v", verOut)
+	}
+	flagOut := Run(context.Background(), Invocation{Args: []string{"-v"}, Env: env, Version: "0.4.0-rc.1"}, invoke)
+	if flagOut.ExitCode != 0 || strings.TrimSpace(flagOut.Stdout) != "bcc version 0.4.0-rc.1" {
+		t.Fatalf("-v = %+v", flagOut)
+	}
+
+	defOut := Run(context.Background(), Invocation{Args: []string{"version"}, Env: env}, invoke)
+	if defOut.ExitCode != 0 || strings.TrimSpace(defOut.Stdout) != "bazaar-compute-node dev" {
+		t.Fatalf("default version = %+v", defOut)
+	}
+
+	// bcc node must not be registered in core.
+	if nodeOut := Run(context.Background(), Invocation{Args: []string{"node", "version"}, Env: env}, invoke); nodeOut.ExitCode != 2 {
+		t.Fatalf("bcc node unexpectedly succeeded: %+v", nodeOut)
+	}
+}

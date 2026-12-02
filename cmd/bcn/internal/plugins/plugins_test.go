@@ -3,8 +3,13 @@ package plugins
 import (
 	"archive/zip"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -326,5 +331,56 @@ func TestStorePrunePreservesActiveStageAndConcurrentMutations(t *testing.T) {
 	}
 	if len(list) != 1 || list[0].Package.Manifest.Name != "echo" {
 		t.Fatalf("List after concurrent mutations = %+v", list)
+	}
+}
+
+func TestGitHubResolveAndDownload(t *testing.T) {
+	pkgBytes := zipped(t, map[string]string{
+		"plugin.toml": manifest("1.2.0", ""),
+		"main.lua":    "return",
+	})
+	sum := sha256.Sum256(pkgBytes)
+	digest := "sha256:" + hex.EncodeToString(sum[:])
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/search/repositories":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"items":[{"full_name":"open-bazaar/plugin-echo","description":"echo","stargazers_count":5}]}`))
+		case "/repos/open-bazaar/plugin-echo/releases":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `[
+				{"tag_name":"v1.2.0","draft":false,"prerelease":false,"assets":[{"id":10,"name":"plugin.zip","digest":%q}]},
+				{"tag_name":"v1.3.0-rc.1","draft":false,"prerelease":true,"assets":[{"id":11,"name":"plugin.zip","digest":%q}]}
+			]`, digest, digest)
+		case "/repos/open-bazaar/plugin-echo/releases/assets/10":
+			_, _ = w.Write(pkgBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	gh := GitHub{API: srv.URL, Client: srv.Client()}
+	repos, err := gh.Search(t.Context(), "echo")
+	if err != nil || len(repos) != 1 || repos[0].FullName != "open-bazaar/plugin-echo" {
+		t.Fatalf("Search = %+v err=%v", repos, err)
+	}
+	rel, err := gh.Resolve(t.Context(), "open-bazaar/plugin-echo", "", false)
+	if err != nil || rel.Version() != "1.2.0" {
+		t.Fatalf("Resolve(stable) = %+v err=%v", rel, err)
+	}
+	preRel, err := gh.Resolve(t.Context(), "open-bazaar/plugin-echo", "", true)
+	if err != nil || preRel.Version() != "1.3.0-rc.1" {
+		t.Fatalf("Resolve(pre) = %+v err=%v", preRel, err)
+	}
+	store := Store{Dir: t.TempDir()}
+	pkg, err := gh.Download(t.Context(), rel, store)
+	if err != nil || pkg.Manifest.Version != "1.2.0" {
+		t.Fatalf("Download = %+v err=%v", pkg, err)
+	}
+	store.Discard(pkg)
+	if _, err := gh.Download(t.Context(), Release{Tag: "v1.2.0", Assets: []ReleaseAsset{{Name: Asset}}}, store); err == nil {
+		t.Fatal("Download with missing repo/asset ID unexpectedly succeeded")
 	}
 }

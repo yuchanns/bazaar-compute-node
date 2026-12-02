@@ -19,10 +19,11 @@ func init() {
 
 // Invocation carries one bcc command execution from the shim into the node.
 type Invocation struct {
-	Args  []string
-	CWD   string
-	Stdin []byte
-	Env   map[string]string
+	Args    []string
+	CWD     string
+	Stdin   []byte
+	Env     map[string]string
+	Version string
 }
 
 // Outcome is the stdout, stderr and exit status returned to the shim.
@@ -99,9 +100,14 @@ func Run(ctx context.Context, inv Invocation, invoke Invoker) Outcome {
 }
 
 func newRootCommand(inv Invocation, invoke Invoker, showInbox bool, loc *time.Location) *cobra.Command {
+	ver := strings.TrimSpace(inv.Version)
+	if ver == "" {
+		ver = "dev"
+	}
 	root := &cobra.Command{
-		Use:   "bcc",
-		Short: "Session-scoped collaboration commands for a Bazaar Compute Node",
+		Use:     "bcc",
+		Short:   "Session-scoped collaboration commands for a Bazaar Compute Node",
+		Version: ver,
 		Long: "Session-scoped collaboration commands for a Bazaar Compute Node. Use these " +
 			"commands from the current agent session to inspect messages, send replies, " +
 			"manage thread attention, and schedule persistent reminders.",
@@ -115,6 +121,7 @@ func newRootCommand(inv Invocation, invoke Invoker, showInbox bool, loc *time.Lo
 		newMessageCommand(inv, invoke, loc),
 		newThreadCommand(inv, invoke),
 		newReminderCommand(inv, invoke),
+		newVersionCommand(inv),
 	)
 	if showInbox {
 		root.AddCommand(newInboxCommand(inv, invoke))
@@ -597,6 +604,24 @@ func newReminderCancelCommand(inv Invocation, invoke Invoker) *cobra.Command {
 	}
 	cmd.Flags().StringVar(&reminderID, "id", "", "Reminder id (full uuid)")
 	return cmd
+}
+
+func newVersionCommand(inv Invocation) *cobra.Command {
+	return &cobra.Command{
+		Use:   "version",
+		Short: "Report the version of the running bcn kernel",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ver := strings.TrimSpace(inv.Version)
+			if ver == "" {
+				ver = "dev"
+			}
+			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "bazaar-compute-node %s\n", ver); err != nil {
+				return &runtimeError{err: err}
+			}
+			return nil
+		},
+	}
 }
 
 func resolveLocation(tz string) *time.Location {

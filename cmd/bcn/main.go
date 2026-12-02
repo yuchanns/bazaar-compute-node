@@ -17,6 +17,7 @@ import (
 	bcn "github.com/yuchanns/bazaar-compute-node"
 	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/logging"
 	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/sqlite"
+	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/upgrade"
 )
 
 var version = "dev"
@@ -50,11 +51,12 @@ func command(n *node) *cobra.Command {
 			return run(cmd.Context(), n)
 		},
 	})
-	root.AddCommand(agentCommand(n), pluginCommand(n), systemServiceCommand(n))
+	root.AddCommand(agentCommand(n), pluginCommand(n), systemServiceCommand(n), upgradeCommand(n))
 	return root
 }
 
 func run(ctx context.Context, n *node) error {
+	upgrade.CleanupOldExecutable()
 	if err := os.MkdirAll(n.home, 0o700); err != nil {
 		return err
 	}
@@ -113,27 +115,64 @@ func run(ctx context.Context, n *node) error {
 			t.Stop()
 		}
 	}()
-	// system-service.restart ends the node gracefully as Ctrl+C does so the host
-	// supervisor starts a fresh copy of the installed executable 1 second later.
+	// system-service.status reports that this node is supervised; system-service.restart
+	// ends the node gracefully as Ctrl+C does so the host supervisor starts a fresh copy
+	// of the installed executable 1 second later.
 	systemService := func(_ context.Context, r bcn.Request) (any, error) {
-		if r.Method != "restart" {
+		switch r.Method {
+		case "status":
+			if len(r.Args) > 0 || len(r.Kwargs) > 0 {
+				return nil, &bcn.RemoteError{Type: "TypeError", Message: "system-service.status takes no arguments"}
+			}
+			return true, nil
+		case "restart":
+			if len(r.Args) > 0 || len(r.Kwargs) > 0 {
+				return nil, &bcn.RemoteError{Type: "TypeError", Message: "system-service.restart takes no arguments"}
+			}
+			restartOnce.Do(func() {
+				restartTimer.Store(time.AfterFunc(50*time.Millisecond, cancelRun))
+			})
+			return nil, nil
+		default:
 			return nil, &bcn.RemoteError{Type: "LookupError", Message: fmt.Sprintf("unknown system-service.%s", r.Method)}
 		}
-		if len(r.Args) > 0 || len(r.Kwargs) > 0 {
-			return nil, &bcn.RemoteError{Type: "TypeError", Message: "system-service.restart takes no arguments"}
-		}
-		restartOnce.Do(func() {
-			restartTimer.Store(time.AfterFunc(50*time.Millisecond, cancelRun))
-		})
-		return nil, nil
 	}
 
-	node, err = bcn.New(bcn.WithLogger(logger), bcn.WithHome(n.home), bcn.WithConfigSource(source),
-		bcn.WithDatabase(database, database), bcn.WithPlugin(installed...),
-		bcn.WithRemote("plugins", apply), bcn.WithRemote("system-service", systemService))
+	opts := []bcn.Option{
+		bcn.WithLogger(logger),
+		bcn.WithHome(n.home),
+		bcn.WithConfigSource(source),
+		bcn.WithDatabase(database, database),
+		bcn.WithPlugin(installed...),
+		bcn.WithRemote("plugins", apply),
+	}
+	// Only expose system-service.restart when launched by the managed host service
+	// so foreground `bcn run` is never terminated without a supervisor to restart it.
+	if os.Getenv("BCN_SYSTEM_SERVICE") == "1" {
+		opts = append(opts, bcn.WithRemote("system-service", systemService))
+	}
+
+	node, err = bcn.New(opts...)
 	if err != nil {
 		return err
 	}
 	defer node.Close()
+
+	upgrader := &upgrade.Manager{
+		Running: version,
+		Logger:  logger,
+	}
+	watchCtx, cancelWatch := context.WithCancel(runCtx)
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		upgrader.Watch(watchCtx, time.Hour, func(latest string) {
+			node.SetNotice(upgradeNoticeKey, formatUpgradeNotice(latest, upgrade.NormalizeVersion(version)))
+		})
+	}()
+	defer func() {
+		cancelWatch()
+		<-watchDone
+	}()
 	return node.Run(runCtx)
 }

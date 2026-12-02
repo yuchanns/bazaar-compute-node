@@ -19,7 +19,7 @@ func Preload(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 		"render_inbox_notice":           moelua.GoFunc1(luaRenderInboxNotice),
 		"render_runtime_failed":         moelua.GoFunc1(luaRenderRuntimeFailed),
 		"render_approval_no_person":     moelua.GoFunc1(luaRenderApprovalNoPerson),
-		"local_day":                     moelua.GoFunc1(luaLocalDay),
+		"local_day":                     moelua.GoFunc(luaLocalDay),
 	})
 	if err != nil {
 		return nil, err
@@ -102,15 +102,22 @@ func luaRenderInboxNotice(s *moelua.State, args []moelua.Value) (moelua.Value, e
 		return moelua.Nil(), err
 	}
 	closingOwnLine := lualib.Arg(args, 2).IsTrue()
-	upgradeVersion := ""
-	if v := lualib.Arg(args, 3); v.IsString() {
-		upgradeVersion, _ = s.ToString(v)
+	var notices []string
+	if v := lualib.Arg(args, 3); v.IsTable() {
+		nt := s.TableOf(v)
+		for i := int64(1); ; i++ {
+			item := nt.GetInt(i)
+			if item.IsNil() {
+				break
+			}
+			if !item.IsString() {
+				return moelua.Nil(), fmt.Errorf("notices[%d] must be a string", i)
+			}
+			str, _ := s.ToString(item)
+			notices = append(notices, str)
+		}
 	}
-	installedVersion := ""
-	if v := lualib.Arg(args, 4); v.IsString() {
-		installedVersion, _ = s.ToString(v)
-	}
-	out, err := RenderInboxNotice(msgs, total, closingOwnLine, upgradeVersion, installedVersion)
+	out, err := RenderInboxNotice(msgs, total, closingOwnLine, notices)
 	if err != nil {
 		return moelua.Nil(), err
 	}
@@ -188,14 +195,19 @@ func luaRenderApprovalNoPerson(s *moelua.State, _ []moelua.Value) (moelua.Value,
 	return s.TryString(out)
 }
 
-func luaLocalDay(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
+func luaLocalDay(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 	ms := time.Now().UnixMilli()
 	if v := lualib.Arg(args, 0); !v.IsNil() {
 		var err error
 		ms, err = lualib.ArgInt(args, 0)
 		if err != nil {
-			return moelua.Nil(), err
+			return nil, err
 		}
 	}
-	return s.TryString(LocalDay(ms, time.Local))
+	day, startMs, endMs := LocalDayBounds(ms, time.Local)
+	dv, err := s.TryString(day)
+	if err != nil {
+		return nil, err
+	}
+	return []moelua.Value{dv, moelua.Int(startMs), moelua.Int(endMs)}, nil
 }

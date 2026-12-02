@@ -65,6 +65,8 @@ func Namespace(s *moelua.State, fields map[string]any) (moelua.Value, error) {
 	for name, field := range fields {
 		var v moelua.Value
 		switch f := field.(type) {
+		case moelua.GoFunc:
+			v, err = s.TryNewFunc(name, f)
 		case moelua.GoFunc1:
 			v, err = s.TryNewFunc1(name, f)
 		case map[string]any:

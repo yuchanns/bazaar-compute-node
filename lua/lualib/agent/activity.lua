@@ -10,12 +10,14 @@ local Activity = {}
 Activity.__index = Activity
 
 function activity.new(agent, channels, runtimes, actor_loop)
+	local day, _, day_end_ms = core.local_day()
 	return setmetatable({
 		agent = agent,
 		channels = channels,
 		runtimes = runtimes,
 		actor_loop = actor_loop,
-		day = core.local_day(),
+		day = day,
+		day_end_ms = day_end_ms,
 		before = {}, -- session_id -> Usage snapshot at previous day roll
 		totals = {}, -- session_id -> Usage
 		last_event = nil,
@@ -24,13 +26,18 @@ function activity.new(agent, channels, runtimes, actor_loop)
 	}, Activity)
 end
 
-function Activity:roll(day)
+function Activity:roll_ms(ms)
+	if ms < self.day_end_ms then
+		return
+	end
+	local day, _, end_ms = core.local_day(ms)
 	if day > self.day then
 		for session_id, total in pairs(self.totals) do
 			self.before[session_id] = total
 		end
 		self.totals = {}
 		self.day = day
+		self.day_end_ms = end_ms
 	end
 end
 
@@ -43,8 +50,8 @@ function Activity:observe(record)
 		return
 	end
 	local occurred_at_ms = record.occurred_at_ms
-	if type(occurred_at_ms) == "number" then
-		self:roll(core.local_day(occurred_at_ms))
+	if type(occurred_at_ms) == "number" and occurred_at_ms >= self.day_end_ms then
+		self:roll_ms(occurred_at_ms)
 	end
 	local event_name = record.event_name
 	local payload = record.payload
@@ -111,8 +118,10 @@ function Activity:observe(record)
 end
 
 function Activity:snapshot(include_quota)
-	self:roll(core.local_day())
 	local said_at_ms = bcn.now()
+	if said_at_ms >= self.day_end_ms then
+		self:roll_ms(said_at_ms)
+	end
 	local now_mono = bcn.monotonic_ms()
 	local today_input, today_output, today_cached, today_cost = 0, 0, 0, nil
 	for session_id, total in pairs(self.totals) do

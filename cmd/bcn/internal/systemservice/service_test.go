@@ -37,19 +37,23 @@ func TestRenderPlatformArtifacts(t *testing.T) {
 	}
 	if !strings.Contains(unit, ManagedMarker) || !strings.HasPrefix(values["ExecStart"], ":env ") ||
 		!strings.Contains(values["ExecStart"], "BCN_HOME="+posix.DataDir) ||
+		!strings.Contains(values["ExecStart"], "BCN_SYSTEM_SERVICE=1") ||
 		!strings.Contains(values["ExecStart"], posix.Executable) ||
 		!strings.Contains(values["ExecStart"], "run --home") ||
+		!strings.Contains(unit, "Environment=BCN_SYSTEM_SERVICE=1") ||
 		values["Restart"] != "always" ||
 		values["WorkingDirectory"] != posix.DataDir || values["EnvironmentFile"] != "-"+posix.EnvFile {
 		t.Fatalf("unexpected systemd unit:\n%s", unit)
 	}
 
 	wrapper, err := RenderLaunchdWrapper()
-	if err != nil || !strings.Contains(wrapper, ManagedMarker) || !strings.Contains(wrapper, `exec "$BCN_EXECUTABLE" run --home "$BCN_HOME"`) {
+	if err != nil || !strings.Contains(wrapper, ManagedMarker) ||
+		!strings.Contains(wrapper, "export BCN_SYSTEM_SERVICE=1") ||
+		!strings.Contains(wrapper, `exec "$BCN_EXECUTABLE" run --home "$BCN_HOME"`) {
 		t.Fatalf("unexpected launchd wrapper: err=%v\n%s", err, wrapper)
 	}
 	plistBytes, err := RenderLaunchdPlist(posix, "/tmp/bcn-test/LaunchAgents/bcn-run.sh")
-	if err != nil || !containsManagedMarker(plistBytes) {
+	if err != nil || !containsManagedMarker(plistBytes) || !bytes.Contains(plistBytes, []byte("<key>BCN_SYSTEM_SERVICE</key>")) {
 		t.Fatalf("unexpected launchd plist: err=%v\n%s", err, string(plistBytes))
 	}
 	if dir, ok := parsePlistWorkingDirectory(plistBytes); !ok || dir != posix.DataDir {

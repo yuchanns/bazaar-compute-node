@@ -13,7 +13,7 @@ import (
 const maxStdinBytes = 64 << 20 // 64 MiB, aligned with IPC scanner buffer
 
 // HTTPHandler serves the Unix pure-script bcc shim over POST /bcc on the IPC socket.
-func HTTPHandler(invoke Invoker) http.Handler {
+func HTTPHandler(invoke Invoker, version string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/bcc" {
 			writeHTTPOutcome(w, http.StatusNotFound, Outcome{
@@ -88,10 +88,11 @@ func HTTPHandler(invoke Invoker) http.Handler {
 			return
 		}
 		outcome := Run(r.Context(), Invocation{
-			Args:  args,
-			CWD:   cwd,
-			Stdin: stdinBytes,
-			Env:   env,
+			Args:    args,
+			CWD:     cwd,
+			Stdin:   stdinBytes,
+			Env:     env,
+			Version: version,
 		}, invoke)
 		writeHTTPOutcome(w, http.StatusOK, outcome)
 	})
@@ -113,7 +114,7 @@ func writeHTTPOutcome(w http.ResponseWriter, status int, outcome Outcome) {
 
 // HandleRemote answers NDJSON service "bcc" calls (method "run"), used by the
 // Windows PowerShell shim over the IPC named pipe.
-func HandleRemote(ctx context.Context, method string, args []any, invoke Invoker) (any, error) {
+func HandleRemote(ctx context.Context, method string, args []any, invoke Invoker, version string) (any, error) {
 	if method != "run" {
 		return nil, fmt.Errorf("remote member is not exposed: bcc.%s", method)
 	}
@@ -168,10 +169,11 @@ func HandleRemote(ctx context.Context, method string, args []any, invoke Invoker
 		}
 	}
 	outcome := Run(ctx, Invocation{
-		Args:  cmdArgs,
-		CWD:   strVal(payload["cwd"]),
-		Stdin: stdinBytes,
-		Env:   env,
+		Args:    cmdArgs,
+		CWD:     strVal(payload["cwd"]),
+		Stdin:   stdinBytes,
+		Env:     env,
+		Version: version,
 	}, invoke)
 	return map[string]any{
 		"exit_code":  outcome.ExitCode,

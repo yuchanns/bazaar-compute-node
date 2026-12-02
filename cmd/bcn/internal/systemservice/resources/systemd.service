@@ -4,9 +4,10 @@ Description=Bazaar Compute Node
 
 [Service]
 Type=simple
-ExecStart=:env {{ .HomeEnvironment }} {{ .Executable }} run --home {{ .HomeArg }}
+ExecStart=:env {{ .HomeEnvironment }} BCN_SYSTEM_SERVICE=1 {{ .Executable }} run --home {{ .HomeArg }}
 WorkingDirectory={{ .DataDir }}
 Environment={{ .HomeEnvironment }}
+Environment=BCN_SYSTEM_SERVICE=1
 {{ if .EnvironmentFile -}}
 EnvironmentFile=-{{ .EnvironmentFile }}
 {{ end -}}

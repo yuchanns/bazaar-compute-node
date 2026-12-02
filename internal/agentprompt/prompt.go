@@ -136,23 +136,19 @@ type noticeRow struct {
 }
 
 type inboxNoticeView struct {
-	Distribution            string
 	TotalUnreadCount        int64
 	Rows                    []noticeRow
-	HasUpgrade              bool
-	UpgradeVersion          string
-	InstalledVersion        string
+	Notices                 []string
 	ClosingBracketOnOwnLine bool
 }
 
-// RenderInboxNotice renders 0.3's inbox_notice.tpl with identical grouping, sorting,
-// short message IDs, flags, and optional upgrade offer.
+// RenderInboxNotice renders inbox_notice.tpl with 0.3 grouping, sorting,
+// short message IDs, flags, and optional host-supplied notices.
 func RenderInboxNotice(
 	messages []NoticeMessage,
 	totalUnreadCount int64,
 	closingBracketOnOwnLine bool,
-	upgradeVersion string,
-	installedVersion string,
+	notices []string,
 ) (string, error) {
 	if len(messages) == 0 {
 		return "", errors.New("inbox notice requires at least one changed message")
@@ -213,13 +209,16 @@ func RenderInboxNotice(
 		}
 		return cmp.Compare(a.Target, b.Target)
 	})
+	var filtered []string
+	for _, n := range notices {
+		if s := strings.TrimSpace(n); s != "" {
+			filtered = append(filtered, s)
+		}
+	}
 	return render("inbox_notice.tpl", inboxNoticeView{
-		Distribution:            "bazaar-compute",
 		TotalUnreadCount:        totalUnreadCount,
 		Rows:                    rows,
-		HasUpgrade:              upgradeVersion != "" && installedVersion != "",
-		UpgradeVersion:          upgradeVersion,
-		InstalledVersion:        installedVersion,
+		Notices:                 filtered,
 		ClosingBracketOnOwnLine: closingBracketOnOwnLine,
 	})
 }
@@ -244,12 +243,24 @@ func RenderApprovalNoPerson() (string, error) {
 	return render("approval_no_person.tpl", nil)
 }
 
-// LocalDay formats ms (Unix epoch milliseconds) as YYYY-MM-DD in loc (or time.Local).
-func LocalDay(ms int64, loc *time.Location) string {
+// LocalDayBounds returns YYYY-MM-DD and the local midnight [startMs, endMs)
+// bounds containing ms in loc (or time.Local). Using time.Date(y, m, d+1, ...)
+// stays exact across 23h/25h DST transitions.
+func LocalDayBounds(ms int64, loc *time.Location) (day string, startMs, endMs int64) {
 	if loc == nil {
 		loc = time.Local
 	}
-	return time.UnixMilli(ms).In(loc).Format("2006-01-02")
+	t := time.UnixMilli(ms).In(loc)
+	y, m, d := t.Date()
+	start := time.Date(y, m, d, 0, 0, 0, 0, loc)
+	end := time.Date(y, m, d+1, 0, 0, 0, 0, loc)
+	return start.Format("2006-01-02"), start.UnixMilli(), end.UnixMilli()
+}
+
+// LocalDay formats ms (Unix epoch milliseconds) as YYYY-MM-DD in loc (or time.Local).
+func LocalDay(ms int64, loc *time.Location) string {
+	day, _, _ := LocalDayBounds(ms, loc)
+	return day
 }
 
 func render(name string, data any) (string, error) {
