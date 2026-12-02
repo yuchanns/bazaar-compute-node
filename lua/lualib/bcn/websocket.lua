@@ -6,12 +6,15 @@ Socket.__index = Socket
 
 local websocket = {}
 
--- websocket.connect(url, {headers, timeout_ms}) opens a connection.
+-- websocket.connect(url, {headers, timeout_ms, connect_timeout_ms, heartbeat_ms, pong_timeout_ms}) opens a connection.
 function websocket.connect(url, opts)
 	local id = io.open("websocket.connect", {
 		url = url,
 		headers = opts and opts.headers or nil,
 		timeout_ms = opts and opts.timeout_ms or nil,
+		connect_timeout_ms = opts and opts.connect_timeout_ms or nil,
+		heartbeat_ms = opts and opts.heartbeat_ms or nil,
+		pong_timeout_ms = opts and opts.pong_timeout_ms or nil,
 	})
 	return setmetatable({ id = id }, Socket)
 end
@@ -32,8 +35,8 @@ function Socket:receive()
 	return data, binary
 end
 
-function Socket:send(data, binary)
-	io.call("websocket.send", self.id, data, binary == true)
+function Socket:send(data, binary, timeout_ms)
+	io.call("websocket.send", self.id, data, binary == true, timeout_ms)
 end
 
 function Socket:close()

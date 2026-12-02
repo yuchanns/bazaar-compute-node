@@ -2,14 +2,17 @@ package hostio
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/netip"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/coder/websocket"
 
@@ -18,21 +21,31 @@ import (
 
 // ownerClient is one plugin instance's reusable HTTP client and transport; its idle
 // connections are closed when the owner exits (and again if an in-flight call finishes
-// afterwards).
+// afterwards). Requests with read_timeout_ms use http1 (HTTP/1.1 only) so each
+// idle-bounded response has exclusive wire-progress tracking without cross-stream
+// HTTP/2 interference, while ordinary requests keep full HTTP/2 multiplexing.
 type ownerClient struct {
-	http      *http.Client
-	transport *http.Transport
-	closed    atomic.Bool
+	http           *http.Client
+	transport      *http.Transport
+	http1          *http.Client
+	http1Transport *http.Transport
+	closed         atomic.Bool
 }
 
 func (oc *ownerClient) close() {
 	oc.closed.Store(true)
 	oc.transport.CloseIdleConnections()
+	if oc.http1Transport != nil {
+		oc.http1Transport.CloseIdleConnections()
+	}
 }
 
 func (oc *ownerClient) release() {
 	if oc.closed.Load() {
 		oc.transport.CloseIdleConnections()
+		if oc.http1Transport != nil {
+			oc.http1Transport.CloseIdleConnections()
+		}
 	}
 }
 
@@ -46,11 +59,23 @@ func (s *service) client(c caller) *ownerClient {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		dialCtx := ctx
+		guard := phaseGuardFromContext(ctx)
+		var dialHop uint64
+		if guard != nil {
+			var cancelDial context.CancelFunc
+			var ok bool
+			dialCtx, cancelDial, dialHop, ok = guard.beginDial(ctx)
+			if !ok {
+				return nil, errConnectTimeout
+			}
+			defer cancelDial()
+		}
 		host, port, err := net.SplitHostPort(address)
 		if err != nil {
 			return nil, err
 		}
-		addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		addrs, err := net.DefaultResolver.LookupNetIP(dialCtx, "ip", host)
 		if err != nil {
 			return nil, err
 		}
@@ -63,9 +88,13 @@ func (s *service) client(c caller) *ownerClient {
 					continue
 				}
 			}
-			conn, err := dialer.DialContext(ctx, network, endpoint.Addr.String())
+			conn, err := dialer.DialContext(dialCtx, network, endpoint.Addr.String())
 			if err == nil {
-				return conn, nil
+				if guard != nil && !guard.attachDialConn(dialHop, conn) {
+					_ = conn.Close()
+					return nil, errConnectTimeout
+				}
+				return &phaseConn{Conn: conn}, nil
 			}
 			refused = err
 		}
@@ -74,7 +103,25 @@ func (s *service) client(c caller) *ownerClient {
 		}
 		return nil, refused
 	}
-	oc := &ownerClient{http: &http.Client{Transport: transport}, transport: transport}
+	http1Transport := transport.Clone()
+	http1Transport.ForceAttemptHTTP2 = false
+	http1Transport.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+	var http1Only http.Protocols
+	http1Only.SetHTTP1(true)
+	http1Transport.Protocols = &http1Only
+	if http1Transport.TLSClientConfig != nil {
+		tlsCfg := http1Transport.TLSClientConfig.Clone()
+		tlsCfg.NextProtos = []string{"http/1.1"}
+		http1Transport.TLSClientConfig = tlsCfg
+	} else {
+		http1Transport.TLSClientConfig = &tls.Config{NextProtos: []string{"http/1.1"}}
+	}
+	oc := &ownerClient{
+		http:           &http.Client{Transport: transport},
+		transport:      transport,
+		http1:          &http.Client{Transport: http1Transport},
+		http1Transport: http1Transport,
+	}
 	s.clients[c.source] = oc
 	s.open(c, oc.close)
 	return oc
@@ -102,7 +149,8 @@ func responseTable(resp *http.Response, body []byte) map[string]any {
 	return map[string]any{"status": int64(resp.StatusCode), "headers": headers, "body": string(body)}
 }
 
-// request({method, url, headers, body, timeout_ms}) answers {status, headers, body}.
+// request({method, url, headers, body, timeout_ms, connect_timeout_ms,
+// read_timeout_ms}) answers {status, headers, body}.
 func (s *service) request(c caller, session int32, args []any) {
 	opts := arg[table](args, 0)
 	method := field[string](opts, "method")
@@ -110,25 +158,71 @@ func (s *service) request(c caller, session int32, args []any) {
 		method = http.MethodGet
 	}
 	url, body := field[string](opts, "url"), field[string](opts, "body")
+	cfg, err := parsePhaseTimeouts(opts, true)
+	if err != nil {
+		s.reply(c.source, session, nil, err)
+		return
+	}
 	hc := s.client(c)
 	s.async(c, session, field[int64](opts, "timeout_ms"), func(ctx context.Context) ([]any, error) {
 		defer hc.release()
-		req, err := http.NewRequestWithContext(ctx, method, url, strings.NewReader(body))
+		reqCtx, guard, cancelPhase := s.withPhaseGuard(ctx, cfg)
+		defer cancelPhase(nil)
+		if guard != nil {
+			defer guard.finish()
+		}
+		req, err := http.NewRequestWithContext(reqCtx, method, url, strings.NewReader(body))
 		if err != nil {
 			return nil, coded(CodeInvalidArgument, err)
 		}
 		req.Header = header(opts)
-		resp, err := requestClient(hc, opts).Do(req)
+		resp, err := requestClientFor(hc, opts, cfg.readDur > 0).Do(req)
 		if err != nil {
+			if guard != nil {
+				if timeoutErr := guard.timeoutErr(ctx); timeoutErr != nil {
+					return nil, timeoutErr
+				}
+			}
 			return nil, transportError(err)
 		}
 		defer resp.Body.Close()
-		data, err := io.ReadAll(resp.Body)
+		var respBody io.Reader = resp.Body
+		if guard != nil && cfg.readDur > 0 {
+			guard.beginBody()
+			respBody = &progressReadCloser{
+				base:     resp.Body,
+				guard:    guard,
+				outerCtx: ctx,
+			}
+		}
+		data, err := io.ReadAll(respBody)
+		if guard != nil {
+			guard.finish()
+		}
 		if err != nil {
+			if guard != nil {
+				if timeoutErr := guard.timeoutErr(ctx); timeoutErr != nil {
+					return nil, timeoutErr
+				}
+			}
 			return nil, transportError(err)
 		}
 		return []any{responseTable(resp, data)}, nil
 	})
+}
+
+func parsePhaseTimeouts(opts table, allowRead bool) (phaseTimeouts, error) {
+	var cfg phaseTimeouts
+	var err error
+	if cfg.connectMs, cfg.connectDur, err = optTimeout(opts, "connect_timeout_ms"); err != nil {
+		return cfg, err
+	}
+	if allowRead {
+		if cfg.readMs, cfg.readDur, err = optTimeout(opts, "read_timeout_ms"); err != nil {
+			return cfg, err
+		}
+	}
+	return cfg, nil
 }
 
 // socket is an open WebSocket; messages arrive as message events, the last with no
@@ -144,10 +238,33 @@ func (w *socket) close() {
 	w.conn.CloseNow()
 }
 
-// connect({url, headers, timeout_ms}) opens a WebSocket and answers its id.
+// connect({url, headers, timeout_ms, connect_timeout_ms, heartbeat_ms, pong_timeout_ms})
+// opens a WebSocket and answers its id. timeout_ms bounds the entire handshake;
+// connect_timeout_ms bounds DNS, TCP, and TLS establishment without capping the
+// HTTP 101 upgrade response; heartbeat_ms enables idle protocol PING/PONG.
 func (s *service) connect(c caller, session int32, args []any) {
 	opts := arg[table](args, 0)
-	url, timeout := field[string](opts, "url"), field[int64](opts, "timeout_ms")
+	url := field[string](opts, "url")
+	timeout, timeoutDur, err := optTimeout(opts, "timeout_ms")
+	if err != nil {
+		s.reply(c.source, session, nil, err)
+		return
+	}
+	cfg, err := parsePhaseTimeouts(opts, false)
+	if err != nil {
+		s.reply(c.source, session, nil, err)
+		return
+	}
+	_, heartbeatDur, err := optTimeout(opts, "heartbeat_ms")
+	if err != nil {
+		s.reply(c.source, session, nil, err)
+		return
+	}
+	_, pongDur, err := optTimeout(opts, "pong_timeout_ms")
+	if err != nil {
+		s.reply(c.source, session, nil, err)
+		return
+	}
 	hc := s.client(c)
 	dialCtx, cancelDial := context.WithCancel(context.Background())
 	pendingID := s.open(c, cancelDial)
@@ -156,13 +273,8 @@ func (s *service) connect(c caller, session int32, args []any) {
 		defer cancelDial()
 		defer hc.release()
 		ctx := dialCtx
-		if timeout > 0 {
-			dur, err := timeoutDuration(timeout)
-			if err != nil {
-				s.reply(c.source, session, nil, err)
-				return
-			}
-			bounded, stop, err := s.node.Timer().WithTimeout(ctx, dur)
+		if timeoutDur > 0 {
+			bounded, stop, err := s.node.Timer().WithTimeout(ctx, timeoutDur)
 			if err != nil {
 				s.reply(c.source, session, nil, err)
 				return
@@ -170,10 +282,45 @@ func (s *service) connect(c caller, session int32, args []any) {
 			defer stop()
 			ctx = bounded
 		}
-		conn, _, err := websocket.Dial(ctx, url, &websocket.DialOptions{HTTPClient: wsClient(hc), HTTPHeader: header(opts)})
+		reqCtx, guard, cancelPhase := s.withPhaseGuard(ctx, cfg)
+		defer cancelPhase(nil)
+		if guard != nil {
+			defer guard.finish()
+		}
+		var lastActivity *atomic.Int64
+		var wireConn atomic.Pointer[phaseConn]
+		dialOpts := &websocket.DialOptions{HTTPClient: wsClient(hc), HTTPHeader: header(opts)}
+		if heartbeatDur > 0 {
+			lastActivity = &atomic.Int64{}
+			recordActivity := func() {
+				lastActivity.Store(monoNowNS())
+			}
+			dialOpts.OnPingReceived = func(context.Context, []byte) bool {
+				recordActivity()
+				return true
+			}
+			dialOpts.OnPongReceived = func(context.Context, []byte) {
+				recordActivity()
+			}
+			reqCtx = httptrace.WithClientTrace(reqCtx, &httptrace.ClientTrace{
+				GotConn: func(info httptrace.GotConnInfo) {
+					wireConn.Store(unwrapPhaseConn(info.Conn))
+				},
+			})
+		}
+		conn, _, err := websocket.Dial(reqCtx, url, dialOpts)
+		if guard != nil {
+			guard.finish()
+		}
 		if err != nil {
 			if cause := context.Cause(ctx); cause != nil && errors.Is(cause, context.DeadlineExceeded) {
 				err = codef(CodeTimeout, "io: timed out after %dms", timeout)
+			} else if guard != nil {
+				if timeoutErr := guard.timeoutErr(ctx); timeoutErr != nil {
+					err = timeoutErr
+				} else {
+					err = transportError(err)
+				}
 			} else {
 				err = transportError(err)
 			}
@@ -181,17 +328,33 @@ func (s *service) connect(c caller, session int32, args []any) {
 			return
 		}
 		conn.SetReadLimit(-1)
+		if lastActivity != nil {
+			lastActivity.Store(monoNowNS())
+		}
 		life, cancel := context.WithCancel(context.Background())
-		s.push(opened{c: c, session: session, socket: &socket{conn: conn, life: life, cancel: cancel}, life: life})
+		s.push(opened{
+			c:            c,
+			session:      session,
+			socket:       &socket{conn: conn, life: life, cancel: cancel},
+			life:         life,
+			heartbeatDur: heartbeatDur,
+			pongDur:      pongDur,
+			lastActivity: lastActivity,
+			wire:         wireConn.Load(),
+		})
 	}()
 }
 
 // opened registers a connected socket before it reads, so its id is known first.
 type opened struct {
-	c       caller
-	session int32
-	socket  *socket
-	life    context.Context
+	c            caller
+	session      int32
+	socket       *socket
+	life         context.Context
+	heartbeatDur time.Duration
+	pongDur      time.Duration
+	lastActivity *atomic.Int64
+	wire         *phaseConn
 }
 
 func (s *service) opened(o opened) {
@@ -202,6 +365,9 @@ func (s *service) opened(o opened) {
 	id := s.open(o.c, o.socket.close)
 	s.sockets[id] = o.socket
 	s.reply(o.c.source, o.session, []any{id}, nil)
+	if o.heartbeatDur > 0 {
+		go s.wsHeartbeat(o.socket, o.life, o.heartbeatDur, o.pongDur, o.lastActivity, o.wire)
+	}
 	go func() {
 		defer o.socket.close()
 		for {
@@ -220,12 +386,84 @@ func (s *service) opened(o opened) {
 				s.event(o.c.source, id, "message", nil, reason)
 				return
 			}
+			if o.lastActivity != nil {
+				o.lastActivity.Store(monoNowNS())
+			}
 			s.event(o.c.source, id, "message", string(data), kind == websocket.MessageBinary)
 		}
 	}()
 }
 
-// wsSend(id, data, binary) sends one message.
+func latestWSActivityNS(lastActivity *atomic.Int64, wire *phaseConn) int64 {
+	last := lastActivity.Load()
+	if wire != nil {
+		if w := wire.lastReadNS.Load(); w > last {
+			last = w
+		}
+	}
+	return last
+}
+
+// wsHeartbeat implements aiohttp-compatible idle protocol PING/PONG: after
+// interval without incoming wire or frame traffic, send a WebSocket PING and
+// close the socket if neither PONG nor inbound traffic arrives within
+// pongTimeout (default interval/2).
+func (s *service) wsHeartbeat(w *socket, life context.Context, interval, pongTimeout time.Duration, lastActivity *atomic.Int64, wire *phaseConn) {
+	if pongTimeout <= 0 {
+		pongTimeout = max(time.Millisecond, interval/2)
+	}
+	wait := interval
+	for {
+		if life.Err() != nil {
+			return
+		}
+		fired := make(chan struct{}, 1)
+		handle, err := s.node.Timer().After(wait, func() {
+			select {
+			case fired <- struct{}{}:
+			default:
+			}
+		})
+		if err != nil {
+			return
+		}
+		select {
+		case <-life.Done():
+			handle.Cancel()
+			return
+		case <-fired:
+		}
+		prev := latestWSActivityNS(lastActivity, wire)
+		elapsed := max(time.Duration(0), time.Duration(monoNowNS()-prev))
+		if elapsed < interval {
+			wait = max(time.Millisecond, interval-elapsed)
+			continue
+		}
+		pingCtx, stop, err := s.node.Timer().WithTimeout(life, pongTimeout)
+		if err != nil {
+			return
+		}
+		pingErr := w.conn.Ping(pingCtx)
+		stop()
+		if pingErr != nil {
+			if errors.Is(pingErr, context.DeadlineExceeded) && life.Err() == nil {
+				if last := latestWSActivityNS(lastActivity, wire); last > prev {
+					sinceLast := max(time.Duration(0), time.Duration(monoNowNS()-last))
+					wait = max(time.Millisecond, interval-sinceLast)
+					continue
+				}
+			}
+			if life.Err() == nil {
+				w.close()
+			}
+			return
+		}
+		lastActivity.Store(monoNowNS())
+		wait = interval
+	}
+}
+
+// wsSend(id, data, binary[, timeout_ms]) sends one message.
 func (s *service) wsSend(c caller, session int32, args []any) {
 	id := arg[int64](args, 0)
 	w, ok := s.sockets[id]
@@ -238,10 +476,30 @@ func (s *service) wsSend(c caller, session int32, args []any) {
 		kind = websocket.MessageBinary
 	}
 	data := arg[string](args, 1)
+	timeoutMs := arg[int64](args, 3)
+	dur, err := timeoutDuration(timeoutMs)
+	if err != nil {
+		s.reply(c.source, session, nil, err)
+		return
+	}
 	go func() {
-		err := w.conn.Write(w.life, kind, []byte(data))
-		if err != nil && websocket.CloseStatus(err) != -1 {
-			err = coded(CodeClosed, err)
+		ctx := w.life
+		if dur > 0 {
+			bounded, stop, err := s.node.Timer().WithTimeout(ctx, dur)
+			if err != nil {
+				s.reply(c.source, session, nil, err)
+				return
+			}
+			defer stop()
+			ctx = bounded
+		}
+		err := w.conn.Write(ctx, kind, []byte(data))
+		if err != nil {
+			if dur > 0 && errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
+				err = codef(CodeTimeout, "io: timed out after %dms", timeoutMs)
+			} else if websocket.CloseStatus(err) != -1 {
+				err = coded(CodeClosed, err)
+			}
 		}
 		s.reply(c.source, session, nil, err)
 	}()
@@ -259,12 +517,20 @@ func (s *service) closeHandle(c caller, session int32, args []any) {
 
 // A request-local client keeps redirect policy from changing concurrent requests.
 func requestClient(owner *ownerClient, opts table) *http.Client {
+	return requestClientFor(owner, opts, false)
+}
+
+func requestClientFor(owner *ownerClient, opts table, http1Only bool) *http.Client {
+	base := owner.http
+	if http1Only {
+		base = owner.http1
+	}
 	if follow, present := opts["follow_redirects"].(bool); present && !follow {
-		client := *owner.http
+		client := *base
 		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 		return &client
 	}
-	return owner.http
+	return base
 }
 
 // wsCanonicalHeaders maps Go's canonicalized MIME keys back to RFC 6455's

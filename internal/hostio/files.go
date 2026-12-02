@@ -92,10 +92,10 @@ func (s *service) stat(c caller, session int32, args []any) {
 	})
 }
 
-// download({url, headers, attachment_id, name, media_type, timeout_ms}) saves an inbound
-// attachment where 0.3's materializer does: attachments/<attachment_id><suffix> in the
-// workspace, written aside and moved into place once whole. It answers
-// {relative_path, size_bytes, name, media_type}.
+// download({url, headers, attachment_id, name, media_type, timeout_ms, connect_timeout_ms,
+// read_timeout_ms}) saves an inbound attachment where 0.3's materializer does:
+// attachments/<attachment_id><suffix> in the workspace, written aside and moved into
+// place once whole. It answers {relative_path, size_bytes, name, media_type}.
 func (s *service) download(c caller, session int32, args []any) {
 	opts := arg[table](args, 0)
 	url := field[string](opts, "url")
@@ -104,16 +104,31 @@ func (s *service) download(c caller, session int32, args []any) {
 		s.reply(c.source, session, nil, codef(CodeInvalidArgument, "io: attachment_id: %w", err))
 		return
 	}
+	cfg, err := parsePhaseTimeouts(opts, true)
+	if err != nil {
+		s.reply(c.source, session, nil, err)
+		return
+	}
 	hc := s.client(c)
 	s.async(c, session, field[int64](opts, "timeout_ms"), func(ctx context.Context) ([]any, error) {
 		defer hc.release()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		reqCtx, guard, cancelPhase := s.withPhaseGuard(ctx, cfg)
+		defer cancelPhase(nil)
+		if guard != nil {
+			defer guard.finish()
+		}
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
 		if err != nil {
 			return nil, coded(CodeInvalidArgument, err)
 		}
 		req.Header = header(opts)
-		resp, err := requestClient(hc, opts).Do(req)
+		resp, err := requestClientFor(hc, opts, cfg.readDur > 0).Do(req)
 		if err != nil {
+			if guard != nil {
+				if timeoutErr := guard.timeoutErr(ctx); timeoutErr != nil {
+					return nil, timeoutErr
+				}
+			}
 			return nil, transportError(err)
 		}
 		defer resp.Body.Close()
@@ -122,13 +137,30 @@ func (s *service) download(c caller, session int32, args []any) {
 		}
 		name, mediaType := attachmentMetadata(opts, resp.Header)
 		relative := path.Join("attachments", id.String()+suffix(name, mediaType))
-		reader, err := downloadReader(resp.Body, field[table](opts, "decrypt"))
+		var respBody io.ReadCloser = resp.Body
+		if guard != nil && cfg.readDur > 0 {
+			guard.beginBody()
+			respBody = &progressReadCloser{
+				base:     resp.Body,
+				guard:    guard,
+				outerCtx: ctx,
+			}
+		}
+		reader, err := downloadReader(respBody, field[table](opts, "decrypt"))
 		if err != nil {
 			return nil, err
 		}
 		defer reader.Close()
 		size, err := stage(reader, filepath.Join(c.Workspace, filepath.FromSlash(relative)))
+		if guard != nil {
+			guard.finish()
+		}
 		if err != nil {
+			if guard != nil {
+				if timeoutErr := guard.timeoutErr(ctx); timeoutErr != nil {
+					return nil, timeoutErr
+				}
+			}
 			return nil, err
 		}
 		return []any{map[string]any{"relative_path": relative, "size_bytes": size, "name": name, "media_type": mediaType}}, nil
@@ -181,9 +213,19 @@ func (s *service) upload(c caller, session int32, args []any) {
 	if method == "" {
 		method = http.MethodPost
 	}
+	cfg, err := parsePhaseTimeouts(opts, false)
+	if err != nil {
+		s.reply(c.source, session, nil, err)
+		return
+	}
 	hc := s.client(c)
 	s.async(c, session, field[int64](opts, "timeout_ms"), func(ctx context.Context) ([]any, error) {
 		defer hc.release()
+		reqCtx, guard, cancelPhase := s.withPhaseGuard(ctx, cfg)
+		defer cancelPhase(nil)
+		if guard != nil {
+			defer guard.finish()
+		}
 		resolved, err := readable(c, field[string](opts, "path"))
 		if err != nil {
 			return nil, err
@@ -218,7 +260,7 @@ func (s *service) upload(c caller, session int32, args []any) {
 			contentType = form.FormDataContentType()
 			body = pipeR
 		}
-		req, err := http.NewRequestWithContext(ctx, method, field[string](opts, "url"), body)
+		req, err := http.NewRequestWithContext(reqCtx, method, field[string](opts, "url"), body)
 		if err != nil {
 			if pipeR != nil {
 				_ = pipeR.Close()
@@ -242,7 +284,15 @@ func (s *service) upload(c caller, session int32, args []any) {
 			}()
 		}
 		resp, err := requestClient(hc, opts).Do(req)
+		if guard != nil {
+			guard.finish()
+		}
 		if err != nil {
+			if guard != nil {
+				if timeoutErr := guard.timeoutErr(ctx); timeoutErr != nil {
+					return nil, timeoutErr
+				}
+			}
 			return nil, transportError(err)
 		}
 		defer resp.Body.Close()
