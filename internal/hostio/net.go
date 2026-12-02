@@ -78,9 +78,6 @@ func (s *service) client(c caller) *ownerClient {
 		if err != nil {
 			return nil, err
 		}
-		if guard != nil {
-			guard.onSockConnectStart(dialHop)
-		}
 		var refused error
 		for _, addr := range addrs {
 			endpoint := plugin.Endpoint{Host: host, Addr: netip.AddrPortFrom(addr.Unmap(), parsePort(port))}
@@ -152,7 +149,7 @@ func responseTable(resp *http.Response, body []byte) map[string]any {
 }
 
 // request({method, url, headers, body, timeout_ms, connect_timeout_ms,
-// sock_connect_timeout_ms, read_timeout_ms}) answers {status, headers, body}.
+// read_timeout_ms}) answers {status, headers, body}.
 func (s *service) request(c caller, session int32, args []any) {
 	opts := arg[table](args, 0)
 	method := field[string](opts, "method")
@@ -216,9 +213,6 @@ func parsePhaseTimeouts(opts table, allowRead bool) (phaseTimeouts, error) {
 	var cfg phaseTimeouts
 	var err error
 	if cfg.connectMs, cfg.connectDur, err = optTimeout(opts, "connect_timeout_ms"); err != nil {
-		return cfg, err
-	}
-	if cfg.sockConnectMs, cfg.sockConnectDur, err = optTimeout(opts, "sock_connect_timeout_ms"); err != nil {
 		return cfg, err
 	}
 	if allowRead {

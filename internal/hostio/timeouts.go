@@ -66,22 +66,21 @@ func unwrapPhaseConn(c net.Conn) *phaseConn {
 }
 
 type phaseTimeouts struct {
-	connectMs      int64
-	connectDur     time.Duration
-	sockConnectMs  int64
-	sockConnectDur time.Duration
-	readMs         int64
-	readDur        time.Duration
+	connectMs  int64
+	connectDur time.Duration
+	readMs     int64
+	readDur    time.Duration
 }
 
 func (p phaseTimeouts) enabled() bool {
-	return p.connectDur > 0 || p.sockConnectDur > 0 || p.readDur > 0
+	return p.connectDur > 0 || p.readDur > 0
 }
 
 // phaseGuard enforces per-phase timeouts on one HTTP or WebSocket request using
-// a single mutex to coordinate timer callbacks with httptrace/completion:
-//   - connectDur bounds GetConn..GotConn (DNS + TCP + TLS).
-//   - sockConnectDur bounds post-DNS TCP + TLS (excluding DNS).
+// a single mutex to coordinate timer callbacks, httptrace transitions, and
+// cleanup of timed-out in-flight dials/TLS sockets:
+//   - connectDur bounds GetConn..GotConn (DNS + TCP + TLS) without capping HTTP
+//     response headers or WebSocket 101 upgrades.
 //   - readDur bounds response headers and body with lazy idle checks against
 //     phaseConn.lastReadNS (wire bytes before gzip/header decoding) and
 //     lastReadNS (decoded body progress), rescheduling only when the timer fires.
@@ -92,17 +91,16 @@ type phaseGuard struct {
 
 	lastReadNS atomic.Int64
 
-	mu              sync.Mutex
-	conn            *phaseConn
-	handle          *runtime.TimerHandle
-	connectDeadline int64 // monotonic ns while in connect phase (0 if none)
-	hop             uint64
-	connecting      bool
-	dialCancels     []context.CancelFunc
-	dialConns       []net.Conn
-	reading         bool
-	closed          bool
-	timeoutKind     string // "" | "connect" | "sock_connect" | "read"
+	mu          sync.Mutex
+	conn        *phaseConn
+	handle      *runtime.TimerHandle
+	hop         uint64
+	connecting  bool
+	dialCancels []context.CancelFunc
+	dialConns   []net.Conn
+	reading     bool
+	closed      bool
+	timeoutKind string // "" | "connect" | "read"
 }
 
 func (s *service) withPhaseGuard(ctx context.Context, cfg phaseTimeouts) (context.Context, *phaseGuard, context.CancelCauseFunc) {
@@ -190,9 +188,8 @@ func (g *phaseGuard) attachDialConn(hop uint64, conn net.Conn) bool {
 	return true
 }
 
-func (g *phaseGuard) armConnectLocked(dur time.Duration, kind string) {
+func (g *phaseGuard) armConnectLocked(dur time.Duration) {
 	g.cancelTimerLocked()
-	g.connectDeadline = monoNowNS() + int64(dur)
 	var current *runtime.TimerHandle
 	handle, err := g.timer.After(dur, func() {
 		g.mu.Lock()
@@ -202,8 +199,7 @@ func (g *phaseGuard) armConnectLocked(dur time.Duration, kind string) {
 		}
 		g.handle = nil
 		g.connecting = false
-		g.connectDeadline = 0
-		g.timeoutKind = kind
+		g.timeoutKind = "connect"
 		cancels, conns := g.takeDialsLocked()
 		g.mu.Unlock()
 		abortDials(cancels, conns)
@@ -264,36 +260,14 @@ func (g *phaseGuard) onGetConn() {
 	g.conn = nil
 	g.reading = false
 	g.connecting = true
-	g.connectDeadline = 0
 	cancels, conns := g.takeDialsLocked()
 	if g.cfg.connectDur > 0 {
-		g.armConnectLocked(g.cfg.connectDur, "connect")
+		g.armConnectLocked(g.cfg.connectDur)
 	} else {
 		g.cancelTimerLocked()
 	}
 	g.mu.Unlock()
 	abortDials(cancels, conns)
-}
-
-// onSockConnectStart is called by DialContext after DNS resolution finishes so
-// sock_connect_timeout_ms bounds TCP dial + TLS handshake without capping DNS.
-// Stale dials from an already-connected or superseded hop are ignored.
-func (g *phaseGuard) onSockConnectStart(hop uint64) {
-	if g.cfg.sockConnectDur <= 0 {
-		return
-	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.closed || !g.connecting || hop != g.hop {
-		return
-	}
-	if g.connectDeadline > 0 {
-		rem := time.Duration(g.connectDeadline - monoNowNS())
-		if rem <= g.cfg.sockConnectDur {
-			return
-		}
-	}
-	g.armConnectLocked(g.cfg.sockConnectDur, "sock_connect")
 }
 
 func (g *phaseGuard) onGotConn(conn net.Conn) {
@@ -308,7 +282,6 @@ func (g *phaseGuard) onGotConn(conn net.Conn) {
 	}
 	g.cancelTimerLocked()
 	g.connecting = false
-	g.connectDeadline = 0
 	g.dialCancels = nil
 	g.dialConns = nil
 	g.conn = pc
@@ -337,7 +310,6 @@ func (g *phaseGuard) finish() {
 	g.conn = nil
 	g.reading = false
 	g.connecting = false
-	g.connectDeadline = 0
 	g.closed = true
 	g.cancelTimerLocked()
 	cancels, conns := g.takeDialsLocked()
@@ -355,8 +327,6 @@ func (g *phaseGuard) timeoutErr(outerCtx context.Context) error {
 	switch kind {
 	case "connect":
 		return codef(CodeTimeout, "io: connect timed out after %dms", g.cfg.connectMs)
-	case "sock_connect":
-		return codef(CodeTimeout, "io: sock_connect timed out after %dms", g.cfg.sockConnectMs)
 	case "read":
 		return codef(CodeTimeout, "io: read timed out after %dms", g.cfg.readMs)
 	default:

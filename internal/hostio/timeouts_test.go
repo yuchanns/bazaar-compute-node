@@ -766,63 +766,6 @@ bcn.start({
 	}
 }
 
-func TestSockConnectTimeoutCoversStalledTLSWithoutConnectTimeout(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				buf := make([]byte, 512)
-				_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
-				_, _ = c.Read(buf)
-				time.Sleep(1 * time.Second)
-			}(conn)
-		}
-	}()
-
-	const script = `
-local bcn = require "bcn"
-local http = require "bcn.http"
-
-bcn.start({
-	https_sock = function(url, sock_ms, total_ms)
-		local t0 = bcn.monotonic_ms()
-		local ok, res = pcall(http.request, {
-			method = "GET",
-			url = url,
-			sock_connect_timeout_ms = sock_ms,
-			timeout_ms = total_ms,
-		})
-		local elapsed = bcn.monotonic_ms() - t0
-		if ok then
-			return true, "", "", elapsed
-		end
-		return false, type(res) == "table" and res.code or "", tostring(res), elapsed
-	end,
-})
-`
-	_, addr, call := startHostIOTestPlugin(t, script)
-	res, err := call(addr, "https_sock", "https://"+ln.Addr().String()+"/", int64(50), int64(400))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res[0] != false || res[1] != CodeTimeout || !strings.Contains(res[2].(string), "sock_connect timed out after 50ms") {
-		t.Fatalf("https sock_connect = %v, want sock_connect timeout", res)
-	}
-	if elapsed := res[3].(int64); elapsed >= 300 {
-		t.Fatalf("https sock_connect elapsed %dms, want < 300ms", elapsed)
-	}
-}
-
 func TestHTTP2CapableTLSServerNegotiatesHTTP1WhenReadTimeoutSet(t *testing.T) {
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		flusher, _ := w.(http.Flusher)
@@ -891,47 +834,5 @@ bcn.start({
 	}
 	if res[0] != true || res[1] != "HTTP/1.1" || res[2] != "ababababab" {
 		t.Fatalf("read-bounded https request = %v, want HTTP/1.1 ababababab", res)
-	}
-}
-
-func TestLateDialAfterGotConnDoesNotRestartSockConnectTimer(t *testing.T) {
-	node, err := spacenet.New(spacenet.WithEnv("bcn_supervisor", "off"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
-	s := &service{node: node.Runtime()}
-	reqCtx, g, cancel := s.withPhaseGuard(t.Context(), phaseTimeouts{
-		sockConnectMs:  25,
-		sockConnectDur: 25 * time.Millisecond,
-		readMs:         200,
-		readDur:        200 * time.Millisecond,
-	})
-	defer cancel(nil)
-	defer g.finish()
-
-	g.onGetConn()
-	_, dialCancel, hop, ok := g.beginDial(reqCtx)
-	if !ok {
-		t.Fatal("beginDial unexpectedly failed")
-	}
-	defer dialCancel()
-
-	// Request obtains a reused idle connection and starts reading response headers/body.
-	g.onGotConn(nil)
-	g.onWroteRequest()
-
-	// Late redundant dial finishes DNS after GotConn and attempts to start sock_connect.
-	g.onSockConnectStart(hop)
-
-	time.Sleep(60 * time.Millisecond)
-	if err := g.timeoutErr(t.Context()); err != nil {
-		t.Fatalf("stale dial triggered timeout during active read: %v", err)
-	}
-	if reqCtx.Err() != nil {
-		t.Fatalf("stale dial canceled active request context: %v", reqCtx.Err())
 	}
 }
