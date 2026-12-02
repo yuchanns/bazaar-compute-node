@@ -4,9 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 
@@ -81,7 +79,6 @@ func (g GitHub) Search(ctx context.Context, query string) ([]Repository, error) 
 type ReleaseAsset struct {
 	ID     int64  `json:"id"`
 	Name   string `json:"name"`
-	URL    string `json:"browser_download_url"`
 	Digest string `json:"digest"`
 }
 
@@ -155,7 +152,6 @@ func (g GitHub) Resolve(ctx context.Context, repo, version string, pre bool) (Re
 			rel.Assets = append(rel.Assets, ReleaseAsset{
 				ID:     a.GetID(),
 				Name:   a.GetName(),
-				URL:    a.GetBrowserDownloadURL(),
 				Digest: a.GetDigest(),
 			})
 		}
@@ -192,38 +188,20 @@ func (g GitHub) Download(ctx context.Context, r Release, store Store) (*Package,
 	if !ok {
 		return nil, fmt.Errorf("release %s has no %s asset", r.Tag, Asset)
 	}
-	var rc io.ReadCloser
-	if r.repo != "" && asset.ID != 0 {
-		owner, name, err := ghclient.SplitRepo(r.repo)
-		if err != nil {
-			return nil, err
-		}
-		client, err := ghclient.New(g.API, g.Client)
-		if err != nil {
-			return nil, err
-		}
-		rc, _, err = client.Repositories.DownloadReleaseAsset(ctx, owner, name, asset.ID, g.followClient())
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, asset.URL, nil)
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("User-Agent", "bcn")
-		if token := os.Getenv("GITHUB_TOKEN"); token != "" {
-			req.Header.Set("Authorization", "Bearer "+token)
-		}
-		resp, err := g.followClient().Do(req)
-		if err != nil {
-			return nil, err
-		}
-		if resp.StatusCode != http.StatusOK {
-			_ = resp.Body.Close()
-			return nil, fmt.Errorf("github: %s answered %d", asset.URL, resp.StatusCode)
-		}
-		rc = resp.Body
+	if r.repo == "" || asset.ID == 0 {
+		return nil, fmt.Errorf("release %s is missing GitHub repository or asset id metadata", r.Tag)
+	}
+	owner, name, err := ghclient.SplitRepo(r.repo)
+	if err != nil {
+		return nil, err
+	}
+	client, err := ghclient.New(g.API, g.Client)
+	if err != nil {
+		return nil, err
+	}
+	rc, _, err := client.Repositories.DownloadReleaseAsset(ctx, owner, name, asset.ID, g.followClient())
+	if err != nil {
+		return nil, err
 	}
 	defer rc.Close()
 	pkg, err := store.Stage(rc)

@@ -380,4 +380,7 @@ func TestGitHubResolveAndDownload(t *testing.T) {
 		t.Fatalf("Download = %+v err=%v", pkg, err)
 	}
 	store.Discard(pkg)
+	if _, err := gh.Download(t.Context(), Release{Tag: "v1.2.0", Assets: []ReleaseAsset{{Name: Asset}}}, store); err == nil {
+		t.Fatal("Download with missing repo/asset ID unexpectedly succeeded")
+	}
 }

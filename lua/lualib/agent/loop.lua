@@ -299,7 +299,6 @@ function loop_mod.new(agent, db, rem_db, channels, runtimes, msg_service, candid
 		teardown_waiters = {},
 		retiring_runtimes = {},
 		host_notices = nil,
-		host_notice_keys = nil,
 		host_notice_seqs = {},
 	}, AgentLoop)
 end
@@ -314,27 +313,35 @@ function AgentLoop:set_notice(key, text, seq)
 		return
 	end
 	self.host_notice_seqs[key] = seq
-	if type(text) == "string" and text ~= "" then
+	local next_text = (type(text) == "string" and text ~= "") and text or nil
+	local prev_text = self.host_notices and self.host_notices[key] or nil
+	if next_text == prev_text then
+		return
+	end
+	if next_text ~= nil then
 		if self.host_notices == nil then
 			self.host_notices = {}
 		end
-		self.host_notices[key] = text
+		self.host_notices[key] = next_text
 	elseif self.host_notices ~= nil then
 		self.host_notices[key] = nil
+		if next(self.host_notices) == nil then
+			self.host_notices = nil
+		end
 	end
-	if self.host_notices == nil or next(self.host_notices) == nil then
-		self.host_notices = nil
-		self.host_notice_keys = nil
-		return
+	for _, loop in pairs(self.actor_loops) do
+		if next_text ~= nil then
+			if loop.pending_notices == nil then
+				loop.pending_notices = {}
+			end
+			loop.pending_notices[key] = next_text
+		elseif loop.pending_notices ~= nil then
+			loop.pending_notices[key] = nil
+			if next(loop.pending_notices) == nil then
+				loop.pending_notices = nil
+			end
+		end
 	end
-	local keys = {}
-	for k in pairs(self.host_notices) do
-		keys[#keys + 1] = k
-	end
-	if #keys > 1 then
-		table.sort(keys)
-	end
-	self.host_notice_keys = keys
 end
 
 function AgentLoop:set_config(values, wrapper_dir, endpoint)
@@ -471,8 +478,7 @@ function AgentLoop:wake(message, connection, runtime, scope, sk)
 			busy_turn = false,
 			idle_remaining_ms = self.idle_timeout_ms,
 			active = nil,
-			announced_session_id = nil,
-			announced_notices = nil,
+			pending_notices = self.host_notices ~= nil and copy_shallow(self.host_notices) or nil,
 			working_since_ms = nil,
 			working_on = nil,
 			monitor_wake = nil,
@@ -873,8 +879,6 @@ function AgentLoop:close_session(loop, timeout_ms)
 	local state = loop.state
 	local binding = state.kind ~= "dormant" and state.binding or nil
 	loop.state = { kind = "dormant" }
-	loop.announced_session_id = nil
-	loop.announced_notices = nil
 	if binding == nil then
 		return
 	end
@@ -1063,28 +1067,46 @@ function AgentLoop:establish(loop, runtime, connection, scope)
 	return false
 end
 
-function AgentLoop:pending_notices(loop, session_id)
-	local keys = self.host_notice_keys
-	if keys == nil then
+function AgentLoop:snapshot_notices(loop)
+	local pending = loop.pending_notices
+	if pending == nil then
 		return nil, nil
 	end
-	local notices = self.host_notices
-	local prev = (session_id ~= nil and loop.announced_session_id == session_id) and loop.announced_notices or nil
-	local pending = nil
-	local next_announced = {}
+	local keys = {}
+	for k in pairs(pending) do
+		keys[#keys + 1] = k
+	end
+	if #keys == 0 then
+		loop.pending_notices = nil
+		return nil, nil
+	end
+	if #keys > 1 then
+		table.sort(keys)
+	end
+	local texts = {}
+	local delivered = {}
 	for i = 1, #keys do
 		local key = keys[i]
-		local text = notices[key]
-		next_announced[key] = text
-		if prev == nil or prev[key] ~= text then
-			if pending == nil then
-				pending = { text }
-			else
-				pending[#pending + 1] = text
-			end
+		local text = pending[key]
+		texts[i] = text
+		delivered[key] = text
+	end
+	return texts, delivered
+end
+
+function AgentLoop:consume_notices(loop, delivered)
+	local pending = loop.pending_notices
+	if delivered == nil or pending == nil then
+		return
+	end
+	for key, text in pairs(delivered) do
+		if pending[key] == text then
+			pending[key] = nil
 		end
 	end
-	return pending, next_announced
+	if next(pending) == nil then
+		loop.pending_notices = nil
+	end
 end
 
 function AgentLoop:unread_summary(loop, scope)
@@ -1096,9 +1118,9 @@ function AgentLoop:unread_summary(loop, scope)
 	return summary
 end
 
-function AgentLoop:render_notice(loop, summary, session_id)
-	local pending_notices, next_announced = self:pending_notices(loop, session_id)
-	return core.render_inbox_notice(summary.messages, summary.total, true, pending_notices), next_announced
+function AgentLoop:render_notice(loop, summary)
+	local pending_texts, delivered = self:snapshot_notices(loop)
+	return core.render_inbox_notice(summary.messages, summary.total, true, pending_texts), delivered
 end
 
 function AgentLoop:steer(loop, pending)
@@ -1119,12 +1141,12 @@ function AgentLoop:steer(loop, pending)
 	local actor_scope = bcn.actor.is_thread(loop.actor) and loop.actor or nil
 	local summary = self.db(active.scope, "unread_summary", actor_scope, 0)
 	local total = math.max((summary and summary.total) or 0, #fresh)
-	local pending_notices, next_announced = self:pending_notices(loop, active.session.id)
+	local pending_texts, delivered_notices = self:snapshot_notices(loop)
 	local msgs = {}
 	for i, item in ipairs(fresh) do
 		msgs[i] = item.message
 	end
-	local text = core.render_inbox_notice(msgs, total, false, pending_notices)
+	local text = core.render_inbox_notice(msgs, total, false, pending_texts)
 	local steer_cap = loop.state.kind ~= "dormant" and loop.state.binding and loop.state.binding.capability or nil
 	local ok, accepted = pcall(bcn.call, active.runtime.address, "steer_turn",
 		active.session, active.turn, text, DEFAULT_TIMEOUT_MS, active.scope)
@@ -1138,8 +1160,7 @@ function AgentLoop:steer(loop, pending)
 		accepted = false
 	end
 	if accepted then
-		loop.announced_session_id = active.session.id
-		loop.announced_notices = next_announced
+		self:consume_notices(loop, delivered_notices)
 		for _, item in ipairs(fresh) do
 			local tid = item.message.thread_id
 			if active.participants[tid] == nil then
@@ -1504,7 +1525,7 @@ function AgentLoop:turn(loop, batch, turn_state)
 			local state = loop.state
 			local binding = state.kind ~= "dormant" and state.binding or nil
 			local session = binding ~= nil and binding.session or { id = bcn.uuid.v7() }
-			local text, next_announced = self:render_notice(loop, summary, session.id)
+			local text, delivered_notices = self:render_notice(loop, summary)
 			local turn = { id = turn_id, session_id = session.id, input_text = text }
 			local context = {
 				agent_id = self.agent.id,
@@ -1638,12 +1659,11 @@ function AgentLoop:turn(loop, batch, turn_state)
 								session = binding.session
 								active.session = session
 								turn.session_id = session.id
-								text, next_announced = self:render_notice(loop, summary, session.id)
+								text, delivered_notices = self:render_notice(loop, summary)
 								turn.input_text = text
 							else
 								stream = candidate
-								loop.announced_session_id = session.id
-								loop.announced_notices = next_announced
+								self:consume_notices(loop, delivered_notices)
 								break
 							end
 						end

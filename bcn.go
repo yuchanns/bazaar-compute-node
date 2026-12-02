@@ -351,9 +351,11 @@ func (n *Node) Run(ctx context.Context) error {
 	return nil
 }
 
-// SetNotice pushes an in-memory host notice to the node's running agents so
-// each runtime session sees each distinct non-empty text for key at most once
-// on its next inbox notice. Calling SetNotice with an empty text clears key.
+// SetNotice pushes an in-memory host notice to the node's running agents. Each
+// distinct non-empty text for key overwrites any prior value for key and is
+// delivered once per actor on its next accepted inbox notice, then removed.
+// Calling SetNotice with an unchanged value is a no-op; calling it with an empty
+// text clears key.
 func (n *Node) SetNotice(key, text string) {
 	if n == nil || !n.hasSupervisor {
 		return
@@ -364,14 +366,24 @@ func (n *Node) SetNotice(key, text string) {
 	}
 	text = strings.TrimSpace(text)
 	n.noticeMu.Lock()
-	n.noticeSeq++
-	seq := n.noticeSeq
 	if text == "" {
+		if _, ok := n.notices[key]; !ok {
+			n.noticeMu.Unlock()
+			return
+		}
 		delete(n.notices, key)
 	} else {
+		if prev, ok := n.notices[key]; ok && prev.text == text {
+			n.noticeMu.Unlock()
+			return
+		}
 		if n.notices == nil {
 			n.notices = map[string]noticeEntry{}
 		}
+	}
+	n.noticeSeq++
+	seq := n.noticeSeq
+	if text != "" {
 		n.notices[key] = noticeEntry{text: text, seq: seq}
 	}
 	ready := n.noticeReady

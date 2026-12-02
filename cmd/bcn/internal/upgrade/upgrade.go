@@ -1,6 +1,6 @@
 // Package upgrade discovers published cmd/bcn/v* releases via go-github, verifies
-// SHA256SUMS, extracts the platform binary, and applies atomic replacement with
-// github.com/minio/selfupdate.
+// SHA256SUMS, extracts the platform binary, and applies replacement with rollback
+// via github.com/minio/selfupdate.
 package upgrade
 
 import (
@@ -249,8 +249,9 @@ func (m *Manager) Check(ctx context.Context) (CheckResult, error) {
 }
 
 // Watch checks for newer releases on startup and every interval until ctx is done,
-// invoking onUpdate with the latest newer version (or "" when up to date).
-// Development builds whose Running version is not a strict SemVer skip polling.
+// invoking onUpdate whenever a newer non-empty version differs from the last
+// reported version. Development builds whose Running version is not a strict SemVer
+// skip polling.
 func (m *Manager) Watch(ctx context.Context, interval time.Duration, onUpdate func(latest string)) {
 	if interval <= 0 || onUpdate == nil {
 		return
@@ -258,6 +259,7 @@ func (m *Manager) Watch(ctx context.Context, interval time.Duration, onUpdate fu
 	if !strictVersionPattern.MatchString(NormalizeVersion(m.Running)) {
 		return
 	}
+	last := ""
 	runCheck := func() {
 		checkCtx, cancel := context.WithTimeout(ctx, checkTimeout)
 		res, err := m.Check(checkCtx)
@@ -268,11 +270,11 @@ func (m *Manager) Watch(ctx context.Context, interval time.Duration, onUpdate fu
 			}
 			return
 		}
-		if !res.UpToDate && res.Latest != "" {
-			onUpdate(res.Latest)
+		if res.UpToDate || res.Latest == "" || res.Latest == last {
 			return
 		}
-		onUpdate("")
+		last = res.Latest
+		onUpdate(res.Latest)
 	}
 	runCheck()
 	ticker := time.NewTicker(interval)
@@ -287,9 +289,9 @@ func (m *Manager) Watch(ctx context.Context, interval time.Duration, onUpdate fu
 	}
 }
 
-// Install downloads, SHA-256 verifies, extracts, and atomically replaces the
-// target executable with targetVersion (or the latest release when empty) via
-// github.com/minio/selfupdate.
+// Install downloads, SHA-256 verifies, extracts, and replaces the target executable
+// with rollback via github.com/minio/selfupdate for targetVersion (or the latest
+// release when empty).
 func (m *Manager) Install(ctx context.Context, targetVersion string) (InstallResult, error) {
 	installCtx, cancel := context.WithTimeout(ctx, installTimeout)
 	defer cancel()

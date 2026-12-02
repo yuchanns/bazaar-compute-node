@@ -107,6 +107,7 @@ func TestUpgradeDiscoveryChecksumAndBinarySwap(t *testing.T) {
 	}
 
 	var serveBadChecksum atomic.Bool
+	var serveRC3 atomic.Bool
 	var listCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -129,6 +130,13 @@ func TestUpgradeDiscoveryChecksumAndBinarySwap(t *testing.T) {
 					Prerelease: true,
 					Assets:     []apiAsset{{ID: 31, Name: assetName}, {ID: 32, Name: "SHA256SUMS"}},
 				},
+			}
+			if serveRC3.Load() {
+				rels = append(rels, apiRelease{
+					Tag:        "cmd/bcn/v0.4.0-rc.3",
+					Prerelease: true,
+					Assets:     []apiAsset{{ID: 41, Name: assetName}, {ID: 42, Name: "SHA256SUMS"}},
+				})
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.MarshalWrite(w, rels)
@@ -203,7 +211,7 @@ func TestUpgradeDiscoveryChecksumAndBinarySwap(t *testing.T) {
 	}
 	serveBadChecksum.Store(false)
 
-	// Valid install verifies SHA256SUMS and replaces targetExe atomically via minio/selfupdate.
+	// Valid install verifies SHA256SUMS and replaces targetExe with rollback via minio/selfupdate.
 	res, err := mgr.Install(context.Background(), "")
 	if err != nil || res.UpToDate || res.Installed != "0.4.0-rc.2" || res.TargetPath != targetExe {
 		t.Fatalf("Install = %+v err=%v", res, err)
@@ -213,23 +221,75 @@ func TestUpgradeDiscoveryChecksumAndBinarySwap(t *testing.T) {
 		t.Fatalf("upgraded binary output = %q err=%v, want 0.4.0-rc.2", string(out), err)
 	}
 
-	// Watch delivers update notice callback on release builds.
+	// Watch skips callbacks when already up to date (never emits empty updates).
+	upToDateCtx, cancelUpToDate := context.WithCancel(context.Background())
+	upToDateMgr := &Manager{Running: "0.4.0-rc.2", API: srv.URL, Client: srv.Client()}
+	upToDateDone := make(chan struct{})
+	var upToDateCalls atomic.Int32
+	beforeUpToDate := listCalls.Load()
+	go func() {
+		defer close(upToDateDone)
+		upToDateMgr.Watch(upToDateCtx, 15*time.Millisecond, func(string) {
+			upToDateCalls.Add(1)
+		})
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for listCalls.Load() < beforeUpToDate+2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancelUpToDate()
+	<-upToDateDone
+	if upToDateCalls.Load() != 0 {
+		t.Fatalf("up-to-date Watch invoked callback %d times, want 0", upToDateCalls.Load())
+	}
+
+	// Watch emits only on non-empty version changes, deduplicating repeated polls.
 	watchCtx, cancelWatch := context.WithCancel(context.Background())
-	gotNotice := make(chan string, 1)
-	go mgr.Watch(watchCtx, time.Hour, func(latest string) {
-		select {
-		case gotNotice <- latest:
-		default:
-		}
-	})
+	watchDone := make(chan struct{})
+	gotNotice := make(chan string, 4)
+	beforeWatch := listCalls.Load()
+	go func() {
+		defer close(watchDone)
+		mgr.Watch(watchCtx, 15*time.Millisecond, func(latest string) {
+			gotNotice <- latest
+		})
+	}()
 	select {
 	case v := <-gotNotice:
-		cancelWatch()
 		if v != "0.4.0-rc.2" {
-			t.Fatalf("Watch callback = %q, want 0.4.0-rc.2", v)
+			cancelWatch()
+			<-watchDone
+			t.Fatalf("first Watch callback = %q, want 0.4.0-rc.2", v)
 		}
 	case <-time.After(5 * time.Second):
 		cancelWatch()
-		t.Fatal("timed out waiting for Watch callback")
+		<-watchDone
+		t.Fatal("timed out waiting for first Watch callback")
+	}
+	// Let several polls complete while latest remains 0.4.0-rc.2; no duplicate callback may fire.
+	deadline = time.Now().Add(5 * time.Second)
+	for listCalls.Load() < beforeWatch+3 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	select {
+	case dup := <-gotNotice:
+		cancelWatch()
+		<-watchDone
+		t.Fatalf("Watch unexpectedly repeated unchanged version %q", dup)
+	default:
+	}
+	// Publishing a newer release triggers exactly one new callback.
+	serveRC3.Store(true)
+	select {
+	case v := <-gotNotice:
+		cancelWatch()
+		<-watchDone
+		if v != "0.4.0-rc.3" {
+			t.Fatalf("second Watch callback = %q, want 0.4.0-rc.3", v)
+		}
+	case <-time.After(5 * time.Second):
+		cancelWatch()
+		<-watchDone
+		t.Fatal("timed out waiting for updated Watch callback")
 	}
 }

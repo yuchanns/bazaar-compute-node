@@ -159,10 +159,6 @@ func run(ctx context.Context, n *node) error {
 	go func() {
 		defer close(watchDone)
 		upgrader.Watch(watchCtx, time.Hour, func(latest string) {
-			if latest == "" {
-				node.SetNotice(upgradeNoticeKey, "")
-				return
-			}
 			node.SetNotice(upgradeNoticeKey, formatUpgradeNotice(latest, upgrade.NormalizeVersion(version)))
 		})
 	}()
