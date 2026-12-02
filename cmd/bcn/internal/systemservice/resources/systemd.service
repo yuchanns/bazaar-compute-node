@@ -1,0 +1,21 @@
+# {{ .ManagedMarker }}
+[Unit]
+Description=Bazaar Compute Node
+
+[Service]
+Type=simple
+ExecStart=:env {{ .HomeEnvironment }} /bin/sh {{ .SupervisorPath }} --executable {{ .Executable }} --home {{ .HomeArg }}
+WorkingDirectory={{ .DataDir }}
+Environment={{ .HomeEnvironment }}
+{{ if .EnvironmentFile -}}
+EnvironmentFile=-{{ .EnvironmentFile }}
+{{ end -}}
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=15
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
