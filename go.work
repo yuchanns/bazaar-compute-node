@@ -1,0 +1,9 @@
+go 1.27.0
+
+use (
+	.
+	./cmd/bcn
+	./cmd/bcn-migrate
+)
+
+replace github.com/yuchanns/bazaar-compute-node v0.0.0 => .

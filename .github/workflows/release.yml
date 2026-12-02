@@ -1,0 +1,159 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      module:
+        description: Module to release
+        required: true
+        type: choice
+        options: [sdk, cmd/bcn, cmd/bcn-migrate]
+      version:
+        description: Version without the leading v, e.g. 0.4.0 or 0.4.0-rc.1
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      name: ${{ steps.tag.outputs.name }}
+      prerelease: ${{ steps.tag.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: tag
+        name: Validate version and compute tag
+        shell: bash
+        env:
+          MODULE: ${{ inputs.module }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          if ! [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]]; then
+            echo "::error::version must be X.Y.Z or X.Y.Z-rc.N without leading zeros"
+            exit 1
+          fi
+          if [ "$MODULE" = sdk ]; then
+            tag="v$VERSION"
+            name=""
+          else
+            tag="$MODULE/v$VERSION"
+            name="${MODULE#cmd/}"
+          fi
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            echo "::error::tag $tag already exists"
+            exit 1
+          fi
+          prerelease=false
+          [[ "$VERSION" == *-rc.* ]] && prerelease=true
+          {
+            echo "tag=$tag"
+            echo "name=$name"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/setup
+        if: inputs.module != 'sdk'
+      - name: Check the published SDK dependency
+        if: inputs.module != 'sdk'
+        working-directory: ${{ inputs.module }}
+        env:
+          GOWORK: "off"
+        run: go build ./...
+
+  test:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - uses: ./.github/actions/test
+        with:
+          modules: ${{ inputs.module == 'sdk' && '.' || inputs.module }}
+          gowork: ${{ inputs.module != 'sdk' && 'off' || '' }}
+
+  build:
+    needs: [prepare, test]
+    if: inputs.module != 'sdk'
+    strategy:
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: darwin
+            goarch: arm64
+          - goos: windows
+            goarch: amd64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - name: Build
+        shell: bash
+        env:
+          GOWORK: "off"
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          MODULE: ${{ inputs.module }}
+          NAME: ${{ needs.prepare.outputs.name }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          mkdir -p dist
+          exe="$NAME"
+          [ "$GOOS" = windows ] && exe="$NAME.exe"
+          (cd "$MODULE" && go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o "$GITHUB_WORKSPACE/dist/$exe" .)
+          cd dist
+          archive="${NAME}_${GOOS}_${GOARCH}"
+          if [ "$GOOS" = windows ]; then
+            zip -q "$archive.zip" "$exe"
+          else
+            tar -czf "$archive.tar.gz" "$exe"
+          fi
+          rm "$exe"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/*
+
+  publish:
+    needs: [prepare, test, build]
+    if: always() && needs.prepare.result == 'success' && needs.test.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        if: inputs.module != 'sdk'
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - name: Tag and release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          MODULE: ${{ inputs.module }}
+        run: |
+          repo_id=$(gh api graphql -f owner="${GITHUB_REPOSITORY%/*}" -f name="${GITHUB_REPOSITORY#*/}" \
+            -f query='query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { id } }' \
+            --jq .data.repository.id)
+          gh api graphql -f repo="$repo_id" -f ref="refs/tags/$TAG" -f oid="$GITHUB_SHA" \
+            -f query='mutation($repo: ID!, $ref: String!, $oid: GitObjectID!) { createRef(input: {repositoryId: $repo, name: $ref, oid: $oid}) { ref { name } } }'
+          flags=(--title "$TAG" --notes "" --verify-tag)
+          [ "$PRERELEASE" = true ] && flags+=(--prerelease)
+          if [ "$MODULE" = sdk ]; then
+            gh release create "$TAG" "${flags[@]}"
+          else
+            (cd dist && sha256sum * > SHA256SUMS)
+            gh release create "$TAG" "${flags[@]}" dist/*
+          fi
