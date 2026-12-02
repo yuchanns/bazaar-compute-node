@@ -10,8 +10,6 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
-
-	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
 )
 
 func init() {
@@ -21,10 +19,11 @@ func init() {
 
 // Invocation carries one bcc command execution from the shim into the node.
 type Invocation struct {
-	Args  []string
-	CWD   string
-	Stdin []byte
-	Env   map[string]string
+	Args    []string
+	CWD     string
+	Stdin   []byte
+	Env     map[string]string
+	Version string
 }
 
 // Outcome is the stdout, stderr and exit status returned to the shim.
@@ -101,9 +100,14 @@ func Run(ctx context.Context, inv Invocation, invoke Invoker) Outcome {
 }
 
 func newRootCommand(inv Invocation, invoke Invoker, showInbox bool, loc *time.Location) *cobra.Command {
+	ver := strings.TrimSpace(inv.Version)
+	if ver == "" {
+		ver = "dev"
+	}
 	root := &cobra.Command{
-		Use:   "bcc",
-		Short: "Session-scoped collaboration commands for a Bazaar Compute Node",
+		Use:     "bcc",
+		Short:   "Session-scoped collaboration commands for a Bazaar Compute Node",
+		Version: ver,
 		Long: "Session-scoped collaboration commands for a Bazaar Compute Node. Use these " +
 			"commands from the current agent session to inspect messages, send replies, " +
 			"manage thread attention, and schedule persistent reminders.",
@@ -117,7 +121,7 @@ func newRootCommand(inv Invocation, invoke Invoker, showInbox bool, loc *time.Lo
 		newMessageCommand(inv, invoke, loc),
 		newThreadCommand(inv, invoke),
 		newReminderCommand(inv, invoke),
-		newNodeCommand(inv, invoke),
+		newVersionCommand(inv),
 	)
 	if showInbox {
 		root.AddCommand(newInboxCommand(inv, invoke))
@@ -602,124 +606,22 @@ func newReminderCancelCommand(inv Invocation, invoke Invoker) *cobra.Command {
 	return cmd
 }
 
-const nodeDistribution = "bazaar-compute"
-
-func newNodeCommand(inv Invocation, invoke Invoker) *cobra.Command {
-	nodeCmd := &cobra.Command{
-		Use:   "node",
-		Short: "Operations on the node this session runs on",
-	}
-	nodeCmd.AddCommand(
-		newNodeVersionCommand(invoke),
-		newNodeUpgradeCommand(inv, invoke),
-	)
-	return nodeCmd
-}
-
-func newNodeVersionCommand(invoke Invoker) *cobra.Command {
+func newVersionCommand(inv Invocation) *cobra.Command {
 	return &cobra.Command{
 		Use:   "version",
-		Short: "Report the version this node is running",
-		Long: "Report the bcn version of the running node process, which is what " +
-			"an upgrade has to change to have taken effect.",
-		Args: cobra.NoArgs,
+		Short: "Report the version of the running bcn kernel",
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			raw, err := invoke(cmd.Context(), "node", "version")
-			if err != nil {
-				return &CommandError{Code: "COMMAND_FAILED", Message: err.Error()}
-			}
-			ver := strVal(raw)
+			ver := strings.TrimSpace(inv.Version)
 			if ver == "" {
-				return &CommandError{Code: "COMMAND_FAILED", Message: "node version is unavailable"}
+				ver = "dev"
 			}
-			if _, err := fmt.Fprintln(cmd.OutOrStdout(), FormatNodeVersion(nodeDistribution, ver)); err != nil {
+			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "bazaar-compute-node %s\n", ver); err != nil {
 				return &runtimeError{err: err}
 			}
 			return nil
 		},
 	}
-}
-
-func newNodeUpgradeCommand(inv Invocation, invoke Invoker) *cobra.Command {
-	var messageID string
-	cmd := &cobra.Command{
-		Use:   "upgrade",
-		Short: "Install the newer bcn release and restart this node",
-		Long: "Install the newer bcn release announced in the inbox notice, schedule a " +
-			"reminder so you can report the outcome once the node is back, and " +
-			"restart the node. Run it only after the user agrees to upgrade.",
-		Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			ctx := cmd.Context()
-			rawInstalled, err := invoke(ctx, "node", "version")
-			if err != nil {
-				return &CommandError{Code: "COMMAND_FAILED", Message: err.Error()}
-			}
-			installed := strVal(rawInstalled)
-
-			rawAvailable, err := invoke(ctx, "node", "available")
-			if err != nil {
-				return &CommandError{Code: "COMMAND_FAILED", Message: err.Error()}
-			}
-			version := strVal(rawAvailable)
-			if version == "" {
-				return &CommandError{
-					Code:       "UPGRADE_NOT_AVAILABLE",
-					Message:    "No newer release has been announced for this node.",
-					NextAction: "Wait for the inbox notice to name one.",
-				}
-			}
-
-			if _, err := invoke(ctx, "node", "install", version); err != nil {
-				var re *ipc.RemoteError
-				if errors.As(err, &re) && re.Type == "UnsupportedUpgrade" {
-					return &CommandError{
-						Code:       "UPGRADE_UNSUPPORTED",
-						Message:    re.Message,
-						NextAction: fmt.Sprintf("Tell the user to stop the node and install bcn %s, or to run it as a system service.", version),
-					}
-				}
-				return &CommandError{
-					Code:       "UPGRADE_INSTALL_FAILED",
-					Message:    err.Error(),
-					NextAction: "Tell the user the node keeps running on the installed version.",
-				}
-			}
-
-			// The release is installed, so a missing follow-up is no reason to keep running the old one.
-			reminderID := ""
-			if scheduled, err := sendRequest(ctx, inv.Env, invoke, "reminder", "reminder", "schedule", map[string]any{
-				"title":         fmt.Sprintf("Report the outcome of upgrading to %s", version),
-				"delay_seconds": int64(60),
-				"message_id":    messageID,
-			}); err == nil {
-				reminderID = strVal(mapVal(scheduled["reminder"])["reminder_id"])
-			}
-
-			// Restarting is the system service's: once the node exits, the host service
-			// starts the new release again.
-			if _, err := invoke(ctx, "system-service", "restart"); err != nil {
-				msg := err.Error()
-				var re *ipc.RemoteError
-				if errors.As(err, &re) && re.Type == "LookupError" {
-					msg = fmt.Sprintf("%s %s is installed, but this node is not run by the system service, so it cannot restart itself.", nodeDistribution, version)
-				}
-				return &CommandError{
-					Code:       "UPGRADE_RESTART_UNAVAILABLE",
-					Message:    msg,
-					NextAction: "Tell the user to restart bcn to run the new release, or to run it as a system service.",
-				}
-			}
-
-			if _, err := fmt.Fprintln(cmd.OutOrStdout(), FormatNodeUpgrade(nodeDistribution, installed, version, reminderID)); err != nil {
-				return &runtimeError{err: err}
-			}
-			return nil
-		},
-	}
-	cmd.Flags().StringVar(&messageID, "message-id", "", "Full uuid of the local inbound message the follow-up reminder anchors to.")
-	_ = cmd.MarkFlagRequired("message-id")
-	return cmd
 }
 
 func resolveLocation(tz string) *time.Location {

@@ -179,9 +179,65 @@ const (
 // Node is a running Bazaar Compute Node.
 type Node struct {
 	sn        *spacenet.Node
+	notices   *noticeStore
 	started   atomic.Bool
 	closeOnce sync.Once
 	closeErr  error
+}
+
+type noticeStore struct {
+	mu       sync.Mutex
+	entries  map[string]string
+	snapshot atomic.Pointer[[]agentprompt.HostNotice]
+}
+
+func (s *noticeStore) Set(key, text string) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return
+	}
+	text = strings.TrimSpace(text)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if text == "" {
+		if len(s.entries) == 0 {
+			return
+		}
+		if _, ok := s.entries[key]; !ok {
+			return
+		}
+		delete(s.entries, key)
+	} else {
+		if s.entries == nil {
+			s.entries = map[string]string{}
+		}
+		if s.entries[key] == text {
+			return
+		}
+		s.entries[key] = text
+	}
+	if len(s.entries) == 0 {
+		s.snapshot.Store(nil)
+		return
+	}
+	keys := make([]string, 0, len(s.entries))
+	for k := range s.entries {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	snap := make([]agentprompt.HostNotice, 0, len(keys))
+	for _, k := range keys {
+		snap = append(snap, agentprompt.HostNotice{Key: k, Text: s.entries[k]})
+	}
+	s.snapshot.Store(&snap)
+}
+
+func (s *noticeStore) List() []agentprompt.HostNotice {
+	p := s.snapshot.Load()
+	if p == nil {
+		return nil
+	}
+	return *p
 }
 
 // New assembles a Node.
@@ -190,7 +246,8 @@ func New(opts ...Option) (*Node, error) {
 	for _, opt := range opts {
 		opt(&cfg)
 	}
-	contribs, native := services(cfg.logger, cfg.background)
+	notices := &noticeStore{}
+	contribs, native := services(cfg.logger, cfg.background, notices.List)
 	home := strings.TrimSpace(cfg.home)
 	if home == "" {
 		dir, err := os.UserHomeDir()
@@ -224,10 +281,10 @@ func New(opts ...Option) (*Node, error) {
 		native, supervisor = append(native, nodeconfig.ServiceName), "on"
 	}
 	ipcOpts := []ipc.ServerOption{
-		ipc.WithHTTP(func(invoke ipc.Invoke) http.Handler { return bcc.HTTPHandler(bcc.Invoker(invoke)) }),
+		ipc.WithHTTP(func(invoke ipc.Invoke) http.Handler { return bcc.HTTPHandler(bcc.Invoker(invoke), Version) }),
 		ipc.WithInternalRemote("bcc", func(invoke ipc.Invoke) ipc.Handler {
 			return func(ctx context.Context, r ipc.Request) (any, error) {
-				return bcc.HandleRemote(ctx, r.Method, r.Args, bcc.Invoker(invoke))
+				return bcc.HandleRemote(ctx, r.Method, r.Args, bcc.Invoker(invoke), Version)
 			}
 		}),
 	}
@@ -244,7 +301,7 @@ func New(opts ...Option) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Node{sn: sn}, nil
+	return &Node{sn: sn, notices: notices}, nil
 }
 
 // logLevel is the lowest level logger records, named as bcn.log names levels; Lua
@@ -264,14 +321,14 @@ func logLevel(logger *slog.Logger) string {
 
 // services are the template every Lua service starts from with its scripts, and the
 // native services the start service launches.
-func services(logger *slog.Logger, background func(job string) []map[string]string) ([]*contrib.Contrib, []string) {
+func services(logger *slog.Logger, background func(job string) []map[string]string, notices func() []agentprompt.HostNotice) ([]*contrib.Contrib, []string) {
 	scripts, _ := fs.Sub(luaFS, "lua")
 	return []*contrib.Contrib{
 		contrib.New("bcn", contrib.WithFS(scripts), contrib.WithPreloads(map[string]moelua.GoFunc{
 			lualib.CoreModule:       lualib.Core,
 			lualib.BackgroundModule: lualib.Background(background),
 			reminders.CoreModule:    reminders.Preload,
-			agentprompt.CoreModule:  agentprompt.Preload,
+			agentprompt.CoreModule:  agentprompt.Preload(notices),
 		})),
 		audit.Contrib(logger),
 	}, []string{audit.ServiceName}
@@ -320,6 +377,17 @@ func (n *Node) Run(ctx context.Context) error {
 	n.started.Store(true)
 	<-ctx.Done()
 	return nil
+}
+
+// SetNotice sets or updates an in-memory host notice piggybacked onto the next
+// inbox notice delivered to each agent session. Each distinct non-empty text for
+// key is shown at most once per session; calling SetNotice with an empty text
+// clears the notice for key.
+func (n *Node) SetNotice(key, text string) {
+	if n == nil || n.notices == nil {
+		return
+	}
+	n.notices.Set(key, text)
 }
 
 // Apply replaces the node's plugins with plugins: instances of a plugin that is gone

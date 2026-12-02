@@ -448,21 +448,12 @@ func TestActorLoopMultiTurnRealBCCAndSessionReuse(t *testing.T) {
 		}
 	}
 
-	socket, _, _, storeDB := startNodeDB(t, &memory{},
+	socket, node, _, storeDB := startNodeDB(t, &memory{},
 		WithLogger(slog.New(auditLog)),
 		WithPlugin(ch.plugin("telegram")),
 		WithPlugin(h.plugin("codex")),
-		WithRemote("node", func(_ context.Context, r Request) (any, error) {
-			switch r.Method {
-			case "version":
-				return "0.4.0-rc.1", nil
-			case "available":
-				return "0.4.0-rc.2", nil
-			default:
-				return nil, &RemoteError{Type: "LookupError", Message: "unknown node." + r.Method}
-			}
-		}),
 	)
+	node.SetNotice("maintenance", "Scheduled maintenance tonight at 02:00 UTC.")
 	values := map[string]any{
 		"name":    "Kana",
 		"mode":    "session",
@@ -516,11 +507,11 @@ func TestActorLoopMultiTurnRealBCCAndSessionReuse(t *testing.T) {
 	if !strings.Contains(turns[0].InputText, "[inbox notice:\n") || !strings.Contains(turns[0].InputText, m1[:8]) {
 		t.Fatalf("turn 1 input_text missing inbox notice: %q", turns[0].InputText)
 	}
-	if !strings.Contains(turns[0].InputText, "Upgrade available: bazaar-compute 0.4.0-rc.2 (installed 0.4.0-rc.1).") {
-		t.Fatalf("turn 1 input_text missing upgrade notice: %q", turns[0].InputText)
+	if !strings.Contains(turns[0].InputText, "Scheduled maintenance tonight at 02:00 UTC.") {
+		t.Fatalf("turn 1 input_text missing host notice: %q", turns[0].InputText)
 	}
-	if strings.Contains(turns[1].InputText, "Upgrade available:") {
-		t.Fatalf("turn 2 unexpectedly repeated upgrade notice: %q", turns[1].InputText)
+	if strings.Contains(turns[1].InputText, "Scheduled maintenance tonight at 02:00 UTC.") {
+		t.Fatalf("turn 2 unexpectedly repeated host notice: %q", turns[1].InputText)
 	}
 	// Verify capability was excluded from harness.session.requested audit payload.
 	reqEvents := auditLog.byName("harness.session.requested")

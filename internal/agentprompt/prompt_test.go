@@ -91,7 +91,10 @@ func TestInboxNoticeParity(t *testing.T) {
 		},
 	}
 
-	got, err := RenderInboxNotice(msgs, 5, true, "0.4.1", "0.4.0")
+	got, err := RenderInboxNotice(msgs, 5, true, []string{
+		"Scheduled maintenance tonight at 02:00 UTC.",
+		"Keep replies concise.",
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,13 +102,14 @@ func TestInboxNoticeParity(t *testing.T) {
 		"Inbox update: 5 unread messages total; 2 changed targets\n" +
 		"group:cs-2  pending: 1 message · first msg=019a0000 · latest sender @alice · latest msg=019a0000 · you were mentioned · thread\n" +
 		"dm:cs-1  pending: 2 messages · first msg=019a0000 · latest sender @bob · latest msg=019a0000 · dm\n" +
-		"Upgrade available: bazaar-compute 0.4.1 (installed 0.4.0). Mention it in passing when you reply and offer to upgrade. If the user agrees, run `bcc node upgrade`. If they do not want it, just carry on.\n" +
+		"Scheduled maintenance tonight at 02:00 UTC.\n" +
+		"Keep replies concise.\n" +
 		"]"
 	if got != want {
 		t.Fatalf("inbox notice:\ngot:\n%q\nwant:\n%q", got, want)
 	}
 
-	steer, err := RenderInboxNotice(msgs[:1], 1, false, "", "")
+	steer, err := RenderInboxNotice(msgs[:1], 1, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

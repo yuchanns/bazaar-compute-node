@@ -51,7 +51,7 @@ func command(n *node) *cobra.Command {
 			return run(cmd.Context(), n)
 		},
 	})
-	root.AddCommand(agentCommand(n), pluginCommand(n), systemServiceCommand(n))
+	root.AddCommand(agentCommand(n), pluginCommand(n), systemServiceCommand(n), upgradeCommand(n))
 	return root
 }
 
@@ -130,26 +130,41 @@ func run(ctx context.Context, n *node) error {
 		return nil, nil
 	}
 
-	upgrader := &upgrade.Manager{
-		Running: version,
-		Logger:  logger,
+	opts := []bcn.Option{
+		bcn.WithLogger(logger),
+		bcn.WithHome(n.home),
+		bcn.WithConfigSource(source),
+		bcn.WithDatabase(database, database),
+		bcn.WithPlugin(installed...),
+		bcn.WithRemote("plugins", apply),
+	}
+	// Only expose system-service.restart when launched by the managed host service
+	// so foreground `bcn run` is never terminated without a supervisor to restart it.
+	if os.Getenv("BCN_SYSTEM_SERVICE") == "1" {
+		opts = append(opts, bcn.WithRemote("system-service", systemService))
 	}
 
-	node, err = bcn.New(bcn.WithLogger(logger), bcn.WithHome(n.home), bcn.WithConfigSource(source),
-		bcn.WithDatabase(database, database), bcn.WithPlugin(installed...),
-		bcn.WithRemote("plugins", apply),
-		bcn.WithRemote("system-service", systemService),
-		bcn.WithRemote("node", upgrader.Handle))
+	node, err = bcn.New(opts...)
 	if err != nil {
 		return err
 	}
 	defer node.Close()
 
+	upgrader := &upgrade.Manager{
+		Running: version,
+		Logger:  logger,
+	}
 	watchCtx, cancelWatch := context.WithCancel(runCtx)
 	watchDone := make(chan struct{})
 	go func() {
 		defer close(watchDone)
-		upgrader.Watch(watchCtx, time.Hour)
+		upgrader.Watch(watchCtx, time.Hour, func(latest string) {
+			if latest == "" {
+				node.SetNotice(upgradeNoticeKey, "")
+				return
+			}
+			node.SetNotice(upgradeNoticeKey, formatUpgradeNotice(latest, upgrade.NormalizeVersion(version)))
+		})
 	}()
 	defer func() {
 		cancelWatch()

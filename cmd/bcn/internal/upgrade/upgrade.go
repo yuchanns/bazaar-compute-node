@@ -1,5 +1,5 @@
 // Package upgrade discovers published cmd/bcn/v* releases on GitHub, verifies
-// SHA256SUMS, replaces the bcn executable in place, and serves the node IPC remote.
+// SHA256SUMS, and streams an atomic in-place binary replacement for cmd/bcn.
 package upgrade
 
 import (
@@ -23,12 +23,9 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
-	"sync"
 	"time"
 
 	"golang.org/x/mod/semver"
-
-	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
 )
 
 const (
@@ -37,24 +34,33 @@ const (
 	TagPrefix   = "cmd/bcn/v"
 
 	checksumAssetName = "SHA256SUMS"
-	maxChecksumsBytes = 1 << 20   // 1 MiB
+	maxChecksumsBytes = 64 << 10  // 64 KiB
 	maxArchiveBytes   = 256 << 20 // 256 MiB
 	maxBinaryBytes    = 256 << 20 // 256 MiB
 	installTimeout    = 10 * time.Minute
 	checkTimeout      = 30 * time.Second
 )
 
-// ErrUnsupportedUpgrade indicates this process cannot replace its own binary while running.
-var ErrUnsupportedUpgrade = errors.New("This node runs in the foreground and cannot upgrade automatically.")
-
 var strictVersionPattern = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$`)
 
-// Foreground reports whether Windows runs this process outside the managed system service.
-func Foreground() bool {
-	return runtime.GOOS == "windows" && os.Getenv("BCN_SYSTEM_SERVICE") != "1"
+// CheckResult describes the outcome of checking published cmd/bcn releases.
+type CheckResult struct {
+	Current   string
+	Latest    string
+	AssetName string
+	UpToDate  bool
 }
 
-// CleanupOldExecutable removes a leftover <exe>.old file from a prior Windows upgrade.
+// InstallResult describes the outcome of installing a cmd/bcn release.
+type InstallResult struct {
+	Current    string
+	Installed  string
+	TargetPath string
+	UpToDate   bool
+}
+
+// CleanupOldExecutable removes leftover <exe>.old or <exe>.*.old files from a
+// prior Windows self-upgrade. Safe to call on every startup.
 func CleanupOldExecutable() {
 	if runtime.GOOS != "windows" {
 		return
@@ -63,14 +69,32 @@ func CleanupOldExecutable() {
 	if err != nil {
 		return
 	}
-	removeOld := func(p string) {
-		old := p + ".old"
-		_ = os.Chmod(old, 0o600)
-		_ = os.Remove(old)
-	}
-	removeOld(exe)
+	cleanupOldBinaries(exe)
 	if resolved, err := filepath.EvalSymlinks(exe); err == nil && resolved != exe {
-		removeOld(resolved)
+		cleanupOldBinaries(resolved)
+	}
+}
+
+func cleanupOldBinaries(targetPath string) {
+	_ = os.Chmod(targetPath+".old", 0o600)
+	_ = os.Remove(targetPath + ".old")
+	dir := filepath.Dir(targetPath)
+	base := filepath.Base(targetPath)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	prefix := strings.ToLower(base + ".")
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		lower := strings.ToLower(entry.Name())
+		if strings.HasPrefix(lower, prefix) && strings.HasSuffix(lower, ".old") {
+			p := filepath.Join(dir, entry.Name())
+			_ = os.Chmod(p, 0o600)
+			_ = os.Remove(p)
+		}
 	}
 }
 
@@ -88,6 +112,14 @@ func BinaryName(goos string) string {
 		return "bcn.exe"
 	}
 	return "bcn"
+}
+
+// NormalizeVersion strips an optional cmd/bcn/v or v prefix from raw.
+func NormalizeVersion(raw string) string {
+	v := strings.TrimSpace(raw)
+	v = strings.TrimPrefix(v, TagPrefix)
+	v = strings.TrimPrefix(v, "v")
+	return v
 }
 
 type githubAsset struct {
@@ -119,27 +151,17 @@ func (r githubRelease) assetURL(name string) (string, bool) {
 	return "", false
 }
 
-type installJob struct {
-	version string
-	done    chan struct{}
-	err     error
-}
-
-// Manager tracks the running host version, checks GitHub releases, and performs in-place upgrades.
+// Manager discovers cmd/bcn/v* releases and performs streaming in-place upgrades.
 type Manager struct {
-	Running         string
-	Repo            string
-	API             string
-	Client          *http.Client
-	GOOS            string
-	GOARCH          string
-	Executable      string
-	ForegroundCheck func() bool
-	Logger          *slog.Logger
-
-	mu       sync.Mutex
-	latest   string
-	inFlight *installJob
+	Running           string
+	Repo              string
+	API               string
+	Client            *http.Client
+	GOOS              string
+	GOARCH            string
+	Executable        string
+	IncludePrerelease bool
+	Logger            *slog.Logger
 }
 
 func (m *Manager) repo() string {
@@ -182,13 +204,6 @@ func (m *Manager) logger() *slog.Logger {
 	return slog.Default()
 }
 
-func (m *Manager) isForeground() bool {
-	if m.ForegroundCheck != nil {
-		return m.ForegroundCheck()
-	}
-	return Foreground()
-}
-
 func (m *Manager) targetExecutable() (string, error) {
 	if m.Executable != "" {
 		return m.Executable, nil
@@ -203,33 +218,17 @@ func (m *Manager) targetExecutable() (string, error) {
 	return exe, nil
 }
 
-// Version returns the version this running process reports.
-func (m *Manager) Version() string {
-	return m.Running
-}
+// Check queries GitHub releases for cmd/bcn/v* and reports whether a newer release
+// exists for this platform. Pre-release running builds (or IncludePrerelease) include
+// pre-releases; stable running builds only consider stable releases.
+func (m *Manager) Check(ctx context.Context) (CheckResult, error) {
+	running := NormalizeVersion(m.Running)
+	validRunning := strictVersionPattern.MatchString(running)
+	includePre := m.IncludePrerelease || (validRunning && semver.Prerelease("v"+running) != "")
 
-// Available returns the latest newer release discovered by Check, or empty string if none.
-func (m *Manager) Available() string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.latest
-}
-
-// Check queries GitHub releases for cmd/bcn/v* and updates Available if a newer
-// release exists for this platform. Pre-release running builds (e.g. 0.4.0-rc.1)
-// include pre-releases; stable running builds only announce stable releases.
-func (m *Manager) Check(ctx context.Context) (string, error) {
-	running := strings.TrimPrefix(strings.TrimSpace(m.Running), "v")
-	if !strictVersionPattern.MatchString(running) {
-		m.mu.Lock()
-		m.latest = ""
-		m.mu.Unlock()
-		return "", nil
-	}
-	includePre := semver.Prerelease("v"+running) != ""
 	releases, err := m.listReleases(ctx)
 	if err != nil {
-		return "", err
+		return CheckResult{}, err
 	}
 	goos, goarch := m.platform()
 	assetName := AssetName(goos, goarch)
@@ -251,30 +250,55 @@ func (m *Manager) Check(ctx context.Context) (string, error) {
 		if _, ok := r.assetURL(checksumAssetName); !ok {
 			continue
 		}
-		if semver.Compare("v"+ver, "v"+running) <= 0 {
-			continue
-		}
 		if best == "" || semver.Compare("v"+ver, "v"+best) > 0 {
 			best = ver
 		}
 	}
-	m.mu.Lock()
-	m.latest = best
-	m.mu.Unlock()
-	return best, nil
+	current := m.Running
+	if validRunning {
+		current = running
+	}
+	if best == "" || (validRunning && semver.Compare("v"+best, "v"+running) <= 0) {
+		return CheckResult{
+			Current:   current,
+			Latest:    best,
+			AssetName: assetName,
+			UpToDate:  true,
+		}, nil
+	}
+	return CheckResult{
+		Current:   current,
+		Latest:    best,
+		AssetName: assetName,
+		UpToDate:  false,
+	}, nil
 }
 
-// Watch runs Check immediately and then once per interval until ctx is canceled.
-func (m *Manager) Watch(ctx context.Context, interval time.Duration) {
-	if interval <= 0 {
-		interval = time.Hour
+// Watch checks for newer releases on startup and every interval until ctx is done,
+// invoking onUpdate with the latest newer version (or "" when up to date).
+// Development builds whose Running version is not a strict SemVer skip polling.
+func (m *Manager) Watch(ctx context.Context, interval time.Duration, onUpdate func(latest string)) {
+	if interval <= 0 || onUpdate == nil {
+		return
+	}
+	if !strictVersionPattern.MatchString(NormalizeVersion(m.Running)) {
+		return
 	}
 	runCheck := func() {
 		checkCtx, cancel := context.WithTimeout(ctx, checkTimeout)
-		defer cancel()
-		if _, err := m.Check(checkCtx); err != nil && ctx.Err() == nil {
-			m.logger().Warn("node.upgrade.check_failed", "error", err)
+		res, err := m.Check(checkCtx)
+		cancel()
+		if err != nil {
+			if ctx.Err() == nil {
+				m.logger().Debug("upgrade version check failed", "error", err)
+			}
+			return
 		}
+		if !res.UpToDate && res.Latest != "" {
+			onUpdate(res.Latest)
+			return
+		}
+		onUpdate("")
 	}
 	runCheck()
 	ticker := time.NewTicker(interval)
@@ -289,176 +313,87 @@ func (m *Manager) Watch(ctx context.Context, interval time.Duration) {
 	}
 }
 
-// Install downloads, SHA256SUMS-verifies, and swaps in targetVersion (or Available
-// when targetVersion is empty). An in-flight install runs to completion even if the
-// caller cancels its context, matching 0.3's shielded upgrade task.
-func (m *Manager) Install(ctx context.Context, targetVersion string) (string, error) {
-	target := strings.TrimPrefix(strings.TrimSpace(targetVersion), "v")
+// Install downloads, SHA-256 verifies, streams extraction, and atomically replaces
+// the target executable with targetVersion (or the latest release when empty).
+func (m *Manager) Install(ctx context.Context, targetVersion string) (InstallResult, error) {
+	installCtx, cancel := context.WithTimeout(ctx, installTimeout)
+	defer cancel()
+
+	target := NormalizeVersion(targetVersion)
 	if target == "" {
-		target = m.Available()
-	}
-	if target == "" {
-		return "", errors.New("no newer bcn release is available")
+		res, err := m.Check(installCtx)
+		if err != nil {
+			return InstallResult{}, err
+		}
+		if res.UpToDate || res.Latest == "" {
+			return InstallResult{
+				Current:   res.Current,
+				Installed: res.Latest,
+				UpToDate:  true,
+			}, nil
+		}
+		target = res.Latest
 	}
 	if !strictVersionPattern.MatchString(target) {
-		return "", fmt.Errorf("invalid release version: %s", target)
-	}
-	if m.isForeground() {
-		return "", ErrUnsupportedUpgrade
+		return InstallResult{}, fmt.Errorf("invalid release version: %q", targetVersion)
 	}
 
-	m.mu.Lock()
-	if job := m.inFlight; job != nil {
-		if job.version != target {
-			other := job.version
-			m.mu.Unlock()
-			return "", fmt.Errorf("upgrade to %s is already in progress", other)
-		}
-		m.mu.Unlock()
-		select {
-		case <-job.done:
-			return job.version, job.err
-		case <-ctx.Done():
-			return "", ctx.Err()
-		}
-	}
-	job := &installJob{version: target, done: make(chan struct{})}
-	m.inFlight = job
-	m.mu.Unlock()
-
-	go func() {
-		defer func() {
-			m.mu.Lock()
-			if m.inFlight == job {
-				m.inFlight = nil
-			}
-			m.mu.Unlock()
-			close(job.done)
-		}()
-		runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), installTimeout)
-		defer cancel()
-		m.logger().Info("node.upgrade", "phase", "started", "version", target)
-		if err := m.apply(runCtx, target); err != nil {
-			m.logger().Warn("node.upgrade", "phase", "failed", "version", target, "error", err)
-			job.err = err
-			return
-		}
-		m.logger().Info("node.upgrade", "phase", "installed", "version", target)
-	}()
-
-	select {
-	case <-job.done:
-		return job.version, job.err
-	case <-ctx.Done():
-		return "", ctx.Err()
-	}
-}
-
-func (m *Manager) apply(ctx context.Context, target string) error {
 	targetExe, err := m.targetExecutable()
 	if err != nil {
-		return err
-	}
-	release, err := m.findRelease(ctx, target)
-	if err != nil {
-		return err
+		return InstallResult{}, err
 	}
 	goos, goarch := m.platform()
 	assetName := AssetName(goos, goarch)
-	assetURL, ok := release.assetURL(assetName)
-	if !ok {
-		return fmt.Errorf("release %s does not include %s", release.Tag, assetName)
-	}
-	checksumsURL, ok := release.assetURL(checksumAssetName)
-	if !ok {
-		return fmt.Errorf("release %s does not include %s", release.Tag, checksumAssetName)
-	}
-	expectedHash, err := m.fetchExpectedSHA256(ctx, checksumsURL, assetName)
-	if err != nil {
-		return err
-	}
-
-	tmpArchive, err := os.CreateTemp("", "bcn-upgrade-archive-*")
-	if err != nil {
-		return err
-	}
-	archivePath := tmpArchive.Name()
-	defer os.Remove(archivePath)
-	if err := m.downloadAndVerify(ctx, assetURL, tmpArchive, expectedHash); err != nil {
-		_ = tmpArchive.Close()
-		return err
-	}
-	if err := tmpArchive.Close(); err != nil {
-		return err
-	}
-
 	binaryName := BinaryName(goos)
-	stagedPath, err := extractBinary(archivePath, goos, binaryName, filepath.Dir(targetExe), filepath.Base(targetExe))
+
+	rel, err := m.findRelease(installCtx, target)
 	if err != nil {
-		return err
+		return InstallResult{}, err
+	}
+	assetURL, ok := rel.assetURL(assetName)
+	if !ok {
+		return InstallResult{}, fmt.Errorf("release %s%s has no asset %s", TagPrefix, target, assetName)
+	}
+	checksumsURL, ok := rel.assetURL(checksumAssetName)
+	if !ok {
+		return InstallResult{}, fmt.Errorf("release %s%s has no %s asset", TagPrefix, target, checksumAssetName)
+	}
+
+	expectedHash, err := m.fetchExpectedSHA256(installCtx, checksumsURL, assetName)
+	if err != nil {
+		return InstallResult{}, err
+	}
+
+	archiveFile, err := os.CreateTemp("", "bcn-upgrade-archive-*")
+	if err != nil {
+		return InstallResult{}, fmt.Errorf("create temp archive: %w", err)
+	}
+	archivePath := archiveFile.Name()
+	defer os.Remove(archivePath)
+
+	if err := m.downloadAndVerify(installCtx, assetURL, archiveFile, expectedHash); err != nil {
+		_ = archiveFile.Close()
+		return InstallResult{}, err
+	}
+	if err := archiveFile.Close(); err != nil {
+		return InstallResult{}, err
+	}
+
+	destDir := filepath.Dir(targetExe)
+	stagedPath, err := extractBinary(archivePath, goos, binaryName, destDir, filepath.Base(targetExe))
+	if err != nil {
+		return InstallResult{}, err
 	}
 	defer os.Remove(stagedPath)
 
-	return replaceExecutable(stagedPath, targetExe, goos)
-}
-
-// Handle serves the "node" IPC remote ("version", "available", "install").
-func (m *Manager) Handle(ctx context.Context, r ipc.Request) (any, error) {
-	switch r.Method {
-	case "version":
-		if len(r.Args) > 0 || len(r.Kwargs) > 0 {
-			return nil, &ipc.RemoteError{Type: "TypeError", Message: "node.version takes no arguments"}
-		}
-		return m.Version(), nil
-	case "available":
-		if len(r.Args) > 0 || len(r.Kwargs) > 0 {
-			return nil, &ipc.RemoteError{Type: "TypeError", Message: "node.available takes no arguments"}
-		}
-		avail := m.Available()
-		if avail == "" {
-			return nil, nil
-		}
-		return avail, nil
-	case "install":
-		var target string
-		if len(r.Args) > 1 {
-			return nil, &ipc.RemoteError{Type: "TypeError", Message: "node.install accepts at most one version argument"}
-		}
-		if len(r.Args) == 1 && r.Args[0] != nil {
-			s, ok := r.Args[0].(string)
-			if !ok {
-				return nil, &ipc.RemoteError{Type: "TypeError", Message: "version must be a string"}
-			}
-			target = s
-		}
-		if r.Kwargs != nil {
-			for k, v := range r.Kwargs {
-				if k != "version" {
-					return nil, &ipc.RemoteError{Type: "TypeError", Message: fmt.Sprintf("unexpected keyword argument: %s", k)}
-				}
-				if target != "" {
-					return nil, &ipc.RemoteError{Type: "TypeError", Message: "multiple values for argument: version"}
-				}
-				if v != nil {
-					s, ok := v.(string)
-					if !ok {
-						return nil, &ipc.RemoteError{Type: "TypeError", Message: "version must be a string"}
-					}
-					target = s
-				}
-			}
-		}
-		installed, err := m.Install(ctx, target)
-		if err != nil {
-			if errors.Is(err, ErrUnsupportedUpgrade) {
-				return nil, &ipc.RemoteError{Type: "UnsupportedUpgrade", Message: err.Error()}
-			}
-			return nil, &ipc.RemoteError{Type: "ManagementError", Message: err.Error()}
-		}
-		return map[string]any{"version": installed}, nil
-	default:
-		return nil, &ipc.RemoteError{Type: "LookupError", Message: fmt.Sprintf("unknown node.%s", r.Method)}
+	if err := replaceExecutable(stagedPath, targetExe, goos); err != nil {
+		return InstallResult{}, err
 	}
+	return InstallResult{
+		Current:    m.Running,
+		Installed:  target,
+		TargetPath: targetExe,
+	}, nil
 }
 
 func (m *Manager) apiHost() string {
@@ -532,7 +467,6 @@ func (m *Manager) findRelease(ctx context.Context, target string) (githubRelease
 			return rel, nil
 		}
 	}
-	// Fallback to listing releases if the tag endpoint is unavailable or escaped differently.
 	releases, listErr := m.listReleases(ctx)
 	if listErr != nil {
 		if err != nil {
@@ -712,17 +646,24 @@ func extractFromZip(archivePath, binaryName, destDir, baseName string) (string, 
 
 func replaceExecutable(stagedPath, targetExe, goos string) error {
 	if goos == "windows" {
-		oldPath := targetExe + ".old"
-		_ = os.Chmod(oldPath, 0o600)
+		cleanupOldBinaries(targetExe)
+		oldPath := fmt.Sprintf("%s.%d.%d.old", targetExe, os.Getpid(), time.Now().UnixNano())
 		_ = os.Remove(oldPath)
-		_ = os.Chmod(targetExe, 0o600)
-		if err := os.Rename(targetExe, oldPath); err != nil {
-			return fmt.Errorf("rename current executable: %w", err)
+		hadTarget := false
+		if _, err := os.Stat(targetExe); err == nil {
+			hadTarget = true
+			_ = os.Chmod(targetExe, 0o600)
+			if err := os.Rename(targetExe, oldPath); err != nil {
+				return fmt.Errorf("rename current executable: %w", err)
+			}
 		}
 		if err := os.Rename(stagedPath, targetExe); err != nil {
-			_ = os.Rename(oldPath, targetExe)
+			if hadTarget {
+				_ = os.Rename(oldPath, targetExe)
+			}
 			return fmt.Errorf("install replacement executable: %w", err)
 		}
+		_ = os.Remove(oldPath)
 		return nil
 	}
 	mode := os.FileMode(0o755)

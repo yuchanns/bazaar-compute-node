@@ -20,6 +20,8 @@
         <string>{{ xml .EnvironmentFile }}</string>
         <key>BCN_EXECUTABLE</key>
         <string>{{ xml .Executable }}</string>
+        <key>BCN_SYSTEM_SERVICE</key>
+        <string>1</string>
     </dict>
     <key>RunAtLoad</key>
     <true/>

@@ -434,7 +434,7 @@ function AgentLoop:wake(message, connection, runtime, scope, sk)
 			busy_turn = false,
 			idle_remaining_ms = self.idle_timeout_ms,
 			active = nil,
-			upgrade_announced = nil,
+			announced_notices = nil,
 			working_since_ms = nil,
 			working_on = nil,
 			monitor_wake = nil,
@@ -966,50 +966,37 @@ function AgentLoop:establish(loop, runtime, connection, scope)
 	return false
 end
 
-local function ipc_remote_call(service, method)
-	local ok, raw = pcall(bcn.native, ".ipc", "call", service, method, "[]", "", 5000)
-	if not ok or type(raw) ~= "string" then
-		return false, nil
+function AgentLoop:pending_notices(loop)
+	local active = core.notices()
+	if active == nil or #active == 0 then
+		return nil, nil
 	end
-	local dec_ok, resp = pcall(bcn.json.decode, raw)
-	if not dec_ok or type(resp) ~= "table" or resp.kind ~= "result" then
-		return false, nil
-	end
-	local value = resp.value
-	if value == bcn.json.null then
-		return true, nil
-	end
-	return true, value
-end
-
-function AgentLoop:upgrade(loop)
-	local ok, available = ipc_remote_call("node", "available")
-	if not ok or available == nil or available == "" then
-		if ok and (available == nil or available == "") then
-			loop.upgrade_announced = nil
+	local prev = loop.announced_notices
+	local pending = nil
+	local next_announced = {}
+	for i = 1, #active do
+		local item = active[i]
+		local key, text = item.key, item.text
+		next_announced[key] = text
+		if prev == nil or prev[key] ~= text then
+			if pending == nil then
+				pending = { text }
+			else
+				pending[#pending + 1] = text
+			end
 		end
-		return nil, nil
 	end
-	local avail_str = tostring(available)
-	if loop.upgrade_announced == avail_str then
-		return nil, nil
-	end
-	local ok2, installed = ipc_remote_call("node", "version")
-	if not ok2 or installed == nil or installed == "" then
-		return nil, nil
-	end
-	loop.upgrade_announced = avail_str
-	return avail_str, tostring(installed)
+	return pending, next_announced
 end
 
 function AgentLoop:notice(loop, scope)
 	local actor_scope = bcn.actor.is_thread(loop.actor) and loop.actor or nil
 	local summary = self.db(scope, "unread_summary", actor_scope, 100)
 	if summary == nil or type(summary.messages) ~= "table" or #summary.messages == 0 then
-		return nil
+		return nil, nil
 	end
-	local upgrade_version, installed_version = self:upgrade(loop)
-	return core.render_inbox_notice(summary.messages, summary.total, true, upgrade_version, installed_version)
+	local pending_notices, next_announced = self:pending_notices(loop)
+	return core.render_inbox_notice(summary.messages, summary.total, true, pending_notices), next_announced
 end
 
 function AgentLoop:steer(loop, pending)
@@ -1030,12 +1017,12 @@ function AgentLoop:steer(loop, pending)
 	local actor_scope = bcn.actor.is_thread(loop.actor) and loop.actor or nil
 	local summary = self.db(active.scope, "unread_summary", actor_scope, 0)
 	local total = math.max((summary and summary.total) or 0, #fresh)
-	local upgrade_version, installed_version = self:upgrade(loop)
+	local pending_notices, next_announced = self:pending_notices(loop)
 	local msgs = {}
 	for i, item in ipairs(fresh) do
 		msgs[i] = item.message
 	end
-	local text = core.render_inbox_notice(msgs, total, false, upgrade_version, installed_version)
+	local text = core.render_inbox_notice(msgs, total, false, pending_notices)
 	local steer_cap = loop.state.kind ~= "dormant" and loop.state.binding and loop.state.binding.capability or nil
 	local ok, accepted = pcall(bcn.call, active.runtime.address, "steer_turn",
 		active.session, active.turn, text, DEFAULT_TIMEOUT_MS, active.scope)
@@ -1049,6 +1036,7 @@ function AgentLoop:steer(loop, pending)
 		accepted = false
 	end
 	if accepted then
+		loop.announced_notices = next_announced
 		for _, item in ipairs(fresh) do
 			local tid = item.message.thread_id
 			if active.participants[tid] == nil then
@@ -1362,7 +1350,7 @@ end
 function AgentLoop:turn(loop, batch, turn_state)
 	local wakeup = batch[1]
 	local scope = wakeup.scope
-	local text = self:notice(loop, scope)
+	local text, next_announced = self:notice(loop, scope)
 	if text == nil then
 		return
 	end
@@ -1547,6 +1535,7 @@ function AgentLoop:turn(loop, batch, turn_state)
 								active.session = session
 							else
 								stream = candidate
+								loop.announced_notices = next_announced
 								break
 							end
 						end

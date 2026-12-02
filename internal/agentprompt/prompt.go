@@ -135,24 +135,26 @@ type noticeRow struct {
 	latestSeq       int64
 }
 
+// HostNotice is one in-memory host notice piggybacked onto inbox notices.
+type HostNotice struct {
+	Key  string
+	Text string
+}
+
 type inboxNoticeView struct {
-	Distribution            string
 	TotalUnreadCount        int64
 	Rows                    []noticeRow
-	HasUpgrade              bool
-	UpgradeVersion          string
-	InstalledVersion        string
+	Notices                 []string
 	ClosingBracketOnOwnLine bool
 }
 
-// RenderInboxNotice renders 0.3's inbox_notice.tpl with identical grouping, sorting,
-// short message IDs, flags, and optional upgrade offer.
+// RenderInboxNotice renders inbox_notice.tpl with 0.3 grouping, sorting,
+// short message IDs, flags, and optional host-supplied notices.
 func RenderInboxNotice(
 	messages []NoticeMessage,
 	totalUnreadCount int64,
 	closingBracketOnOwnLine bool,
-	upgradeVersion string,
-	installedVersion string,
+	notices []string,
 ) (string, error) {
 	if len(messages) == 0 {
 		return "", errors.New("inbox notice requires at least one changed message")
@@ -213,13 +215,16 @@ func RenderInboxNotice(
 		}
 		return cmp.Compare(a.Target, b.Target)
 	})
+	var filtered []string
+	for _, n := range notices {
+		if s := strings.TrimSpace(n); s != "" {
+			filtered = append(filtered, s)
+		}
+	}
 	return render("inbox_notice.tpl", inboxNoticeView{
-		Distribution:            "bazaar-compute",
 		TotalUnreadCount:        totalUnreadCount,
 		Rows:                    rows,
-		HasUpgrade:              upgradeVersion != "" && installedVersion != "",
-		UpgradeVersion:          upgradeVersion,
-		InstalledVersion:        installedVersion,
+		Notices:                 filtered,
 		ClosingBracketOnOwnLine: closingBracketOnOwnLine,
 	})
 }

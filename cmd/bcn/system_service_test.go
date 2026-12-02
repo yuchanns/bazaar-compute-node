@@ -14,7 +14,7 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
 )
 
-func TestSystemServiceCLIAndForegroundRestart(t *testing.T) {
+func TestSystemServiceCLIAndManagedRestart(t *testing.T) {
 	var out bytes.Buffer
 	cmd := command(&node{home: t.TempDir()})
 	cmd.SetOut(&out)
@@ -29,44 +29,90 @@ func TestSystemServiceCLIAndForegroundRestart(t *testing.T) {
 		}
 	}
 
+	out.Reset()
+	cmd = command(&node{home: t.TempDir()})
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"upgrade", "--help"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	for _, flag := range []string{"--check", "--version", "--prerelease", "--no-restart"} {
+		if !strings.Contains(out.String(), flag) {
+			t.Fatalf("upgrade --help missing %q", flag)
+		}
+	}
+
 	base := ""
 	if runtime.GOOS != "windows" {
 		base = "/tmp"
 	}
-	home, err := os.MkdirTemp(base, "bcn-svc-")
+
+	// Foreground run (BCN_SYSTEM_SERVICE unset) must not expose system-service.restart
+	// so `bcn upgrade` never kills an unmanaged process.
+	t.Setenv("BCN_SYSTEM_SERVICE", "")
+	fgHome, err := os.MkdirTemp(base, "bcn-fg-")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(home) })
+	t.Cleanup(func() { _ = os.RemoveAll(fgHome) })
+	fgCtx, cancelFG := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancelFG()
+	fgDone := make(chan error, 1)
+	go func() { fgDone <- run(fgCtx, &node{home: fgHome}) }()
+	if got := systemservice.WaitUntilReady(fgCtx, fgHome); got != "ready" {
+		cancelFG()
+		t.Fatalf("foreground health = %q, want ready (runErr=%v)", got, <-fgDone)
+	}
+	var re *ipc.RemoteError
+	if _, err := ipc.Call(fgCtx, ipc.Endpoint(fgHome), ipc.Request{Service: "system-service", Method: "restart"}); !errors.As(err, &re) || re.Type != "LookupError" {
+		cancelFG()
+		t.Fatalf("foreground system-service.restart err = %v, want LookupError", err)
+	}
+	if requestSystemServiceRestart(fgCtx, fgHome) {
+		cancelFG()
+		t.Fatal("requestSystemServiceRestart unexpectedly succeeded on foreground node")
+	}
+	if got := systemservice.Health(fgCtx, fgHome); got != "ready" {
+		cancelFG()
+		t.Fatalf("foreground health after restart attempt = %q, want ready", got)
+	}
+	cancelFG()
+	if err := <-fgDone; err != nil {
+		t.Fatalf("foreground run returned error: %v", err)
+	}
+
+	// Managed run (BCN_SYSTEM_SERVICE=1) exposes system-service.restart and exits cleanly.
+	t.Setenv("BCN_SYSTEM_SERVICE", "1")
+	svcHome, err := os.MkdirTemp(base, "bcn-svc-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(svcHome) })
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if got := systemservice.Health(ctx, home); got != "unreachable" {
+	if got := systemservice.Health(ctx, svcHome); got != "unreachable" {
 		t.Fatalf("health before start = %q, want unreachable", got)
 	}
 
 	runErr := make(chan error, 1)
-	go func() { runErr <- run(ctx, &node{home: home}) }()
+	go func() { runErr <- run(ctx, &node{home: svcHome}) }()
 
 	waitCtx, cancelWait := context.WithTimeout(ctx, 15*time.Second)
 	defer cancelWait()
-	if got := systemservice.WaitUntilReady(waitCtx, home); got != "ready" {
+	if got := systemservice.WaitUntilReady(waitCtx, svcHome); got != "ready" {
 		cancel()
 		t.Fatalf("health after start = %q, want ready (runErr=%v)", got, <-runErr)
 	}
 
-	var re *ipc.RemoteError
-	if gotVer, err := ipc.Call(ctx, ipc.Endpoint(home), ipc.Request{Service: "node", Method: "version"}); err != nil || gotVer != version {
-		cancel()
-		t.Fatalf("node.version = %v err=%v, want %q", gotVer, err, version)
-	}
-	if _, err := ipc.Call(ctx, ipc.Endpoint(home), ipc.Request{Service: "system-service", Method: "nope"}); !errors.As(err, &re) || re.Type != "LookupError" {
+	if _, err := ipc.Call(ctx, ipc.Endpoint(svcHome), ipc.Request{Service: "system-service", Method: "nope"}); !errors.As(err, &re) || re.Type != "LookupError" {
 		cancel()
 		t.Fatalf("unknown method err = %v, want LookupError", err)
 	}
-	if _, err := ipc.Call(ctx, ipc.Endpoint(home), ipc.Request{Service: "system-service", Method: "restart"}); err != nil {
+	if !requestSystemServiceRestart(ctx, svcHome) {
 		cancel()
-		t.Fatalf("system-service.restart failed: %v", err)
+		t.Fatal("requestSystemServiceRestart failed on managed node")
 	}
 	select {
 	case err := <-runErr:
@@ -75,6 +121,6 @@ func TestSystemServiceCLIAndForegroundRestart(t *testing.T) {
 		}
 	case <-time.After(15 * time.Second):
 		cancel()
-		t.Fatal("foreground bcn run did not exit after system-service.restart")
+		t.Fatal("managed bcn run did not exit after system-service.restart")
 	}
 }
