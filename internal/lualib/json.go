@@ -58,7 +58,7 @@ type field struct {
 // classifyTable applies the single bcn.json table rule shared by MarshalJSON and ToGo:
 // an array-marked table, or a non-empty table whose keys are exactly 1..n, is an array;
 // any other table is an object with stringified keys.
-func classifyTable(s *moelua.State, tbl *moelua.Table) (fields []field, asArray bool, arrLen int64, err error) {
+func classifyTable(s *moelua.State, tbl *moelua.Table, op string) (fields []field, asArray bool, arrLen int64, err error) {
 	n := tbl.Len()
 	if isArray(s, tbl) {
 		return nil, true, n, nil
@@ -77,7 +77,7 @@ func classifyTable(s *moelua.State, tbl *moelua.Table) (fields []field, asArray 
 			}
 			key = strconv.FormatInt(idx, 10)
 		default:
-			return fmt.Errorf("bcn.json.encode: cannot use a %s as an object key", k.TypeName())
+			return fmt.Errorf("%s: cannot use a %s as an object key", op, k.TypeName())
 		}
 		fields = append(fields, field{key, val})
 		return nil
@@ -92,7 +92,7 @@ func classifyTable(s *moelua.State, tbl *moelua.Table) (fields []field, asArray 
 		slices.SortFunc(fields, func(a, b field) int { return cmp.Compare(a.key, b.key) })
 		for i := 1; i < len(fields); i++ {
 			if fields[i].key == fields[i-1].key {
-				return nil, false, 0, fmt.Errorf("bcn.json.encode: duplicate object key %q", fields[i].key)
+				return nil, false, 0, fmt.Errorf("%s: duplicate object key %q", op, fields[i].key)
 			}
 		}
 	}
@@ -102,7 +102,7 @@ func classifyTable(s *moelua.State, tbl *moelua.Table) (fields []field, asArray 
 // table encodes an array-marked table, or one whose keys are exactly 1..n, as an
 // array; any other table as an object with sorted keys.
 func (j luaJSON) table(enc *jsontext.Encoder, tbl *moelua.Table) error {
-	fields, asArray, n, err := classifyTable(j.s, tbl)
+	fields, asArray, n, err := classifyTable(j.s, tbl, "bcn.json.encode")
 	if err != nil {
 		return err
 	}
@@ -242,12 +242,12 @@ func (j *luaJSON) object(dec *jsontext.Decoder) error {
 // float64, string, []any, map[string]any) using the exact bcn.json rules shared with
 // MarshalJSON (array-marked tables, bcn.json.null, 1..n sequences, max depth 64).
 func ToGo(s *moelua.State, v moelua.Value) (any, error) {
-	return toGo(s, v, 0)
+	return toGo(s, v, 0, "bcn.json.encode", false)
 }
 
-func toGo(s *moelua.State, v moelua.Value, depth int) (any, error) {
+func toGo(s *moelua.State, v moelua.Value, depth int, op string, allowNonFinite bool) (any, error) {
 	if depth > maxJSONDepth {
-		return nil, errors.New("bcn.json.encode: nesting too deep")
+		return nil, fmt.Errorf("%s: nesting too deep", op)
 	}
 	switch {
 	case v.IsNil(), IsNull(s, v):
@@ -258,8 +258,8 @@ func toGo(s *moelua.State, v moelua.Value, depth int) (any, error) {
 		return v.Int(), nil
 	case v.IsFloat():
 		f := v.Float()
-		if math.IsNaN(f) || math.IsInf(f, 0) {
-			return nil, fmt.Errorf("bcn.json.encode: %v is not a JSON number", f)
+		if !allowNonFinite && (math.IsNaN(f) || math.IsInf(f, 0)) {
+			return nil, fmt.Errorf("%s: %v is not a JSON number", op, f)
 		}
 		return f, nil
 	case v.IsString():
@@ -267,14 +267,14 @@ func toGo(s *moelua.State, v moelua.Value, depth int) (any, error) {
 		return str, nil
 	case v.IsTable():
 		tbl := s.TableOf(v)
-		fields, asArray, n, err := classifyTable(s, tbl)
+		fields, asArray, n, err := classifyTable(s, tbl, op)
 		if err != nil {
 			return nil, err
 		}
 		if asArray {
 			out := make([]any, n)
 			for i := int64(1); i <= n; i++ {
-				item, err := toGo(s, tbl.GetInt(i), depth+1)
+				item, err := toGo(s, tbl.GetInt(i), depth+1, op, allowNonFinite)
 				if err != nil {
 					return nil, err
 				}
@@ -284,7 +284,7 @@ func toGo(s *moelua.State, v moelua.Value, depth int) (any, error) {
 		}
 		out := make(map[string]any, len(fields))
 		for _, f := range fields {
-			item, err := toGo(s, f.val, depth+1)
+			item, err := toGo(s, f.val, depth+1, op, allowNonFinite)
 			if err != nil {
 				return nil, err
 			}
@@ -292,7 +292,7 @@ func toGo(s *moelua.State, v moelua.Value, depth int) (any, error) {
 		}
 		return out, nil
 	}
-	return nil, fmt.Errorf("bcn.json.encode: cannot encode a %s", v.TypeName())
+	return nil, fmt.Errorf("%s: cannot encode a %s", op, v.TypeName())
 }
 
 // Int64Numbers is an encoding/json/v2 option that decodes integral JSON numbers

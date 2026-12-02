@@ -22,11 +22,17 @@ local content_type = bcn.mime.type("photo.jpeg")
 local extension = bcn.mime.extension("image/jpeg") -- .jpg
 local header = bcn.mime.parse("attachment; filename*=UTF-8''photo.jpeg")
 -- header.type, header.parameters.filename
+local doc = bcn.yaml.decode("name: demo # comment\ntags: []\n")
+local text = bcn.yaml.encode(doc)
 ```
 
 Base64 variants: `standard`, `raw` (unpadded standard alphabet), `url` (padded URL
-alphabet), `rawurl`. Decode errors, invalid queries and invalid RFC 3339 timestamps
-raise Lua errors. MIME lookup returns an empty string for unknown types/extensions.
+alphabet), `rawurl`. Decode errors, invalid queries, invalid YAML and invalid RFC 3339 timestamps
+raise Lua errors. `bcn.yaml.decode` parses a single YAML document into Lua tables
+(array-marked for sequences, `bcn.yaml.null` / `bcn.json.null` for null scalars, `nil` for an empty document);
+`bcn.yaml.encode` serializes Lua values using the same table, `bcn.yaml.array()` and
+`bcn.yaml.null` rules as `bcn.json.encode` (`bcn.yaml.null == bcn.json.null`).
+MIME lookup returns an empty string for unknown types/extensions.
 URL parsing returns `scheme`, `host`, `hostname`, `port`, decoded `path`,
 `raw_query` and decoded `fragment`. Query encoding accepts strings or string lists.
 `bcn.constant_time_equal(a, b)` is also exported.
@@ -203,4 +209,5 @@ Library references: [Go standard library](https://pkg.go.dev/std),
 [Google protobuf](https://pkg.go.dev/google.golang.org/protobuf),
 [go-i18n](https://pkg.go.dev/github.com/nicksnyder/go-i18n/v2/i18n),
 [go-locale](https://pkg.go.dev/github.com/jeandeaual/go-locale),
-[crypt2go padding](https://pkg.go.dev/github.com/andreburgaud/crypt2go/padding).
+[crypt2go padding](https://pkg.go.dev/github.com/andreburgaud/crypt2go/padding),
+[yaml/v3](https://pkg.go.dev/go.yaml.in/yaml/v3).

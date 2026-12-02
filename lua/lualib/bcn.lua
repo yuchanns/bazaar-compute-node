@@ -11,6 +11,7 @@ local MAX_DELAY_MS = (0x7fffffff - 1) * 10
 
 local bcn = {
 	json = core.json,
+	yaml = core.yaml,
 	base64 = core.base64,
 	url = core.url,
 	mime = core.mime,

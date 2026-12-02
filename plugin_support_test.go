@@ -36,6 +36,10 @@ bcn.start({
   assert(bcn.url.query_decode("x=%FF%00").x[1] == string.char(255, 0))
   assert(bcn.mime.extension("image/jpeg; charset=binary") == ".jpg")
   assert(bcn.time.parse("1970-01-01T08:00:00.123+08:00") == 123)
+  local doc = bcn.yaml.decode("name: demo # comment\ndescription: |\n  first\n\n  second\ntags: []\n")
+  assert(doc.name == "demo" and doc.description == "first\n\nsecond\n" and bcn.json.encode(doc.tags) == "[]")
+  local rt = bcn.yaml.decode(bcn.yaml.encode(doc))
+  assert(rt.name == "demo" and rt.description == "first\n\nsecond\n" and bcn.json.encode(rt.tags) == "[]")
 
   return true
  end,
