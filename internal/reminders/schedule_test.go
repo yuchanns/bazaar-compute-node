@@ -1,0 +1,215 @@
+package reminders
+
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+func strPtr(s string) *string { return &s }
+func intPtr(v int64) *int64   { return &v }
+
+func TestParseDuration(t *testing.T) {
+	cases := []struct {
+		in   string
+		ms   int64
+		want string
+	}{
+		{"1m", 60_000, "1m"},
+		{"05m", 300_000, "5m"},
+		{"2h", 7_200_000, "2h"},
+		{"1d", 86_400_000, "1d"},
+	}
+	for _, tc := range cases {
+		got, err := ParseDuration(tc.in)
+		if err != nil {
+			t.Fatalf("ParseDuration(%q): %v", tc.in, err)
+		}
+		if got.Milliseconds != tc.ms || got.Canonical != tc.want {
+			t.Fatalf("ParseDuration(%q) = %+v, want {%d %q}", tc.in, got, tc.ms, tc.want)
+		}
+	}
+	for _, bad := range []string{"", "0m", "0h", "0d", "10s", "-5m", "abc", "9999999999999999999d"} {
+		if _, err := ParseDuration(bad); err == nil {
+			t.Fatalf("ParseDuration(%q) succeeded, want error", bad)
+		}
+	}
+}
+
+func TestParseRepeatRule(t *testing.T) {
+	cases := []struct {
+		in   string
+		kind RecurrenceKind
+		want string
+	}{
+		{"every:15m", RecurrenceEvery, "every:15m"},
+		{"every:02h", RecurrenceEvery, "every:2h"},
+		{"every:1d", RecurrenceEvery, "every:1d"},
+		{"daily@09:00", RecurrenceDaily, "daily@09:00"},
+		{"daily@23:59", RecurrenceDaily, "daily@23:59"},
+		{"weekly:fri,mon,fri@09:30", RecurrenceWeekly, "weekly:mon,fri@09:30"},
+		{"weekly:sun,wed@00:00", RecurrenceWeekly, "weekly:wed,sun@00:00"},
+	}
+	for _, tc := range cases {
+		got, err := ParseRepeatRule(tc.in)
+		if err != nil {
+			t.Fatalf("ParseRepeatRule(%q): %v", tc.in, err)
+		}
+		if got.Kind != tc.kind || got.Canonical != tc.want {
+			t.Fatalf("ParseRepeatRule(%q) = %+v, want {%s %q}", tc.in, got, tc.kind, tc.want)
+		}
+	}
+	for _, bad := range []string{
+		"", "every:0m", "every:10s", "daily@24:00", "daily@09:60", "daily@9:00",
+		"weekly:funday@09:00", "weekly:@09:00", "weekly:MON@09:00", "hourly",
+	} {
+		if _, err := ParseRepeatRule(bad); err == nil {
+			t.Fatalf("ParseRepeatRule(%q) succeeded, want error", bad)
+		}
+	}
+}
+
+func TestCanonicalTimezone(t *testing.T) {
+	if tz, err := CanonicalTimezone(nil); err != nil || tz != "UTC" {
+		t.Fatalf("CanonicalTimezone(nil) = %q, %v", tz, err)
+	}
+	for _, valid := range []string{"UTC", "Asia/Shanghai", "America/New_York", "Europe/London"} {
+		if tz, err := CanonicalTimezone(strPtr(valid)); err != nil || tz != valid {
+			t.Fatalf("CanonicalTimezone(%q) = %q, %v", valid, tz, err)
+		}
+	}
+	for _, bad := range []string{"", "Local", "Mars/Olympus", "/etc/localtime", "../UTC", `America\New_York`} {
+		if _, err := CanonicalTimezone(strPtr(bad)); err == nil {
+			t.Fatalf("CanonicalTimezone(%q) succeeded, want error", bad)
+		}
+	}
+}
+
+func TestParseFireAtAndFormat(t *testing.T) {
+	ms, err := ParseFireAt("2026-12-01T10:30:00.123Z")
+	if err != nil {
+		t.Fatalf("ParseFireAt: %v", err)
+	}
+	if got := FormatUTCTimestamp(ms); got != "2026-12-01T10:30:00.123Z" {
+		t.Fatalf("FormatUTCTimestamp = %q", got)
+	}
+	msOffset, err := ParseFireAt("2026-12-01T18:30:00+08:00")
+	if err != nil {
+		t.Fatalf("ParseFireAt(+08:00): %v", err)
+	}
+	if got := FormatUTCTimestamp(msOffset); got != "2026-12-01T10:30:00.000Z" {
+		t.Fatalf("FormatUTCTimestamp(offset) = %q", got)
+	}
+	msCompact, err := ParseFireAt("2026-12-01T18:30+0800")
+	if err != nil || msCompact != msOffset {
+		t.Fatalf("ParseFireAt(compact) = %d, %v (want %d)", msCompact, err, msOffset)
+	}
+	if _, err := ParseFireAt("2026-12-01T10:30:00"); err == nil || !strings.Contains(err.Error(), "explicit UTC offset") {
+		t.Fatalf("naive ParseFireAt err = %v, want explicit UTC offset error", err)
+	}
+	if _, err := ParseFireAt("2026-12-01 10:30:00Z"); err == nil {
+		t.Fatalf("space-separated ParseFireAt succeeded, want error")
+	}
+}
+
+func TestCalendarRecurrenceDST(t *testing.T) {
+	// 1. America/New_York spring-forward gap on 2026-03-08 (02:00 EST -> 03:00 EDT).
+	// Scheduling daily@02:30 just before the gap must advance minute-by-minute to 03:00 EDT (07:00Z).
+	beforeGap := time.Date(2026, 3, 8, 6, 30, 0, 0, time.UTC).UnixMilli() // 01:30 EST
+	nextMs, err := NextRecurrenceMs(beforeGap, "daily@02:30", "America/New_York")
+	if err != nil {
+		t.Fatalf("spring-forward NextRecurrenceMs: %v", err)
+	}
+	if got := FormatUTCTimestamp(nextMs); got != "2026-03-08T07:00:00.000Z" {
+		t.Fatalf("spring-forward slot = %q, want 2026-03-08T07:00:00.000Z", got)
+	}
+
+	// 2. America/New_York fall-back fold on 2026-11-01 (02:00 EDT -> 01:00 EST).
+	// 01:30 occurs twice: 05:30Z (EDT, fold=0) and 06:30Z (EST, fold=1).
+	// 0.3 resolves fold=0 (05:30Z).
+	beforeFold := time.Date(2026, 11, 1, 5, 0, 0, 0, time.UTC).UnixMilli() // 01:00 EDT
+	nextMs, err = NextRecurrenceMs(beforeFold, "daily@01:30", "America/New_York")
+	if err != nil {
+		t.Fatalf("fall-back NextRecurrenceMs: %v", err)
+	}
+	if got := FormatUTCTimestamp(nextMs); got != "2026-11-01T05:30:00.000Z" {
+		t.Fatalf("fall-back slot = %q, want 2026-11-01T05:30:00.000Z (fold=0)", got)
+	}
+
+	// Next recurrence after 05:30Z moves to next day's 01:30 EST (06:30Z on Nov 2).
+	afterFold, err := NextRecurrenceMs(nextMs, "daily@01:30", "America/New_York")
+	if err != nil {
+		t.Fatalf("post-fold NextRecurrenceMs: %v", err)
+	}
+	if got := FormatUTCTimestamp(afterFold); got != "2026-11-02T06:30:00.000Z" {
+		t.Fatalf("post-fold next slot = %q, want 2026-11-02T06:30:00.000Z", got)
+	}
+
+	// 3. Weekly recurrence wrapping across Sunday -> Monday in Asia/Shanghai (+08:00).
+	// 2026-12-04 is Friday; at 10:00+08:00, weekly:mon,fri@09:00 must land on Mon 2026-12-07 09:00+08:00 (01:00Z).
+	friLate := time.Date(2026, 12, 4, 2, 0, 0, 0, time.UTC).UnixMilli() // 10:00+08:00
+	nextWeekly, err := NextRecurrenceMs(friLate, "weekly:fri,mon@09:00", "Asia/Shanghai")
+	if err != nil {
+		t.Fatalf("weekly NextRecurrenceMs: %v", err)
+	}
+	if got := FormatUTCTimestamp(nextWeekly); got != "2026-12-07T01:00:00.000Z" {
+		t.Fatalf("weekly slot = %q, want 2026-12-07T01:00:00.000Z", got)
+	}
+}
+
+func TestResolveScheduleAndHelpers(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC).UnixMilli()
+	sched, err := ResolveSchedule(now, intPtr(60), nil, nil, nil)
+	if err != nil || sched.NextFireAtMs != now+60_000 || sched.RepeatRule != nil || sched.Timezone != "UTC" {
+		t.Fatalf("delay schedule = %+v, %v", sched, err)
+	}
+	if _, err := ResolveSchedule(now, intPtr(60), strPtr("2026-12-01T11:00:00Z"), nil, nil); err == nil {
+		t.Fatal("delay+fire_at should conflict")
+	}
+	if _, err := ResolveSchedule(now, nil, nil, nil, nil); err == nil {
+		t.Fatal("empty schedule should fail")
+	}
+	if _, err := ResolveSchedule(now, nil, strPtr("2026-12-01T09:00:00Z"), nil, nil); err == nil {
+		t.Fatal("past fire_at should fail")
+	}
+
+	// Canonical UUID check
+	u, err := CanonicalIDReference("019A1B2C-3D4E-7F00-8000-0123456789AB")
+	if err != nil || u != "019a1b2c-3d4e-7f00-8000-0123456789ab" {
+		t.Fatalf("CanonicalIDReference = %q, %v", u, err)
+	}
+	for _, bad := range []string{"", "not-a-uuid", "019a1b2c3d4e7f0080000123456789ab", "{019a1b2c-3d4e-7f00-8000-0123456789ab}"} {
+		if _, err := CanonicalIDReference(bad); err == nil {
+			t.Fatalf("CanonicalIDReference(%q) succeeded, want error", bad)
+		}
+	}
+
+	// Title validation & fire body rendering (no HTML escaping, non-ASCII preserved)
+	if err := ValidateTitle("确认 <讲师> & \"资料\""); err != nil {
+		t.Fatalf("ValidateTitle valid: %v", err)
+	}
+	for _, bad := range []string{"", "line1\nline2", "tab\there", "null\x00byte"} {
+		if err := ValidateTitle(bad); err == nil {
+			t.Fatalf("ValidateTitle(%q) succeeded, want error", bad)
+		}
+	}
+
+	oneTime, err := RenderFireBody(u, `确认 <讲师> & "资料"`, nil, "dm:sess-1", nil)
+	if err != nil {
+		t.Fatalf("RenderFireBody one-time: %v", err)
+	}
+	wantOne := `🔔 Reminder #019a1b2c (one-time) — dm:sess-1 — "确认 <讲师> & \"资料\""`
+	if oneTime != wantOne {
+		t.Fatalf("one-time body =\n%q\nwant:\n%q", oneTime, wantOne)
+	}
+
+	nextAt := now + 60_000
+	recurring, err := RenderFireBody(u, "继续跟进", strPtr("every:1m"), "group:sess-2", &nextAt)
+	if err != nil {
+		t.Fatalf("RenderFireBody recurring: %v", err)
+	}
+	wantRec := "🔔 Reminder #019a1b2c (recurring · every:1m) — group:sess-2 — \"继续跟进\"\nNext iteration: 2026-12-01T10:01:00.000Z"
+	if recurring != wantRec {
+		t.Fatalf("recurring body =\n%q\nwant:\n%q", recurring, wantRec)
+	}
+}

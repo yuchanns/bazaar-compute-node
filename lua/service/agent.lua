@@ -2,18 +2,24 @@
 local bcn = require "bcn"
 local channels = require "agent.channels"
 local messages = require "agent.messages"
+local reminders = require "agent.reminders"
 
 local id = ...
 local self = bcn.actor.agent(id)
 local config
 local agent
 local msg_service
+local rem_service
 local wrapper_mode
 
 -- db runs a storage operation as the agent, in the databases the channel metadata
 -- scope resolves to, or the default one when scope is nil.
 local function db(scope, name, ...)
 	return bcn.db.messages[name](scope, self, config.name, ...)
+end
+
+local function rem_db(scope, name, ...)
+	return bcn.db.reminders[name](scope, ...)
 end
 
 -- each thread's operations run in arrival order, as 0.3's per-thread locks keep them
@@ -94,6 +100,9 @@ bcn.quit = function()
 	if msg_service then
 		msg_service:stop()
 	end
+	if rem_service then
+		rem_service:stop()
+	end
 	if config and config.workspace and wrapper_mode ~= nil then
 		pcall(bcn.native, ".bcc", "wrapper.remove", config.workspace)
 		wrapper_mode = nil
@@ -111,6 +120,7 @@ bcn.start({
 			local info = { id = id, name = values.name, mode = values.mode, workspace = values.workspace }
 			agent = channels.new(info, db)
 			msg_service = messages.new(info, db, agent)
+			rem_service = reminders.new(info, db, rem_db, agent, msg_service)
 		else
 			agent.agent.name = values.name
 			agent.agent.mode = values.mode
@@ -126,9 +136,20 @@ bcn.start({
 	messages_request = function(payload)
 		return msg_service:dispatch(payload)
 	end,
+	-- reminder_request handles bcc reminder commands routed via .supervisor
 	reminder_request = function(payload)
-		local resource = type(payload) == "table" and payload.resource or "reminder"
-		return { ok = false, code = "UNKNOWN_RESOURCE", error = "unsupported command resource: " .. tostring(resource) }
+		return rem_service:dispatch(payload)
+	end,
+	-- reminder_due is dispatched by .reminder when scheduled reminders reach their fire instant
+	reminder_due = function(snapshots, scope)
+		return rem_service:handle_due(snapshots, scope)
+	end,
+	-- recover_unread is dispatched at startup for threads with unread notifying messages
+	recover_unread = function(message, scope)
+		if agent and type(message) == "table" and type(message.thread_id) == "string" then
+			agent:remember_scope(bcn.actor.thread(message.thread_id), scope)
+			pcall(agent.wake, message, nil)
+		end
 	end,
 	-- bind_session / unbind_session track active runtime sessions for bcc verification
 	bind_session = function(actor, binding)

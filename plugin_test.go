@@ -104,6 +104,7 @@ func pluginNode(t *testing.T, plugins ...Plugin) *Node {
 	t.Cleanup(func() { cancel(); _ = node.Close() })
 	go func() { _ = node.Run(ctx) }()
 	waitFor(t, func() bool { _, err := nodeCall(t, node, ".plugins", "stop", "none"); return err == nil })
+	waitFor(t, func() bool { res, err := nodeCall(t, node, ".bcn", "ping"); return err == nil && len(res) == 1 && res[0] == "pong" })
 	return node
 }
 

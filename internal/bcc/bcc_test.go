@@ -193,3 +193,146 @@ func TestWrapperTemplates(t *testing.T) {
 		t.Fatalf("windows ps = %q", ps)
 	}
 }
+
+func TestFormatReminderTemplates(t *testing.T) {
+	tNext := time.Date(2026, 12, 1, 10, 0, 0, 500_000_000, time.UTC).UnixMilli()
+	tFired := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC).UnixMilli()
+	tCanceled := time.Date(2026, 12, 1, 9, 30, 0, 0, time.UTC).UnixMilli()
+
+	schedOne := FormatReminderSchedule(map[string]any{
+		"reminder": map[string]any{
+			"reminder_id":     "019a1b2c-3d4e-7f00-8000-000000000001",
+			"title":           `确认 <讲师> & "介绍"`,
+			"next_fire_at_ms": tNext,
+		},
+	})
+	wantSchedOne := "Reminder scheduled: #019a1b2c-3d4e-7f00-8000-000000000001 (one-time) \"确认 <讲师> & \\\"介绍\\\"\"\nNext: 2026-12-01T10:00:00.500Z"
+	if schedOne != wantSchedOne {
+		t.Fatalf("schedOne =\n%q\nwant:\n%q", schedOne, wantSchedOne)
+	}
+
+	schedRec := FormatReminderSchedule(map[string]any{
+		"reminder": map[string]any{
+			"reminder_id":     "019a1b2c-3d4e-7f00-8000-000000000002",
+			"repeat_rule":     "daily@09:00",
+			"title":           "standup",
+			"next_fire_at_ms": tNext,
+		},
+	})
+	wantSchedRec := "Reminder scheduled: #019a1b2c-3d4e-7f00-8000-000000000002 (daily@09:00) \"standup\"\nNext: 2026-12-01T10:00:00.500Z"
+	if schedRec != wantSchedRec {
+		t.Fatalf("schedRec =\n%q\nwant:\n%q", schedRec, wantSchedRec)
+	}
+
+	if got := FormatReminderList(map[string]any{"reminders": []any{}}); got != "No reminders." {
+		t.Fatalf("empty list = %q", got)
+	}
+
+	listed := FormatReminderList(map[string]any{
+		"reminders": []any{
+			map[string]any{
+				"reminder_id":       "r1",
+				"state":             "scheduled",
+				"repeat_rule":       "every:15m",
+				"next_fire_at_ms":   tNext,
+				"title":             "check CI",
+				"anchor_message_id": "a1",
+			},
+			map[string]any{
+				"reminder_id":       "r2",
+				"state":             "fired",
+				"last_fired_at_ms":  tFired,
+				"title":             "one-shot",
+				"anchor_message_id": "a2",
+			},
+			map[string]any{
+				"reminder_id":       "r3",
+				"state":             "canceled",
+				"repeat_rule":       "daily@09:00",
+				"canceled_at_ms":    tCanceled,
+				"title":             "retired",
+				"anchor_message_id": "a3",
+			},
+		},
+	})
+	wantList := strings.Join([]string{
+		`#r1 [scheduled] (every:15m) next=2026-12-01T10:00:00.500Z "check CI" anchor=a1`,
+		`#r2 [fired] (one-time) fired_at=2026-12-01T09:00:00.000Z "one-shot" anchor=a2`,
+		`#r3 [canceled] (daily@09:00) canceled_at=2026-12-01T09:30:00.000Z "retired" anchor=a3`,
+	}, "\n")
+	if listed != wantList {
+		t.Fatalf("listed =\n%q\nwant:\n%q", listed, wantList)
+	}
+
+	if got := FormatReminderSnooze(map[string]any{"reminder": map[string]any{"reminder_id": "r1", "next_fire_at_ms": tNext}}); got != "Reminder snoozed: #r1\nNext: 2026-12-01T10:00:00.500Z" {
+		t.Fatalf("snooze = %q", got)
+	}
+	if got := FormatReminderUpdate(map[string]any{"reminder": map[string]any{"reminder_id": "r1", "next_fire_at_ms": tNext}}); got != "Reminder updated: #r1\nNext: 2026-12-01T10:00:00.500Z" {
+		t.Fatalf("update = %q", got)
+	}
+	if got := FormatReminderCancel(map[string]any{"reminder": map[string]any{"reminder_id": "r1"}}); got != "Reminder canceled: #r1" {
+		t.Fatalf("cancel = %q", got)
+	}
+}
+
+func TestReminderCLIRequestPayloads(t *testing.T) {
+	env := map[string]string{
+		"BCN_ENDPOINT":           "/tmp/test.sock",
+		"BCN_AGENT_ID":           "a1",
+		"BCN_AGENT_MODE":         "session",
+		"BCN_ACTOR_ID":           "t1",
+		"BCN_RUNTIME_SESSION_ID": "s1",
+		"BCN_COMMAND_CAPABILITY": "c1",
+	}
+	var gotService, gotMethod string
+	var gotReq map[string]any
+	invoke := func(_ context.Context, service, method string, args ...any) (any, error) {
+		gotService, gotMethod = service, method
+		gotReq = args[0].(map[string]any)
+		return map[string]any{
+			"ok": true,
+			"result": map[string]any{
+				"reminder": map[string]any{
+					"reminder_id":     "019a1b2c-3d4e-7f00-8000-000000000001",
+					"title":           "ping",
+					"repeat_rule":     "daily@09:00",
+					"next_fire_at_ms": int64(1796119200000),
+				},
+			},
+		}, nil
+	}
+
+	out := Run(context.Background(), Invocation{
+		Args: []string{"reminder", "schedule", "--title", "ping", "--repeat", "daily@09:00", "--tz", "Asia/Shanghai", "--message-id", "m1"},
+		Env:  env,
+	}, invoke)
+	if out.ExitCode != 0 || gotService != "reminder" || gotMethod != "request" {
+		t.Fatalf("schedule: out=%+v svc=%q method=%q", out, gotService, gotMethod)
+	}
+	if gotReq["command"] != "schedule" || gotReq["repeat_rule"] != "daily@09:00" || gotReq["timezone"] != "Asia/Shanghai" {
+		t.Fatalf("schedule req = %#v", gotReq)
+	}
+	if _, hasDelay := gotReq["delay_seconds"]; hasDelay {
+		t.Fatalf("unset --delay-seconds should be omitted from payload: %#v", gotReq)
+	}
+
+	out = Run(context.Background(), Invocation{
+		Args: []string{"reminder", "update", "--id", "r1", "--in", "15m"},
+		Env:  env,
+	}, invoke)
+	if out.ExitCode != 0 || gotReq["command"] != "update" || gotReq["in"] != "15m" || gotReq["reminder_id"] != "r1" {
+		t.Fatalf("update: out=%+v req=%#v", out, gotReq)
+	}
+	if _, hasTitle := gotReq["title"]; hasTitle {
+		t.Fatalf("unset --title should be omitted from update payload: %#v", gotReq)
+	}
+
+	// Non-integer --delay-seconds is a usage error (exit 2).
+	bad := Run(context.Background(), Invocation{
+		Args: []string{"reminder", "schedule", "--delay-seconds", "nope"},
+		Env:  env,
+	}, invoke)
+	if bad.ExitCode != 2 {
+		t.Fatalf("bad delay-seconds = %+v, want exit 2", bad)
+	}
+}
