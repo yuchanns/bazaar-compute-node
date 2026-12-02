@@ -2,6 +2,7 @@ package hostio
 
 import (
 	"os/exec"
+	"sync"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -9,7 +10,10 @@ import (
 
 // tree is a job object that kills every process in it once closed; the child starts
 // suspended and joins the job before it runs, as 0.3's harnesses do.
-type tree struct{ job windows.Handle }
+type tree struct {
+	job  windows.Handle
+	once sync.Once
+}
 
 var resume = windows.NewLazySystemDLL("ntdll.dll").NewProc("NtResumeProcess")
 
@@ -47,6 +51,10 @@ func adopt(cmd *exec.Cmd) (*tree, error) {
 	return &tree{job: job}, nil
 }
 
-func (t *tree) end() {
-	windows.CloseHandle(t.job)
+func (t *tree) snapshot() {}
+
+func (t *tree) terminate(_ bool) {
+	t.once.Do(func() {
+		windows.CloseHandle(t.job)
+	})
 }

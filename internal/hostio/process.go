@@ -19,11 +19,14 @@ type proc struct {
 	cmd   *exec.Cmd
 	stdin io.WriteCloser
 	tree  *tree
-	once  sync.Once
 }
 
 func (p *proc) end() {
-	p.once.Do(func() { p.tree.end() })
+	p.tree.terminate(false)
+}
+
+func (p *proc) endAfterExit() {
+	p.tree.terminate(true)
 }
 
 // spawn({command, args, dir, env}) starts command, a bare executable name found on
@@ -109,7 +112,7 @@ func (s *service) spawn(c caller, session int32, args []any) {
 		return
 	}
 	p := &proc{cmd: cmd, stdin: stdin, tree: t}
-	id := s.open(c, p.end)
+	id := s.open(c, func() { s.runCleanup(p.end) })
 	s.procs[id] = p
 	s.reply(c.source, session, []any{id}, nil)
 
@@ -145,7 +148,7 @@ func (s *service) spawn(c caller, session int32, args []any) {
 		}
 		// Terminate remaining descendants once the direct child exits so inherited
 		// stdout/stderr write ends close and the stream readers reach EOF cleanly.
-		p.end()
+		p.endAfterExit()
 		lines.Wait()
 		_ = stdoutR.Close()
 		_ = stderrR.Close()
@@ -187,19 +190,28 @@ func (s *service) write(c caller, session int32, args []any) {
 
 func (s *service) closeStdin(c caller, session int32, args []any) {
 	p, err := s.proc(c, args)
-	if err == nil {
-		err = p.stdin.Close()
+	if err != nil {
+		s.reply(c.source, session, nil, err)
+		return
 	}
-	s.reply(c.source, session, nil, err)
+	s.runCleanup(func() {
+		p.tree.snapshot()
+		err := p.stdin.Close()
+		s.reply(c.source, session, nil, err)
+	})
 }
 
 // kill(id) ends the process and everything it started; exit still follows.
 func (s *service) kill(c caller, session int32, args []any) {
 	p, err := s.proc(c, args)
-	if err == nil {
-		p.end()
+	if err != nil {
+		s.reply(c.source, session, nil, err)
+		return
 	}
-	s.reply(c.source, session, nil, err)
+	s.runCleanup(func() {
+		p.end()
+		s.reply(c.source, session, nil, nil)
+	})
 }
 
 // within resolves dir against workspace; an empty dir is the workspace itself.

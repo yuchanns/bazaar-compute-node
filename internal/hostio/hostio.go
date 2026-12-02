@@ -51,6 +51,7 @@ type service struct {
 	procs     map[int64]*proc
 	sockets   map[int64]*socket
 	clients   map[uint32]*ownerClient
+	cleanupWG sync.WaitGroup
 	next      int64
 }
 
@@ -260,10 +261,15 @@ func (s *service) reply(dest uint32, session int32, out []any, err error) {
 	s.node.Send(nil, s.handle, dest, runtime.PTypeResponse, session, data)
 }
 
+func (s *service) runCleanup(fn func()) {
+	s.cleanupWG.Go(fn)
+}
+
 func (s *service) Signal(*runtime.Actor, int) {}
 
 func (s *service) Close(*runtime.Actor) {
 	for owner := range s.owners {
 		s.exited(owner)
 	}
+	s.cleanupWG.Wait()
 }
