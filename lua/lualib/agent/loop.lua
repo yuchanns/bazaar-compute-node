@@ -6,6 +6,7 @@ local bcn = require "bcn"
 local core = require "bcn.agent.core"
 
 local loop_mod = {}
+local EMPTY = {}
 
 local APPROVAL_SCOPE_ORDER = { "once", "session", "always" }
 local STEER_QUIET_MS = 3000
@@ -17,8 +18,10 @@ local ERROR_SEND_POLICY = { timeout = 600000, max_attempts = 3, initial_backoff 
 
 local function copy_shallow(t)
 	local out = {}
-	for k, v in pairs(t or {}) do
-		out[k] = v
+	if t ~= nil then
+		for k, v in pairs(t) do
+			out[k] = v
+		end
 	end
 	return out
 end
@@ -27,17 +30,21 @@ local function redact_literal(text, secret)
 	if type(text) ~= "string" or type(secret) ~= "string" or secret == "" then
 		return text
 	end
+	local i, j = string.find(text, secret, 1, true)
+	if i == nil then
+		return text
+	end
 	local parts = {}
 	local pos = 1
 	while true do
-		local i, j = string.find(text, secret, pos, true)
+		parts[#parts + 1] = string.sub(text, pos, i - 1)
+		parts[#parts + 1] = "<redacted>"
+		pos = j + 1
+		i, j = string.find(text, secret, pos, true)
 		if i == nil then
 			parts[#parts + 1] = string.sub(text, pos)
 			break
 		end
-		parts[#parts + 1] = string.sub(text, pos, i - 1)
-		parts[#parts + 1] = "<redacted>"
-		pos = j + 1
 	end
 	return table.concat(parts)
 end
@@ -46,13 +53,16 @@ local function redact_failure(failure, secret)
 	if type(failure) ~= "table" or type(secret) ~= "string" or secret == "" then
 		return failure
 	end
+	local msg = failure.message
+	local new_msg = type(msg) == "string" and redact_literal(msg, secret) or msg
+	local code = failure.code
+	local new_code = type(code) == "string" and redact_literal(code, secret) or code
+	if new_msg == msg and new_code == code then
+		return failure
+	end
 	local out = copy_shallow(failure)
-	if type(out.message) == "string" then
-		out.message = redact_literal(out.message, secret)
-	end
-	if type(out.code) == "string" then
-		out.code = redact_literal(out.code, secret)
-	end
+	out.message = new_msg
+	out.code = new_code
 	return out
 end
 
@@ -78,14 +88,16 @@ local function scope_key(scope)
 	end
 	local keys = {}
 	for k in pairs(scope) do
-		keys[#keys + 1] = tostring(k)
+		keys[#keys + 1] = type(k) == "string" and k or tostring(k)
 	end
-	table.sort(keys)
-	local parts = {}
+	if #keys > 1 then
+		table.sort(keys)
+	end
 	for i = 1, #keys do
-		parts[i] = keys[i] .. "=" .. tostring(scope[keys[i]])
+		local ks = keys[i]
+		keys[i] = ks .. "=" .. tostring(scope[ks])
 	end
-	return table.concat(parts, "\0")
+	return table.concat(keys, "\0")
 end
 
 local function channel_target_for(anchor)
@@ -105,7 +117,9 @@ local function new_queue()
 		head = 1,
 		tail = 0,
 		closed = false,
-		waiter = nil,
+		wait_co = nil,
+		wait_seq = 0,
+		wait_timed_out = false,
 		notify = nil,
 	}, Queue)
 end
@@ -118,11 +132,10 @@ function Queue:push(item)
 	local tail = self.tail + 1
 	self.tail = tail
 	self[tail] = item
-	local w = self.waiter
-	if w ~= nil and w.waiting then
-		w.waiting = false
-		self.waiter = nil
-		bcn.wakeup(w.co)
+	local co = self.wait_co
+	if co ~= nil then
+		self.wait_co = nil
+		bcn.wakeup(co)
 	end
 	if self.notify ~= nil then
 		self.notify()
@@ -144,21 +157,27 @@ function Queue:pop()
 	return item
 end
 
-function Queue:drain()
-	local out = {}
-	while self.head <= self.tail do
-		out[#out + 1] = self:pop()
+function Queue:drain_into(dst)
+	local head, tail = self.head, self.tail
+	if head > tail then
+		return 0
 	end
-	return out
+	local n = #dst
+	for i = head, tail do
+		n = n + 1
+		dst[n] = self[i]
+		self[i] = nil
+	end
+	self.head, self.tail = 1, 0
+	return tail - head + 1
 end
 
 function Queue:close()
 	self.closed = true
-	local w = self.waiter
-	if w ~= nil and w.waiting then
-		w.waiting = false
-		self.waiter = nil
-		bcn.wakeup(w.co)
+	local co = self.wait_co
+	if co ~= nil then
+		self.wait_co = nil
+		bcn.wakeup(co)
 	end
 	if self.notify ~= nil then
 		self.notify()
@@ -178,35 +197,37 @@ function Queue:pop_wait(timeout_ms)
 	if self.closed then
 		return nil, false
 	end
-	local state = { co = coroutine.running(), waiting = true, timed_out = false }
-	self.waiter = state
+	local co = coroutine.running()
+	local seq = self.wait_seq + 1
+	self.wait_seq = seq
+	self.wait_timed_out = false
 	local handle = nil
 	if timeout_ms ~= nil then
 		handle = bcn.timeout(timeout_ms, function()
-			if state.waiting then
-				state.waiting = false
-				state.timed_out = true
-				if self.waiter == state then
-					self.waiter = nil
+			if self.wait_seq == seq then
+				self.wait_timed_out = true
+				if self.wait_co == co then
+					self.wait_co = nil
+					bcn.wakeup(co)
 				end
-				bcn.wakeup(state.co)
 			end
 		end)
 	end
-	if state.waiting and self.head > self.tail and not self.closed then
-		bcn.wait(state.co)
+	if not self.wait_timed_out and self.head > self.tail and not self.closed then
+		self.wait_co = co
+		bcn.wait(co)
+		if self.wait_co == co then
+			self.wait_co = nil
+		end
 	end
-	if self.waiter == state then
-		self.waiter = nil
-	end
-	state.waiting = false
+	self.wait_seq = seq + 1
 	if handle ~= nil then
 		handle.cancel()
 	end
 	if self.head <= self.tail then
 		return self:pop(), false
 	end
-	return nil, state.timed_out
+	return nil, self.wait_timed_out
 end
 
 -- Event stream buffered from harness turn_event pushes.
@@ -236,25 +257,24 @@ function Stream:push(event)
 		self.tail = tail
 		self[tail] = event
 	end
-	local w = self.waiter
-	if w ~= nil and w.waiting then
-		w.waiting = false
+	local co = self.waiter
+	if co ~= nil then
 		self.waiter = nil
-		bcn.wakeup(w.co)
+		bcn.wakeup(co)
 	end
 end
 
 function Stream:close()
 	self.closed = true
-	local w = self.waiter
-	if w ~= nil and w.waiting then
-		w.waiting = false
+	local co = self.waiter
+	if co ~= nil then
 		self.waiter = nil
-		bcn.wakeup(w.co)
+		bcn.wakeup(co)
 	end
 end
 
 function Stream:next()
+	local co = coroutine.running()
 	while true do
 		if self.head <= self.tail then
 			local head = self.head
@@ -270,15 +290,11 @@ function Stream:next()
 		if self.closed then
 			return nil
 		end
-		local state = { co = coroutine.running(), waiting = true }
-		self.waiter = state
-		if state.waiting and self.head > self.tail and not self.closed then
-			bcn.wait(state.co)
-		end
-		if self.waiter == state then
+		self.waiter = co
+		bcn.wait(co)
+		if self.waiter == co then
 			self.waiter = nil
 		end
-		state.waiting = false
 	end
 end
 
@@ -381,6 +397,13 @@ function AgentLoop:working_summary()
 	return working, turns
 end
 
+local function restore_notified(notified, thread_id, updated, seq, prev)
+	if updated and notified[thread_id] == seq then
+		notified[thread_id] = prev
+	end
+	return false
+end
+
 function AgentLoop:wake(message, connection, runtime, scope)
 	if self.stopping then
 		return false
@@ -399,25 +422,20 @@ function AgentLoop:wake(message, connection, runtime, scope)
 		scope = self:thread_scope(message.thread_id)
 	end
 	local seq = tonumber(message.seq) or 0
-	local prev = self.notified[message.thread_id]
+	local thread_id = message.thread_id
+	local prev = self.notified[thread_id]
 	local updated_notified = (prev == nil or seq > prev)
 	if updated_notified then
-		self.notified[message.thread_id] = seq
-	end
-	local function abort_wake()
-		if updated_notified and self.notified[message.thread_id] == seq then
-			self.notified[message.thread_id] = prev
-		end
-		return false
+		self.notified[thread_id] = seq
 	end
 	local anchor = self.rem_db(scope, "resolve_anchor", self.self_actor, message)
 	if anchor == nil then
-		return abort_wake()
+		return restore_notified(self.notified, thread_id, updated_notified, seq, prev)
 	end
 	if connection == nil then
 		local session = self.db(scope, "get_channel_session", anchor.channel_session_id)
 		if session == nil then
-			return abort_wake()
+			return restore_notified(self.notified, thread_id, updated_notified, seq, prev)
 		end
 		for _, item in pairs(self.channels.connections) do
 			if item.state == "running"
@@ -429,10 +447,10 @@ function AgentLoop:wake(message, connection, runtime, scope)
 			end
 		end
 		if connection == nil then
-			return abort_wake()
+			return restore_notified(self.notified, thread_id, updated_notified, seq, prev)
 		end
 	end
-	local actor = self:actor_for_thread(message.thread_id)
+	local actor = self:actor_for_thread(thread_id)
 	local loop = self.actor_loops[actor]
 	if loop == nil then
 		loop = {
@@ -477,8 +495,27 @@ function AgentLoop:wake(message, connection, runtime, scope)
 		connection = connection,
 		wake_id = wake_id,
 		scope = scope,
+		scope_key = scope_key(scope),
 	})
 	return true
+end
+
+local function recover_scope(self, sc, thread_id, runtime)
+	local ok, owners = pcall(self.db, sc, "unread_owners")
+	if ok and type(owners) == "table" then
+		for _, owner in ipairs(owners) do
+			local msg = owner.trigger_message
+			if owner.agent == self.self_actor and type(msg) == "table" then
+				if thread_id == nil or msg.thread_id == thread_id then
+					local prev = self.notified[msg.thread_id] or -1
+					if (msg.seq or 0) > prev then
+						self.channels:remember_scope(bcn.actor.thread(msg.thread_id), sc)
+						pcall(self.wake, self, msg, nil, runtime, sc)
+					end
+				end
+			end
+		end
+	end
 end
 
 -- recover wakes unread notifying conversations on startup (once channels & harnesses are up)
@@ -497,29 +534,13 @@ function AgentLoop:recover(thread, scope)
 	if thread == nil then
 		self.recovered = true
 	end
-	local thread_id = thread ~= nil and bcn.actor.id(thread) or nil
-	local scopes
 	if thread ~= nil then
-		scopes = { { scope = scope } }
-	else
-		scopes = self.candidate_scopes()
+		recover_scope(self, scope, bcn.actor.id(thread), runtime)
+		return
 	end
-	for _, entry in ipairs(scopes) do
-		local ok, owners = pcall(self.db, entry.scope, "unread_owners")
-		if ok and type(owners) == "table" then
-			for _, owner in ipairs(owners) do
-				local msg = owner.trigger_message
-				if owner.agent == self.self_actor and type(msg) == "table" then
-					if thread_id == nil or msg.thread_id == thread_id then
-						local prev = self.notified[msg.thread_id] or -1
-						if (msg.seq or 0) > prev then
-							self.channels:remember_scope(bcn.actor.thread(msg.thread_id), entry.scope)
-							pcall(self.wake, self, msg, nil, runtime, entry.scope)
-						end
-					end
-				end
-			end
-		end
+	local scopes = self.candidate_scopes()
+	for i = 1, #scopes do
+		recover_scope(self, scopes[i] or nil, nil, runtime)
 	end
 end
 
@@ -910,7 +931,7 @@ function AgentLoop:establish(loop, runtime, connection, scope)
 end
 
 function AgentLoop:upgrade(loop)
-	local ok, status, available = pcall(bcn.call, ".supervisor", "remote", "node", "available", {}, 0, nil)
+	local ok, status, available = pcall(bcn.call, ".supervisor", "remote", "node", "available", EMPTY, 0, nil)
 	if not ok or status ~= "ok" or available == nil then
 		if ok and status == "ok" and available == nil then
 			loop.upgrade_announced = nil
@@ -921,7 +942,7 @@ function AgentLoop:upgrade(loop)
 	if loop.upgrade_announced == avail_str then
 		return nil, nil
 	end
-	local ok2, status2, installed = pcall(bcn.call, ".supervisor", "remote", "node", "version", {}, 0, nil)
+	local ok2, status2, installed = pcall(bcn.call, ".supervisor", "remote", "node", "version", EMPTY, 0, nil)
 	if not ok2 or status2 ~= "ok" or installed == nil then
 		return nil, nil
 	end
@@ -994,19 +1015,25 @@ function AgentLoop:steer(loop, pending)
 end
 
 function AgentLoop:forward(context, event, deliver, secret)
-	local payload = event.payload or {}
+	local payload = event.payload or EMPTY
 	local ptype = payload.type or "unknown"
 	if type(secret) == "string" and secret ~= "" then
 		if type(payload.failure) == "table" then
-			payload = copy_shallow(payload)
-			payload.failure = redact_failure(payload.failure, secret)
-			event = copy_shallow(event)
-			event.payload = payload
+			local redacted = redact_failure(payload.failure, secret)
+			if redacted ~= payload.failure then
+				payload = copy_shallow(payload)
+				payload.failure = redacted
+				event = copy_shallow(event)
+				event.payload = payload
+			end
 		elseif type(payload.error_message) == "string" then
-			payload = copy_shallow(payload)
-			payload.error_message = redact_literal(payload.error_message, secret)
-			event = copy_shallow(event)
-			event.payload = payload
+			local redacted = redact_literal(payload.error_message, secret)
+			if redacted ~= payload.error_message then
+				payload = copy_shallow(payload)
+				payload.error_message = redacted
+				event = copy_shallow(event)
+				event.payload = payload
+			end
 		end
 	end
 	local call_id = nil
@@ -1015,30 +1042,41 @@ function AgentLoop:forward(context, event, deliver, secret)
 	elseif ptype == "tool.text.delta" or ptype == "tool.patch.updated" or ptype == "tool.interaction" then
 		call_id = payload.call_id
 	end
-	local audit_ctx = copy_shallow(context)
-	if event.provider_session_id ~= nil then
-		audit_ctx.provider_session_id = event.provider_session_id
-	end
-	if event.provider_turn_id ~= nil then
-		audit_ctx.provider_turn_id = event.provider_turn_id
-	end
-	if call_id ~= nil then
-		audit_ctx.call_id = call_id
-	end
-	-- exclude raw from audit payload: harness.source.* already records wire traffic
-	local audit_payload = {}
-	for k, v in pairs(event) do
-		if k ~= "raw" then
-			audit_payload[k] = v
-		end
-	end
 	local audit_err = nil
 	if ptype == "failed" and type(payload.failure) == "table" then
 		audit_err = { kind = payload.failure.reason or "internal", message = payload.failure.message or "" }
 	elseif ptype == "tool.failed" then
 		audit_err = { kind = "tool_call_failed", message = payload.error_message }
 	end
-	bcn.audit.publish("harness." .. ptype, audit_ctx, audit_payload, event.occurred_at_ms, audit_err)
+	-- bcn.audit.publish copies tables synchronously in Go without yielding; patch context
+	-- and hide event.raw (harness.source.* already records wire traffic) around the call
+	-- to avoid allocating two table copies per streamed event.
+	local prev_psid = context.provider_session_id
+	local prev_ptid = context.provider_turn_id
+	local prev_cid = context.call_id
+	local raw = event.raw
+	if event.provider_session_id ~= nil then
+		context.provider_session_id = event.provider_session_id
+	end
+	if event.provider_turn_id ~= nil then
+		context.provider_turn_id = event.provider_turn_id
+	end
+	if call_id ~= nil then
+		context.call_id = call_id
+	end
+	if raw ~= nil then
+		event.raw = nil
+	end
+	local ok, pub_err = pcall(bcn.audit.publish, "harness." .. ptype, context, event, event.occurred_at_ms, audit_err)
+	context.provider_session_id = prev_psid
+	context.provider_turn_id = prev_ptid
+	context.call_id = prev_cid
+	if raw ~= nil then
+		event.raw = raw
+	end
+	if not ok then
+		error(pub_err, 0)
+	end
 	if deliver then
 		self.channels:announce(event)
 	end
@@ -1202,7 +1240,7 @@ function AgentLoop:consume(loop, active, stream, turn_state)
 					tostring(event.session_id), tostring(event.turn_id)
 				)
 			else
-				local payload = event.payload or {}
+				local payload = event.payload or EMPTY
 				local ptype = payload.type
 				if ptype == "started" then
 					active.state = "running"
@@ -1232,7 +1270,7 @@ function AgentLoop:consume(loop, active, stream, turn_state)
 		pcall(bcn.call, active.runtime.address, "close_turn", active.session.id, stream.id,
 			turn_state.cancelled and SHUTDOWN_STOP_TIMEOUT_MS or DEFAULT_TIMEOUT_MS)
 	end
-	bcn.audit.publish("harness.stream.closed", active.context, {})
+	bcn.audit.publish("harness.stream.closed", active.context, EMPTY)
 	if not ok then
 		error(outcome, 0)
 	end
@@ -1570,7 +1608,7 @@ function AgentLoop:turn(loop, batch, turn_state)
 					end
 				elseif outcome.payload and outcome.payload.type == "completed" and (runtime.banned_until_ms or 0) > 0 then
 					runtime.banned_until_ms = 0
-					bcn.audit.publish("harness.pool.released", context, {})
+					bcn.audit.publish("harness.pool.released", context, EMPTY)
 				end
 
 				self.channels:announce(outcome)
@@ -1647,13 +1685,12 @@ function AgentLoop:run(loop)
 			if #pending == 0 then
 				-- loop back to wait again (e.g. after idle expiry)
 			else
-				for _, extra in ipairs(loop.queue:drain()) do
-					pending[#pending + 1] = extra
-				end
-				local batch_scope = scope_key(pending[1].scope)
+				loop.queue:drain_into(pending)
+				local batch_scope = pending[1].scope_key
 				local batch, remaining = {}, {}
-				for _, item in ipairs(pending) do
-					if scope_key(item.scope) == batch_scope then
+				for i = 1, #pending do
+					local item = pending[i]
+					if item.scope_key == batch_scope then
 						batch[#batch + 1] = item
 					else
 						remaining[#remaining + 1] = item
@@ -1714,13 +1751,14 @@ function AgentLoop:run(loop)
 					end
 					if arrived or not loop.queue:empty() then
 						arrived = false
-						local drained = loop.queue:drain()
-						if #drained > 0 then
+						local start_idx = #pending + 1
+						local added = loop.queue:drain_into(pending)
+						if added > 0 then
 							local same_scope_arrived = false
-							for _, extra in ipairs(drained) do
-								pending[#pending + 1] = extra
-								if scope_key(extra.scope) == batch_scope then
+							for i = start_idx, #pending do
+								if pending[i].scope_key == batch_scope then
 									same_scope_arrived = true
+									break
 								end
 							end
 							if same_scope_arrived then
@@ -1753,7 +1791,7 @@ function AgentLoop:run(loop)
 							local old_len = #pending
 							for i = 1, old_len do
 								local item = pending[i]
-								if scope_key(item.scope) == batch_scope then
+								if item.scope_key == batch_scope then
 									snapshot[#snapshot + 1] = item
 								else
 									others[#others + 1] = item
@@ -1785,9 +1823,7 @@ function AgentLoop:run(loop)
 					quiet_handle.cancel()
 					quiet_handle = nil
 				end
-				for _, extra in ipairs(loop.queue:drain()) do
-					pending[#pending + 1] = extra
-				end
+				loop.queue:drain_into(pending)
 				for _, item in ipairs(batch) do
 					item.runtime.pending = item.runtime.pending - 1
 				end
@@ -1815,9 +1851,7 @@ function AgentLoop:run(loop)
 		end
 	end)
 
-	for _, extra in ipairs(loop.queue:drain()) do
-		pending[#pending + 1] = extra
-	end
+	loop.queue:drain_into(pending)
 	for _, item in ipairs(pending) do
 		item.runtime.pending = item.runtime.pending - 1
 	end

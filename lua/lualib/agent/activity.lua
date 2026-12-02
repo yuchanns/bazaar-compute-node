@@ -6,39 +6,6 @@ local core = require "bcn.agent.core"
 
 local activity = {}
 
-local function usage_zero()
-	return { input = 0, output = 0, cached = 0, cost = nil }
-end
-
-local function usage_since(cur, earlier)
-	if earlier == nil then
-		return { input = cur.input, output = cur.output, cached = cur.cached, cost = cur.cost }
-	end
-	local cost = nil
-	if cur.cost ~= nil then
-		cost = cur.cost - (earlier.cost or 0.0)
-	end
-	return {
-		input = cur.input - earlier.input,
-		output = cur.output - earlier.output,
-		cached = cur.cached - earlier.cached,
-		cost = cost,
-	}
-end
-
-local function usage_plus(a, b)
-	local cost = nil
-	if a.cost ~= nil or b.cost ~= nil then
-		cost = (a.cost or 0.0) + (b.cost or 0.0)
-	end
-	return {
-		input = a.input + b.input,
-		output = a.output + b.output,
-		cached = a.cached + b.cached,
-		cost = cost,
-	}
-end
-
 local Activity = {}
 Activity.__index = Activity
 
@@ -86,33 +53,58 @@ function Activity:observe(record)
 		if type(inner) == "table" and type(inner.total) == "table" and type(payload.session_id) == "string" then
 			local total = inner.total
 			-- cache writes were read fresh first, so they count as input; reasoning is part of output already
-			self.totals[payload.session_id] = {
-				input = (total.input_tokens or 0) + (total.cache_write_input_tokens or 0),
-				output = total.output_tokens or 0,
-				cached = total.cached_input_tokens or 0,
-				cost = inner.cost_usd,
-			}
+			local input = (total.input_tokens or 0) + (total.cache_write_input_tokens or 0)
+			local output = total.output_tokens or 0
+			local cached = total.cached_input_tokens or 0
+			local entry = self.totals[payload.session_id]
+			if entry == nil then
+				self.totals[payload.session_id] = {
+					input = input,
+					output = output,
+					cached = cached,
+					cost = inner.cost_usd,
+				}
+			else
+				entry.input = input
+				entry.output = output
+				entry.cached = cached
+				entry.cost = inner.cost_usd
+			end
 		end
 	elseif event_name == "channel.connected" and type(ctx.connection) == "string" then
-		self.links[ctx.connection] = {
-			connected_at_ms = occurred_at_ms,
-			failures = 0,
-			error = nil,
-			retrying = false,
-		}
+		local link = self.links[ctx.connection]
+		if link == nil then
+			self.links[ctx.connection] = {
+				connected_at_ms = occurred_at_ms,
+				failures = 0,
+				error = nil,
+				retrying = false,
+			}
+		else
+			link.connected_at_ms = occurred_at_ms
+			link.failures = 0
+			link.error = nil
+			link.retrying = false
+		end
 	elseif event_name == "channel.connection.failed" and type(ctx.connection) == "string" then
-		local prev = self.links[ctx.connection] or { failures = 0 }
 		local err_msg = nil
 		if type(record.error) == "table" and type(record.error.message) == "string" then
 			err_msg = record.error.message
 		end
 		local retrying = type(payload) == "table" and payload.retry_in_ms ~= nil
-		self.links[ctx.connection] = {
-			connected_at_ms = prev.connected_at_ms,
-			failures = (prev.failures or 0) + 1,
-			error = err_msg,
-			retrying = retrying,
-		}
+		local link = self.links[ctx.connection]
+		if link == nil then
+			self.links[ctx.connection] = {
+				connected_at_ms = nil,
+				failures = 1,
+				error = err_msg,
+				retrying = retrying,
+			}
+		else
+			link.failures = (link.failures or 0) + 1
+			link.error = err_msg
+			link.retrying = retrying
+		end
 	end
 	self.last_event = event_name
 	self.last_event_at_ms = occurred_at_ms
@@ -122,38 +114,57 @@ function Activity:snapshot(include_quota)
 	self:roll(core.local_day())
 	local said_at_ms = bcn.now()
 	local now_mono = bcn.monotonic_ms()
-	local today_usage = usage_zero()
+	local today_input, today_output, today_cached, today_cost = 0, 0, 0, nil
 	for session_id, total in pairs(self.totals) do
-		today_usage = usage_plus(today_usage, usage_since(total, self.before[session_id]))
+		local earlier = self.before[session_id]
+		if earlier == nil then
+			today_input = today_input + total.input
+			today_output = today_output + total.output
+			today_cached = today_cached + total.cached
+			if total.cost ~= nil then
+				today_cost = (today_cost or 0.0) + total.cost
+			end
+		else
+			today_input = today_input + (total.input - earlier.input)
+			today_output = today_output + (total.output - earlier.output)
+			today_cached = today_cached + (total.cached - earlier.cached)
+			if total.cost ~= nil then
+				today_cost = (today_cost or 0.0) + (total.cost - (earlier.cost or 0.0))
+			end
+		end
 	end
+	local today_usage = { input = today_input, output = today_output, cached = today_cached, cost = today_cost }
 
 	local channel_statuses = {}
-	for _, entry in ipairs(self.channels.configured or {}) do
-		local conn = self.channels.connections[entry.key]
-		local link = self.links[entry.key]
-		local base_state = conn ~= nil and conn.state or "stopped"
-		local state = base_state
-		if base_state == "running" and link ~= nil and (link.failures or 0) > 0 then
-			state = link.retrying and "reconnecting" or "disconnected"
+	if self.channels.configured ~= nil then
+		for _, entry in ipairs(self.channels.configured) do
+			local conn = self.channels.connections[entry.key]
+			local link = self.links[entry.key]
+			local base_state = conn ~= nil and conn.state or "stopped"
+			local state = base_state
+			if base_state == "running" and link ~= nil and (link.failures or 0) > 0 then
+				state = link.retrying and "reconnecting" or "disconnected"
+			end
+			channel_statuses[#channel_statuses + 1] = {
+				kind = entry.kind,
+				connection = entry.key,
+				state = state,
+				identity = conn ~= nil and conn.identity or nil,
+				connected_at_ms = link ~= nil and link.connected_at_ms or nil,
+				received_at_ms = conn ~= nil and conn.received_at_ms or nil,
+				failures = link ~= nil and (link.failures or 0) or 0,
+				error = link ~= nil and link.error or nil,
+			}
 		end
-		channel_statuses[#channel_statuses + 1] = {
-			kind = entry.kind,
-			connection = entry.key,
-			state = state,
-			identity = conn ~= nil and conn.identity or nil,
-			connected_at_ms = link ~= nil and link.connected_at_ms or nil,
-			received_at_ms = conn ~= nil and conn.received_at_ms or nil,
-			failures = link ~= nil and (link.failures or 0) or 0,
-			error = link ~= nil and link.error or nil,
-		}
 	end
 
 	local selected = self.runtimes:select()
 	local quota_by_key = {}
-	if include_quota then
+	local configured_runtimes = self.runtimes.configured
+	if include_quota and configured_runtimes ~= nil then
 		local req <close> = bcn.request()
 		local calls = {}
-		for _, entry in ipairs(self.runtimes.configured or {}) do
+		for _, entry in ipairs(configured_runtimes) do
 			local runtime = self.runtimes.runtimes[entry.key]
 			if runtime ~= nil and runtime.state == "running" and runtime.capabilities and runtime.capabilities.quota then
 				calls[req:add(runtime.address, "read_quota", 60000)] = entry.key
@@ -175,21 +186,23 @@ function Activity:snapshot(include_quota)
 	end
 
 	local runtime_statuses = {}
-	for _, entry in ipairs(self.runtimes.configured or {}) do
-		local runtime = self.runtimes.runtimes[entry.key]
-		local state = runtime ~= nil and runtime.state or "stopped"
-		local banned_remaining = 0
-		if runtime ~= nil and (runtime.banned_until_ms or 0) > now_mono then
-			banned_remaining = runtime.banned_until_ms - now_mono
+	if configured_runtimes ~= nil then
+		for _, entry in ipairs(configured_runtimes) do
+			local runtime = self.runtimes.runtimes[entry.key]
+			local state = runtime ~= nil and runtime.state or "stopped"
+			local banned_remaining = 0
+			if runtime ~= nil and (runtime.banned_until_ms or 0) > now_mono then
+				banned_remaining = runtime.banned_until_ms - now_mono
+			end
+			runtime_statuses[#runtime_statuses + 1] = {
+				kind = entry.kind,
+				connection = entry.key,
+				state = state,
+				in_use = runtime ~= nil and runtime == selected,
+				banned_until_ms = banned_remaining > 0 and (said_at_ms + banned_remaining) or nil,
+				quota = quota_by_key[entry.key],
+			}
 		end
-		runtime_statuses[#runtime_statuses + 1] = {
-			kind = entry.kind,
-			connection = entry.key,
-			state = state,
-			in_use = runtime ~= nil and runtime == selected,
-			banned_until_ms = banned_remaining > 0 and (said_at_ms + banned_remaining) or nil,
-			quota = quota_by_key[entry.key],
-		}
 	end
 
 	local working, turns = self.actor_loop:working_summary()

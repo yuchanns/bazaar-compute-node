@@ -9,6 +9,7 @@ local messages = {}
 -- 0.3's loop.py:1612 passes provider_timeout=600 seconds to OutboundDeliveryService.
 local send_policy = { timeout = 600000, max_attempts = 3, initial_backoff = 250, maximum_backoff = 4000 }
 local nil_identity = {}
+local EMPTY = {}
 
 local Messages = {}
 Messages.__index = Messages
@@ -42,10 +43,53 @@ local function is_non_empty_string(v)
 	return type(v) == "string" and #v > 0
 end
 
+local function non_empty(v)
+	return type(v) == "string" and #v > 0 and v or nil
+end
+
+local function trim_ascii_ws(s)
+	local len = #s
+	local i = 1
+	while i <= len do
+		local b = string.byte(s, i)
+		if b == 32 or (b >= 9 and b <= 13) then
+			i = i + 1
+		else
+			break
+		end
+	end
+	local j = len
+	while j >= i do
+		local b = string.byte(s, j)
+		if b == 32 or (b >= 9 and b <= 13) then
+			j = j - 1
+		else
+			break
+		end
+	end
+	if i > j then
+		return ""
+	end
+	if i == 1 and j == len then
+		return s
+	end
+	return string.sub(s, i, j)
+end
+
+local function compare_messages(a, b)
+	local ta = a.received_at_ms ~= nil and a.received_at_ms or (a.created_at_ms or 0)
+	local tb = b.received_at_ms ~= nil and b.received_at_ms or (b.created_at_ms or 0)
+	if ta ~= tb then return ta < tb end
+	if a.thread_id ~= b.thread_id then return a.thread_id < b.thread_id end
+	return a.seq < b.seq
+end
+
 local function copy_table(t)
 	local out = {}
-	for k, v in pairs(t or {}) do
-		out[k] = v
+	if t ~= nil then
+		for k, v in pairs(t) do
+			out[k] = v
+		end
 	end
 	return out
 end
@@ -90,8 +134,8 @@ function Messages:require_in_reach(actor, thread_id, raw_target)
 	end
 end
 
-local function require_approved(target, raw_target)
-	if target.channel_session.review ~= "approved" then
+local function require_approved(channel_session, raw_target)
+	if channel_session.review ~= "approved" then
 		fail("INVALID_COMMAND", "inbox target does not resolve to an owned session: " .. raw_target)
 	end
 end
@@ -144,8 +188,8 @@ end
 
 -- serialize_message mirrors 0.3's serialize.py:44-106.
 local function serialize_message(m, projections)
-	projections = projections or {}
-	local meta = m.metadata or {}
+	projections = projections or EMPTY
+	local meta = m.metadata or EMPTY
 	local source_target = meta.system_message_source_target
 	if type(source_target) == "string" then
 		source_target = projections[source_target] or source_target
@@ -153,8 +197,10 @@ local function serialize_message(m, projections)
 		source_target = nil
 	end
 	local attachments = {}
-	for i, a in ipairs(m.attachments or {}) do
-		attachments[i] = serialize_attachment(a)
+	if m.attachments ~= nil then
+		for i, a in ipairs(m.attachments) do
+			attachments[i] = serialize_attachment(a)
+		end
 	end
 	local out = {
 		seq = m.seq,
@@ -190,8 +236,10 @@ end
 
 local function serialize_messages(list, projections)
 	local out = {}
-	for i, m in ipairs(list or {}) do
-		out[i] = serialize_message(m, projections)
+	if list ~= nil then
+		for i, m in ipairs(list) do
+			out[i] = serialize_message(m, projections)
+		end
 	end
 	return out
 end
@@ -238,9 +286,6 @@ local function from_receipt(receipt)
 			error_message = receipt.error,
 			receipt = meta,
 		}
-	end
-	local function non_empty(v)
-		return type(v) == "string" and #v > 0 and v or nil
 	end
 	local state = status == "failed" and "failed" or "unknown"
 	return {
@@ -335,14 +380,16 @@ function Messages:record_delivery(audit_context, outbound, delivery_result, cano
 	if st == nil then
 		error("outbound message has no delivery state")
 	end
-	local outcome = delivery_outcomes[delivery_result.state] or { "provider_unknown", "unknown" }
+	local outcome = delivery_outcomes[delivery_result.state] or delivery_outcomes.unknown
 	local terminal_kind, terminal_state = outcome[1], outcome[2]
 	local meta = copy_table(delivery_result.receipt)
 	meta.text = outbound.body
 	meta.reply_to_message_id = outbound.reply_to_message_id
 	local atts = {}
-	for i, a in ipairs(outbound.attachments or {}) do
-		atts[i] = { name = a.name, media_type = a.media_type, size_bytes = a.size_bytes }
+	if outbound.attachments ~= nil then
+		for i, a in ipairs(outbound.attachments) do
+			atts[i] = { name = a.name, media_type = a.media_type, size_bytes = a.size_bytes }
+		end
 	end
 	meta.attachments = bcn.json.array(atts)
 	self:publish("channel.outbound." .. st, terminal_state, audit_context, meta, terminal_kind, outbound.error_message)
@@ -359,7 +406,7 @@ end
 
 function Messages:audit_freshness_hold(thread_id, canonical_target, hold)
 	local ctx = self:correlation({ thread_id = thread_id, inbound_seq = hold.current_inbound_seq })
-	local shown = #(hold.messages or {})
+	local shown = hold.messages ~= nil and #hold.messages or 0
 	self:publish("bcc.send.freshness_hold", "completed", ctx, {
 		target = canonical_target,
 		snapshot_seq = hold.snapshot_seq,
@@ -390,7 +437,7 @@ function Messages:hold(hold, target)
 end
 
 local function format_hold(hold)
-	local projections = hold.target_projections or {}
+	local projections = hold.target_projections or EMPTY
 	local serialized = {
 		target = hold.target,
 		newer_message_total = hold.newer_message_total,
@@ -401,25 +448,29 @@ local function format_hold(hold)
 end
 
 function Messages:transmit(scope, outbound, channel_session, opts)
-	opts = opts or {}
+	local opening = opts ~= nil and opts.opening
+	local reply_to = opts ~= nil and opts.reply_to_provider_message_id or nil
+	local delivery_handle = opts ~= nil and opts.delivery_handle or nil
 	local persisted = {}
 	local by_path = {}
 	local by_rel = {}
 	local by_sha = {}
 	local chan_attachments = {}
-	for i, item in ipairs(outbound.attachments or {}) do
-		local full_path = self.agent.workspace .. "/" .. item.relative_path
-		by_path[full_path] = item
-		by_rel[item.relative_path] = item
-		if item.sha256 ~= nil then by_sha[item.sha256] = item end
-		chan_attachments[i] = {
-			name = item.name,
-			path = full_path,
-			relative_path = item.relative_path,
-			media_type = item.media_type,
-			size_bytes = item.size_bytes,
-			sha256 = item.sha256,
-		}
+	if outbound.attachments ~= nil then
+		for i, item in ipairs(outbound.attachments) do
+			local full_path = self.agent.workspace .. "/" .. item.relative_path
+			by_path[full_path] = item
+			by_rel[item.relative_path] = item
+			if item.sha256 ~= nil then by_sha[item.sha256] = item end
+			chan_attachments[i] = {
+				name = item.name,
+				path = full_path,
+				relative_path = item.relative_path,
+				media_type = item.media_type,
+				size_bytes = item.size_bytes,
+				sha256 = item.sha256,
+			}
+		end
 	end
 
 	local function on_message(delivery)
@@ -428,7 +479,7 @@ function Messages:transmit(scope, outbound, channel_session, opts)
 			return
 		end
 		local now = bcn.now()
-		if opts.opening and #persisted == 0 then
+		if opening and #persisted == 0 then
 			local cs = copy_table(channel_session)
 			cs.provider_thread_id = part_result.provider_thread_id or cs.provider_thread_id
 			cs.created_at_ms = now
@@ -445,17 +496,20 @@ function Messages:transmit(scope, outbound, channel_session, opts)
 			})
 		end
 		local part_atts = {}
-		for i, item in ipairs((delivery.message and delivery.message.attachments) or {}) do
-			local orig = (item.path and by_path[item.path])
-				or (item.relative_path and by_rel[item.relative_path])
-				or (item.sha256 and by_sha[item.sha256])
-			if orig ~= nil then
-				local copy = copy_table(orig)
-				if item.name ~= nil then copy.name = item.name end
-				if item.media_type ~= nil then copy.media_type = item.media_type end
-				part_atts[i] = copy
-			else
-				part_atts[i] = copy_table(item)
+		local msg_atts = delivery.message and delivery.message.attachments
+		if msg_atts ~= nil then
+			for i, item in ipairs(msg_atts) do
+				local orig = (item.path and by_path[item.path])
+					or (item.relative_path and by_rel[item.relative_path])
+					or (item.sha256 and by_sha[item.sha256])
+				if orig ~= nil then
+					local copy = copy_table(orig)
+					if item.name ~= nil then copy.name = item.name end
+					if item.media_type ~= nil then copy.media_type = item.media_type end
+					part_atts[i] = copy
+				else
+					part_atts[i] = copy_table(item)
+				end
 			end
 		end
 		local msg = copy_table(outbound)
@@ -479,11 +533,11 @@ function Messages:transmit(scope, outbound, channel_session, opts)
 		target = {
 			kind = channel_session.target_kind,
 			thread_id = channel_session.provider_thread_id,
-			reply_to_message_id = opts.reply_to_provider_message_id,
+			reply_to_message_id = reply_to,
 		},
 		body = outbound.body,
 		attachments = chan_attachments,
-		delivery_handle = opts.delivery_handle,
+		delivery_handle = delivery_handle,
 		channel = channel_session.channel,
 		channel_identity = channel_session.channel_identity,
 		channel_metadata = scope,
@@ -645,7 +699,7 @@ function Messages:deliver(scope, staged, session, raw_target)
 		-- queues, before materializing or transmitting any outbound message.
 		for _, item in ipairs(staged) do
 			local current = self.db(scope, "resolve_target", item.target.canonical_target)
-			require_approved(current, raw_target or item.target.canonical_target)
+			require_approved(current.channel_session, raw_target or item.target.canonical_target)
 			item.target = current
 		end
 		local prepared = {}
@@ -655,7 +709,7 @@ function Messages:deliver(scope, staged, session, raw_target)
 			if mat.hold ~= nil then
 				return nil, self:hold(mat.hold, item.target)
 			end
-			require_approved({ channel_session = mat.channel_session }, raw_target or item.target.canonical_target)
+			require_approved(mat.channel_session, raw_target or item.target.canonical_target)
 			prepared[i] = {
 				target = item.target,
 				expected_seq = item.expected_seq,
@@ -731,23 +785,25 @@ function Messages:handle_check(scope, actor)
 		local tid = bcn.actor.id(thread_ids[i])
 		raw_thread_ids[i] = tid
 		self:observe_freshness(tid, res.snapshot_seq)
-		for k, v in pairs(res.target_projections or {}) do
-			projections[k] = v
+		if res.target_projections ~= nil then
+			for k, v in pairs(res.target_projections) do
+				projections[k] = v
+			end
 		end
-		for _, m in ipairs(res.messages or {}) do
-			all_messages[#all_messages + 1] = m
+		if res.messages ~= nil then
+			for _, m in ipairs(res.messages) do
+				all_messages[#all_messages + 1] = m
+			end
 		end
-		for _, r in ipairs(res.referenced_messages or {}) do
-			all_refs[#all_refs + 1] = r
+		if res.referenced_messages ~= nil then
+			for _, r in ipairs(res.referenced_messages) do
+				all_refs[#all_refs + 1] = r
+			end
 		end
 	end
-	table.sort(all_messages, function(a, b)
-		local ta = a.received_at_ms ~= nil and a.received_at_ms or (a.created_at_ms or 0)
-		local tb = b.received_at_ms ~= nil and b.received_at_ms or (b.created_at_ms or 0)
-		if ta ~= tb then return ta < tb end
-		if a.thread_id ~= b.thread_id then return a.thread_id < b.thread_id end
-		return a.seq < b.seq
-	end)
+	if #all_messages > 1 then
+		table.sort(all_messages, compare_messages)
+	end
 	self:publish("tool.bcc.message.check.completed", "completed", self:correlation({ actor = actor }), {
 		kind = "tool_call",
 		operation = "bcc.message.check",
@@ -799,7 +855,7 @@ function Messages:handle_read(scope, actor, req)
 			limit = req.limit,
 		},
 	})
-	local projections = res.target_projections or {}
+	local projections = res.target_projections or EMPTY
 	return {
 		ok = true,
 		result = {
@@ -825,8 +881,10 @@ function Messages:handle_search(scope, actor, req)
 		offset = req.offset,
 		query_budget = req.query_budget,
 	}, scope_actor, "approved")
-	for _, hit in ipairs(res.messages or {}) do
-		hit.actor_id = self.agent.mode == "session" and hit.thread_id or self.agent.id
+	if res.messages ~= nil then
+		for _, hit in ipairs(res.messages) do
+			hit.actor_id = self.agent.mode == "session" and hit.thread_id or self.agent.id
+		end
 	end
 	self:publish("tool.bcc.message.search.completed", "completed", self:correlation({
 		actor = actor,
@@ -857,10 +915,10 @@ function Messages:handle_unfollow(scope, actor, req)
 	local target = self.db(scope, "resolve_target", req.target)
 	local thread_id = target.thread.id
 	self:require_in_reach(actor, thread_id, req.target)
-	require_approved(target, req.target)
+	require_approved(target.channel_session, req.target)
 	local session, changed, canonical_target, display_target = bcn.queue(bcn.actor.thread(thread_id))(function()
 		local current = self.db(scope, "resolve_target", target.canonical_target)
-		require_approved(current, req.target)
+		require_approved(current.channel_session, req.target)
 		if not self.db(scope, "has_inbound", bcn.actor.thread(thread_id), current.canonical_target) then
 			fail("INVALID_COMMAND", "Thread target is not found: " .. req.target)
 		end
@@ -929,7 +987,7 @@ function Messages:handle_send(scope, actor, req, session)
 	local sorted_ids = {}
 	for i, target in ipairs(targets) do
 		self:require_in_reach(actor, target.thread.id, req.target)
-		require_approved(target, req.target)
+		require_approved(target.channel_session, req.target)
 		local ch = target.channel_session.channel
 		local id_key = target.channel_session.channel_identity
 		if id_key == nil then
@@ -976,7 +1034,7 @@ function Messages:handle_send(scope, actor, req, session)
 		payload.thread_id = target.thread.id
 		local settled_seq, hold = bcn.queue(bcn.actor.thread(target.thread.id))(function()
 			local current = self.db(scope, "resolve_target", target.canonical_target)
-			require_approved(current, req.target)
+			require_approved(current.channel_session, req.target)
 			local current_seq, h = self.db(scope, "check_freshness", bcn.actor.thread(target.thread.id),
 				self.freshness[target.thread.id], payload, draft_replaced)
 			if h ~= nil then
@@ -1059,9 +1117,9 @@ end
 
 local function parse_route_request(resource, command, raw, actor)
 	if resource == "message" and command == "check" then
-		return {}
+		return nil
 	elseif resource == "inbox" and command == "check" then
-		return {}
+		return nil
 	elseif resource == "thread" and command == "unfollow" then
 		if not is_non_empty_string(raw.target) then
 			fail("TARGET_REQUIRED", "target must be a non-empty string")
@@ -1155,7 +1213,7 @@ local function parse_route_request(resource, command, raw, actor)
 		end
 		query = table.concat(parts, " ")
 		if sender ~= nil then
-			sender = sender:match("^%s*(.-)%s*$")
+			sender = trim_ascii_ws(sender)
 			if sender == "" or sender == "@" then
 				fail("INVALID_SENDER", "sender must be a handle, id, or self")
 			end

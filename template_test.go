@@ -39,6 +39,9 @@ bcn.start({
 		bcn.timeout(20, function() fired[#fired + 1] = "kept" end)
 		local dropped = bcn.timeout(20, function() fired[#fired + 1] = "dropped" end)
 		dropped.cancel()
+		dropped.cancel()
+		local dropped_colon = bcn.timeout(20, function() fired[#fired + 1] = "dropped_colon" end)
+		dropped_colon:cancel()
 		bcn.sleep(0)
 		local bad_sleep = pcall(bcn.sleep, -1)
 		local bad_timeout = pcall(bcn.timeout, -1, function() fired[#fired + 1] = "bad" end)
@@ -70,7 +73,14 @@ bcn.start({
 		return bcn.caller()
 	end,
 	report = function(name)
-		bcn.audit.publish(name, { agent_id = "a1", thread_id = "t1" }, { n = 1, items = { 1, 2 }, empty = bcn.json.array(), obj = {}, gone = bcn.json.null }, nil, { kind = "timeout", message = "late" })
+		bcn.audit.publish(name, { agent_id = "a1", thread_id = "t1" }, {
+			n = 1,
+			items = { 1, 2 },
+			empty = bcn.json.array(),
+			obj = {},
+			sparse = { [-1] = "neg", [1] = "one", [3] = "three" },
+			gone = bcn.json.null,
+		}, nil, { kind = "timeout", message = "late" })
 		bcn.log.warning("reported %s", name)
 	end,
 	audit = function(record)
@@ -266,6 +276,9 @@ func TestTemplateAuditAndLog(t *testing.T) {
 	}
 	if obj, ok := payload["obj"].(map[string]any); !ok || len(obj) != 0 {
 		t.Fatalf("empty object lost shape: %#v", payload["obj"])
+	}
+	if sparse, ok := payload["sparse"].(map[string]any); !ok || sparse["-1"] != "neg" || sparse["1"] != "one" || sparse["3"] != "three" {
+		t.Fatalf("sparse object lost shape: %#v", payload["sparse"])
 	}
 	// null crosses to .audit as null
 	if gone, ok := payload["gone"]; !ok || gone != nil {

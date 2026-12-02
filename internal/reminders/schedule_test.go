@@ -1,9 +1,12 @@
 package reminders
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/yuchanns/bazaar-compute-node/internal/db"
 )
 
 func strPtr(s string) *string { return &s }
@@ -212,4 +215,36 @@ func TestResolveScheduleAndHelpers(t *testing.T) {
 	if recurring != wantRec {
 		t.Fatalf("recurring body =\n%q\nwant:\n%q", recurring, wantRec)
 	}
+}
+
+func TestScheduleStructuredErrorCodes(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC).UnixMilli()
+	check := func(name string, err error, want string) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s: got nil error, want code %s", name, want)
+		}
+		var ce db.CodedError
+		if !errors.As(err, &ce) || ce.ErrorCode() != want {
+			t.Fatalf("%s: err = %T (%v), want CodedError %s", name, err, err, want)
+		}
+	}
+
+	_, err := ResolveSchedule(now, intPtr(10), strPtr("2026-12-01T11:00:00Z"), nil, nil)
+	check("time conflict", err, "REMINDER_TIME_CONFLICT")
+	_, err = ResolveSchedule(now, nil, nil, nil, nil)
+	check("time required", err, "REMINDER_TIME_REQUIRED")
+	_, err = ResolveSchedule(now, intPtr(10), nil, nil, strPtr("Mars/Olympus"))
+	check("bad timezone", err, "REMINDER_TIMEZONE_INVALID")
+	_, err = ResolveSchedule(now, nil, nil, strPtr("hourly"), nil)
+	check("bad repeat", err, "REMINDER_REPEAT_INVALID")
+	_, err = ResolveSchedule(now, nil, nil, strPtr("weekly:funday@09:00"), nil)
+	check("bad weekday", err, "REMINDER_REPEAT_INVALID")
+	_, err = ParseFireAt("2026-12-01T11:00:00")
+	check("naive fire_at", err, "REMINDER_TIME_REQUIRED")
+	_, err = ParseDuration("0m")
+	check("bad duration", err, "INVALID_COMMAND")
+	_, err = CanonicalIDReference("not-a-uuid")
+	check("bad uuid", err, "REMINDER_ID_INVALID")
+	check("empty title", ValidateTitle(""), "REMINDER_TITLE_REQUIRED")
 }

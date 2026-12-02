@@ -65,15 +65,19 @@ local function update(...)
 	end)
 end
 
+local function by_agent_name(a, b)
+	return a.config.name < b.config.name
+end
+
 local function listing()
 	return changes(function()
 		local entries = {}
 		for _, running in pairs(agents) do
 			entries[#entries + 1] = running
 		end
-		table.sort(entries, function(a, b)
-			return a.config.name < b.config.name
-		end)
+		if #entries > 1 then
+			table.sort(entries, by_agent_name)
+		end
 		local parts = {}
 		for i = 1, #entries do
 			parts[i] = entries[i].json or bcn.json.encode(entries[i].config)
@@ -108,32 +112,36 @@ local function bind_args(spec, pos_args, pos_n, kwargs)
 	if n_pos > n_params then
 		bcn.error("INVALID_ARGUMENTS", "too many positional arguments")
 	end
+	if kwargs == nil then
+		if n_pos < required then
+			bcn.error("INVALID_ARGUMENTS", "missing required argument: " .. params[n_pos + 1])
+		end
+		return pos_args, n_pos
+	end
 	local bound = {}
 	local present = {}
 	for i = 1, n_pos do
 		bound[i] = pos_args[i]
 		present[i] = true
 	end
-	if kwargs ~= nil then
-		local index = spec.index
-		if not index then
-			index = {}
-			for i = 1, n_params do
-				index[params[i]] = i
-			end
-			spec.index = index
+	local index = spec.index
+	if not index then
+		index = {}
+		for i = 1, n_params do
+			index[params[i]] = i
 		end
-		for k, v in pairs(kwargs) do
-			local idx = index[k]
-			if not idx then
-				bcn.error("INVALID_ARGUMENTS", "unexpected keyword argument: " .. tostring(k))
-			end
-			if present[idx] then
-				bcn.error("INVALID_ARGUMENTS", "multiple values for argument: " .. tostring(k))
-			end
-			bound[idx] = v
-			present[idx] = true
+		spec.index = index
+	end
+	for k, v in pairs(kwargs) do
+		local idx = index[k]
+		if not idx then
+			bcn.error("INVALID_ARGUMENTS", "unexpected keyword argument: " .. tostring(k))
 		end
+		if present[idx] then
+			bcn.error("INVALID_ARGUMENTS", "multiple values for argument: " .. tostring(k))
+		end
+		bound[idx] = v
+		present[idx] = true
 	end
 	for i = 1, required do
 		if not present[i] then
@@ -289,14 +297,21 @@ bcn.start({
 		if not ok then
 			return "error", tostring(bound)
 		end
-		local result = table.pack(pcall(spec.fn, table.unpack(bound, 1, n)))
-		if not result[1] then
-			return "error", tostring(result[2])
+		local call_ok, value
+		if n == 0 then
+			call_ok, value = pcall(spec.fn)
+		elseif n == 1 then
+			call_ok, value = pcall(spec.fn, bound[1])
+		else
+			call_ok, value = pcall(spec.fn, table.unpack(bound, 1, n))
+		end
+		if not call_ok then
+			return "error", tostring(value)
 		end
 		if spec.raw_json then
-			return "ok_json", result[2]
+			return "ok_json", value
 		end
-		return "ok", result[2]
+		return "ok", value
 	end,
 }, function()
 	bcn.register(".supervisor")

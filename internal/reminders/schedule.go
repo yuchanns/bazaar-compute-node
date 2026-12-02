@@ -2,7 +2,6 @@ package reminders
 
 import (
 	"encoding/json/v2"
-	"errors"
 	"fmt"
 	"math"
 	"regexp"
@@ -14,6 +13,19 @@ import (
 	"unicode"
 	"uuid"
 )
+
+type codedError struct {
+	code    string
+	message string
+}
+
+func (e *codedError) Error() string        { return e.message }
+func (e *codedError) ErrorCode() string    { return e.code }
+func (e *codedError) ErrorMessage() string { return e.message }
+
+func errCoded(code, message string) error {
+	return &codedError{code: code, message: message}
+}
 
 const (
 	msPerSecond = int64(1_000)
@@ -89,10 +101,10 @@ func (r Recurrence) FirstAfter(timestampMs int64, timezoneName string) (int64, e
 	}
 	if r.Kind == RecurrenceEvery {
 		if r.IntervalMs == nil {
-			return 0, errors.New("an every recurrence has no interval")
+			return 0, errCoded("REMINDER_REPEAT_INVALID", "an every recurrence has no interval")
 		}
 		if timestampMs > math.MaxInt64-*r.IntervalMs {
-			return 0, errors.New("reminder fire time overflows timestamp range")
+			return 0, errCoded("REMINDER_TIME_REQUIRED", "reminder fire time overflows timestamp range")
 		}
 		return timestampMs + *r.IntervalMs, nil
 	}
@@ -108,18 +120,18 @@ func (r Recurrence) NextAfter(scheduledForMs int64, timezoneName string) (int64,
 func ParseDuration(value string) (Duration, error) {
 	m := durationRE.FindStringSubmatch(value)
 	if m == nil {
-		return Duration{}, errors.New("duration must match <positive-int><m|h|d>")
+		return Duration{}, errCoded("INVALID_COMMAND", "duration must match <positive-int><m|h|d>")
 	}
 	count, err := strconv.ParseInt(m[1], 10, 64)
 	if err != nil {
-		return Duration{}, errors.New("duration count overflows supported range")
+		return Duration{}, errCoded("INVALID_COMMAND", "duration count overflows supported range")
 	}
 	if count <= 0 {
-		return Duration{}, errors.New("duration count must be positive")
+		return Duration{}, errCoded("INVALID_COMMAND", "duration count must be positive")
 	}
 	unitMs := unitMilliseconds(m[2])
 	if count > math.MaxInt64/unitMs {
-		return Duration{}, errors.New("duration overflows supported range")
+		return Duration{}, errCoded("INVALID_COMMAND", "duration overflows supported range")
 	}
 	return Duration{
 		Milliseconds: count * unitMs,
@@ -132,14 +144,14 @@ func ParseRepeatRule(value string) (Recurrence, error) {
 	if m := everyRE.FindStringSubmatch(value); m != nil {
 		count, err := strconv.ParseInt(m[1], 10, 64)
 		if err != nil {
-			return Recurrence{}, errors.New("repeat interval overflows supported range")
+			return Recurrence{}, errCoded("REMINDER_REPEAT_INVALID", "repeat interval overflows supported range")
 		}
 		if count <= 0 {
-			return Recurrence{}, errors.New("repeat interval must be positive")
+			return Recurrence{}, errCoded("REMINDER_REPEAT_INVALID", "repeat interval must be positive")
 		}
 		unitMs := unitMilliseconds(m[2])
 		if count > math.MaxInt64/unitMs {
-			return Recurrence{}, errors.New("repeat interval overflows supported range")
+			return Recurrence{}, errCoded("REMINDER_REPEAT_INVALID", "repeat interval overflows supported range")
 		}
 		interval := count * unitMs
 		return Recurrence{
@@ -171,7 +183,7 @@ func ParseRepeatRule(value string) (Recurrence, error) {
 		for _, name := range parts {
 			wd, ok := weekdayNumbers[name]
 			if !ok {
-				return Recurrence{}, errors.New("weekly repeat rule contains an invalid weekday")
+				return Recurrence{}, errCoded("REMINDER_REPEAT_INVALID", "weekly repeat rule contains an invalid weekday")
 			}
 			if _, dup := seen[wd]; !dup {
 				seen[wd] = struct{}{}
@@ -179,7 +191,7 @@ func ParseRepeatRule(value string) (Recurrence, error) {
 			}
 		}
 		if len(weekdays) == 0 {
-			return Recurrence{}, errors.New("weekly repeat rule requires at least one weekday")
+			return Recurrence{}, errCoded("REMINDER_REPEAT_INVALID", "weekly repeat rule requires at least one weekday")
 		}
 		slices.Sort(weekdays)
 		names := make([]string, len(weekdays))
@@ -194,7 +206,7 @@ func ParseRepeatRule(value string) (Recurrence, error) {
 			Weekdays:  weekdays,
 		}, nil
 	}
-	return Recurrence{}, errors.New("repeat rule is invalid")
+	return Recurrence{}, errCoded("REMINDER_REPEAT_INVALID", "repeat rule is invalid")
 }
 
 // CanonicalTimezone validates an IANA timezone name (defaulting nil to "UTC").
@@ -212,7 +224,7 @@ func CanonicalTimezone(value *string) (string, error) {
 // ParseFireAt parses an ISO-8601 timestamp with an explicit UTC offset into epoch milliseconds.
 func ParseFireAt(value string) (int64, error) {
 	if !strings.Contains(value, "T") {
-		return 0, errors.New("fire_at must be an ISO-8601 timestamp with an offset")
+		return 0, errCoded("REMINDER_TIME_REQUIRED", "fire_at must be an ISO-8601 timestamp with an offset")
 	}
 	normalized := value
 	if strings.HasSuffix(normalized, "z") {
@@ -237,10 +249,10 @@ func ParseFireAt(value string) (int64, error) {
 	}
 	for _, layout := range naiveLayouts {
 		if _, err := time.Parse(layout, normalized); err == nil {
-			return 0, errors.New("fire_at must include an explicit UTC offset")
+			return 0, errCoded("REMINDER_TIME_REQUIRED", "fire_at must include an explicit UTC offset")
 		}
 	}
-	return 0, errors.New("fire_at must be an ISO-8601 timestamp with an offset")
+	return 0, errCoded("REMINDER_TIME_REQUIRED", "fire_at must be an ISO-8601 timestamp with an offset")
 }
 
 // FormatUTCTimestamp formats epoch milliseconds as YYYY-MM-DDTHH:MM:SS.mmmZ matching 0.3.
@@ -251,10 +263,10 @@ func FormatUTCTimestamp(timestampMs int64) string {
 // ResolveSchedule resolves schedule options into a canonical ReminderSchedule.
 func ResolveSchedule(evaluatedAtMs int64, delaySeconds *int64, fireAt, repeatRule, timezone *string) (Schedule, error) {
 	if delaySeconds != nil && fireAt != nil {
-		return Schedule{}, errors.New("delay_seconds and fire_at are mutually exclusive")
+		return Schedule{}, errCoded("REMINDER_TIME_CONFLICT", "delay_seconds and fire_at are mutually exclusive")
 	}
 	if delaySeconds == nil && fireAt == nil && repeatRule == nil {
-		return Schedule{}, errors.New("a reminder requires a fire time or repeat rule")
+		return Schedule{}, errCoded("REMINDER_TIME_REQUIRED", "a reminder requires a fire time or repeat rule")
 	}
 	tzName, err := CanonicalTimezone(timezone)
 	if err != nil {
@@ -272,10 +284,10 @@ func ResolveSchedule(evaluatedAtMs int64, delaySeconds *int64, fireAt, repeatRul
 	switch {
 	case delaySeconds != nil:
 		if *delaySeconds <= 0 {
-			return Schedule{}, errors.New("delay_seconds must be positive")
+			return Schedule{}, errCoded("REMINDER_TIME_REQUIRED", "delay_seconds must be positive")
 		}
 		if *delaySeconds > (math.MaxInt64-evaluatedAtMs)/msPerSecond {
-			return Schedule{}, errors.New("reminder fire time overflows timestamp range")
+			return Schedule{}, errCoded("REMINDER_TIME_REQUIRED", "reminder fire time overflows timestamp range")
 		}
 		nextFireAtMs = evaluatedAtMs + *delaySeconds*msPerSecond
 	case fireAt != nil:
@@ -292,7 +304,7 @@ func ResolveSchedule(evaluatedAtMs int64, delaySeconds *int64, fireAt, repeatRul
 		nextFireAtMs = ms
 	}
 	if nextFireAtMs <= evaluatedAtMs {
-		return Schedule{}, errors.New("reminder fire time must be in the future")
+		return Schedule{}, errCoded("REMINDER_TIME_REQUIRED", "reminder fire time must be in the future")
 	}
 	var canonicalRepeat *string
 	if rec != nil {
@@ -322,15 +334,15 @@ func NextRecurrenceMs(scheduledForMs int64, repeatRule, timezone string) (int64,
 // CanonicalIDReference validates a canonical full hyphenated UUID and returns its lowercase form.
 func CanonicalIDReference(value string) (string, error) {
 	if value == "" {
-		return "", errors.New("id reference must be a non-empty string")
+		return "", errCoded("REMINDER_ID_INVALID", "id reference must be a non-empty string")
 	}
 	parsed, err := uuid.Parse(value)
 	if err != nil {
-		return "", errors.New("id reference must be a canonical full UUID")
+		return "", errCoded("REMINDER_ID_INVALID", "id reference must be a canonical full UUID")
 	}
 	canonical := parsed.String()
 	if canonical != strings.ToLower(value) {
-		return "", errors.New("full UUID references must use canonical hyphenated form")
+		return "", errCoded("REMINDER_ID_INVALID", "full UUID references must use canonical hyphenated form")
 	}
 	return canonical, nil
 }
@@ -338,11 +350,11 @@ func CanonicalIDReference(value string) (string, error) {
 // ValidateTitle rejects empty titles and titles containing Unicode Cc control characters.
 func ValidateTitle(value string) error {
 	if value == "" {
-		return errors.New("title must be a non-empty string")
+		return errCoded("REMINDER_TITLE_REQUIRED", "title must be a non-empty string")
 	}
 	for _, r := range value {
 		if unicode.Is(unicode.Cc, r) {
-			return errors.New("title cannot contain control characters")
+			return errCoded("REMINDER_TITLE_REQUIRED", "title cannot contain control characters")
 		}
 	}
 	return nil
@@ -352,13 +364,13 @@ func ValidateTitle(value string) error {
 // matching 0.3's render_reminder_fire_body.
 func RenderFireBody(reminderID, title string, repeatRule *string, target string, nextFireAtMs *int64) (string, error) {
 	if reminderID == "" {
-		return "", errors.New("reminder_id must be a non-empty string")
+		return "", errCoded("INVALID_COMMAND", "reminder_id must be a non-empty string")
 	}
 	if err := ValidateTitle(title); err != nil {
 		return "", err
 	}
 	if target == "" {
-		return "", errors.New("target must be a non-empty string")
+		return "", errCoded("INVALID_COMMAND", "target must be a non-empty string")
 	}
 	quotedTitle, err := json.Marshal(title)
 	if err != nil {
@@ -371,12 +383,12 @@ func RenderFireBody(reminderID, title string, repeatRule *string, target string,
 	prefix := fmt.Sprintf("🔔 Reminder #%s", shortID)
 	if repeatRule == nil {
 		if nextFireAtMs != nil {
-			return "", errors.New("one-time reminder fire cannot have a next iteration")
+			return "", errCoded("INVALID_COMMAND", "one-time reminder fire cannot have a next iteration")
 		}
 		return fmt.Sprintf("%s (one-time) — %s — %s", prefix, target, string(quotedTitle)), nil
 	}
 	if nextFireAtMs == nil {
-		return "", errors.New("recurring reminder fire requires a next iteration")
+		return "", errCoded("INVALID_COMMAND", "recurring reminder fire requires a next iteration")
 	}
 	return fmt.Sprintf("%s (recurring · %s) — %s — %s\nNext iteration: %s",
 		prefix, *repeatRule, target, string(quotedTitle), FormatUTCTimestamp(*nextFireAtMs)), nil
@@ -398,30 +410,30 @@ func unitMilliseconds(unit string) int64 {
 func parseLocalTime(hourText, minuteText string) (int, int, error) {
 	hour, err := strconv.Atoi(hourText)
 	if err != nil {
-		return 0, 0, errors.New("calendar repeat time is invalid")
+		return 0, 0, errCoded("REMINDER_REPEAT_INVALID", "calendar repeat time is invalid")
 	}
 	minute, err := strconv.Atoi(minuteText)
 	if err != nil {
-		return 0, 0, errors.New("calendar repeat time is invalid")
+		return 0, 0, errCoded("REMINDER_REPEAT_INVALID", "calendar repeat time is invalid")
 	}
 	if hour > 23 || minute > 59 {
-		return 0, 0, errors.New("calendar repeat time is invalid")
+		return 0, 0, errCoded("REMINDER_REPEAT_INVALID", "calendar repeat time is invalid")
 	}
 	return hour, minute, nil
 }
 
 func loadTimezone(value string) (*time.Location, error) {
 	if value == "" {
-		return nil, errors.New("timezone must be a non-empty IANA name")
+		return nil, errCoded("REMINDER_TIMEZONE_INVALID", "timezone must be a non-empty IANA name")
 	}
 	// Go's time.LoadLocation special-cases "Local" (and rejects nothing for local paths
 	// on some platforms), whereas 0.3's ZoneInfo only accepts canonical IANA zone keys.
 	if value == "Local" || strings.HasPrefix(value, "/") || strings.Contains(value, "..") || strings.Contains(value, "\\") {
-		return nil, fmt.Errorf("timezone is invalid: %s", value)
+		return nil, errCoded("REMINDER_TIMEZONE_INVALID", fmt.Sprintf("timezone is invalid: %s", value))
 	}
 	loc, err := time.LoadLocation(value)
 	if err != nil {
-		return nil, fmt.Errorf("timezone is invalid: %s", value)
+		return nil, errCoded("REMINDER_TIMEZONE_INVALID", fmt.Sprintf("timezone is invalid: %s", value))
 	}
 	return loc, nil
 }
@@ -443,7 +455,7 @@ func nextCalendarSlot(rec Recurrence, timestampMs int64, loc *time.Location) (in
 			return candMs, nil
 		}
 	}
-	return 0, errors.New("calendar recurrence could not find a next slot")
+	return 0, errCoded("REMINDER_TIME_REQUIRED", "calendar recurrence could not find a next slot")
 }
 
 // resolveLocalDatetime matches 0.3's _resolve_local_datetime:
@@ -460,7 +472,7 @@ func resolveLocalDatetime(year int, month time.Month, day, hour, minute int, loc
 			return resolved, nil
 		}
 	}
-	return time.Time{}, errors.New("timezone transition gap exceeds one day")
+	return time.Time{}, errCoded("REMINDER_TIMEZONE_INVALID", "timezone transition gap exceeds one day")
 }
 
 func tryLocalFold0(year int, month time.Month, day, hour, minute int, loc *time.Location) (time.Time, bool) {

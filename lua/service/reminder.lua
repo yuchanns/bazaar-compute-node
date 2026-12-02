@@ -15,6 +15,8 @@ local wait_co = nil
 local active_timer = nil
 local observed_scopes = {} -- canonical key -> string->string copy
 local unavailable_agents = {} -- agent_id -> retry_at_ms
+local EMPTY_EXCLUDES = {}
+local DEFAULT_ONLY = { false }
 
 local function scope_copy(scope)
 	if type(scope) ~= "table" or next(scope) == nil then
@@ -26,57 +28,75 @@ local function scope_copy(scope)
 		keys[#keys + 1] = ks
 		copy[ks] = vs
 	end
-	table.sort(keys)
-	local parts = {}
-	for i = 1, #keys do
-		parts[i] = keys[i] .. "=" .. copy[keys[i]]
+	if #keys > 1 then
+		table.sort(keys)
 	end
-	return copy, table.concat(parts, "\0")
+	for i = 1, #keys do
+		local ks = keys[i]
+		keys[i] = ks .. "=" .. copy[ks]
+	end
+	return copy, table.concat(keys, "\0")
 end
 
 local function remember_scope(scope)
 	local copy, key = scope_copy(scope)
-	if copy ~= nil then
+	if copy ~= nil and observed_scopes[key] == nil then
 		observed_scopes[key] = copy
 	end
 end
 
+-- scopes_for returns a list of scope tables (with false representing the default nil scope).
 local function scopes_for(job)
-	local list, seen = {}, {}
-	local function add(scope)
-		local copy, key = scope_copy(scope)
-		if seen[key] then
-			return
-		end
-		seen[key] = true
-		list[#list + 1] = { key = key, scope = copy }
-	end
 	local sets = bcn.background and bcn.background(job) or nil
+	if sets == nil and (job ~= "reminder.frontier" or next(observed_scopes) == nil) then
+		return DEFAULT_ONLY
+	end
+	local list, seen = {}, {}
 	if sets == nil then
-		add(nil)
+		seen[""] = true
+		list[1] = false
 	elseif type(sets) == "table" then
-		for _, scope in ipairs(sets) do
-			add(scope)
+		for i = 1, #sets do
+			local copy, key = scope_copy(sets[i])
+			if not seen[key] then
+				seen[key] = true
+				list[#list + 1] = copy or false
+			end
 		end
 	end
 	if job == "reminder.frontier" then
-		for _, copy in pairs(observed_scopes) do
-			add(copy)
+		for key, copy in pairs(observed_scopes) do
+			if not seen[key] then
+				seen[key] = true
+				list[#list + 1] = copy
+			end
 		end
 	end
 	return list
 end
 
 local function active_excludes(now_ms)
-	local excludes = {}
+	if next(unavailable_agents) == nil then
+		return EMPTY_EXCLUDES
+	end
+	local excludes = nil
 	for aid, retry_at in pairs(unavailable_agents) do
 		if retry_at <= now_ms then
 			unavailable_agents[aid] = nil
 		else
-			excludes[#excludes + 1] = aid
+			if excludes == nil then
+				excludes = { aid }
+			else
+				excludes[#excludes + 1] = aid
+			end
 		end
 	end
-	table.sort(excludes)
+	if excludes == nil then
+		return EMPTY_EXCLUDES
+	end
+	if #excludes > 1 then
+		table.sort(excludes)
+	end
 	return excludes
 end
 
@@ -127,11 +147,13 @@ local function wait_for_frontier(delay_ms)
 end
 
 local function publish_pending_recovery()
-	for _, entry in ipairs(scopes_for("unread.recover")) do
+	local scopes = scopes_for("unread.recover")
+	for i = 1, #scopes do
 		if stopping then
 			return
 		end
-		local ok, owners = pcall(bcn.db.messages.unread_owners, entry.scope, nil, "")
+		local scope = scopes[i] or nil
+		local ok, owners = pcall(bcn.db.messages.unread_owners, scope, nil, "")
 		if not ok then
 			bcn.log.error("unread recovery scan failed: %s", tostring(owners))
 		elseif type(owners) == "table" then
@@ -141,7 +163,7 @@ local function publish_pending_recovery()
 				end
 				if type(owner) == "table" and type(owner.agent) == "string" and owner.trigger_message ~= nil then
 					local aid = bcn.actor.id(owner.agent)
-					pcall(bcn.send, ".agent." .. aid, "recover_unread", owner.trigger_message, entry.scope)
+					pcall(bcn.send, ".agent." .. aid, "recover_unread", owner.trigger_message, scope)
 				end
 			end
 		end
@@ -191,11 +213,13 @@ end
 local function materialize_due_batches()
 	local had_error = false
 	local made_no_progress = false
-	for _, entry in ipairs(scopes_for("reminder.frontier")) do
+	local scopes = scopes_for("reminder.frontier")
+	for i = 1, #scopes do
+		local scope = scopes[i] or nil
 		while not stopping do
 			local now_ms = bcn.now()
 			local excludes = active_excludes(now_ms)
-			local ok, due = pcall(bcn.db.reminders.list_due, entry.scope, now_ms, DUE_BATCH_SIZE, excludes)
+			local ok, due = pcall(bcn.db.reminders.list_due, scope, now_ms, DUE_BATCH_SIZE, excludes)
 			if not ok then
 				had_error = true
 				bcn.log.error("reminder due query failed: %s", tostring(due))
@@ -204,7 +228,7 @@ local function materialize_due_batches()
 			if type(due) ~= "table" or #due == 0 then
 				break
 			end
-			local stalled = dispatch_due_batch(due, entry.scope)
+			local stalled = dispatch_due_batch(due, scope)
 			if stalled then
 				made_no_progress = true
 				break
@@ -221,11 +245,13 @@ local function next_frontier_delay_ms(had_error, made_no_progress)
 	local now_ms = bcn.now()
 	local excludes = active_excludes(now_ms)
 	local earliest_fire_at_ms = nil
-	for _, entry in ipairs(scopes_for("reminder.frontier")) do
+	local scopes = scopes_for("reminder.frontier")
+	for i = 1, #scopes do
 		if stopping then
 			return nil
 		end
-		local ok, owned = pcall(bcn.db.reminders.get_next_scheduled, entry.scope, nil, excludes)
+		local scope = scopes[i] or nil
+		local ok, owned = pcall(bcn.db.reminders.get_next_scheduled, scope, nil, excludes)
 		if not ok then
 			had_error = true
 			bcn.log.error("reminder frontier query failed: %s", tostring(owned))
@@ -237,34 +263,32 @@ local function next_frontier_delay_ms(had_error, made_no_progress)
 		end
 	end
 	local delay_ms = nil
-	local function clamp(ms)
-		if delay_ms == nil or ms < delay_ms then
-			delay_ms = ms
-		end
-	end
 	if earliest_fire_at_ms ~= nil then
 		local rem = earliest_fire_at_ms - bcn.now()
 		if rem <= 0 then
 			if not made_no_progress then
 				return 0
 			end
-			clamp(CYCLE_RETRY_MS)
+			delay_ms = CYCLE_RETRY_MS
 		else
-			clamp(rem)
+			delay_ms = rem
 		end
 	end
-	now_ms = bcn.now()
-	for aid, retry_at in pairs(unavailable_agents) do
-		local rem = retry_at - now_ms
-		if rem <= 0 then
-			unavailable_agents[aid] = nil
-			clamp(0)
-		else
-			clamp(rem)
+	if next(unavailable_agents) ~= nil then
+		now_ms = bcn.now()
+		for aid, retry_at in pairs(unavailable_agents) do
+			local rem = retry_at - now_ms
+			if rem <= 0 then
+				unavailable_agents[aid] = nil
+				rem = 0
+			end
+			if delay_ms == nil or rem < delay_ms then
+				delay_ms = rem
+			end
 		end
 	end
-	if had_error then
-		clamp(CYCLE_RETRY_MS)
+	if had_error and (delay_ms == nil or CYCLE_RETRY_MS < delay_ms) then
+		delay_ms = CYCLE_RETRY_MS
 	end
 	if delay_ms == nil then
 		return nil
@@ -275,20 +299,22 @@ local function next_frontier_delay_ms(had_error, made_no_progress)
 	return math.min(delay_ms, WALL_CLOCK_RECHECK_MS, MAX_DELAY_MS)
 end
 
+local function run_cycle()
+	local had_error, made_no_progress = materialize_due_batches()
+	if stopping then
+		return
+	end
+	local delay_ms = next_frontier_delay_ms(had_error, made_no_progress)
+	if stopping then
+		return
+	end
+	wait_for_frontier(delay_ms)
+end
+
 local function run()
 	publish_pending_recovery()
 	while not stopping do
-		local ok, err = pcall(function()
-			local had_error, made_no_progress = materialize_due_batches()
-			if stopping then
-				return
-			end
-			local delay_ms = next_frontier_delay_ms(had_error, made_no_progress)
-			if stopping then
-				return
-			end
-			wait_for_frontier(delay_ms)
-		end)
+		local ok, err = pcall(run_cycle)
 		if not ok and not stopping then
 			bcn.log.error("reminder cycle failed; retrying: %s", tostring(err))
 			wait_for_frontier(CYCLE_RETRY_MS)
