@@ -26,6 +26,17 @@ type Querier interface {
 // Dialect adapts SQL written with ? placeholders to the embedder's database.
 type Dialect interface {
 	Rebind(query string) string
+	// Greatest is the largest of exprs, which are never NULL: MAX(a, b) in SQLite,
+	// GREATEST(a, b) in PostgreSQL and MySQL.
+	Greatest(exprs ...string) string
+	// Contains is a case-insensitive substring test of expr against one ? argument.
+	Contains(expr string) string
+	// CharLength is the length of expr in characters: LENGTH in SQLite and PostgreSQL,
+	// CHAR_LENGTH in MySQL. expr may be a ? argument.
+	CharLength(expr string) string
+	// Search narrows rowKey to the rows of the message full-text index whose body holds
+	// term, which has three or more characters; it takes one ? argument, the term.
+	Search(rowKey string) (predicate string, arg func(term string) any)
 }
 
 // Resolver picks the database for one operation from the channel metadata it carries.
@@ -41,9 +52,10 @@ type CodedError interface {
 	ErrorMessage() string
 }
 
-// Op is one named operation, run in its own transaction on the resolved database;
-// reads run concurrently in read-only transactions, and writes to the same database
-// run sequentially in arrival order.
+// Op is one named operation, run in its own transaction on the resolved database. The
+// writes to one database run sequentially in arrival order, so an operation that reads
+// then writes (a new seq, a duplicate check) sees no other write in between, whatever
+// the dialect's isolation; reads run concurrently in read-only transactions alongside them.
 type Op struct {
 	Name  string
 	Write bool

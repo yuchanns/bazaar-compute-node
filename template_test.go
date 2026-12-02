@@ -60,7 +60,11 @@ bcn.start({
 			decoded.y == bcn.json.null, decoded.z, bcn.json.encode(decoded.x), ok, sparse
 	end,
 	db = function()
-		return pcall(bcn.db.nothing, nil, 1)
+		return pcall(bcn.db.nothing.here, nil, 1)
+	end,
+	background = function(job)
+		local sets = bcn.background(job)
+		return #sets, sets[1].tenant, sets[2].tenant, sets[2].job
 	end,
 	caller = function()
 		return bcn.caller()
@@ -107,11 +111,23 @@ func (s single) Resolve(context.Context, map[string]string) (*sql.DB, error) { r
 
 func (single) Rebind(q string) string { return q }
 
+func (single) Greatest(exprs ...string) string { return "MAX(" + strings.Join(exprs, ", ") + ")" }
+
+func (single) CharLength(expr string) string { return "LENGTH(" + expr + ")" }
+
+func (single) Contains(expr string) string { return "instr(lower(" + expr + "), lower(?)) > 0" }
+
+func (single) Search(rowKey string) (string, func(string) any) {
+	return rowKey + " IN (SELECT rowid FROM message_search WHERE message_search MATCH ?)", func(t string) any { return t }
+}
+
 func startProbe(t *testing.T) (*spacenet.Node, *syncBuffer) {
 	t.Helper()
 	logs := &syncBuffer{}
 	scripts := contrib.New("probe", contrib.WithFS(fstest.MapFS{"service/probe.lua": {Data: []byte(probe)}}))
-	contribs, _ := services(slog.New(slog.NewJSONHandler(logs, nil)))
+	contribs, _ := services(slog.New(slog.NewJSONHandler(logs, nil)), func(job string) []map[string]string {
+		return []map[string]string{{"tenant": "a", "job": job}, {"tenant": "b", "job": job}}
+	})
 	store, err := sql.Open("sqlite", "file:"+filepath.Join(t.TempDir(), "node.sqlite3"))
 	if err != nil {
 		t.Fatal(err)
@@ -201,8 +217,11 @@ func TestTemplateHelpers(t *testing.T) {
 			t.Fatalf("helpers[%d] = %v, want %v", i, got[i], want[i])
 		}
 	}
-	if got := call(t, node, "db"); got[0] != false || !strings.Contains(got[1].(string), `unknown operation "nothing"`) {
+	if got := call(t, node, "db"); got[0] != false || !strings.Contains(got[1].(string), `unknown operation "nothing.here"`) {
 		t.Fatalf("db = %v", got)
+	}
+	if got := call(t, node, "background", "unread.recover"); got[0] != int64(2) || got[1] != "a" || got[2] != "b" || got[3] != "unread.recover" {
+		t.Fatalf("background = %v", got)
 	}
 	if call(t, node, "caller")[0] == nil {
 		t.Fatal("caller is unknown")
