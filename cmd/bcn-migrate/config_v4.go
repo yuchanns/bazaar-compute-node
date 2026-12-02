@@ -21,7 +21,7 @@ func v4ToV5(_ *configMigration, data []byte) ([]byte, error) {
 	if _, err := toml.Decode(string(data), &old); err != nil {
 		return nil, err
 	}
-	var out configV5
+	out := configV5{Lang: old.Node.Lang}
 	add := func(entry string, cfg map[string]any) {
 		out.Contribs = append(out.Contribs, contribV5{Package: "bazaar-contrib-" + entry, Enabled: []entryV5{{Entry: entry, Config: cfg}}})
 	}

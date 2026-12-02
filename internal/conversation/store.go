@@ -756,7 +756,7 @@ func (s *Store) inboundAttachments(messageIDs []string) (map[string][]Attachment
 // Search searches messages across an agent's conversations using the dialect's FTS index
 // for 3+-rune fragments and case-insensitive substring matching for shorter fragments.
 func (s *Store) Search(p SearchParams) (Found, error) {
-	if p.Sort != "relevance" && p.Sort != "time" {
+	if !slices.Contains([]string{"relevance", "time"}, p.Sort) {
 		return Found{}, fmt.Errorf("conversation: invalid sort %q", p.Sort)
 	}
 	if p.Offset < 0 || p.Limit < 0 || p.Limit == math.MaxInt64 {

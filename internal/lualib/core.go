@@ -27,7 +27,7 @@ func Core(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	module, err := Namespace(s, map[string]any{
+	fields := map[string]any{
 		"json": map[string]any{
 			"encode": moelua.GoFunc1(jsonEncode),
 			"decode": moelua.GoFunc1(jsonDecode),
@@ -47,14 +47,18 @@ func Core(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 		"host_path":           moelua.GoFunc1(hostPath),
 		"pathsep":             string(os.PathListSeparator),
 		"dirsep":              string(os.PathSeparator),
-	})
+	}
+	for name, value := range encodingFields() {
+		fields[name] = value
+	}
+	module, err := Namespace(s, fields)
 	if err != nil {
 		return nil, err
 	}
 	return []moelua.Value{module}, nil
 }
 
-// Namespace builds a Lua table of strings, Go functions, values and nested namespaces.
+// Namespace builds a Lua table of strings, string lists, Go functions, values and nested namespaces.
 func Namespace(s *moelua.State, fields map[string]any) (moelua.Value, error) {
 	tbl, err := s.TryNewTable(0, len(fields))
 	if err != nil {
@@ -73,6 +77,26 @@ func Namespace(s *moelua.State, fields map[string]any) (moelua.Value, error) {
 			v, err = Namespace(s, f)
 		case string:
 			v, err = s.TryString(f)
+		case []string:
+			list, allocErr := s.TryNewTable(len(f), 0)
+			if allocErr != nil {
+				return moelua.Nil(), allocErr
+			}
+			listPin := s.Pin(list.Value())
+			defer listPin.Release()
+			if err := MarkArray(s, list); err != nil {
+				return moelua.Nil(), err
+			}
+			for i, text := range f {
+				value, err := s.TryString(text)
+				if err != nil {
+					return moelua.Nil(), err
+				}
+				if err := list.SetInt(int64(i+1), value); err != nil {
+					return moelua.Nil(), err
+				}
+			}
+			v = list.Value()
 		case moelua.Value:
 			v = f
 		}

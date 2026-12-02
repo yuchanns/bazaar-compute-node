@@ -22,6 +22,7 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -285,7 +286,7 @@ func (m *Manager) Watch(ctx context.Context, interval time.Duration, onUpdate fu
 			}
 			return
 		}
-		if res.UpToDate || res.Latest == "" || res.Latest == last {
+		if res.UpToDate || slices.Contains([]string{"", last}, res.Latest) {
 			return
 		}
 		last = res.Latest

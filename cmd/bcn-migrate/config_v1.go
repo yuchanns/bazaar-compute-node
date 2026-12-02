@@ -3,6 +3,7 @@ package main
 import "github.com/BurntSushi/toml"
 
 type nodeConfig struct {
+	Lang         string `toml:"lang,omitempty"`
 	Channel      string `toml:"channel,omitempty"`
 	Runtime      string `toml:"runtime,omitempty"`
 	DatabaseName string `toml:"database_name,omitempty"`

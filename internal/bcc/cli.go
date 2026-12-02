@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -214,7 +215,7 @@ func newMessageSearchCommand(inv Invocation, invoke Invoker, loc *time.Location)
 		Short: "Search readable message history in the current actor's conversations",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if sortMode != "time" && sortMode != "relevance" {
+			if !slices.Contains([]string{"time", "relevance"}, sortMode) {
 				return &usageError{message: fmt.Sprintf("Invalid value for '--sort': '%s' is not one of 'time', 'relevance'.", sortMode)}
 			}
 			if limit < 1 || limit > 50 {
@@ -643,7 +644,7 @@ func resolveInboxVisibility(env map[string]string) (bool, error) {
 	if agentID == "" || mode == "" {
 		return false, nil
 	}
-	if mode != "session" && mode != "dangerous_individual" {
+	if !slices.Contains([]string{"session", "dangerous_individual"}, mode) {
 		return false, fmt.Errorf("'%s' is not a valid Mode", mode)
 	}
 	actorID := env["BCN_ACTOR_ID"]

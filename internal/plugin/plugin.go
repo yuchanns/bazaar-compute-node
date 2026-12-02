@@ -15,6 +15,7 @@ const (
 	Channel  Kind = "channel"
 	Harness  Kind = "harness"
 	Starlink Kind = "starlink"
+	Locale   Kind = "locale"
 )
 
 // Plugin is a *Lua or a *Go, or a value embedding one of them; the embedding value may
@@ -37,6 +38,8 @@ type Manifest struct {
 	Kind    Kind
 	// Main is the package file the service runs, such as "main.lua".
 	Main string
+	// Locales maps BCP 47 languages to package-owned JSON message catalogs.
+	Locales map[string]string
 }
 
 // Lua is a plugin written in Lua: its manifest and its files. Apply restarts the

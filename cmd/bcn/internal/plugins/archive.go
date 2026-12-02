@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/gofrs/flock"
+	"github.com/yuchanns/bazaar-compute-node/internal/localize"
 )
 
 // Package is a plugin.zip on disk. Its files are read from the archive when they are
@@ -65,8 +66,13 @@ func OpenFile(file string) (*Package, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := fs.Stat(zr, m.Main); err != nil {
-		return nil, fmt.Errorf("plugin.zip: main %s is not in the package", m.Main)
+	if m.Main != "" {
+		if _, err := fs.Stat(zr, m.Main); err != nil {
+			return nil, fmt.Errorf("plugin.zip: main %s is not in the package", m.Main)
+		}
+	}
+	if err := localize.New("en").Add(zr, m.Locales); err != nil {
+		return nil, fmt.Errorf("plugin.zip: %w", err)
 	}
 	return &Package{Manifest: m, Files: archive(file), SHA256: sum, path: file}, nil
 }

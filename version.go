@@ -3,6 +3,7 @@ package bcn
 import (
 	"reflect"
 	"runtime/debug"
+	"slices"
 	"strings"
 )
 
@@ -51,7 +52,7 @@ func detectBuildVersion() string {
 
 func cleanBuildVersion(raw string) string {
 	v := strings.TrimSpace(raw)
-	if v == "" || v == "(devel)" {
+	if slices.Contains([]string{"", "(devel)"}, v) {
 		return ""
 	}
 	return strings.TrimPrefix(v, "v")

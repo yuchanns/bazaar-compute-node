@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"slices"
 	"strings"
 
 	"github.com/yuchanns/moelua"
@@ -16,12 +17,18 @@ import (
 // the plugin's own code never reaches it.
 const SandboxModule = "bcn.sandbox"
 
-func sandbox(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+func sandbox(s *moelua.State, _ []moelua.Value, modules map[string]moelua.GoFunc) ([]moelua.Value, error) {
+	names := make(map[string]any, len(modules))
+	for name := range modules {
+		names[name] = name
+	}
 	module, err := lualib.Namespace(s, map[string]any{
-		"spec":   moelua.GoFunc1(spec),
-		"source": moelua.GoFunc1(source),
-		"module": moelua.GoFunc1(module),
-		"call":   moelua.GoFunc1(callCheck),
+		"modules": names,
+		"spec":    moelua.GoFunc1(spec),
+		"locale":  moelua.GoFunc1(localeAPI),
+		"source":  moelua.GoFunc1(source),
+		"module":  moelua.GoFunc1(module),
+		"call":    moelua.GoFunc1(callCheck),
 	})
 	if err != nil {
 		return nil, err
@@ -153,8 +160,8 @@ func callCheck(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	// Channel and harness instances may invoke their own agent's plugin callbacks
 	// without requiring host_api approval.
 	if i.Agent != "" && addr == ".agent."+i.Agent {
-		if (i.Kind == Channel && (cmd == "inbound" || cmd == "channel_session")) ||
-			(i.Kind == Harness && (cmd == "request_approval" || cmd == "turn_event" || cmd == "harness_expire")) {
+		if (i.Kind == Channel && slices.Contains([]string{"inbound", "channel_session"}, cmd)) ||
+			(i.Kind == Harness && slices.Contains([]string{"request_approval", "turn_event", "harness_expire"}, cmd)) {
 			return moelua.Nil(), nil
 		}
 	}

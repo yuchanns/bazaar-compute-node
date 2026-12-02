@@ -14,6 +14,7 @@ import (
 	"uuid"
 
 	"github.com/BurntSushi/toml"
+	"golang.org/x/text/language"
 )
 
 // Source is where the configuration lives. Load returns nil data when there is none
@@ -51,6 +52,7 @@ type Agent struct {
 // Config is the whole document; sections other than agents and starlink, such as
 // [logging], are kept for whoever reads them.
 type Config struct {
+	Lang     string
 	Agents   []Agent
 	Starlink Provider
 	rest     map[string]any
@@ -67,6 +69,7 @@ func Parse(data []byte) (Config, error) {
 		return Config{rest: map[string]any{}}, nil
 	}
 	var doc struct {
+		Lang     string   `toml:"lang"`
 		Agents   []Agent  `toml:"agents"`
 		Starlink Provider `toml:"starlink"`
 	}
@@ -77,9 +80,10 @@ func Parse(data []byte) (Config, error) {
 	if _, err := toml.Decode(string(data), &rest); err != nil {
 		return Config{}, fmt.Errorf("config: %w", err)
 	}
+	delete(rest, "lang")
 	delete(rest, "agents")
 	delete(rest, "starlink")
-	c := Config{Agents: doc.Agents, Starlink: doc.Starlink, rest: rest}
+	c := Config{Lang: doc.Lang, Agents: doc.Agents, Starlink: doc.Starlink, rest: rest}
 	return c, c.Validate()
 }
 
@@ -87,6 +91,11 @@ func Parse(data []byte) (Config, error) {
 // and sandbox, a non-negative idle timeout, and at least one channel and one harness,
 // each naming its kind.
 func (c Config) Validate() error {
+	if c.Lang != "" {
+		if _, err := language.Parse(c.Lang); err != nil {
+			return fmt.Errorf("config: lang: %w", err)
+		}
+	}
 	ids, names := map[string]bool{}, map[string]bool{}
 	for _, a := range c.Agents {
 		switch {
@@ -98,9 +107,9 @@ func (c Config) Validate() error {
 			return errors.New("config: agents.id values must be unique")
 		case names[a.Name]:
 			return errors.New("config: agents.name values must be unique")
-		case a.Mode != "session" && a.Mode != "dangerous_individual":
+		case !slices.Contains([]string{"session", "dangerous_individual"}, a.Mode):
 			return fmt.Errorf("config: agent %s mode must be session or dangerous_individual", a.Name)
-		case a.Sandbox != "" && a.Sandbox != "workspace-write" && a.Sandbox != "danger-full-access":
+		case !slices.Contains([]string{"", "workspace-write", "danger-full-access"}, a.Sandbox):
 			return fmt.Errorf("config: agent %s sandbox must be workspace-write or danger-full-access", a.Name)
 		case math.IsNaN(a.IdleTimeout) || math.IsInf(a.IdleTimeout, 0) || a.IdleTimeout < 0:
 			return fmt.Errorf("config: agent %s idle_timeout must be a finite non-negative number", a.Name)
@@ -163,6 +172,9 @@ func (c Config) Encode() ([]byte, error) {
 	doc := maps.Clone(c.rest)
 	if doc == nil {
 		doc = map[string]any{}
+	}
+	if c.Lang != "" {
+		doc["lang"] = c.Lang
 	}
 	doc["agents"] = c.Agents
 	if len(c.Starlink) > 0 {

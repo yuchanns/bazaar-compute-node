@@ -3,8 +3,10 @@ package hostio
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
 	"crypto/sha256"
 	"encoding/hex"
+	"github.com/yuchanns/bazaar-compute-node/internal/lualib"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -49,7 +51,7 @@ func (s *service) read(c caller, session int32, args []any) {
 		if err != nil {
 			return nil, err
 		}
-		data, err := os.ReadFile(resolved)
+		data, err := readFile(resolved, path, c.Workspace, arg[table](args, 1))
 		return []any{string(data)}, err
 	})
 }
@@ -93,7 +95,7 @@ func (s *service) stat(c caller, session int32, args []any) {
 // download({url, headers, attachment_id, name, media_type, timeout_ms}) saves an inbound
 // attachment where 0.3's materializer does: attachments/<attachment_id><suffix> in the
 // workspace, written aside and moved into place once whole. It answers
-// {relative_path, size_bytes}.
+// {relative_path, size_bytes, name, media_type}.
 func (s *service) download(c caller, session int32, args []any) {
 	opts := arg[table](args, 0)
 	url := field[string](opts, "url")
@@ -103,7 +105,6 @@ func (s *service) download(c caller, session int32, args []any) {
 		return
 	}
 	hc := s.client(c)
-	relative := path.Join("attachments", id.String()+suffix(field[string](opts, "name"), field[string](opts, "media_type")))
 	s.async(c, session, field[int64](opts, "timeout_ms"), func(ctx context.Context) ([]any, error) {
 		defer hc.release()
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -111,7 +112,7 @@ func (s *service) download(c caller, session int32, args []any) {
 			return nil, coded(CodeInvalidArgument, err)
 		}
 		req.Header = header(opts)
-		resp, err := hc.http.Do(req)
+		resp, err := requestClient(hc, opts).Do(req)
 		if err != nil {
 			return nil, transportError(err)
 		}
@@ -119,38 +120,29 @@ func (s *service) download(c caller, session int32, args []any) {
 		if resp.StatusCode/100 != 2 {
 			return nil, codefOpts(CodeHTTPStatus, map[string]any{"status": int64(resp.StatusCode)}, "io: download answered %d", resp.StatusCode)
 		}
-		size, err := stage(resp.Body, filepath.Join(c.Workspace, filepath.FromSlash(relative)))
+		name, mediaType := attachmentMetadata(opts, resp.Header)
+		relative := path.Join("attachments", id.String()+suffix(name, mediaType))
+		reader, err := downloadReader(resp.Body, field[table](opts, "decrypt"))
 		if err != nil {
 			return nil, err
 		}
-		return []any{map[string]any{"relative_path": relative, "size_bytes": size}}, nil
+		defer reader.Close()
+		size, err := stage(reader, filepath.Join(c.Workspace, filepath.FromSlash(relative)))
+		if err != nil {
+			return nil, err
+		}
+		return []any{map[string]any{"relative_path": relative, "size_bytes": size, "name": name, "media_type": mediaType}}, nil
 	})
 }
 
 var safeSuffix = regexp.MustCompile(`^\.[A-Za-z0-9]{1,10}$`)
 
-// preferred are the extensions Python's mimetypes.guess_extension gives, which Go's
-// table lists among others.
-var preferred = map[string]string{"image/jpeg": ".jpg", "text/plain": ".txt", "audio/mpeg": ".mp3", "video/mpeg": ".mpeg"}
-
-// suffix is 0.3's _attachment_suffix: the name's own extension when it is safe,
-// otherwise one guessed from the media type.
+// suffix preserves a safe filename extension, then asks the host MIME table.
 func suffix(name, mediaType string) string {
 	if ext := path.Ext(name); safeSuffix.MatchString(ext) {
 		return ext
 	}
-	mediaType = strings.ToLower(strings.TrimSpace(strings.SplitN(mediaType, ";", 2)[0]))
-	if mediaType == "" || strings.HasSuffix(mediaType, "/octet-stream") {
-		return ""
-	}
-	if ext, ok := preferred[mediaType]; ok {
-		return ext
-	}
-	exts, _ := mime.ExtensionsByType(mediaType)
-	if len(exts) > 0 && safeSuffix.MatchString(exts[0]) {
-		return exts[0]
-	}
-	return ""
+	return lualib.MIMEExtension(mediaType)
 }
 
 // stage is 0.3's _stage: write r aside in destination's directory, then move it into
@@ -249,7 +241,7 @@ func (s *service) upload(c caller, session int32, args []any) {
 				<-done
 			}()
 		}
-		resp, err := hc.http.Do(req)
+		resp, err := requestClient(hc, opts).Do(req)
 		if err != nil {
 			return nil, transportError(err)
 		}
@@ -296,6 +288,7 @@ var stampTTL = 10 * time.Minute
 type inspectedFile struct {
 	owner uint32
 	info  os.FileInfo
+	path  string
 }
 
 type inspectedReady struct {
@@ -303,6 +296,7 @@ type inspectedReady struct {
 	session int32
 	out     map[string]any
 	info    os.FileInfo
+	path    string
 }
 
 type expireStamp struct {
@@ -316,7 +310,7 @@ func (s *service) recordStamp(r inspectedReady) {
 		return
 	}
 	stamp := s.id()
-	s.inspected.Store(stamp, inspectedFile{owner: r.c.source, info: r.info})
+	s.inspected.Store(stamp, inspectedFile{owner: r.c.source, info: r.info, path: r.path})
 	timerHandle, _ := s.node.Timer().After(stampTTL, func() {
 		s.push(expireStamp{owner: r.c.source, stamp: stamp})
 	})
@@ -414,12 +408,12 @@ func (s *service) inspect(c caller, session int32, args []any) {
 			return
 		}
 		out["regular"] = true
-		sum := sha256.New()
+		sum, md5sum := sha256.New(), md5.New()
 		var reader io.Reader = file
 		if limit > 0 {
 			reader = io.LimitReader(file, limit+1)
 		}
-		size, err := io.Copy(sum, reader)
+		size, err := io.Copy(io.MultiWriter(sum, md5sum), reader)
 		if err != nil {
 			s.reply(c.source, session, nil, err)
 			return
@@ -429,7 +423,7 @@ func (s *service) inspect(c caller, session int32, args []any) {
 			s.reply(c.source, session, []any{out}, nil)
 			return
 		}
-		out["size_bytes"], out["sha256"] = size, hex.EncodeToString(sum.Sum(nil))
-		s.push(inspectedReady{c: c, session: session, out: out, info: info})
+		out["size_bytes"], out["sha256"], out["md5"] = size, hex.EncodeToString(sum.Sum(nil)), hex.EncodeToString(md5sum.Sum(nil))
+		s.push(inspectedReady{c: c, session: session, out: out, info: info, path: current})
 	}()
 }

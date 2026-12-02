@@ -10,6 +10,8 @@ import (
 )
 
 type configV5 struct {
+	// Preserve the former node.lang preference across the historical transition.
+	Lang     string      `toml:"lang,omitempty"`
 	Contribs []contribV5 `toml:"contribs"`
 }
 type contribV5 struct {
@@ -41,7 +43,7 @@ func v5ToV6(m *configMigration, data []byte) ([]byte, error) {
 	if _, err := toml.Decode(string(data), &old); err != nil {
 		return nil, err
 	}
-	var out configV6
+	out := configV6{Lang: old.Lang}
 	m.databaseName = "bcn.sqlite3"
 	for _, pkg := range old.Contribs {
 		// Dependency declarations are irrelevant to the new host.

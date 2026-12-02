@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json/v2"
 	"fmt"
+	"io/fs"
 	"path"
 	"regexp"
 	"slices"
@@ -25,6 +26,7 @@ type Manifest struct {
 	Description string            `toml:"description" json:"description,omitempty"`
 	Permissions Permissions       `toml:"permissions" json:"permissions"`
 	Options     map[string]Option `toml:"options" json:"options,omitempty"`
+	Locales     map[string]string `toml:"locales" json:"locales,omitempty"`
 }
 
 // Option is one option an agent's configuration gives the plugin.
@@ -81,10 +83,17 @@ func ParseManifest(data []byte) (Manifest, error) {
 		return m, fmt.Errorf("plugin.toml: name %q must be lower case letters, digits and hyphens", m.Name)
 	case !semverPattern.MatchString(m.Version):
 		return m, fmt.Errorf("plugin.toml: version %q is not semantic", m.Version)
-	case m.Kind != bcn.KindChannel && m.Kind != bcn.KindHarness && m.Kind != bcn.KindStarlink:
-		return m, fmt.Errorf("plugin.toml: kind %q is not channel, harness or starlink", m.Kind)
-	case m.Main == "" || path.Clean(m.Main) != m.Main || path.IsAbs(m.Main) || m.Main == ".." || path.Ext(m.Main) != ".lua":
+	case !slices.Contains([]bcn.Kind{bcn.KindChannel, bcn.KindHarness, bcn.KindStarlink, bcn.KindLocale}, m.Kind):
+		return m, fmt.Errorf("plugin.toml: kind %q is not channel, harness, starlink or locale", m.Kind)
+	case m.Kind == bcn.KindLocale && (m.Main != "" || len(m.Locales) == 0 || len(m.Options) != 0):
+		return m, fmt.Errorf("plugin.toml: locale packages require catalogs and cannot declare main or options")
+	case m.Kind != bcn.KindLocale && (!fs.ValidPath(m.Main) || path.Ext(m.Main) != ".lua"):
 		return m, fmt.Errorf("plugin.toml: main %q must be a .lua file in the package", m.Main)
+	}
+	for _, name := range m.Locales {
+		if !fs.ValidPath(name) || path.Ext(name) != ".json" {
+			return m, fmt.Errorf("plugin.toml: locale %q must be a JSON file in the package", name)
+		}
 	}
 	for _, field := range m.Permissions.Env {
 		if _, ok := m.Options[field]; !ok {
@@ -100,6 +109,9 @@ func ParseManifest(data []byte) (Manifest, error) {
 func (p Permissions) allowedFor(kind bcn.Kind) error {
 	refuse := func(name string) error {
 		return fmt.Errorf("plugin.toml: a %s plugin cannot ask for %s", kind, name)
+	}
+	if kind == bcn.KindLocale && p.Hash() != (Permissions{}).Hash() {
+		return refuse("permissions")
 	}
 	if kind != bcn.KindHarness {
 		switch {

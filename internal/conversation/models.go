@@ -7,6 +7,7 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
+	"slices"
 )
 
 // Sender identifies a participant in a conversation.
@@ -141,7 +142,7 @@ func (p *Part) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	if err != nil {
 		return err
 	}
-	if boolTok.Kind() != 't' && boolTok.Kind() != 'f' {
+	if !slices.Contains([]jsontext.Kind{'t', 'f'}, boolTok.Kind()) {
 		return errors.New("conversation: part[1] must be a boolean")
 	}
 	matched := boolTok.Bool()

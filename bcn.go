@@ -50,6 +50,8 @@ type config struct {
 	background func(job string) []map[string]string
 	source     ConfigSource
 	home       string
+	language   string
+	modules    map[string]moelua.GoFunc
 	plugins    []Plugin
 	remotes    map[string]Remote
 }
@@ -62,6 +64,9 @@ type ConfigSource = nodeconfig.Source
 func WithConfigSource(source ConfigSource) Option {
 	return func(c *config) { c.source = source }
 }
+
+// WithLanguage overrides the configuration language; empty uses config, then the OS.
+func WithLanguage(language string) Option { return func(c *config) { c.language = language } }
 
 // WithHome is the node's directory: it stores default agent workspaces under
 // home/workspaces and serves bcn and bcc on the endpoint home names (home/bcn.sock,
@@ -119,6 +124,7 @@ const (
 	KindChannel  = plugin.Channel
 	KindHarness  = plugin.Harness
 	KindStarlink = plugin.Starlink
+	KindLocale   = plugin.Locale
 )
 
 // Handler serves one instance of a GoPlugin.
@@ -162,6 +168,17 @@ func WithRemote(service string, handler Remote) Option {
 			c.remotes = map[string]Remote{}
 		}
 		c.remotes[service] = handler
+	}
+}
+
+// WithLuaModule exposes a Go-backed Lua module to plugins through require(name).
+// The application owns the loader; each plugin's Grant.Module still applies.
+func WithLuaModule(name string, loader moelua.GoFunc) Option {
+	return func(c *config) {
+		if c.modules == nil {
+			c.modules = make(map[string]moelua.GoFunc)
+		}
+		c.modules[name] = loader
 	}
 }
 
@@ -211,7 +228,7 @@ func New(opts ...Option) (*Node, error) {
 	}
 	endpoint := ipc.Endpoint(home)
 	workspaces := filepath.Join(home, "workspaces")
-	contribs = append(contribs, plugin.Contrib(cfg.plugins), hostio.Contrib(), bcc.Contrib(endpoint))
+	contribs = append(contribs, hostio.Contrib(), bcc.Contrib(endpoint))
 	native = append(native, plugin.ServiceName, hostio.ServiceName, bcc.ServiceName)
 	dbEnabled := "off"
 	if cfg.resolver != nil {
@@ -230,9 +247,13 @@ func New(opts ...Option) (*Node, error) {
 		if err != nil {
 			return nil, err
 		}
+		if cfg.language == "" {
+			cfg.language = initial.Lang
+		}
 		contribs = append(contribs, nodeconfig.Contrib(cfg.source, initial, workspaces))
 		native, supervisor = append(native, nodeconfig.ServiceName), "on"
 	}
+	contribs = append(contribs, plugin.Contrib(cfg.plugins, cfg.language, cfg.modules))
 	ipcOpts := []ipc.ServerOption{
 		ipc.WithHTTP(func(invoke ipc.Invoke) http.Handler { return bcc.HTTPHandler(bcc.Invoker(invoke), Version) }),
 		ipc.WithInternalRemote("bcc", func(invoke ipc.Invoke) ipc.Handler {
@@ -296,7 +317,7 @@ func route(r ipc.Request) (string, []any) {
 // encodeAgentValues encodes agent-configuration add/edit payload objects as JSON so
 // empty arrays vs empty objects and exact integer values survive the Lua boundary.
 func encodeAgentValues(r ipc.Request) ipc.Request {
-	if r.Service != "agent-configuration" || (r.Method != "add" && r.Method != "edit") {
+	if r.Service != "agent-configuration" || !slices.Contains([]string{"add", "edit"}, r.Method) {
 		return r
 	}
 	valIdx := 0

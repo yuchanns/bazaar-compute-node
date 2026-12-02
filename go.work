@@ -4,6 +4,9 @@ use (
 	.
 	./cmd/bcn
 	./cmd/bcn-migrate
+	./contrib/protobuf
 )
 
 replace github.com/yuchanns/bazaar-compute-node v0.0.0 => .
+
+replace github.com/yuchanns/bazaar-compute-node/contrib/protobuf v0.0.0 => ./contrib/protobuf

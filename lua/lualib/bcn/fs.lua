@@ -3,8 +3,8 @@ local io = require "bcn.io"
 
 local fs = {}
 
-function fs.read(path)
-	return io.call("fs.read", path)
+function fs.read(path, opts)
+	return io.call("fs.read", path, opts)
 end
 
 -- fs.list(path) is the names in a directory, sorted.

@@ -7,6 +7,7 @@ import (
 	"maps"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -113,7 +114,7 @@ func parameters(current map[string]any, name string, channels, harnesses, option
 	for _, raw := range options {
 		path, text, ok := strings.Cut(raw, "=")
 		scope, key, scoped := strings.Cut(path, ".")
-		if !ok || !scoped || (scope != "agent" && scope != "channel" && scope != "harness") || !optionPath.MatchString(key) {
+		if !ok || !scoped || !slices.Contains([]string{"agent", "channel", "harness"}, scope) || !optionPath.MatchString(key) {
 			return nil, fmt.Errorf("--set: use SCOPE.KEY=VALUE")
 		}
 		names := strings.Split(key, ".")

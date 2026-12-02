@@ -5,9 +5,12 @@ go 1.27.0
 require (
 	github.com/BurntSushi/toml v1.6.0
 	github.com/Microsoft/go-winio v0.6.4
+	github.com/andreburgaud/crypt2go v1.8.0
 	github.com/coder/websocket v1.8.15
 	github.com/go-sql-driver/mysql v1.11.0
 	github.com/jackc/pgx/v5 v5.13.0
+	github.com/jeandeaual/go-locale v0.0.0-20250612000132-0ef82f21eade
+	github.com/nicksnyder/go-i18n/v2 v2.7.0
 	github.com/spf13/cobra v1.10.2
 	github.com/yuchanns/moelua v0.1.5
 	github.com/yuchanns/spacenet v0.0.0-20261202005923-fdccfef4b0bf

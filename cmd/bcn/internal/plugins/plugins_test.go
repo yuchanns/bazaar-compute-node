@@ -149,6 +149,7 @@ func TestGrantFollowsApprovedPermissions(t *testing.T) {
 		"read workspace": g.Read(filepath.Join(workspace, "a.txt")),
 		"read extra":     g.Read(filepath.Join(extra, "sessions", "x")),
 		"module":         g.Module("bcn.process"),
+		"protobuf":       g.Module("bcn.protobuf"),
 	}
 	for name, err := range allowed {
 		if err != nil {

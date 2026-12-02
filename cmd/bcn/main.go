@@ -18,6 +18,7 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/logging"
 	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/sqlite"
 	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/upgrade"
+	"github.com/yuchanns/bazaar-compute-node/contrib/protobuf"
 )
 
 var version = "dev"
@@ -144,6 +145,7 @@ func run(ctx context.Context, n *node) error {
 		bcn.WithConfigSource(source),
 		bcn.WithDatabase(database, database),
 		bcn.WithPlugin(installed...),
+		bcn.WithLuaModule(protobuf.ModuleName, protobuf.Load),
 		bcn.WithRemote("plugins", apply),
 	}
 	// Only expose system-service.restart when launched by the managed host service

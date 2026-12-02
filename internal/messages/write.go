@@ -61,10 +61,11 @@ func (s *Store) FindKnownSender(token string) (KnownSender, bool, error) {
 // UpdateInboundAttachments records what became of an inbound message's attachments.
 func (s *Store) UpdateInboundAttachments(messageID string, attachments []Attachment) error {
 	for _, a := range attachments {
-		if err := s.exec(`UPDATE inbound_attachments SET state = ?, relative_path = ?, size_bytes = ?, error = ?
+		if err := s.exec(`UPDATE inbound_attachments SET state = ?, relative_path = ?, size_bytes = ?, error = ?,
+			name = COALESCE(NULLIF(?, ''), name), media_type = COALESCE(?, media_type)
 			WHERE attachment_id = ? AND message_id = (
 				SELECT message_id FROM messages WHERE agent_id = ? AND message_id = ? AND direction = 'inbound')`,
-			a.State, a.RelativePath, a.SizeBytes, a.Error, a.AttachmentID, s.agent, messageID); err != nil {
+			a.State, a.RelativePath, a.SizeBytes, a.Error, a.Name, a.MediaType, a.AttachmentID, s.agent, messageID); err != nil {
 			return err
 		}
 	}

@@ -118,7 +118,7 @@ func (s *service) request(c caller, session int32, args []any) {
 			return nil, coded(CodeInvalidArgument, err)
 		}
 		req.Header = header(opts)
-		resp, err := hc.http.Do(req)
+		resp, err := requestClient(hc, opts).Do(req)
 		if err != nil {
 			return nil, transportError(err)
 		}
@@ -255,4 +255,14 @@ func (s *service) closeHandle(c caller, session int32, args []any) {
 		close()
 	}
 	s.reply(c.source, session, nil, nil)
+}
+
+// A request-local client keeps redirect policy from changing concurrent requests.
+func requestClient(owner *ownerClient, opts table) *http.Client {
+	if follow, present := opts["follow_redirects"].(bool); present && !follow {
+		client := *owner.http
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		return &client
+	}
+	return owner.http
 }
