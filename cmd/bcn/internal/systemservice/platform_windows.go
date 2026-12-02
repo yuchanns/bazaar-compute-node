@@ -123,22 +123,36 @@ func startWindows(ctx context.Context) error {
 
 func managedWindowsProcessIDs(ctx context.Context, sctx Context) ([]int, error) {
 	_, wrapperPath, launcherPath := windowsPaths(sctx.DataDir)
+	exactNodeArgs := windowsCommandLine([]string{"run", "--home", sctx.DataDir})
 	script := strings.Join([]string{
 		"$ErrorActionPreference = 'Stop'",
 		"$queryProcessId = $PID",
 		fmt.Sprintf("$selfProcessId = %d", os.Getpid()),
-		fmt.Sprintf("$wrapperPath = [IO.Path]::GetFullPath(%s).ToLowerInvariant()", powershellLiteral(wrapperPath)),
-		fmt.Sprintf("$launcherPath = [IO.Path]::GetFullPath(%s).ToLowerInvariant()", powershellLiteral(launcherPath)),
-		fmt.Sprintf("$homeDir = [IO.Path]::GetFullPath(%s).ToLowerInvariant()", powershellLiteral(sctx.DataDir)),
-		"Get-CimInstance -ClassName Win32_Process |",
-		"    Where-Object {",
-		"        $_.ProcessId -ne $queryProcessId -and $_.ProcessId -ne $selfProcessId -and $_.CommandLine -and (",
-		"            $_.CommandLine.ToLowerInvariant().Contains($wrapperPath) -or",
-		"            $_.CommandLine.ToLowerInvariant().Contains($launcherPath) -or",
-		"            ($_.CommandLine.ToLowerInvariant().Contains($homeDir) -and $_.CommandLine.ToLowerInvariant().Contains('run --home'))",
-		"        )",
-		"    } |",
-		"    ForEach-Object { $_.ProcessId }",
+		fmt.Sprintf("$wrapperSuffix = ('\"' + [IO.Path]::GetFullPath(%s) + '\"').ToLowerInvariant()", powershellLiteral(wrapperPath)),
+		fmt.Sprintf("$launcherSuffix = ('\"' + [IO.Path]::GetFullPath(%s) + '\"').ToLowerInvariant()", powershellLiteral(launcherPath)),
+		fmt.Sprintf("$nodeArgsSuffix = (' ' + %s).ToLowerInvariant()", powershellLiteral(exactNodeArgs)),
+		"$procs = @(Get-CimInstance -ClassName Win32_Process | Where-Object { $_.ProcessId -ne $queryProcessId -and $_.ProcessId -ne $selfProcessId })",
+		"$matched = New-Object 'System.Collections.Generic.HashSet[int]'",
+		"foreach ($p in $procs) {",
+		"    if (-not $p.CommandLine) { continue }",
+		"    $cmd = $p.CommandLine.TrimEnd().ToLowerInvariant()",
+		"    if ($cmd.EndsWith($wrapperSuffix) -or $cmd.EndsWith($launcherSuffix) -or $cmd.EndsWith($nodeArgsSuffix)) {",
+		"        [void]$matched.Add([int]$p.ProcessId)",
+		"    }",
+		"}",
+		"$changed = $true",
+		"while ($changed) {",
+		"    $changed = $false",
+		"    foreach ($p in $procs) {",
+		"        $pidInt = [int]$p.ProcessId",
+		"        $ppidInt = [int]$p.ParentProcessId",
+		"        if ($matched.Contains($ppidInt) -and -not $matched.Contains($pidInt)) {",
+		"            [void]$matched.Add($pidInt)",
+		"            $changed = $true",
+		"        }",
+		"    }",
+		"}",
+		"$matched | Sort-Object",
 	}, "\n")
 	res, err := runPowerShell(ctx, true, script)
 	if err != nil {
