@@ -112,7 +112,7 @@ func (s *service) spawn(c caller, session int32, args []any) {
 		return
 	}
 	p := &proc{cmd: cmd, stdin: stdin, tree: t}
-	id := s.open(c, p.end)
+	id := s.open(c, func() { s.runCleanup(p.end) })
 	s.procs[id] = p
 	s.reply(c.source, session, []any{id}, nil)
 
@@ -194,11 +194,11 @@ func (s *service) closeStdin(c caller, session int32, args []any) {
 		s.reply(c.source, session, nil, err)
 		return
 	}
-	go func() {
+	s.runCleanup(func() {
 		p.tree.snapshot()
 		err := p.stdin.Close()
 		s.reply(c.source, session, nil, err)
-	}()
+	})
 }
 
 // kill(id) ends the process and everything it started; exit still follows.
@@ -208,10 +208,10 @@ func (s *service) kill(c caller, session int32, args []any) {
 		s.reply(c.source, session, nil, err)
 		return
 	}
-	go func() {
+	s.runCleanup(func() {
 		p.end()
 		s.reply(c.source, session, nil, nil)
-	}()
+	})
 }
 
 // within resolves dir against workspace; an empty dir is the workspace itself.

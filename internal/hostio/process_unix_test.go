@@ -172,4 +172,57 @@ func TestUnixTreeTerminateKillsDetachedDescendants(t *testing.T) {
 		t.Logf("self_exit cleanup elapsed=%v", time.Since(started))
 		waitPIDDead(t, detachedPID, 3*time.Second)
 	})
+
+	t.Run("mismatched_root_create_time_does_not_touch_unrelated_process", func(t *testing.T) {
+		pidFile := filepath.Join(t.TempDir(), "unrelated-child.pid")
+		cmd := exec.Command(py, "-c", detachedSpawnScript(pidFile, true, false))
+		cmd.Env = os.Environ()
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			t.Fatalf("stdin pipe: %v", err)
+		}
+		group(cmd)
+		if err := cmd.Start(); err != nil {
+			_ = stdin.Close()
+			t.Fatalf("start: %v", err)
+		}
+		realTree, err := adopt(cmd)
+		if err != nil {
+			_ = stdin.Close()
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			t.Fatalf("adopt: %v", err)
+		}
+		defer func() {
+			realTree.terminate(false)
+			_ = stdin.Close()
+			_ = cmd.Wait()
+			realTree.terminate(true)
+		}()
+
+		childPID := waitPIDFile(t, pidFile, 5*time.Second)
+		stale := &tree{
+			pgid:     cmd.Process.Pid,
+			rootCT:   realTree.rootCT - 1000, // simulates recycled PID with different start time
+			captured: make(map[int32]int64),
+		}
+		stale.snapshot()
+		if len(stale.captured) != 0 {
+			t.Fatalf("stale tree captured unrelated children: %v", stale.captured)
+		}
+		stale.terminate(false)
+		stale.terminate(true)
+
+		// Both the unrelated root and its child must still be alive.
+		for _, pid := range []int32{int32(cmd.Process.Pid), childPID} {
+			p, err := process.NewProcess(pid)
+			if err != nil {
+				t.Fatalf("unrelated process %d disappeared: %v", pid, err)
+			}
+			running, err := p.IsRunning()
+			if err != nil || !running {
+				t.Fatalf("unrelated process %d stopped: running=%v err=%v", pid, running, err)
+			}
+		}
+	})
 }

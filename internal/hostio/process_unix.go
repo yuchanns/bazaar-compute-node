@@ -77,7 +77,7 @@ func (t *tree) snapshot() {
 	if t.done {
 		return
 	}
-	t.collectLocked(true, false)
+	t.collectLocked(false)
 }
 
 func (t *tree) terminate(final bool) {
@@ -86,7 +86,7 @@ func (t *tree) terminate(final bool) {
 	if t.done {
 		return
 	}
-	rootReused := t.collectLocked(!final, true)
+	rootReused := t.collectLocked(true)
 
 	ownPGID, _ := syscall.Getpgid(0)
 	if t.pgid > 0 && t.pgid != ownPGID && !rootReused {
@@ -120,7 +120,7 @@ func (t *tree) terminate(final bool) {
 	}
 }
 
-func (t *tree) collectLocked(rootAlive, includeMarker bool) (rootReused bool) {
+func (t *tree) collectLocked(includeMarker bool) (rootReused bool) {
 	procs, err := process.Processes()
 	if err != nil {
 		return false
@@ -138,11 +138,18 @@ func (t *tree) collectLocked(rootAlive, includeMarker bool) (rootReused bool) {
 		}
 	}
 
-	if !rootAlive && t.pgid > 0 {
+	// Verify the live process at t.pgid against rootCT on every path so a
+	// recycled PID is never walked or signaled even if Wait already reaped root.
+	rootMatched := false
+	if t.pgid > 0 {
 		if p, ok := byPID[int32(t.pgid)]; ok {
-			if t.rootCT == 0 {
-				rootReused = true
-			} else if ct, err := p.CreateTime(); err != nil || ct != t.rootCT {
+			if t.rootCT != 0 {
+				if ct, err := p.CreateTime(); err == nil && ct == t.rootCT {
+					rootMatched = true
+				} else {
+					rootReused = true
+				}
+			} else {
 				rootReused = true
 			}
 		}
@@ -158,9 +165,9 @@ func (t *tree) collectLocked(rootAlive, includeMarker bool) (rootReused bool) {
 		queue = append(queue, pid)
 	}
 
-	// Seed from the root process while it is not reaped, and from any previously
-	// snapshotted descendants whose CreateTime still matches.
-	if rootAlive && !rootReused {
+	// Seed from the verified root process and any previously snapshotted
+	// descendants whose CreateTime still matches.
+	if rootMatched {
 		enqueue(int32(t.pgid))
 	}
 	for pid, ct := range t.captured {
