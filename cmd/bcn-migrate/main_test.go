@@ -408,3 +408,126 @@ func TestRefusesToOverwriteExistingNodeSQLiteAndStandaloneDB(t *testing.T) {
 		t.Fatalf("WAL-only row lost during migrate/rename: val=%q err=%v", walVal, err)
 	}
 }
+
+func TestV1ConfigWriteFailurePreservesWorkspaceIDAcrossRetry(t *testing.T) {
+	// Place v1 config in a separate directory so we can fail config writes while the DB dir stays writable.
+	home := t.TempDir()
+	cfgDir := t.TempDir()
+	createLegacyV1Home(t, home)
+
+	v1CfgBytes, err := os.ReadFile(filepath.Join(home, "config.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(home, "config.toml")); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(cfgDir, "config.toml")
+	if err := os.WriteFile(cfgPath, v1CfgBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Make config write fail on first attempt while keeping config readable.
+	if runtime.GOOS == "windows" {
+		if err := os.Chmod(cfgPath, 0o444); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(cfgPath, 0o600) })
+	} else if os.Geteuid() != 0 {
+		if err := os.Chmod(cfgDir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(cfgDir, 0o700) })
+	}
+
+	if runtime.GOOS == "windows" || os.Geteuid() != 0 {
+		var out bytes.Buffer
+		cmd := newRootCommand()
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs([]string{"--home", home, "--config", cfgPath})
+		if err := cmd.Execute(); err == nil {
+			t.Fatalf("expected config write failure, got nil\n%s", out.String())
+		}
+
+		// Legacy DB must still retain node_state (SQL migration v13 did not run before config persisted)
+		// and the rename must have been rolled back.
+		legacyDB := filepath.Join(home, "legacy.sqlite3")
+		if _, err := os.Stat(legacyDB); err != nil {
+			t.Fatalf("legacy.sqlite3 was not restored after config write failure: %v", err)
+		}
+		db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(legacyDB)+"?mode=ro")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wsID string
+		err = db.QueryRow(`SELECT workspace_id FROM node_state WHERE singleton_key = 1`).Scan(&wsID)
+		_ = db.Close()
+		if err != nil || wsID != "agent-v1-preserved" {
+			t.Fatalf("node_state.workspace_id lost after failed config write: wsID=%q err=%v", wsID, err)
+		}
+
+		// Restore write permission and retry: identity and historical data must both match.
+		if runtime.GOOS == "windows" {
+			if err := os.Chmod(cfgPath, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			if err := os.Chmod(cfgDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	var out bytes.Buffer
+	cmd := newRootCommand()
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"--home", home, "--config", cfgPath})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("retry migrate err = %v\n%s", err, out.String())
+	}
+
+	rawCfg, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := config.Parse(rawCfg)
+	if err != nil || len(parsed.Agents) != 1 || parsed.Agents[0].ID != "agent-v1-preserved" {
+		t.Fatalf("retried v1 config lost agent id: parsed=%+v err=%v", parsed, err)
+	}
+	nodeDB := filepath.Join(home, "node.sqlite3")
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(nodeDB)+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var msgAgent string
+	if err := db.QueryRow(`SELECT agent_id FROM messages WHERE message_id = 'msg-1'`).Scan(&msgAgent); err != nil || msgAgent != "agent-v1-preserved" {
+		t.Fatalf("migrated message agent_id = %q err=%v, want agent-v1-preserved", msgAgent, err)
+	}
+
+	// Also verify recovery if process stopped right after renaming legacy.sqlite3 -> node.sqlite3
+	// before config.toml was rewritten.
+	interruptedHome := t.TempDir()
+	createLegacyV1Home(t, interruptedHome)
+	if err := os.Rename(filepath.Join(interruptedHome, "legacy.sqlite3"), filepath.Join(interruptedHome, "node.sqlite3")); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	cmd = newRootCommand()
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"--home", interruptedHome})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("interrupted rename recovery err = %v\n%s", err, out.String())
+	}
+	recoveredRaw, err := os.ReadFile(filepath.Join(interruptedHome, "config.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	recoveredCfg, err := config.Parse(recoveredRaw)
+	if err != nil || len(recoveredCfg.Agents) != 1 || recoveredCfg.Agents[0].ID != "agent-v1-preserved" {
+		t.Fatalf("interrupted rename recovery lost workspace_id: %+v err=%v", recoveredCfg, err)
+	}
+}

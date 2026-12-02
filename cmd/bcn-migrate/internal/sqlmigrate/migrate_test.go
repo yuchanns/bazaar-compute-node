@@ -322,20 +322,26 @@ func TestSQLMigrateMidChainRemindersHandoffsAndPeerDMMerge(t *testing.T) {
 	for _, stmt := range []string{
 		`INSERT INTO "channel_sessions" ("id", "channel", "provider_thread_id", "target_kind", "following", "agent_id", "target_handle", "target_handle_key")
 		 VALUES ('cs-peer', 'telegram', 'telegram:bot1:u42:dm', 'dm', 1, 'ag-1', 'erin', 'erin'),
-		        ('cs-handle', 'telegram', 'telegram:bot1:@erin:dm', 'dm', 1, 'ag-1', 'erin', 'erin')`,
+		        ('cs-handle-1', 'telegram', 'telegram:bot1:@erin:dm', 'dm', 1, 'ag-1', 'erin', 'erin'),
+		        ('cs-handle-2', 'telegram', 'telegram:bot1:@erin_old:dm', 'dm', 1, 'ag-1', 'erin_old', 'erin_old'),
+		        ('cs-handle-3', 'telegram', 'telegram:bot1:@erin_new:dm', 'dm', 1, 'ag-1', 'erin_new', 'erin_new')`,
 		`INSERT INTO "threads" ("id", "channel_session_id", "workspace_id", "agent_id")
 		 VALUES ('th-peer', 'cs-peer', 'ag-1', 'ag-1'),
-		        ('th-handle', 'cs-handle', 'ag-1', 'ag-1')`,
+		        ('th-handle-1', 'cs-handle-1', 'ag-1', 'ag-1'),
+		        ('th-handle-2', 'cs-handle-2', 'ag-1', 'ag-1'),
+		        ('th-handle-3', 'cs-handle-3', 'ag-1', 'ag-1')`,
 		`INSERT INTO "messages" (
 			"message_id", "seq", "direction", "agent_id", "thread_id", "channel_session_id",
 			"channel", "provider_thread_id", "provider_message_id", "received_at_ms",
 			"sender", "sender_id", "message_type", "target", "target_kind", "body",
 			"mentions_agent", "notifies_runtime"
 		) VALUES
-		('m1', 1, 'inbound', 'ag-1', 'th-peer', 'cs-peer', 'telegram', 'telegram:bot1:u42:dm', 'p1', 1000, 'Erin', 'u42', 'text', 'dm:cs-peer', 'dm', 'first', 1, 1),
-		('m2', 2, 'inbound', 'ag-1', 'th-handle', 'cs-handle', 'telegram', 'telegram:bot1:@erin:dm', 'p2', 1100, 'Erin', 'u42', 'text', 'dm:cs-handle', 'dm', 'second', 1, 1)`,
+		('m-old-unread', 50, 'inbound', 'ag-1', 'th-handle-2', 'cs-handle-2', 'telegram', 'telegram:bot1:@erin_old:dm', 'p-old', 1050, 'Erin_Old', 'u42', 'text', 'dm:cs-handle-2', 'dm', 'unread on second alias', 1, 1),
+		('m-nocursor-unread', 60, 'inbound', 'ag-1', 'th-handle-3', 'cs-handle-3', 'telegram', 'telegram:bot1:@erin_new:dm', 'p-new', 1060, 'Erin_New', 'u42', 'text', 'dm:cs-handle-3', 'dm', 'unread on cursorless alias', 1, 1),
+		('m-peer', 80, 'inbound', 'ag-1', 'th-peer', 'cs-peer', 'telegram', 'telegram:bot1:u42:dm', 'p1', 1100, 'Erin', 'u42', 'text', 'dm:cs-peer', 'dm', 'already read on peer', 1, 1),
+		('m-first-alias', 90, 'inbound', 'ag-1', 'th-handle-1', 'cs-handle-1', 'telegram', 'telegram:bot1:@erin:dm', 'p2', 1200, 'Erin', 'u42', 'text', 'dm:cs-handle-1', 'dm', 'already read on first alias', 1, 1)`,
 		`INSERT INTO "consumer_cursors" ("thread_id", "delivered_through_seq", "updated_at_ms")
-		 VALUES ('th-peer', 1, 1000), ('th-handle', 1, 1100)`,
+		 VALUES ('th-peer', 100, 1200), ('th-handle-1', 100, 1200), ('th-handle-2', 40, 1050)`,
 	} {
 		if _, err := v27Tx.Exec(stmt); err != nil {
 			t.Fatalf("seed v27: %v", err)
@@ -360,13 +366,15 @@ func TestSQLMigrateMidChainRemindersHandoffsAndPeerDMMerge(t *testing.T) {
 	if err := v27Check.QueryRow(`SELECT COUNT(*) FROM channel_sessions`).Scan(&csCount); err != nil || csCount != 1 {
 		t.Fatalf("v27 channel_sessions count = %d err=%v, want 1 merged session", csCount, err)
 	}
-	var movedThread, movedTarget string
-	if err := v27Check.QueryRow(`SELECT thread_id, target FROM messages WHERE message_id='m2'`).Scan(&movedThread, &movedTarget); err != nil || movedThread != "th-peer" || movedTarget != "dm:cs-peer" {
-		t.Fatalf("v27 m2 = (%q, %q) err=%v, want (th-peer, dm:cs-peer)", movedThread, movedTarget, err)
+	for _, mid := range []string{"m-old-unread", "m-nocursor-unread", "m-first-alias"} {
+		var movedThread, movedTarget string
+		if err := v27Check.QueryRow(`SELECT thread_id, target FROM messages WHERE message_id=?`, mid).Scan(&movedThread, &movedTarget); err != nil || movedThread != "th-peer" || movedTarget != "dm:cs-peer" {
+			t.Fatalf("v27 %s = (%q, %q) err=%v, want (th-peer, dm:cs-peer)", mid, movedThread, movedTarget, err)
+		}
 	}
 	var mergedCursor int64
-	if err := v27Check.QueryRow(`SELECT delivered_through_seq FROM consumer_cursors WHERE thread_id='th-peer'`).Scan(&mergedCursor); err != nil || mergedCursor != 1 {
-		t.Fatalf("v27 merged cursor = %d err=%v, want 1 (before unread seq 2)", mergedCursor, err)
+	if err := v27Check.QueryRow(`SELECT delivered_through_seq FROM consumer_cursors WHERE thread_id='th-peer'`).Scan(&mergedCursor); err != nil || mergedCursor != 49 {
+		t.Fatalf("v27 merged cursor = %d err=%v, want 49 (before unread seq 50 on second alias)", mergedCursor, err)
 	}
 }
 

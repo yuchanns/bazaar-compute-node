@@ -282,6 +282,149 @@ kind = "antigravity"
 	}
 }
 
+func TestVersionlessCurrentV6PreservedAndAmbiguousRejected(t *testing.T) {
+	versionlessV6 := `
+[logging]
+level = "info"
+
+[[agents]]
+id = "ag-1"
+name = "alpha"
+mode = "session"
+sandbox = "workspace-write"
+idle_timeout = 30.0
+
+[[agents.channel]]
+kind = "telegram"
+token_env = "BCN_TELEGRAM_BOT_TOKEN"
+
+[[agents.harness]]
+kind = "codex"
+`
+	res, err := Migrate(context.Background(), []byte(versionlessV6), Options{})
+	if err != nil {
+		t.Fatalf("Migrate(versionless v6) err = %v", err)
+	}
+	if res.Changed || res.FromVersion != "6" || res.ToVersion != "6" {
+		t.Fatalf("versionless v6 should be preserved unchanged, got %+v", res)
+	}
+	cfg, err := config.Parse(res.Data)
+	if err != nil || len(cfg.Agents) != 1 || cfg.Agents[0].ID != "ag-1" {
+		t.Fatalf("versionless v6 agents lost: cfg=%+v err=%v", cfg, err)
+	}
+
+	commentOnly := "# nothing configured yet\n"
+	res, err = Migrate(context.Background(), []byte(commentOnly), Options{})
+	if err != nil || res.Changed || string(res.Data) != commentOnly {
+		t.Fatalf("comment-only config = %+v err=%v", res, err)
+	}
+
+	for name, bad := range map[string]string{
+		"mixed v1 and v6":     "[node]\nstorage = \"sqlite\"\n[[agents]]\nid = \"a1\"\n",
+		"versionless v2":      "[[agent]]\nid = \"a1\"\n",
+		"versionless v5":      "[[contribs]]\npackage = \"bazaar-contrib-sqlite\"\n",
+		"versionless unknown": "[custom]\nfoo = \"bar\"\n",
+	} {
+		if _, err := Migrate(context.Background(), []byte(bad), Options{}); err == nil {
+			t.Errorf("%s: expected error for ambiguous versionless config, got nil", name)
+		}
+	}
+}
+
+func TestV5RespectsPackageEnvironmentMarkers(t *testing.T) {
+	v5Conditional := `
+version = "5"
+
+[[contribs]]
+package = "bazaar-contrib-sqlite~=0.3.0rc1; sys_platform != 'win32'"
+[[contribs.enabled]]
+entry = "sqlite"
+[contribs.enabled.config]
+name = "unix.sqlite3"
+
+[[contribs]]
+package = "bazaar-contrib-sqlite~=0.3.0rc1; sys_platform == 'win32'"
+[[contribs.enabled]]
+entry = "sqlite"
+[contribs.enabled.config]
+name = "windows.sqlite3"
+
+[[contribs]]
+package = "bazaar-contrib-agent~=0.3.0rc1; (os_name == 'posix' and 'lin' in sys_platform) or platform_system == 'Darwin'"
+[[contribs.enabled]]
+entry = "agent"
+[[contribs.enabled.config.agents]]
+id = "unix-agent"
+name = "unix"
+mode = "session"
+[[contribs.enabled.config.agents.channel]]
+kind = "telegram"
+[[contribs.enabled.config.agents.harness]]
+kind = "codex"
+
+[[contribs]]
+package = "bazaar-contrib-agent~=0.3.0rc1; os_name == 'nt' and platform_machine == 'AMD64'"
+[[contribs.enabled]]
+entry = "agent"
+[[contribs.enabled.config.agents]]
+id = "win-agent"
+name = "win"
+mode = "session"
+[[contribs.enabled.config.agents.channel]]
+kind = "wecom"
+[[contribs.enabled.config.agents.harness]]
+kind = "claudecode"
+`
+	linuxRes, err := Migrate(context.Background(), []byte(v5Conditional), Options{GOOS: "linux", GOARCH: "amd64"})
+	if err != nil {
+		t.Fatalf("linux migrate err = %v", err)
+	}
+	if linuxRes.SourceDBName != "unix.sqlite3" {
+		t.Fatalf("linux SourceDBName = %q, want unix.sqlite3", linuxRes.SourceDBName)
+	}
+	linuxCfg, err := config.Parse(linuxRes.Data)
+	if err != nil || len(linuxCfg.Agents) != 1 || linuxCfg.Agents[0].ID != "unix-agent" {
+		t.Fatalf("linux agents = %+v err=%v", linuxCfg.Agents, err)
+	}
+
+	winRes, err := Migrate(context.Background(), []byte(v5Conditional), Options{GOOS: "windows", GOARCH: "amd64"})
+	if err != nil {
+		t.Fatalf("windows migrate err = %v", err)
+	}
+	if winRes.SourceDBName != "windows.sqlite3" {
+		t.Fatalf("windows SourceDBName = %q, want windows.sqlite3", winRes.SourceDBName)
+	}
+	winCfg, err := config.Parse(winRes.Data)
+	if err != nil || len(winCfg.Agents) != 1 || winCfg.Agents[0].ID != "win-agent" {
+		t.Fatalf("windows agents = %+v err=%v", winCfg.Agents, err)
+	}
+
+	for name, badMarker := range map[string]string{
+		"python_version": `version = "5"
+[[contribs]]
+package = "bazaar-contrib-sqlite~=0.3.0rc1; python_version >= '3.14'"
+[[contribs.enabled]]
+entry = "sqlite"
+`,
+		"malformed marker": `version = "5"
+[[contribs]]
+package = "bazaar-contrib-sqlite~=0.3.0rc1; sys_platform =="
+[[contribs.enabled]]
+entry = "sqlite"
+`,
+		"empty marker": `version = "5"
+[[contribs]]
+package = "bazaar-contrib-sqlite~=0.3.0rc1;"
+[[contribs.enabled]]
+entry = "sqlite"
+`,
+	} {
+		if _, err := Migrate(context.Background(), []byte(badMarker), Options{GOOS: "linux", GOARCH: "amd64"}); err == nil {
+			t.Errorf("%s: expected error for unsupported/malformed marker, got nil", name)
+		}
+	}
+}
+
 func TestMigrateErrors(t *testing.T) {
 	cases := map[string]string{
 		"unsupported version": `version = "99"`,

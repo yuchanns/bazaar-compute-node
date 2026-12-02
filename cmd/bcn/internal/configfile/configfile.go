@@ -41,6 +41,11 @@ func versioned(data []byte) ([]byte, error) {
 	case Version:
 		return data, nil
 	case nil:
+		for _, legacy := range []string{"node", "runtime", "channel", "agent", "contribs", "contrib_indexes"} {
+			if _, ok := doc[legacy]; ok {
+				return nil, fmt.Errorf("config: this is a legacy configuration; run bcn-migrate to convert it")
+			}
+		}
 		doc["version"] = Version
 		var buf bytes.Buffer
 		if err := toml.NewEncoder(&buf).Encode(doc); err != nil {

@@ -51,6 +51,10 @@ func TestVersions(t *testing.T) {
 			t.Fatalf("v%s config: %v", oldVer, err)
 		}
 	}
+	os.WriteFile(f.Path, []byte("[node]\nchannel = \"telegram\"\nruntime = \"codex\"\n"), 0o600)
+	if _, _, err := f.Load(t.Context()); err == nil || !strings.Contains(err.Error(), "bcn-migrate") {
+		t.Fatalf("versionless legacy v1 config: %v", err)
+	}
 	os.WriteFile(f.Path, []byte("version = \"99\"\n"), 0o600)
 	if _, _, err := f.Load(t.Context()); err == nil || !strings.Contains(err.Error(), "unsupported version") {
 		t.Fatalf("v99 config: %v", err)

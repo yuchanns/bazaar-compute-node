@@ -1198,10 +1198,21 @@ func applyMergePeerDMs(ctx context.Context, tx *sql.Tx) error {
 		groups[m.peerThreadID] = append(groups[m.peerThreadID], m.openedThreadID)
 	}
 	for _, peerThread := range peerOrder {
-		openedThread := groups[peerThread][0]
+		allThreads := make([]string, 0, 1+len(groups[peerThread]))
+		allThreads = append(allThreads, peerThread)
+		allThreads = append(allThreads, groups[peerThread]...)
+
+		placeholders := make([]string, len(allThreads))
+		args := make([]any, len(allThreads))
+		for i, tid := range allThreads {
+			placeholders[i] = "?"
+			args[i] = tid
+		}
+		inClause := strings.Join(placeholders, ", ")
+
 		cRows, err := tx.QueryContext(ctx,
-			`SELECT "thread_id", "delivered_through_seq" FROM "consumer_cursors" WHERE "thread_id" IN (?, ?)`,
-			peerThread, openedThread)
+			`SELECT "thread_id", "delivered_through_seq" FROM "consumer_cursors" WHERE "thread_id" IN (`+inClause+`)`,
+			args...)
 		if err != nil {
 			return err
 		}
@@ -1235,11 +1246,11 @@ func applyMergePeerDMs(ctx context.Context, tx *sql.Tx) error {
 		if err := tx.QueryRowContext(ctx, `
 			SELECT MIN(waiting."seq")
 			FROM "messages" AS waiting
-			JOIN "consumer_cursors" AS reading ON reading."thread_id" = waiting."thread_id"
-			WHERE waiting."thread_id" IN (?, ?)
+			LEFT JOIN "consumer_cursors" AS reading ON reading."thread_id" = waiting."thread_id"
+			WHERE waiting."thread_id" IN (`+inClause+`)
 			  AND waiting."direction" = 'inbound'
-			  AND waiting."seq" > reading."delivered_through_seq"`,
-			peerThread, openedThread,
+			  AND waiting."seq" > COALESCE(reading."delivered_through_seq", 0)`,
+			args...,
 		).Scan(&waitingMin); err != nil {
 			return err
 		}

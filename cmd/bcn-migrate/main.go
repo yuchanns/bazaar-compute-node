@@ -145,30 +145,59 @@ func runMigrate(ctx context.Context, out io.Writer, opts migrateOptions) error {
 		}
 	}
 
-	var sqlRes sqlmigrate.Result
+	var planRes sqlmigrate.Result
 	if srcDB != "" {
-		sqlRes, err = sqlmigrate.Migrate(ctx, srcDB, sqlmigrate.Options{DryRun: opts.dryRun})
+		// Validate the SQLite migration plan before any disk mutation.
+		planRes, err = sqlmigrate.Migrate(ctx, srcDB, sqlmigrate.Options{DryRun: true})
 		if err != nil {
 			return err
 		}
 	}
 
 	if opts.dryRun {
-		return writeSummary(out, true, configPath, hasConfig, cfgRes, srcDB, dstDB, needRename, sqlRes)
+		return writeSummary(out, true, configPath, hasConfig, cfgRes, srcDB, dstDB, needRename, planRes)
 	}
 
-	// Execute SQLite migration & rename BEFORE atomically updating config.toml,
-	// so any DB failure leaves the original config.toml intact for safe retry.
+	if srcDB != "" {
+		// Verify write access before renaming or updating config.toml.
+		f, err := os.OpenFile(srcDB, os.O_RDWR, 0)
+		if err != nil {
+			return fmt.Errorf("database %s is not writable: %w", srcDB, err)
+		}
+		_ = f.Close()
+	}
+
+	// Order mutations so a failure or interruption never loses v1's node_state.workspace_id:
+	//   1. Rename the legacy database to node.sqlite3 while its schema (and node_state) is untouched.
+	//   2. Atomically persist the converted config.toml (locking in the migrated agent id).
+	//      If this fails, roll back the rename; node_state was never dropped, so retry is safe.
+	//   3. Run transactional SQLite migrations (which may drop node_state in v13).
+	//      If this fails, config.toml already preserves the agent id at node.sqlite3 for retry.
+	activeDB := srcDB
 	renamed := false
 	if srcDB != "" && needRename {
 		renamed, err = sqlmigrate.RenameDatabase(ctx, srcDB, dstDB)
 		if err != nil {
 			return err
 		}
+		if renamed {
+			activeDB = dstDB
+		}
 	}
 
 	if hasConfig && cfgRes.Changed {
 		if err := writeFileAtomic(configPath, cfgRes.Data); err != nil {
+			if renamed {
+				_, _ = sqlmigrate.RenameDatabase(ctx, dstDB, srcDB)
+			}
+			return err
+		}
+	}
+
+	var sqlRes sqlmigrate.Result
+	if activeDB != "" {
+		sqlRes, err = sqlmigrate.Migrate(ctx, activeDB, sqlmigrate.Options{DryRun: false})
+		if err != nil {
 			return err
 		}
 	}
