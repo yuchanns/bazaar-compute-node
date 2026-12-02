@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-16"?>
+<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+    <RegistrationInfo>
+        <Author>{{ xml .User }}</Author>
+        <Description>{{ xml .ManagedMarker }}</Description>
+    </RegistrationInfo>
+    <Triggers>
+        <LogonTrigger>
+            <Enabled>true</Enabled>
+            <UserId>{{ xml .User }}</UserId>
+        </LogonTrigger>
+    </Triggers>
+    <Principals>
+        <Principal id="Author">
+            <UserId>{{ xml .User }}</UserId>
+            <LogonType>InteractiveToken</LogonType>
+            <RunLevel>LeastPrivilege</RunLevel>
+        </Principal>
+    </Principals>
+    <Settings>
+        <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+        <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+        <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+        <AllowHardTerminate>true</AllowHardTerminate>
+        <StartWhenAvailable>true</StartWhenAvailable>
+        <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+        <RestartOnFailure>
+            <Interval>PT5M</Interval>
+            <Count>3</Count>
+        </RestartOnFailure>
+    </Settings>
+    <Actions Context="Author">
+        <Exec>
+            <Command>wscript.exe</Command>
+            <Arguments>{{ xml .Arguments }}</Arguments>
+            <WorkingDirectory>{{ xml .DataDir }}</WorkingDirectory>
+        </Exec>
+    </Actions>
+</Task>

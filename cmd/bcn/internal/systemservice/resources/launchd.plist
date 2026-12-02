@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{{ xml .Label }}</string>
+    <key>Comment</key>
+    <string>{{ xml .ManagedMarker }}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{{ xml .WrapperPath }}</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>{{ xml .DataDir }}</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>BCN_HOME</key>
+        <string>{{ xml .HomeDir }}</string>
+        <key>BCN_ENV_FILE</key>
+        <string>{{ xml .EnvironmentFile }}</string>
+        <key>BCN_EXECUTABLE</key>
+        <string>{{ xml .Executable }}</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>ThrottleInterval</key>
+    <integer>1</integer>
+    <key>StandardOutPath</key>
+    <string>{{ xml .LogPath }}</string>
+    <key>StandardErrorPath</key>
+    <string>{{ xml .LogPath }}</string>
+</dict>
+</plist>

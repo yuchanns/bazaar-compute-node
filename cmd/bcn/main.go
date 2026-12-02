@@ -6,7 +6,10 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/BurntSushi/toml"
 	"github.com/spf13/cobra"
@@ -47,7 +50,7 @@ func command(n *node) *cobra.Command {
 			return run(cmd.Context(), n)
 		},
 	})
-	root.AddCommand(agentCommand(n), pluginCommand(n))
+	root.AddCommand(agentCommand(n), pluginCommand(n), systemServiceCommand(n))
 	return root
 }
 
@@ -98,13 +101,39 @@ func run(ctx context.Context, n *node) error {
 		}
 		return nil, node.Apply(ctx, installed...)
 	}
+	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	runCtx, cancelRun := context.WithCancel(sigCtx)
+	defer cancelRun()
+
+	var restartOnce sync.Once
+	var restartTimer atomic.Pointer[time.Timer]
+	defer func() {
+		if t := restartTimer.Load(); t != nil {
+			t.Stop()
+		}
+	}()
+	// system-service.restart ends the node gracefully as Ctrl+C does so the host
+	// supervisor starts a fresh copy of the installed executable 1 second later.
+	systemService := func(_ context.Context, r bcn.Request) (any, error) {
+		if r.Method != "restart" {
+			return nil, &bcn.RemoteError{Type: "LookupError", Message: fmt.Sprintf("unknown system-service.%s", r.Method)}
+		}
+		if len(r.Args) > 0 || len(r.Kwargs) > 0 {
+			return nil, &bcn.RemoteError{Type: "TypeError", Message: "system-service.restart takes no arguments"}
+		}
+		restartOnce.Do(func() {
+			restartTimer.Store(time.AfterFunc(50*time.Millisecond, cancelRun))
+		})
+		return nil, nil
+	}
+
 	node, err = bcn.New(bcn.WithLogger(logger), bcn.WithHome(n.home), bcn.WithConfigSource(source),
-		bcn.WithDatabase(database, database), bcn.WithPlugin(installed...), bcn.WithRemote("plugins", apply))
+		bcn.WithDatabase(database, database), bcn.WithPlugin(installed...),
+		bcn.WithRemote("plugins", apply), bcn.WithRemote("system-service", systemService))
 	if err != nil {
 		return err
 	}
 	defer node.Close()
-	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	return node.Run(ctx)
+	return node.Run(runCtx)
 }

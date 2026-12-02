@@ -7,6 +7,7 @@ local agents = {}
 local reminder_addr
 local starlink
 local stopped = false
+local ready = false
 local db_enabled = bcn.getenv("bcn_db") == "on"
 
 local function apply(list, json_by_id)
@@ -420,12 +421,21 @@ local remotes = {
 			end,
 		},
 	},
+	["system-service-readiness"] = {
+		ready = {
+			params = {},
+			fn = function()
+				return ready
+			end,
+		},
+	},
 }
 
 local quit = bcn.quit
 bcn.quit = function()
 	changes(function()
 		stopped = true
+		ready = false
 		stop_starlink()
 		if reminder_addr ~= nil then
 			local addr = reminder_addr
@@ -516,6 +526,9 @@ bcn.start({
 		local sl_cfg = bcn.native(".config", "starlink")
 		if sl_cfg ~= nil then
 			start_starlink(sl_cfg)
+		end
+		if not stopped then
+			ready = true
 		end
 	end)
 end)
