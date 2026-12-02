@@ -34,6 +34,9 @@ func Core(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 			"array":  moelua.GoFunc1(jsonArray),
 			"null":   null,
 		},
+		"yaml": map[string]any{
+			"decode": moelua.GoFunc1(yamlDecode),
+		},
 		"uuid": map[string]any{
 			"v7":  moelua.GoFunc1(uuidV7),
 			"v5":  moelua.GoFunc1(uuidV5),

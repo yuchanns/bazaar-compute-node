@@ -170,7 +170,7 @@ func (s *service) connect(c caller, session int32, args []any) {
 			defer stop()
 			ctx = bounded
 		}
-		conn, _, err := websocket.Dial(ctx, url, &websocket.DialOptions{HTTPClient: hc.http, HTTPHeader: header(opts)})
+		conn, _, err := websocket.Dial(ctx, url, &websocket.DialOptions{HTTPClient: wsClient(hc), HTTPHeader: header(opts)})
 		if err != nil {
 			if cause := context.Cause(ctx); cause != nil && errors.Is(cause, context.DeadlineExceeded) {
 				err = codef(CodeTimeout, "io: timed out after %dms", timeout)
@@ -265,4 +265,35 @@ func requestClient(owner *ownerClient, opts table) *http.Client {
 		return &client
 	}
 	return owner.http
+}
+
+// wsCanonicalHeaders maps Go's canonicalized MIME keys back to RFC 6455's
+// Sec-WebSocket-* spelling; strict servers (such as WeCom's openws) reject
+// Sec-Websocket-* with HTTP 404.
+var wsCanonicalHeaders = [][2]string{
+	{"Sec-Websocket-Key", "Sec-WebSocket-Key"},
+	{"Sec-Websocket-Version", "Sec-WebSocket-Version"},
+	{"Sec-Websocket-Protocol", "Sec-WebSocket-Protocol"},
+	{"Sec-Websocket-Extensions", "Sec-WebSocket-Extensions"},
+}
+
+type wsHeaderCaseTransport struct {
+	base http.RoundTripper
+}
+
+func (t wsHeaderCaseTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	for _, pair := range wsCanonicalHeaders {
+		if vals, ok := clone.Header[pair[0]]; ok {
+			delete(clone.Header, pair[0])
+			clone.Header[pair[1]] = vals
+		}
+	}
+	return t.base.RoundTrip(clone)
+}
+
+func wsClient(owner *ownerClient) *http.Client {
+	client := *owner.http
+	client.Transport = wsHeaderCaseTransport{base: owner.transport}
+	return &client
 }
