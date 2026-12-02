@@ -1,0 +1,299 @@
+package db_test
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"testing/fstest"
+	"time"
+
+	"github.com/yuchanns/spacenet"
+	"github.com/yuchanns/spacenet/runtime/contrib"
+	_ "modernc.org/sqlite"
+
+	"github.com/yuchanns/bazaar-compute-node/internal/db"
+)
+
+const probe = `
+local spacenet = require "spacenet"
+require "spacenet.manager"
+
+spacenet.start(function()
+	spacenet.launch("bcn_db")
+	spacenet.dispatch("lua", function(_, _, op, ...)
+		if op == "__batch" then
+			local items = ...
+			local results = {}
+			local remaining = #items
+			local waiter = coroutine.running()
+			for i = 1, #items do
+				local item = items[i]
+				spacenet.fork(function()
+					results[i] = {spacenet.call(".db", "lua", table.unpack(item))}
+					remaining = remaining - 1
+					if remaining == 0 then
+						spacenet.wakeup(waiter)
+					end
+				end)
+			end
+			if remaining > 0 then
+				spacenet.wait(waiter)
+			end
+			spacenet.retpack("ok", results)
+			return
+		end
+		spacenet.retpack(spacenet.call(".db", "lua", op, ...))
+	end)
+	spacenet.register(".probe")
+end)
+`
+
+type tenants map[string]*sql.DB
+
+func (t tenants) Resolve(_ context.Context, metadata map[string]string) (*sql.DB, error) {
+	if d, ok := t[metadata["tenant"]]; ok {
+		return d, nil
+	}
+	return nil, fmt.Errorf("unknown tenant %q", metadata["tenant"])
+}
+
+type dialect struct{}
+
+func (dialect) Rebind(q string) string { return q }
+
+var ops = []db.Op{
+	{Name: "append", Write: true, Run: func(ctx context.Context, q db.Querier, d db.Dialect, args []any) ([]any, error) {
+		var log string
+		if err := q.QueryRowContext(ctx, d.Rebind(`SELECT COALESCE((SELECT log FROM entries ORDER BY rowid DESC LIMIT 1), '')`)).Scan(&log); err != nil {
+			return nil, err
+		}
+		time.Sleep(time.Duration(args[1].(int64)) * time.Millisecond)
+		log = strings.TrimPrefix(log+","+args[0].(string), ",")
+		_, err := q.ExecContext(ctx, d.Rebind(`INSERT INTO entries (log) VALUES (?)`), log)
+		return []any{log}, err
+	}},
+	{Name: "latest", Run: func(ctx context.Context, q db.Querier, d db.Dialect, _ []any) ([]any, error) {
+		var log string
+		err := q.QueryRowContext(ctx, d.Rebind(`SELECT COALESCE((SELECT log FROM entries ORDER BY rowid DESC LIMIT 1), '')`)).Scan(&log)
+		return []any{log}, err
+	}},
+	{Name: "fail", Write: true, Run: func(ctx context.Context, q db.Querier, d db.Dialect, _ []any) ([]any, error) {
+		if _, err := q.ExecContext(ctx, d.Rebind(`INSERT INTO entries (log) VALUES ('rolled back')`)); err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("no such thread")
+	}},
+}
+
+func open(t *testing.T, name string) *sql.DB {
+	t.Helper()
+	d, err := sql.Open("sqlite", "file:"+filepath.Join(t.TempDir(), name)+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	if _, err := d.Exec(`CREATE TABLE entries (log TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func start(t *testing.T, resolver db.Resolver) *spacenet.Node {
+	t.Helper()
+	node, err := spacenet.New(
+		spacenet.WithContrib(db.Contrib(resolver, dialect{}, ops), contrib.New("probe", contrib.WithFS(fstest.MapFS{"service/probe.lua": {Data: []byte(probe)}}))),
+		spacenet.WithStart("probe"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { node.Close() })
+	if err := node.Start(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := call(t, node, "latest", map[string]any{"tenant": "a"}); err == nil || time.Now().After(deadline) {
+			return node
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func call(t *testing.T, node *spacenet.Node, args ...any) ([]any, error) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	return node.Call(ctx, ".probe", args...)
+}
+
+func TestConcurrentWritesLoseNothingAndReadsDoNotWait(t *testing.T) {
+	node := start(t, tenants{"a": open(t, "a.sqlite3")})
+	a := map[string]any{"tenant": "a"}
+	slow := make(chan error, 1)
+	go func() {
+		res, err := call(t, node, "append", a, "slow", int64(300))
+		if err == nil && res[0] != "ok" {
+			err = fmt.Errorf("%v", res)
+		}
+		slow <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+
+	began := time.Now()
+	if res, err := call(t, node, "latest", a); err != nil || res[0] != "ok" {
+		t.Fatalf("read during a write = %v, %v", res, err)
+	}
+	if waited := time.Since(began); waited > 200*time.Millisecond {
+		t.Fatalf("read waited %v behind the writer", waited)
+	}
+
+	const writers = 20
+	errs := make(chan error, writers)
+	for i := range writers {
+		go func() {
+			res, err := call(t, node, "append", a, fmt.Sprint(i), int64(1))
+			if err == nil && res[0] != "ok" {
+				err = fmt.Errorf("%v", res)
+			}
+			errs <- err
+		}()
+	}
+	for range writers {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := <-slow; err != nil {
+		t.Fatal(err)
+	}
+	res, _ := call(t, node, "latest", a)
+	if entries := strings.Split(res[1].(string), ","); len(entries) != writers+1 {
+		t.Fatalf("%d of %d writes kept: %v", len(entries), writers+1, entries)
+	}
+}
+
+func TestMetadataPicksTheDatabaseAndErrorsComeBack(t *testing.T) {
+	node := start(t, tenants{"a": open(t, "a.sqlite3"), "b": open(t, "b.sqlite3")})
+	if _, err := call(t, node, "append", map[string]any{"tenant": "a"}, "only-a", int64(0)); err != nil {
+		t.Fatal(err)
+	}
+	if res, _ := call(t, node, "latest", map[string]any{"tenant": "b"}); res[0] != "ok" || res[1] != "" {
+		t.Fatalf("tenant b sees %v", res)
+	}
+	res, _ := call(t, node, "fail", map[string]any{"tenant": "a"})
+	if res[0] != "error" || res[1] != "no such thread" {
+		t.Fatalf("fail = %v", res)
+	}
+	if res, _ := call(t, node, "latest", map[string]any{"tenant": "a"}); res[1] != "only-a" {
+		t.Fatalf("failed write was kept: %v", res)
+	}
+	if res, _ := call(t, node, "latest", map[string]any{"tenant": "c"}); res[0] != "error" {
+		t.Fatalf("unknown tenant = %v", res)
+	}
+	if res, _ := call(t, node, "missing", map[string]any{}); res[0] != "error" {
+		t.Fatalf("unknown operation = %v", res)
+	}
+}
+
+type gatedResolver struct {
+	base    tenants
+	mu      sync.Mutex
+	seen    int
+	waitFor int
+	release chan struct{}
+}
+
+func (g *gatedResolver) Resolve(ctx context.Context, metadata map[string]string) (*sql.DB, error) {
+	switch metadata["gate"] {
+	case "hold":
+		g.mu.Lock()
+		release := g.release
+		g.mu.Unlock()
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	case "pass":
+		g.mu.Lock()
+		g.seen++
+		if g.seen == g.waitFor {
+			close(g.release)
+		}
+		g.mu.Unlock()
+	}
+	return g.base.Resolve(ctx, metadata)
+}
+
+func TestWritesPreserveArrivalOrderDespiteResolverLatency(t *testing.T) {
+	resolver := &gatedResolver{
+		base:    tenants{"a": open(t, "a.sqlite3")},
+		waitFor: 2,
+		release: make(chan struct{}),
+	}
+	node := start(t, resolver)
+
+	// Send three writes in strict arrival order (first -> second -> third) from one
+	// actor turn. The resolver holds "first" until both "second" and "third" have
+	// already resolved, ensuring out-of-order resolver completion still executes
+	// writes in arrival order.
+	res, err := call(t, node, "__batch", []any{
+		[]any{"append", map[string]any{"tenant": "a", "gate": "hold"}, "first", int64(20)},
+		[]any{"append", map[string]any{"tenant": "a", "gate": "pass"}, "second", int64(0)},
+		[]any{"append", map[string]any{"tenant": "a", "gate": "pass"}, "third", int64(0)},
+	})
+	if err != nil || res[0] != "ok" {
+		t.Fatalf("batch = %v, %v", res, err)
+	}
+	latest, err := call(t, node, "latest", map[string]any{"tenant": "a"})
+	if err != nil || latest[0] != "ok" || latest[1] != "first,second,third" {
+		t.Fatalf("latest = %v, %v; want first,second,third", latest, err)
+	}
+
+	// A delayed failing Resolve on an earlier write must not block later writes.
+	resolver.mu.Lock()
+	resolver.seen = 0
+	resolver.waitFor = 1
+	resolver.release = make(chan struct{})
+	resolver.mu.Unlock()
+
+	res, err = call(t, node, "__batch", []any{
+		[]any{"append", map[string]any{"tenant": "missing", "gate": "hold"}, "never", int64(0)},
+		[]any{"append", map[string]any{"tenant": "a", "gate": "pass"}, "fourth", int64(0)},
+	})
+	if err != nil || res[0] != "ok" {
+		t.Fatalf("batch after resolve error = %v, %v", res, err)
+	}
+	latest, err = call(t, node, "latest", map[string]any{"tenant": "a"})
+	if err != nil || latest[0] != "ok" || latest[1] != "first,second,third,fourth" {
+		t.Fatalf("latest after resolve error = %v, %v", latest, err)
+	}
+}
+
+func TestWritesToDifferentDatabasesRunInParallel(t *testing.T) {
+	node := start(t, tenants{"a": open(t, "a.sqlite3"), "b": open(t, "b.sqlite3")})
+	slow := make(chan error, 1)
+	go func() {
+		res, err := call(t, node, "append", map[string]any{"tenant": "a"}, "slow-a", int64(300))
+		if err == nil && res[0] != "ok" {
+			err = fmt.Errorf("%v", res)
+		}
+		slow <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+
+	began := time.Now()
+	if res, err := call(t, node, "append", map[string]any{"tenant": "b"}, "fast-b", int64(0)); err != nil || res[0] != "ok" {
+		t.Fatalf("write to tenant b = %v, %v", res, err)
+	}
+	if waited := time.Since(began); waited > 200*time.Millisecond {
+		t.Fatalf("write to tenant b waited %v behind tenant a", waited)
+	}
+	if err := <-slow; err != nil {
+		t.Fatal(err)
+	}
+}

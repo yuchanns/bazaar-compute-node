@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
 	"github.com/spf13/cobra"
 
 	bcn "github.com/yuchanns/bazaar-compute-node"
 	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/logging"
+	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/sqlite"
 )
 
 var version = "dev"
@@ -23,6 +25,13 @@ func main() {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
+	home := os.Getenv("BCN_HOME")
+	if home == "" {
+		if dir, err := os.UserHomeDir(); err == nil {
+			home = filepath.Join(dir, ".bcn")
+		}
+	}
+	root.PersistentFlags().StringVar(&home, "home", home, "node home directory ($BCN_HOME, default ~/.bcn)")
 	root.AddCommand(&cobra.Command{
 		Use:   "run",
 		Short: "Run the node in the foreground",
@@ -32,7 +41,16 @@ func main() {
 				return err
 			}
 			defer closeLog()
-			node, err := bcn.New(bcn.WithLogger(logger))
+			if err := os.MkdirAll(home, 0o700); err != nil {
+				return err
+			}
+			store, err := sqlite.Open(cmd.Context(), filepath.Join(home, "node.sqlite3"))
+			if err != nil {
+				return err
+			}
+			defer store.Close()
+			database := sqlite.Database{DB: store}
+			node, err := bcn.New(bcn.WithLogger(logger), bcn.WithDatabase(database, database))
 			if err != nil {
 				return err
 			}
