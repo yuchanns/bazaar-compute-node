@@ -1,5 +1,6 @@
-// Package upgrade discovers published cmd/bcn/v* releases on GitHub, verifies
-// SHA256SUMS, and streams an atomic in-place binary replacement for cmd/bcn.
+// Package upgrade discovers published cmd/bcn/v* releases via go-github, verifies
+// SHA256SUMS, extracts the platform binary, and applies atomic replacement with
+// github.com/minio/selfupdate.
 package upgrade
 
 import (
@@ -10,13 +11,11 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
-	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -25,12 +24,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/go-github/v93/github"
+	"github.com/minio/selfupdate"
 	"golang.org/x/mod/semver"
+
+	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/ghclient"
 )
 
 const (
 	DefaultRepo = "yuchanns/bazaar-compute-node"
-	DefaultAPI  = "https://api.github.com"
 	TagPrefix   = "cmd/bcn/v"
 
 	checksumAssetName = "SHA256SUMS"
@@ -59,8 +61,8 @@ type InstallResult struct {
 	UpToDate   bool
 }
 
-// CleanupOldExecutable removes leftover <exe>.old or <exe>.*.old files from a
-// prior Windows self-upgrade. Safe to call on every startup.
+// CleanupOldExecutable removes the hidden .<exe>.old file left behind by
+// minio/selfupdate on Windows after a prior upgrade. Safe to call on startup.
 func CleanupOldExecutable() {
 	if runtime.GOOS != "windows" {
 		return
@@ -69,32 +71,14 @@ func CleanupOldExecutable() {
 	if err != nil {
 		return
 	}
-	cleanupOldBinaries(exe)
+	removeOld := func(target string) {
+		oldPath := filepath.Join(filepath.Dir(target), "."+filepath.Base(target)+".old")
+		_ = os.Chmod(oldPath, 0o600)
+		_ = os.Remove(oldPath)
+	}
+	removeOld(exe)
 	if resolved, err := filepath.EvalSymlinks(exe); err == nil && resolved != exe {
-		cleanupOldBinaries(resolved)
-	}
-}
-
-func cleanupOldBinaries(targetPath string) {
-	_ = os.Chmod(targetPath+".old", 0o600)
-	_ = os.Remove(targetPath + ".old")
-	dir := filepath.Dir(targetPath)
-	base := filepath.Base(targetPath)
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return
-	}
-	prefix := strings.ToLower(base + ".")
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		lower := strings.ToLower(entry.Name())
-		if strings.HasPrefix(lower, prefix) && strings.HasSuffix(lower, ".old") {
-			p := filepath.Join(dir, entry.Name())
-			_ = os.Chmod(p, 0o600)
-			_ = os.Remove(p)
-		}
+		removeOld(resolved)
 	}
 }
 
@@ -122,36 +106,7 @@ func NormalizeVersion(raw string) string {
 	return v
 }
 
-type githubAsset struct {
-	Name string `json:"name"`
-	URL  string `json:"browser_download_url"`
-}
-
-type githubRelease struct {
-	Tag        string        `json:"tag_name"`
-	Draft      bool          `json:"draft"`
-	Prerelease bool          `json:"prerelease"`
-	Assets     []githubAsset `json:"assets"`
-}
-
-func (r githubRelease) version() (string, bool) {
-	v, ok := strings.CutPrefix(r.Tag, TagPrefix)
-	if !ok || !strictVersionPattern.MatchString(v) {
-		return "", false
-	}
-	return v, true
-}
-
-func (r githubRelease) assetURL(name string) (string, bool) {
-	for _, a := range r.Assets {
-		if a.Name == name && a.URL != "" {
-			return a.URL, true
-		}
-	}
-	return "", false
-}
-
-// Manager discovers cmd/bcn/v* releases and performs streaming in-place upgrades.
+// Manager discovers cmd/bcn/v* releases and applies in-place binary upgrades.
 type Manager struct {
 	Running           string
 	Repo              string
@@ -171,14 +126,7 @@ func (m *Manager) repo() string {
 	return DefaultRepo
 }
 
-func (m *Manager) apiBase() string {
-	if m.API != "" {
-		return strings.TrimRight(m.API, "/")
-	}
-	return DefaultAPI
-}
-
-func (m *Manager) client() *http.Client {
+func (m *Manager) followClient() *http.Client {
 	if m.Client != nil {
 		return m.Client
 	}
@@ -218,36 +166,62 @@ func (m *Manager) targetExecutable() (string, error) {
 	return exe, nil
 }
 
+func releaseVersion(rel *github.RepositoryRelease) (string, bool) {
+	v, ok := strings.CutPrefix(rel.GetTagName(), TagPrefix)
+	if !ok || !strictVersionPattern.MatchString(v) {
+		return "", false
+	}
+	return v, true
+}
+
+func findAsset(rel *github.RepositoryRelease, name string) (*github.ReleaseAsset, bool) {
+	for _, a := range rel.Assets {
+		if a.GetName() == name && a.GetID() != 0 {
+			return a, true
+		}
+	}
+	return nil, false
+}
+
 // Check queries GitHub releases for cmd/bcn/v* and reports whether a newer release
 // exists for this platform. Pre-release running builds (or IncludePrerelease) include
 // pre-releases; stable running builds only consider stable releases.
 func (m *Manager) Check(ctx context.Context) (CheckResult, error) {
+	owner, name, err := ghclient.SplitRepo(m.repo())
+	if err != nil {
+		return CheckResult{}, err
+	}
+	client, err := ghclient.New(m.API, m.Client)
+	if err != nil {
+		return CheckResult{}, err
+	}
+	releases, err := ghclient.ListReleases(ctx, client, owner, name)
+	if err != nil {
+		return CheckResult{}, err
+	}
+
 	running := NormalizeVersion(m.Running)
 	validRunning := strictVersionPattern.MatchString(running)
 	includePre := m.IncludePrerelease || (validRunning && semver.Prerelease("v"+running) != "")
 
-	releases, err := m.listReleases(ctx)
-	if err != nil {
-		return CheckResult{}, err
-	}
 	goos, goarch := m.platform()
 	assetName := AssetName(goos, goarch)
 	best := ""
 	for _, r := range releases {
-		if r.Draft {
+		if r.GetDraft() {
 			continue
 		}
-		ver, ok := r.version()
+		ver, ok := releaseVersion(r)
 		if !ok {
 			continue
 		}
-		if (r.Prerelease || semver.Prerelease("v"+ver) != "") && !includePre {
+		if (r.GetPrerelease() || semver.Prerelease("v"+ver) != "") && !includePre {
 			continue
 		}
-		if _, ok := r.assetURL(assetName); !ok {
+		if _, ok := findAsset(r, assetName); !ok {
 			continue
 		}
-		if _, ok := r.assetURL(checksumAssetName); !ok {
+		if _, ok := findAsset(r, checksumAssetName); !ok {
 			continue
 		}
 		if best == "" || semver.Compare("v"+ver, "v"+best) > 0 {
@@ -313,11 +287,21 @@ func (m *Manager) Watch(ctx context.Context, interval time.Duration, onUpdate fu
 	}
 }
 
-// Install downloads, SHA-256 verifies, streams extraction, and atomically replaces
-// the target executable with targetVersion (or the latest release when empty).
+// Install downloads, SHA-256 verifies, extracts, and atomically replaces the
+// target executable with targetVersion (or the latest release when empty) via
+// github.com/minio/selfupdate.
 func (m *Manager) Install(ctx context.Context, targetVersion string) (InstallResult, error) {
 	installCtx, cancel := context.WithTimeout(ctx, installTimeout)
 	defer cancel()
+
+	owner, name, err := ghclient.SplitRepo(m.repo())
+	if err != nil {
+		return InstallResult{}, err
+	}
+	client, err := ghclient.New(m.API, m.Client)
+	if err != nil {
+		return InstallResult{}, err
+	}
 
 	target := NormalizeVersion(targetVersion)
 	if target == "" {
@@ -346,20 +330,24 @@ func (m *Manager) Install(ctx context.Context, targetVersion string) (InstallRes
 	assetName := AssetName(goos, goarch)
 	binaryName := BinaryName(goos)
 
-	rel, err := m.findRelease(installCtx, target)
+	tag := TagPrefix + target
+	rel, _, err := client.Repositories.GetReleaseByTag(installCtx, owner, name, tag)
 	if err != nil {
 		return InstallResult{}, err
 	}
-	assetURL, ok := rel.assetURL(assetName)
-	if !ok {
-		return InstallResult{}, fmt.Errorf("release %s%s has no asset %s", TagPrefix, target, assetName)
+	if rel.GetDraft() {
+		return InstallResult{}, fmt.Errorf("release %s is a draft", tag)
 	}
-	checksumsURL, ok := rel.assetURL(checksumAssetName)
+	asset, ok := findAsset(rel, assetName)
 	if !ok {
-		return InstallResult{}, fmt.Errorf("release %s%s has no %s asset", TagPrefix, target, checksumAssetName)
+		return InstallResult{}, fmt.Errorf("release %s has no asset %s", tag, assetName)
+	}
+	checksumsAsset, ok := findAsset(rel, checksumAssetName)
+	if !ok {
+		return InstallResult{}, fmt.Errorf("release %s has no %s asset", tag, checksumAssetName)
 	}
 
-	expectedHash, err := m.fetchExpectedSHA256(installCtx, checksumsURL, assetName)
+	expectedHash, err := m.fetchExpectedSHA256(installCtx, client, owner, name, checksumsAsset.GetID(), assetName)
 	if err != nil {
 		return InstallResult{}, err
 	}
@@ -371,7 +359,7 @@ func (m *Manager) Install(ctx context.Context, targetVersion string) (InstallRes
 	archivePath := archiveFile.Name()
 	defer os.Remove(archivePath)
 
-	if err := m.downloadAndVerify(installCtx, assetURL, archiveFile, expectedHash); err != nil {
+	if err := m.downloadAndVerify(installCtx, client, owner, name, asset.GetID(), archiveFile, expectedHash); err != nil {
 		_ = archiveFile.Close()
 		return InstallResult{}, err
 	}
@@ -379,14 +367,7 @@ func (m *Manager) Install(ctx context.Context, targetVersion string) (InstallRes
 		return InstallResult{}, err
 	}
 
-	destDir := filepath.Dir(targetExe)
-	stagedPath, err := extractBinary(archivePath, goos, binaryName, destDir, filepath.Base(targetExe))
-	if err != nil {
-		return InstallResult{}, err
-	}
-	defer os.Remove(stagedPath)
-
-	if err := replaceExecutable(stagedPath, targetExe, goos); err != nil {
+	if err := applyFromArchive(archivePath, goos, binaryName, targetExe); err != nil {
 		return InstallResult{}, err
 	}
 	return InstallResult{
@@ -396,99 +377,13 @@ func (m *Manager) Install(ctx context.Context, targetVersion string) (InstallRes
 	}, nil
 }
 
-func (m *Manager) apiHost() string {
-	u, err := url.Parse(m.apiBase())
-	if err != nil {
-		return ""
-	}
-	return u.Host
-}
-
-func (m *Manager) doGet(ctx context.Context, rawURL string, acceptJSON bool) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+func (m *Manager) fetchExpectedSHA256(ctx context.Context, client *github.Client, owner, repo string, assetID int64, assetName string) ([]byte, error) {
+	rc, _, err := client.Repositories.DownloadReleaseAsset(ctx, owner, repo, assetID, m.followClient())
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "bcn")
-	if acceptJSON {
-		req.Header.Set("Accept", "application/vnd.github+json")
-	}
-	if token := os.Getenv("GITHUB_TOKEN"); token != "" {
-		if req.URL.Host == m.apiHost() {
-			req.Header.Set("Authorization", "Bearer "+token)
-		}
-	}
-	resp, err := m.client().Do(req)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		_ = resp.Body.Close()
-		return nil, fmt.Errorf("github: %s answered %d: %s", rawURL, resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-	return resp, nil
-}
-
-func (m *Manager) listReleases(ctx context.Context) ([]githubRelease, error) {
-	var all []githubRelease
-	for page := 1; ; page++ {
-		endpoint := fmt.Sprintf("%s/repos/%s/releases?per_page=100&page=%d", m.apiBase(), m.repo(), page)
-		resp, err := m.doGet(ctx, endpoint, true)
-		if err != nil {
-			return nil, err
-		}
-		var batch []githubRelease
-		err = json.UnmarshalRead(resp.Body, &batch)
-		_ = resp.Body.Close()
-		if err != nil {
-			return nil, err
-		}
-		all = append(all, batch...)
-		if len(batch) < 100 {
-			break
-		}
-	}
-	return all, nil
-}
-
-func (m *Manager) findRelease(ctx context.Context, target string) (githubRelease, error) {
-	tag := TagPrefix + target
-	endpoint := fmt.Sprintf("%s/repos/%s/releases/tags/%s", m.apiBase(), m.repo(), tag)
-	resp, err := m.doGet(ctx, endpoint, true)
-	if err == nil {
-		var rel githubRelease
-		decErr := json.UnmarshalRead(resp.Body, &rel)
-		_ = resp.Body.Close()
-		if decErr != nil {
-			return githubRelease{}, decErr
-		}
-		if !rel.Draft {
-			return rel, nil
-		}
-	}
-	releases, listErr := m.listReleases(ctx)
-	if listErr != nil {
-		if err != nil {
-			return githubRelease{}, err
-		}
-		return githubRelease{}, listErr
-	}
-	for _, r := range releases {
-		if !r.Draft && r.Tag == tag {
-			return r, nil
-		}
-	}
-	return githubRelease{}, fmt.Errorf("release %s not found in %s", tag, m.repo())
-}
-
-func (m *Manager) fetchExpectedSHA256(ctx context.Context, checksumsURL, assetName string) ([]byte, error) {
-	resp, err := m.doGet(ctx, checksumsURL, false)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxChecksumsBytes+1))
+	defer rc.Close()
+	data, err := io.ReadAll(io.LimitReader(rc, maxChecksumsBytes+1))
 	if err != nil {
 		return nil, err
 	}
@@ -522,14 +417,14 @@ func parseSHA256Sums(content, assetName string) ([]byte, error) {
 	return nil, fmt.Errorf("SHA256SUMS has no entry for %s", assetName)
 }
 
-func (m *Manager) downloadAndVerify(ctx context.Context, assetURL string, dst *os.File, expected []byte) error {
-	resp, err := m.doGet(ctx, assetURL, false)
+func (m *Manager) downloadAndVerify(ctx context.Context, client *github.Client, owner, repo string, assetID int64, dst *os.File, expected []byte) error {
+	rc, _, err := client.Repositories.DownloadReleaseAsset(ctx, owner, repo, assetID, m.followClient())
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer rc.Close()
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(dst, h), io.LimitReader(resp.Body, maxArchiveBytes+1))
+	n, err := io.Copy(io.MultiWriter(dst, h), io.LimitReader(rc, maxArchiveBytes+1))
 	if err != nil {
 		return err
 	}
@@ -543,63 +438,60 @@ func (m *Manager) downloadAndVerify(ctx context.Context, assetURL string, dst *o
 	return nil
 }
 
-func extractBinary(archivePath, goos, binaryName, destDir, baseName string) (string, error) {
-	if goos == "windows" {
-		return extractFromZip(archivePath, binaryName, destDir, baseName)
-	}
-	return extractFromTarGz(archivePath, binaryName, destDir, baseName)
-}
-
-func writeStagedBinary(r io.Reader, destDir, baseName string) (string, error) {
-	staged, err := os.CreateTemp(destDir, "."+baseName+".new.*")
-	if err != nil {
-		return "", err
-	}
-	stagedPath := staged.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(stagedPath)
-		}
-	}()
-	n, err := io.Copy(staged, io.LimitReader(r, maxBinaryBytes+1))
-	if err != nil {
-		_ = staged.Close()
-		return "", err
-	}
-	if n == 0 {
-		_ = staged.Close()
-		return "", errors.New("release binary is empty")
-	}
-	if n > maxBinaryBytes {
-		_ = staged.Close()
-		return "", errors.New("release binary exceeds size limit")
-	}
-	if err := staged.Sync(); err != nil {
-		_ = staged.Close()
-		return "", err
-	}
-	if err := staged.Close(); err != nil {
-		return "", err
-	}
-	cleanup = false
-	return stagedPath, nil
-}
-
 func matchArchiveEntry(entryName, binaryName string) bool {
 	cleaned := path.Clean(strings.ReplaceAll(entryName, `\`, "/"))
 	return cleaned == binaryName
 }
 
-func extractFromTarGz(archivePath, binaryName, destDir, baseName string) (string, error) {
+func applyFromArchive(archivePath, goos, binaryName, targetExe string) error {
+	mode := os.FileMode(0o755)
+	if info, err := os.Stat(targetExe); err == nil {
+		mode = info.Mode().Perm() | 0o700
+	}
+	apply := func(r io.Reader) error {
+		bounded := &boundedNonEmptyReader{r: r, limit: maxBinaryBytes}
+		err := selfupdate.Apply(bounded, selfupdate.Options{
+			TargetPath: targetExe,
+			TargetMode: mode,
+		})
+		if err != nil {
+			if rerr := selfupdate.RollbackError(err); rerr != nil {
+				return fmt.Errorf("replace executable failed (%w); rollback also failed: %v", err, rerr)
+			}
+			return err
+		}
+		return nil
+	}
+	if goos == "windows" {
+		zr, err := zip.OpenReader(archivePath)
+		if err != nil {
+			return err
+		}
+		defer zr.Close()
+		for _, f := range zr.File {
+			if f.FileInfo().IsDir() || !f.Mode().IsRegular() {
+				continue
+			}
+			if matchArchiveEntry(f.Name, binaryName) {
+				rc, err := f.Open()
+				if err != nil {
+					return err
+				}
+				err = apply(rc)
+				_ = rc.Close()
+				return err
+			}
+		}
+		return fmt.Errorf("release archive does not contain %s", binaryName)
+	}
 	f, err := os.Open(archivePath)
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer f.Close()
 	gz, err := gzip.NewReader(f)
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer gz.Close()
 	tr := tar.NewReader(gz)
@@ -609,72 +501,35 @@ func extractFromTarGz(archivePath, binaryName, destDir, baseName string) (string
 			break
 		}
 		if err != nil {
-			return "", err
+			return err
 		}
 		if hdr.Typeflag != tar.TypeReg {
 			continue
 		}
 		if matchArchiveEntry(hdr.Name, binaryName) {
-			return writeStagedBinary(tr, destDir, baseName)
+			return apply(tr)
 		}
 	}
-	return "", fmt.Errorf("release archive does not contain %s", binaryName)
+	return fmt.Errorf("release archive does not contain %s", binaryName)
 }
 
-func extractFromZip(archivePath, binaryName, destDir, baseName string) (string, error) {
-	zr, err := zip.OpenReader(archivePath)
-	if err != nil {
-		return "", err
-	}
-	defer zr.Close()
-	for _, f := range zr.File {
-		if f.FileInfo().IsDir() || !f.Mode().IsRegular() {
-			continue
-		}
-		if matchArchiveEntry(f.Name, binaryName) {
-			rc, err := f.Open()
-			if err != nil {
-				return "", err
-			}
-			stagedPath, extractErr := writeStagedBinary(rc, destDir, baseName)
-			_ = rc.Close()
-			return stagedPath, extractErr
-		}
-	}
-	return "", fmt.Errorf("release archive does not contain %s", binaryName)
+type boundedNonEmptyReader struct {
+	r     io.Reader
+	limit int64
+	read  int64
 }
 
-func replaceExecutable(stagedPath, targetExe, goos string) error {
-	if goos == "windows" {
-		cleanupOldBinaries(targetExe)
-		oldPath := fmt.Sprintf("%s.%d.%d.old", targetExe, os.Getpid(), time.Now().UnixNano())
-		_ = os.Remove(oldPath)
-		hadTarget := false
-		if _, err := os.Stat(targetExe); err == nil {
-			hadTarget = true
-			_ = os.Chmod(targetExe, 0o600)
-			if err := os.Rename(targetExe, oldPath); err != nil {
-				return fmt.Errorf("rename current executable: %w", err)
-			}
-		}
-		if err := os.Rename(stagedPath, targetExe); err != nil {
-			if hadTarget {
-				_ = os.Rename(oldPath, targetExe)
-			}
-			return fmt.Errorf("install replacement executable: %w", err)
-		}
-		_ = os.Remove(oldPath)
-		return nil
+func (b *boundedNonEmptyReader) Read(p []byte) (int, error) {
+	if b.read > b.limit {
+		return 0, errors.New("release binary exceeds size limit")
 	}
-	mode := os.FileMode(0o755)
-	if info, err := os.Stat(targetExe); err == nil {
-		mode = info.Mode().Perm() | 0o700
+	n, err := b.r.Read(p)
+	b.read += int64(n)
+	if b.read > b.limit {
+		return 0, errors.New("release binary exceeds size limit")
 	}
-	if err := os.Chmod(stagedPath, mode); err != nil {
-		return err
+	if errors.Is(err, io.EOF) && b.read == 0 {
+		return 0, errors.New("release binary is empty")
 	}
-	if err := os.Rename(stagedPath, targetExe); err != nil {
-		return fmt.Errorf("replace executable: %w", err)
-	}
-	return nil
+	return n, err
 }

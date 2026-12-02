@@ -95,52 +95,56 @@ func TestUpgradeDiscoveryChecksumAndBinarySwap(t *testing.T) {
 	validSums := fmt.Sprintf("%s  %s\n", hex.EncodeToString(sum[:]), assetName)
 	badSums := fmt.Sprintf("%s  %s\n", strings.Repeat("0", 64), assetName)
 
+	type apiAsset struct {
+		ID   int64  `json:"id"`
+		Name string `json:"name"`
+	}
+	type apiRelease struct {
+		Tag        string     `json:"tag_name"`
+		Draft      bool       `json:"draft"`
+		Prerelease bool       `json:"prerelease"`
+		Assets     []apiAsset `json:"assets"`
+	}
+
 	var serveBadChecksum atomic.Bool
-	var srv *httptest.Server
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var listCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/repos/yuchanns/bazaar-compute-node/releases":
-			rels := []githubRelease{
+			listCalls.Add(1)
+			rels := []apiRelease{
 				{
 					Tag:        "cmd/bcn/v0.4.0-rc.1",
 					Prerelease: true,
-					Assets: []githubAsset{
-						{Name: assetName, URL: srv.URL + "/assets/" + assetName},
-						{Name: "SHA256SUMS", URL: srv.URL + "/assets/SHA256SUMS"},
-					},
+					Assets:     []apiAsset{{ID: 11, Name: assetName}, {ID: 12, Name: "SHA256SUMS"}},
 				},
 				{
 					Tag:        "cmd/bcn/v0.4.0-rc.2",
 					Prerelease: true,
-					Assets: []githubAsset{
-						{Name: assetName, URL: srv.URL + "/assets/" + assetName},
-						{Name: "SHA256SUMS", URL: srv.URL + "/assets/SHA256SUMS"},
-					},
+					Assets:     []apiAsset{{ID: 21, Name: assetName}, {ID: 22, Name: "SHA256SUMS"}},
 				},
 				{
 					Tag:        "cmd/bcn/v0.5.0-rc.1",
 					Draft:      true,
 					Prerelease: true,
-					Assets: []githubAsset{
-						{Name: assetName, URL: srv.URL + "/assets/" + assetName},
-						{Name: "SHA256SUMS", URL: srv.URL + "/assets/SHA256SUMS"},
-					},
+					Assets:     []apiAsset{{ID: 31, Name: assetName}, {ID: 32, Name: "SHA256SUMS"}},
 				},
 			}
+			w.Header().Set("Content-Type", "application/json")
 			_ = json.MarshalWrite(w, rels)
 		case "/repos/yuchanns/bazaar-compute-node/releases/tags/cmd/bcn/v0.4.0-rc.2":
-			rel := githubRelease{
+			rel := apiRelease{
 				Tag:        "cmd/bcn/v0.4.0-rc.2",
 				Prerelease: true,
-				Assets: []githubAsset{
-					{Name: assetName, URL: srv.URL + "/assets/" + assetName},
-					{Name: "SHA256SUMS", URL: srv.URL + "/assets/SHA256SUMS"},
-				},
+				Assets:     []apiAsset{{ID: 21, Name: assetName}, {ID: 22, Name: "SHA256SUMS"}},
 			}
+			w.Header().Set("Content-Type", "application/json")
 			_ = json.MarshalWrite(w, rel)
-		case "/assets/" + assetName:
+		case "/repos/yuchanns/bazaar-compute-node/releases/tags/cmd/bcn/v9.9.9":
+			http.Error(w, `{"message":"API rate limit exceeded"}`, http.StatusForbidden)
+		case "/repos/yuchanns/bazaar-compute-node/releases/assets/21":
 			_, _ = w.Write(archiveBytes)
-		case "/assets/SHA256SUMS":
+		case "/repos/yuchanns/bazaar-compute-node/releases/assets/22":
 			if serveBadChecksum.Load() {
 				_, _ = w.Write([]byte(badSums))
 				return
@@ -175,6 +179,15 @@ func TestUpgradeDiscoveryChecksumAndBinarySwap(t *testing.T) {
 		t.Fatalf("stable Check(--prerelease) = %+v err=%v", got, err)
 	}
 
+	// Explicit tag lookup failure surfaces the original error without falling back to ListReleases.
+	beforeCalls := listCalls.Load()
+	if _, err := mgr.Install(context.Background(), "9.9.9"); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("explicit tag 403 err = %v, want 403 error", err)
+	}
+	if listCalls.Load() != beforeCalls {
+		t.Fatalf("GetReleaseByTag error unexpectedly fell back to ListReleases (%d -> %d)", beforeCalls, listCalls.Load())
+	}
+
 	// Dev build skips background Watch polling without hitting the API.
 	watchCalled := false
 	devMgr := &Manager{Running: "dev", API: "http://127.0.0.1:1"}
@@ -190,7 +203,7 @@ func TestUpgradeDiscoveryChecksumAndBinarySwap(t *testing.T) {
 	}
 	serveBadChecksum.Store(false)
 
-	// Valid streaming install replaces targetExe atomically with 0.4.0-rc.2.
+	// Valid install verifies SHA256SUMS and replaces targetExe atomically via minio/selfupdate.
 	res, err := mgr.Install(context.Background(), "")
 	if err != nil || res.UpToDate || res.Installed != "0.4.0-rc.2" || res.TargetPath != targetExe {
 		t.Fatalf("Install = %+v err=%v", res, err)

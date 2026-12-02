@@ -2,16 +2,18 @@ package plugins
 
 import (
 	"context"
-	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"strings"
+	"time"
 
+	"github.com/google/go-github/v93/github"
 	"golang.org/x/mod/semver"
+
+	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/ghclient"
 )
 
 // Topic is what a repository is tagged with to be found.
@@ -26,42 +28,11 @@ type GitHub struct {
 	Client *http.Client
 }
 
-func (g GitHub) get(ctx context.Context, path string, out any) error {
-	api := g.API
-	if api == "" {
-		api = "https://api.github.com"
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, api+path, nil)
-	if err != nil {
-		return err
-	}
-	g.headers(req)
-	req.Header.Set("Accept", "application/vnd.github+json")
-	resp, err := g.client().Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("github: %s answered %d: %s", path, resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-	return json.UnmarshalRead(resp.Body, out)
-}
-
-func (g GitHub) client() *http.Client {
+func (g GitHub) followClient() *http.Client {
 	if g.Client != nil {
 		return g.Client
 	}
 	return http.DefaultClient
-}
-
-// headers authenticates with GITHUB_TOKEN when it is set, for the higher rate limit.
-func (g GitHub) headers(req *http.Request) {
-	req.Header.Set("User-Agent", "bcn")
-	if token := os.Getenv("GITHUB_TOKEN"); token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
 }
 
 // Repository is one search result.
@@ -75,39 +46,65 @@ type Repository struct {
 // Search lists the repositories tagged Topic that are not archived, matching query
 // when it is given, most starred first.
 func (g GitHub) Search(ctx context.Context, query string) ([]Repository, error) {
+	client, err := ghclient.New(g.API, g.Client)
+	if err != nil {
+		return nil, err
+	}
 	q := "topic:" + Topic + " archived:false"
 	if query != "" {
 		q = query + " " + q
 	}
-	var page struct {
-		Items []Repository `json:"items"`
+	res, _, err := client.Search.Repositories(ctx, q, &github.SearchOptions{
+		Sort:        "stars",
+		ListOptions: github.ListOptions{PerPage: 50},
+	})
+	if err != nil {
+		return nil, err
 	}
-	err := g.get(ctx, "/search/repositories?sort=stars&per_page=50&q="+url.QueryEscape(q), &page)
-	return page.Items, err
+	out := make([]Repository, 0, len(res.Repositories))
+	for _, r := range res.Repositories {
+		updated := ""
+		if ts := r.GetUpdatedAt(); !ts.IsZero() {
+			updated = ts.Time.Format(time.RFC3339)
+		}
+		out = append(out, Repository{
+			FullName:    r.GetFullName(),
+			Description: r.GetDescription(),
+			Stars:       r.GetStargazersCount(),
+			UpdatedAt:   updated,
+		})
+	}
+	return out, nil
+}
+
+// ReleaseAsset is one file attached to a plugin release.
+type ReleaseAsset struct {
+	ID     int64  `json:"id"`
+	Name   string `json:"name"`
+	URL    string `json:"browser_download_url"`
+	Digest string `json:"digest"`
 }
 
 // Release is one published version of a plugin repository.
 type Release struct {
-	Tag        string `json:"tag_name"`
-	Draft      bool   `json:"draft"`
-	Prerelease bool   `json:"prerelease"`
-	Assets     []struct {
-		Name   string `json:"name"`
-		URL    string `json:"browser_download_url"`
-		Digest string `json:"digest"`
-	} `json:"assets"`
+	Tag        string         `json:"tag_name"`
+	Draft      bool           `json:"draft"`
+	Prerelease bool           `json:"prerelease"`
+	Assets     []ReleaseAsset `json:"assets"`
+
+	repo string
 }
 
 // Version is the release's tag without its leading v.
 func (r Release) Version() string { return strings.TrimPrefix(r.Tag, "v") }
 
-func (r Release) asset() (url, digest string, ok bool) {
+func (r Release) asset() (ReleaseAsset, bool) {
 	for _, a := range r.Assets {
 		if a.Name == Asset {
-			return a.URL, a.Digest, true
+			return a, true
 		}
 	}
-	return "", "", false
+	return ReleaseAsset{}, false
 }
 
 // ParseRepository accepts owner/repo, or a github.com URL of one.
@@ -133,33 +130,50 @@ func ParseRepository(raw string) (string, bool) {
 // Resolve picks the release of repo to install: version when it is given, otherwise
 // the highest one with a plugin.zip, prereleases only when pre is true.
 func (g GitHub) Resolve(ctx context.Context, repo, version string, pre bool) (Release, error) {
-	var all []Release
-	for page := 1; ; page++ {
-		var releases []Release
-		if err := g.get(ctx, fmt.Sprintf("/repos/%s/releases?per_page=100&page=%d", repo, page), &releases); err != nil {
-			return Release{}, err
-		}
-		all = append(all, releases...)
-		if len(releases) < 100 {
-			break
-		}
+	owner, name, err := ghclient.SplitRepo(repo)
+	if err != nil {
+		return Release{}, err
+	}
+	client, err := ghclient.New(g.API, g.Client)
+	if err != nil {
+		return Release{}, err
+	}
+	rawReleases, err := ghclient.ListReleases(ctx, client, owner, name)
+	if err != nil {
+		return Release{}, err
 	}
 	var best *Release
-	for i, r := range all {
-		if _, _, ok := r.asset(); !ok || r.Draft || !semverPattern.MatchString(r.Version()) {
+	for _, raw := range rawReleases {
+		rel := Release{
+			Tag:        raw.GetTagName(),
+			Draft:      raw.GetDraft(),
+			Prerelease: raw.GetPrerelease(),
+			Assets:     make([]ReleaseAsset, 0, len(raw.Assets)),
+			repo:       repo,
+		}
+		for _, a := range raw.Assets {
+			rel.Assets = append(rel.Assets, ReleaseAsset{
+				ID:     a.GetID(),
+				Name:   a.GetName(),
+				URL:    a.GetBrowserDownloadURL(),
+				Digest: a.GetDigest(),
+			})
+		}
+		if _, ok := rel.asset(); !ok || rel.Draft || !semverPattern.MatchString(rel.Version()) {
 			continue
 		}
 		if version != "" {
-			if r.Version() == strings.TrimPrefix(version, "v") {
-				return r, nil
+			if rel.Version() == strings.TrimPrefix(version, "v") {
+				return rel, nil
 			}
 			continue
 		}
-		if r.Prerelease && !pre {
+		if rel.Prerelease && !pre {
 			continue
 		}
-		if best == nil || semver.Compare("v"+r.Version(), "v"+best.Version()) > 0 {
-			best = &all[i]
+		if best == nil || semver.Compare("v"+rel.Version(), "v"+best.Version()) > 0 {
+			r := rel
+			best = &r
 		}
 	}
 	if best == nil {
@@ -174,25 +188,49 @@ func (g GitHub) Resolve(ctx context.Context, repo, version string, pre bool) (Re
 // Download streams the release's package into store, checking it against the digest
 // GitHub records for the asset and its manifest against the tag.
 func (g GitHub) Download(ctx context.Context, r Release, store Store) (*Package, error) {
-	url, digest, _ := r.asset()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	asset, ok := r.asset()
+	if !ok {
+		return nil, fmt.Errorf("release %s has no %s asset", r.Tag, Asset)
+	}
+	var rc io.ReadCloser
+	if r.repo != "" && asset.ID != 0 {
+		owner, name, err := ghclient.SplitRepo(r.repo)
+		if err != nil {
+			return nil, err
+		}
+		client, err := ghclient.New(g.API, g.Client)
+		if err != nil {
+			return nil, err
+		}
+		rc, _, err = client.Repositories.DownloadReleaseAsset(ctx, owner, name, asset.ID, g.followClient())
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, asset.URL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", "bcn")
+		if token := os.Getenv("GITHUB_TOKEN"); token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := g.followClient().Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode != http.StatusOK {
+			_ = resp.Body.Close()
+			return nil, fmt.Errorf("github: %s answered %d", asset.URL, resp.StatusCode)
+		}
+		rc = resp.Body
+	}
+	defer rc.Close()
+	pkg, err := store.Stage(rc)
 	if err != nil {
 		return nil, err
 	}
-	g.headers(req)
-	resp, err := g.client().Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("github: %s answered %d", url, resp.StatusCode)
-	}
-	pkg, err := store.Stage(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-	if want, ok := strings.CutPrefix(digest, "sha256:"); ok && want != pkg.SHA256 {
+	if want, ok := strings.CutPrefix(asset.Digest, "sha256:"); ok && want != pkg.SHA256 {
 		store.Discard(pkg)
 		return nil, errors.New("github: the downloaded plugin.zip does not match its digest")
 	}
