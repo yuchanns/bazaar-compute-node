@@ -2,7 +2,6 @@ package hostio
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"io"
 	"net"
@@ -14,12 +13,18 @@ import (
 	"github.com/yuchanns/spacenet/runtime"
 )
 
-type connectScopeKey struct{}
+type phaseGuardKey struct{}
 
 var (
+	monoBase          = time.Now()
 	errConnectTimeout = errors.New("io: connect timed out")
 	errReadTimeout    = errors.New("io: read timed out")
 )
+
+// monoNowNS returns monotonic nanoseconds since process start (immune to wall-clock jumps).
+func monoNowNS() int64 {
+	return int64(time.Since(monoBase))
+}
 
 func optTimeout(opts table, key string) (int64, time.Duration, error) {
 	ms := field[int64](opts, key)
@@ -30,20 +35,18 @@ func optTimeout(opts table, key string) (int64, time.Duration, error) {
 	return ms, dur, nil
 }
 
-// phaseConn wraps a dialed net.Conn so an HTTP/1.x request's header read guard
-// can reset its idle read timer whenever wire bytes arrive without mutating the
-// shared http.Transport.
+// phaseConn wraps a dialed net.Conn and records monotonic wire-read progress
+// lock-free so HTTP/1.1 header and compressed-body idle read checks observe raw
+// socket progress before HTTP/gzip decoding without per-packet timers or locks.
 type phaseConn struct {
 	net.Conn
-	headerGuard atomic.Pointer[readTimeoutGuard]
+	lastReadNS atomic.Int64
 }
 
 func (c *phaseConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	if n > 0 {
-		if g := c.headerGuard.Load(); g != nil {
-			g.onWireProgress()
-		}
+		c.lastReadNS.Store(monoNowNS())
 	}
 	return n, err
 }
@@ -62,248 +65,132 @@ func unwrapPhaseConn(c net.Conn) *phaseConn {
 	return nil
 }
 
-func isHTTP2Conn(c net.Conn) bool {
-	if tc, ok := c.(*tls.Conn); ok {
-		return tc.ConnectionState().NegotiatedProtocol == "h2"
-	}
-	return false
+type phaseTimeouts struct {
+	connectMs      int64
+	connectDur     time.Duration
+	sockConnectMs  int64
+	sockConnectDur time.Duration
+	readMs         int64
+	readDur        time.Duration
 }
 
-// connectScope tracks a single request's connection-establishment budget
-// (DNS + TCP dial + TLS handshake) across redirects while releasing the timer
-// as soon as the connection is established (GotConn) so HTTP response headers
-// and WebSocket 101 upgrades are not capped by connect_timeout_ms.
-type connectScope struct {
-	timer *runtime.TimerManager
-	ms    int64
-	dur   time.Duration
-
-	timedOut atomic.Bool
-
-	mu         sync.Mutex
-	generation uint64
-	settledGen uint64
-	closed     bool
-	attempts   []*connectAttempt
+func (p phaseTimeouts) enabled() bool {
+	return p.connectDur > 0 || p.sockConnectDur > 0 || p.readDur > 0
 }
 
-type connectAttempt struct {
-	scope  *connectScope
-	gen    uint64
+// phaseGuard enforces per-phase timeouts on one HTTP or WebSocket request using
+// a single mutex to coordinate timer callbacks with httptrace/completion:
+//   - connectDur bounds GetConn..GotConn (DNS + TCP + TLS).
+//   - sockConnectDur bounds post-DNS TCP + TLS (excluding DNS).
+//   - readDur bounds response headers and body with lazy idle checks against
+//     phaseConn.lastReadNS (wire bytes before gzip/header decoding) and
+//     lastReadNS (decoded body progress), rescheduling only when the timer fires.
+type phaseGuard struct {
+	timer  *runtime.TimerManager
+	cfg    phaseTimeouts
 	cancel context.CancelCauseFunc
 
-	mu       sync.Mutex
-	handle   *runtime.TimerHandle
-	conn     net.Conn
-	disarmed bool
+	lastReadNS atomic.Int64
+
+	mu              sync.Mutex
+	conn            *phaseConn
+	handle          *runtime.TimerHandle
+	connectDeadline int64 // monotonic ns while in connect phase (0 if none)
+	reading         bool
+	closed          bool
+	timeoutKind     string // "" | "connect" | "sock_connect" | "read"
 }
 
-func newConnectScope(tm *runtime.TimerManager, ms int64, dur time.Duration) *connectScope {
-	return &connectScope{
-		timer: tm,
-		ms:    ms,
-		dur:   dur,
+func (s *service) withPhaseGuard(ctx context.Context, cfg phaseTimeouts) (context.Context, *phaseGuard, context.CancelCauseFunc) {
+	if !cfg.enabled() {
+		return ctx, nil, func(error) {}
 	}
-}
-
-func withConnectScope(ctx context.Context, scope *connectScope) context.Context {
-	if scope == nil {
-		return ctx
-	}
-	return context.WithValue(ctx, connectScopeKey{}, scope)
-}
-
-func connectScopeFromContext(ctx context.Context) *connectScope {
-	scope, _ := ctx.Value(connectScopeKey{}).(*connectScope)
-	return scope
-}
-
-// beginHop starts a fresh redirect/connection hop so each hop gets its own
-// connection-establishment budget.
-func (s *connectScope) beginHop() {
-	s.mu.Lock()
-	s.generation++
-	prev := s.attempts
-	s.attempts = nil
-	s.mu.Unlock()
-	for _, a := range prev {
-		a.disarm()
-	}
-}
-
-// startAttempt arms one continuous timer covering DNS, TCP dial, and TLS
-// handshake for a new DialContext attempt.
-func (s *connectScope) startAttempt(parent context.Context) (*connectAttempt, context.Context, error) {
-	dialCtx, cancel := context.WithCancelCause(parent)
-	s.mu.Lock()
-	if s.closed || s.settledGen == s.generation && s.generation > 0 {
-		s.mu.Unlock()
-		return &connectAttempt{scope: s, cancel: cancel, disarmed: true}, dialCtx, nil
-	}
-	a := &connectAttempt{
-		scope:  s,
-		gen:    s.generation,
+	reqCtx, cancel := context.WithCancelCause(ctx)
+	g := &phaseGuard{
+		timer:  s.node.Timer(),
+		cfg:    cfg,
 		cancel: cancel,
 	}
-	s.attempts = append(s.attempts, a)
-	s.mu.Unlock()
-
-	handle, err := s.timer.After(s.dur, func() {
-		a.mu.Lock()
-		if a.disarmed {
-			a.mu.Unlock()
-			return
-		}
-		a.disarmed = true
-		conn := a.conn
-		a.mu.Unlock()
-
-		s.timedOut.Store(true)
-		a.cancel(errConnectTimeout)
-		if conn != nil {
-			_ = conn.Close()
-		}
-	})
-	if err != nil {
-		a.disarm()
-		return nil, nil, err
+	reqCtx = context.WithValue(reqCtx, phaseGuardKey{}, g)
+	trace := &httptrace.ClientTrace{
+		GetConn: func(string) {
+			g.onGetConn()
+		},
+		GotConn: func(info httptrace.GotConnInfo) {
+			g.onGotConn(info.Conn)
+		},
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				g.onWroteRequest()
+			}
+		},
 	}
-	a.mu.Lock()
-	if a.disarmed {
-		a.mu.Unlock()
-		handle.Cancel()
-	} else {
-		a.handle = handle
-		a.mu.Unlock()
-	}
-	return a, dialCtx, nil
+	return httptrace.WithClientTrace(reqCtx, trace), g, cancel
 }
 
-// attachConn hands the freshly dialed TCP conn to the attempt so if the TLS
-// handshake stalls past connect_timeout_ms the timer closes it immediately.
-func (a *connectAttempt) attachConn(conn net.Conn) bool {
-	a.mu.Lock()
-	if a.disarmed {
-		a.mu.Unlock()
-		return false
-	}
-	a.conn = conn
-	a.mu.Unlock()
-	return true
+func phaseGuardFromContext(ctx context.Context) *phaseGuard {
+	g, _ := ctx.Value(phaseGuardKey{}).(*phaseGuard)
+	return g
 }
 
-func (a *connectAttempt) disarm() {
-	a.mu.Lock()
-	if a.disarmed {
-		a.mu.Unlock()
-		return
-	}
-	a.disarmed = true
-	handle := a.handle
-	a.handle = nil
-	a.conn = nil
-	a.mu.Unlock()
-	if handle != nil {
-		handle.Cancel()
-	}
-	if a.cancel != nil {
-		a.cancel(nil)
-	}
-}
-
-// markConnected disarms all active connect timers for the current hop once
-// net/http has acquired (and TLS-handshaked) its connection.
-func (s *connectScope) markConnected() {
-	s.mu.Lock()
-	s.settledGen = s.generation
-	prev := s.attempts
-	s.attempts = nil
-	s.mu.Unlock()
-	for _, a := range prev {
-		a.disarm()
-	}
-}
-
-func (s *connectScope) finish() {
-	s.mu.Lock()
-	s.closed = true
-	prev := s.attempts
-	s.attempts = nil
-	s.mu.Unlock()
-	for _, a := range prev {
-		a.disarm()
-	}
-}
-
-func (s *connectScope) timeoutErr(outerCtx context.Context) error {
-	if outerCtx.Err() == nil && s.timedOut.Load() {
-		return codef(CodeTimeout, "io: connect timed out after %dms", s.ms)
-	}
-	return nil
-}
-
-// readTimeoutGuard applies a per-Read idle timeout to HTTP response headers via
-// httptrace + phaseConn (armed at WroteRequest, reset whenever header bytes
-// arrive on the wire, and disarmed on redirects or once Do returns) without
-// imposing a whole-operation deadline.
-type readTimeoutGuard struct {
-	timer    *runtime.TimerManager
-	dur      time.Duration
-	ms       int64
-	cancel   context.CancelCauseFunc
-	mu       sync.Mutex
-	conn     *phaseConn
-	handle   *runtime.TimerHandle
-	armed    bool
-	closed   bool
-	timedOut atomic.Bool
-}
-
-func newReadTimeoutGuard(tm *runtime.TimerManager, ms int64, dur time.Duration, cancel context.CancelCauseFunc) *readTimeoutGuard {
-	return &readTimeoutGuard{
-		timer:  tm,
-		dur:    dur,
-		ms:     ms,
-		cancel: cancel,
-	}
-}
-
-func (g *readTimeoutGuard) setConn(pc *phaseConn) {
-	g.mu.Lock()
-	prev := g.conn
-	if g.closed {
-		g.conn = nil
-		g.mu.Unlock()
-		if prev != nil {
-			prev.headerGuard.CompareAndSwap(g, nil)
-		}
-		return
-	}
-	g.conn = pc
-	g.mu.Unlock()
-	if prev != nil && prev != pc {
-		prev.headerGuard.CompareAndSwap(g, nil)
-	}
-	if pc != nil {
-		pc.headerGuard.Store(g)
-	}
-}
-
-func (g *readTimeoutGuard) armLocked() {
+func (g *phaseGuard) cancelTimerLocked() {
 	if g.handle != nil {
 		g.handle.Cancel()
 		g.handle = nil
 	}
+}
+
+func (g *phaseGuard) armConnectLocked(dur time.Duration, kind string) {
+	g.cancelTimerLocked()
+	g.connectDeadline = monoNowNS() + int64(dur)
 	var current *runtime.TimerHandle
-	handle, err := g.timer.After(g.dur, func() {
+	handle, err := g.timer.After(dur, func() {
 		g.mu.Lock()
-		if g.closed || !g.armed || g.handle != current {
+		if g.closed || g.handle != current {
 			g.mu.Unlock()
 			return
 		}
 		g.handle = nil
-		g.armed = false
-		g.timedOut.Store(true)
+		g.connectDeadline = 0
+		g.timeoutKind = kind
+		g.mu.Unlock()
+		g.cancel(errConnectTimeout)
+	})
+	if err != nil {
+		return
+	}
+	current = handle
+	g.handle = handle
+}
+
+func (g *phaseGuard) armReadLocked(dur time.Duration) {
+	g.cancelTimerLocked()
+	var current *runtime.TimerHandle
+	handle, err := g.timer.After(dur, func() {
+		g.mu.Lock()
+		if g.closed || !g.reading || g.handle != current {
+			g.mu.Unlock()
+			return
+		}
+		last := g.lastReadNS.Load()
+		if g.conn != nil {
+			if wire := g.conn.lastReadNS.Load(); wire > last {
+				last = wire
+			}
+		}
+		elapsed := time.Duration(monoNowNS() - last)
+		if elapsed < g.cfg.readDur {
+			rem := g.cfg.readDur - elapsed
+			if rem < time.Millisecond {
+				rem = time.Millisecond
+			}
+			g.armReadLocked(rem)
+			g.mu.Unlock()
+			return
+		}
+		g.handle = nil
+		g.reading = false
+		g.timeoutKind = "read"
 		g.mu.Unlock()
 		g.cancel(errReadTimeout)
 	})
@@ -314,133 +201,125 @@ func (g *readTimeoutGuard) armLocked() {
 	g.handle = handle
 }
 
-func (g *readTimeoutGuard) startHeaderRead() {
-	g.mu.Lock()
-	if g.closed {
-		g.mu.Unlock()
-		return
-	}
-	pc := g.conn
-	g.armed = true
-	g.armLocked()
-	g.mu.Unlock()
-	if pc != nil {
-		pc.headerGuard.Store(g)
-	}
-}
-
-func (g *readTimeoutGuard) onWireProgress() {
+func (g *phaseGuard) onGetConn() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.closed || !g.armed {
+	if g.closed {
 		return
 	}
-	g.armLocked()
-}
-
-func (g *readTimeoutGuard) disarmHeader() {
-	g.mu.Lock()
-	pc := g.conn
 	g.conn = nil
-	g.armed = false
-	if g.handle != nil {
-		g.handle.Cancel()
-		g.handle = nil
-	}
-	g.mu.Unlock()
-	if pc != nil {
-		pc.headerGuard.CompareAndSwap(g, nil)
+	g.reading = false
+	g.connectDeadline = 0
+	if g.cfg.connectDur > 0 {
+		g.armConnectLocked(g.cfg.connectDur, "connect")
+	} else {
+		g.cancelTimerLocked()
 	}
 }
 
-func (g *readTimeoutGuard) finishHeaders() {
+// onSockConnectStart is called by DialContext after DNS resolution finishes so
+// sock_connect_timeout_ms bounds TCP dial + TLS handshake without capping DNS.
+func (g *phaseGuard) onSockConnectStart() {
+	if g.cfg.sockConnectDur <= 0 {
+		return
+	}
 	g.mu.Lock()
-	pc := g.conn
-	g.conn = nil
-	g.armed = false
-	g.closed = true
-	if g.handle != nil {
-		g.handle.Cancel()
-		g.handle = nil
+	defer g.mu.Unlock()
+	if g.closed {
+		return
 	}
-	g.mu.Unlock()
-	if pc != nil {
-		pc.headerGuard.CompareAndSwap(g, nil)
-	}
-}
-
-func (g *readTimeoutGuard) timeoutErr() error {
-	if g.timedOut.Load() {
-		return codef(CodeTimeout, "io: read timed out after %dms", g.ms)
-	}
-	return nil
-}
-
-// attachPhaseTrace wires connectScope and/or readTimeoutGuard onto ctx via one
-// httptrace.ClientTrace so connect_timeout_ms covers DNS+TCP+TLS and
-// read_timeout_ms resets on every incoming header chunk across redirects.
-func attachPhaseTrace(ctx context.Context, connect *connectScope, read *readTimeoutGuard) context.Context {
-	if connect == nil && read == nil {
-		return ctx
-	}
-	trace := &httptrace.ClientTrace{
-		GetConn: func(string) {
-			if read != nil {
-				read.disarmHeader()
-			}
-			if connect != nil {
-				connect.beginHop()
-			}
-		},
-		GotConn: func(info httptrace.GotConnInfo) {
-			if connect != nil {
-				connect.markConnected()
-			}
-			if read != nil {
-				if isHTTP2Conn(info.Conn) {
-					read.setConn(nil)
-				} else {
-					read.setConn(unwrapPhaseConn(info.Conn))
-				}
-			}
-		},
-		WroteRequest: func(info httptrace.WroteRequestInfo) {
-			if read != nil && info.Err == nil {
-				read.startHeaderRead()
-			}
-		},
-	}
-	return httptrace.WithClientTrace(ctx, trace)
-}
-
-// idleReadCloser enforces a per-Read idle timeout on an HTTP response body by
-// canceling the request context if any Read blocks longer than dur.
-type idleReadCloser struct {
-	base   io.ReadCloser
-	timer  *runtime.TimerManager
-	dur    time.Duration
-	ms     int64
-	cancel context.CancelCauseFunc
-}
-
-func (r *idleReadCloser) Read(p []byte) (int, error) {
-	var done atomic.Bool
-	handle, err := r.timer.After(r.dur, func() {
-		if done.CompareAndSwap(false, true) {
-			r.cancel(errReadTimeout)
+	if g.connectDeadline > 0 {
+		rem := time.Duration(g.connectDeadline - monoNowNS())
+		if rem <= g.cfg.sockConnectDur {
+			return
 		}
-	})
-	if err != nil {
-		return 0, err
 	}
-	n, readErr := r.base.Read(p)
-	if !done.CompareAndSwap(false, true) {
-		return n, codef(CodeTimeout, "io: read timed out after %dms", r.ms)
-	}
-	handle.Cancel()
-	return n, readErr
+	g.armConnectLocked(g.cfg.sockConnectDur, "sock_connect")
 }
 
-func (r *idleReadCloser) Close() error {
+func (g *phaseGuard) onGotConn(conn net.Conn) {
+	var pc *phaseConn
+	if g.cfg.readDur > 0 {
+		pc = unwrapPhaseConn(conn)
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed {
+		return
+	}
+	g.cancelTimerLocked()
+	g.connectDeadline = 0
+	g.conn = pc
+}
+
+func (g *phaseGuard) onWroteRequest() {
+	if g.cfg.readDur <= 0 {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed {
+		return
+	}
+	g.lastReadNS.Store(monoNowNS())
+	g.reading = true
+	g.armReadLocked(g.cfg.readDur)
+}
+
+func (g *phaseGuard) touchRead() {
+	g.lastReadNS.Store(monoNowNS())
+}
+
+func (g *phaseGuard) finish() {
+	g.mu.Lock()
+	g.conn = nil
+	g.reading = false
+	g.connectDeadline = 0
+	g.closed = true
+	g.cancelTimerLocked()
+	g.mu.Unlock()
+}
+
+func (g *phaseGuard) timeoutErr(outerCtx context.Context) error {
+	if outerCtx.Err() != nil {
+		return nil
+	}
+	g.mu.Lock()
+	kind := g.timeoutKind
+	g.mu.Unlock()
+	switch kind {
+	case "connect":
+		return codef(CodeTimeout, "io: connect timed out after %dms", g.cfg.connectMs)
+	case "sock_connect":
+		return codef(CodeTimeout, "io: sock_connect timed out after %dms", g.cfg.sockConnectMs)
+	case "read":
+		return codef(CodeTimeout, "io: read timed out after %dms", g.cfg.readMs)
+	default:
+		return nil
+	}
+}
+
+// progressReadCloser reports decoded body read progress back to phaseGuard and
+// maps idle-read cancellations to CodeTimeout without allocating per-Read timers.
+type progressReadCloser struct {
+	base     io.ReadCloser
+	guard    *phaseGuard
+	outerCtx context.Context
+}
+
+func (r *progressReadCloser) Read(p []byte) (int, error) {
+	n, err := r.base.Read(p)
+	if n > 0 {
+		r.guard.touchRead()
+	}
+	if err != nil {
+		if timeoutErr := r.guard.timeoutErr(r.outerCtx); timeoutErr != nil {
+			return n, timeoutErr
+		}
+	}
+	return n, err
+}
+
+func (r *progressReadCloser) Close() error {
 	return r.base.Close()
 }

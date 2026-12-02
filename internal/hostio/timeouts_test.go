@@ -2,6 +2,8 @@ package hostio
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha1"
 	"encoding/base64"
@@ -506,6 +508,28 @@ func TestWebSocketProtocolHeartbeatClosesSilentPeerAndResetsOnTraffic(t *testing
 					time.Sleep(200 * time.Millisecond)
 					return
 				}
+				if strings.Contains(reqLine, " /resume-after-ping ") {
+					// Stay silent for 95ms so the 80ms idle heartbeat emits PING, then send
+					// 6 text frames spaced 15ms apart without sending PONG.
+					go func() {
+						buf := make([]byte, 256)
+						for {
+							if _, err := c.Read(buf); err != nil {
+								return
+							}
+						}
+					}()
+					time.Sleep(95 * time.Millisecond)
+					frame := []byte{0x81, 0x02, 'o', 'k'}
+					for i := 0; i < 6; i++ {
+						if _, err := c.Write(frame); err != nil {
+							return
+						}
+						time.Sleep(15 * time.Millisecond)
+					}
+					time.Sleep(200 * time.Millisecond)
+					return
+				}
 				// /silent: drain bytes without ever answering PING with PONG.
 				buf := make([]byte, 256)
 				for {
@@ -567,5 +591,175 @@ bcn.start({
 	}
 	if res[0] != int64(6) {
 		t.Fatalf("active peer received %v frames, want 6", res[0])
+	}
+
+	// Traffic resuming after PING was sent (during the PONG wait window) must cancel pending close.
+	res, err = call(addr, "recv_active", wsBase+"/resume-after-ping", int64(80), int64(40), int64(6))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res[0] != int64(6) {
+		t.Fatalf("resume-after-ping peer received %v frames, want 6", res[0])
+	}
+}
+
+func TestReadTimeoutTracksWireProgressThroughGzipForRequestAndDownload(t *testing.T) {
+	var gzBuf bytes.Buffer
+	zw := gzip.NewWriter(&gzBuf)
+	_, _ = zw.Write([]byte("decoded-progress"))
+	_ = zw.Close()
+	compressed := gzBuf.Bytes()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, _ := w.(http.Flusher)
+		w.Header().Set("Content-Encoding", "gzip")
+		w.WriteHeader(http.StatusOK)
+		if r.URL.Path == "/gzip-stall" {
+			// Send partial gzip header only, then stall past read_timeout_ms.
+			_, _ = w.Write(compressed[:4])
+			if flusher != nil {
+				flusher.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+			case <-time.After(2 * time.Second):
+			}
+			return
+		}
+		// Drip 4 compressed bytes every 20ms (~200ms total > 70ms read_timeout_ms)
+		// without flushing deflate blocks early so gzip.Reader cannot emit plaintext
+		// until near the end while raw wire bytes arrive continuously.
+		for i := 0; i < len(compressed); i += 4 {
+			end := min(i+4, len(compressed))
+			if _, err := w.Write(compressed[i:end]); err != nil {
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+			if end < len(compressed) {
+				time.Sleep(20 * time.Millisecond)
+			}
+		}
+	}))
+	defer server.Close()
+
+	const script = `
+local bcn = require "bcn"
+local http = require "bcn.http"
+local attachments = require "bcn.attachments"
+
+bcn.start({
+	req = function(url, read_ms)
+		local ok, res = pcall(http.request, {
+			method = "GET",
+			url = url,
+			read_timeout_ms = read_ms,
+		})
+		if ok then
+			return true, res.body, ""
+		end
+		return false, type(res) == "table" and res.code or "", tostring(res)
+	end,
+	dl = function(url, id, read_ms)
+		local ok, res = pcall(attachments.download, {
+			url = url,
+			attachment_id = id,
+			name = "payload.txt",
+			media_type = "text/plain",
+			read_timeout_ms = read_ms,
+		})
+		if ok then
+			return true, res.size_bytes, res.relative_path
+		end
+		return false, type(res) == "table" and res.code or "", tostring(res)
+	end,
+})
+`
+	workspace, addr, call := startHostIOTestPlugin(t, script)
+
+	res, err := call(addr, "req", server.URL+"/gzip-steady", int64(70))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res[0] != true || res[1] != "decoded-progress" {
+		t.Fatalf("gzip http.request = %v, want true decoded-progress", res)
+	}
+
+	res, err = call(addr, "dl", server.URL+"/gzip-steady", "01a23700-0000-7000-8000-000000000021", int64(70))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res[0] != true || res[1] != int64(16) {
+		t.Fatalf("gzip download = %v, want true 16", res)
+	}
+	data, err := os.ReadFile(filepath.Join(workspace, filepath.FromSlash(res[2].(string))))
+	if err != nil || string(data) != "decoded-progress" {
+		t.Fatalf("gzip download content = %q err=%v", string(data), err)
+	}
+
+	res, err = call(addr, "dl", server.URL+"/gzip-stall", "01a23700-0000-7000-8000-000000000022", int64(70))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res[0] != false || res[1] != CodeTimeout {
+		t.Fatalf("stalled gzip download = %v, want false %q", res, CodeTimeout)
+	}
+}
+
+func TestSockConnectTimeoutCoversStalledTLSWithoutConnectTimeout(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 512)
+				_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+				_, _ = c.Read(buf)
+				time.Sleep(1 * time.Second)
+			}(conn)
+		}
+	}()
+
+	const script = `
+local bcn = require "bcn"
+local http = require "bcn.http"
+
+bcn.start({
+	https_sock = function(url, sock_ms, total_ms)
+		local t0 = bcn.monotonic_ms()
+		local ok, res = pcall(http.request, {
+			method = "GET",
+			url = url,
+			sock_connect_timeout_ms = sock_ms,
+			timeout_ms = total_ms,
+		})
+		local elapsed = bcn.monotonic_ms() - t0
+		if ok then
+			return true, "", "", elapsed
+		end
+		return false, type(res) == "table" and res.code or "", tostring(res), elapsed
+	end,
+})
+`
+	_, addr, call := startHostIOTestPlugin(t, script)
+	res, err := call(addr, "https_sock", "https://"+ln.Addr().String()+"/", int64(50), int64(400))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res[0] != false || res[1] != CodeTimeout || !strings.Contains(res[2].(string), "sock_connect timed out after 50ms") {
+		t.Fatalf("https sock_connect = %v, want sock_connect timeout", res)
+	}
+	if elapsed := res[3].(int64); elapsed >= 300 {
+		t.Fatalf("https sock_connect elapsed %dms, want < 300ms", elapsed)
 	}
 }

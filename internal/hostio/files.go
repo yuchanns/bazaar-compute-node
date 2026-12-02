@@ -104,12 +104,7 @@ func (s *service) download(c caller, session int32, args []any) {
 		s.reply(c.source, session, nil, codef(CodeInvalidArgument, "io: attachment_id: %w", err))
 		return
 	}
-	connectMs, connectDur, err := optTimeout(opts, "connect_timeout_ms")
-	if err != nil {
-		s.reply(c.source, session, nil, err)
-		return
-	}
-	readMs, readDur, err := optTimeout(opts, "read_timeout_ms")
+	cfg, err := parsePhaseTimeouts(opts, true)
 	if err != nil {
 		s.reply(c.source, session, nil, err)
 		return
@@ -117,42 +112,20 @@ func (s *service) download(c caller, session int32, args []any) {
 	hc := s.client(c)
 	s.async(c, session, field[int64](opts, "timeout_ms"), func(ctx context.Context) ([]any, error) {
 		defer hc.release()
-		reqCtx := ctx
-		var connect *connectScope
-		if connectDur > 0 {
-			connect = newConnectScope(s.node.Timer(), connectMs, connectDur)
-			defer connect.finish()
-			reqCtx = withConnectScope(reqCtx, connect)
+		reqCtx, guard, cancelPhase := s.withPhaseGuard(ctx, cfg)
+		defer cancelPhase(nil)
+		if guard != nil {
+			defer guard.finish()
 		}
-		var cancelRead context.CancelCauseFunc
-		var guard *readTimeoutGuard
-		if readDur > 0 {
-			reqCtx, cancelRead = context.WithCancelCause(reqCtx)
-			defer cancelRead(nil)
-			guard = newReadTimeoutGuard(s.node.Timer(), readMs, readDur, cancelRead)
-			defer guard.finishHeaders()
-		}
-		reqCtx = attachPhaseTrace(reqCtx, connect, guard)
 		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
 		if err != nil {
 			return nil, coded(CodeInvalidArgument, err)
 		}
 		req.Header = header(opts)
-		resp, err := requestClient(hc, opts).Do(req)
-		if guard != nil {
-			guard.finishHeaders()
-		}
-		if connect != nil {
-			connect.finish()
-		}
+		resp, err := requestClientFor(hc, opts, cfg.readDur > 0).Do(req)
 		if err != nil {
-			if connect != nil {
-				if timeoutErr := connect.timeoutErr(ctx); timeoutErr != nil {
-					return nil, timeoutErr
-				}
-			}
 			if guard != nil {
-				if timeoutErr := guard.timeoutErr(); timeoutErr != nil {
+				if timeoutErr := guard.timeoutErr(ctx); timeoutErr != nil {
 					return nil, timeoutErr
 				}
 			}
@@ -165,13 +138,11 @@ func (s *service) download(c caller, session int32, args []any) {
 		name, mediaType := attachmentMetadata(opts, resp.Header)
 		relative := path.Join("attachments", id.String()+suffix(name, mediaType))
 		var respBody io.ReadCloser = resp.Body
-		if readDur > 0 {
-			respBody = &idleReadCloser{
-				base:   resp.Body,
-				timer:  s.node.Timer(),
-				dur:    readDur,
-				ms:     readMs,
-				cancel: cancelRead,
+		if guard != nil && cfg.readDur > 0 {
+			respBody = &progressReadCloser{
+				base:     resp.Body,
+				guard:    guard,
+				outerCtx: ctx,
 			}
 		}
 		reader, err := downloadReader(respBody, field[table](opts, "decrypt"))
@@ -181,6 +152,11 @@ func (s *service) download(c caller, session int32, args []any) {
 		defer reader.Close()
 		size, err := stage(reader, filepath.Join(c.Workspace, filepath.FromSlash(relative)))
 		if err != nil {
+			if guard != nil {
+				if timeoutErr := guard.timeoutErr(ctx); timeoutErr != nil {
+					return nil, timeoutErr
+				}
+			}
 			return nil, err
 		}
 		return []any{map[string]any{"relative_path": relative, "size_bytes": size, "name": name, "media_type": mediaType}}, nil
@@ -233,7 +209,7 @@ func (s *service) upload(c caller, session int32, args []any) {
 	if method == "" {
 		method = http.MethodPost
 	}
-	connectMs, connectDur, err := optTimeout(opts, "connect_timeout_ms")
+	cfg, err := parsePhaseTimeouts(opts, false)
 	if err != nil {
 		s.reply(c.source, session, nil, err)
 		return
@@ -241,13 +217,10 @@ func (s *service) upload(c caller, session int32, args []any) {
 	hc := s.client(c)
 	s.async(c, session, field[int64](opts, "timeout_ms"), func(ctx context.Context) ([]any, error) {
 		defer hc.release()
-		reqCtx := ctx
-		var connect *connectScope
-		if connectDur > 0 {
-			connect = newConnectScope(s.node.Timer(), connectMs, connectDur)
-			defer connect.finish()
-			reqCtx = withConnectScope(reqCtx, connect)
-			reqCtx = attachPhaseTrace(reqCtx, connect, nil)
+		reqCtx, guard, cancelPhase := s.withPhaseGuard(ctx, cfg)
+		defer cancelPhase(nil)
+		if guard != nil {
+			defer guard.finish()
 		}
 		resolved, err := readable(c, field[string](opts, "path"))
 		if err != nil {
@@ -307,12 +280,12 @@ func (s *service) upload(c caller, session int32, args []any) {
 			}()
 		}
 		resp, err := requestClient(hc, opts).Do(req)
-		if connect != nil {
-			connect.finish()
+		if guard != nil {
+			guard.finish()
 		}
 		if err != nil {
-			if connect != nil {
-				if timeoutErr := connect.timeoutErr(ctx); timeoutErr != nil {
+			if guard != nil {
+				if timeoutErr := guard.timeoutErr(ctx); timeoutErr != nil {
 					return nil, timeoutErr
 				}
 			}
