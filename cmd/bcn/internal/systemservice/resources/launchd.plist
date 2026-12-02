@@ -20,8 +20,6 @@
         <string>{{ xml .EnvironmentFile }}</string>
         <key>BCN_EXECUTABLE</key>
         <string>{{ xml .Executable }}</string>
-        <key>BCN_SUPERVISOR</key>
-        <string>{{ xml .SupervisorPath }}</string>
     </dict>
     <key>RunAtLoad</key>
     <true/>
@@ -30,7 +28,7 @@
     <key>ProcessType</key>
     <string>Background</string>
     <key>ThrottleInterval</key>
-    <integer>5</integer>
+    <integer>1</integer>
     <key>StandardOutPath</key>
     <string>{{ xml .LogPath }}</string>
     <key>StandardErrorPath</key>

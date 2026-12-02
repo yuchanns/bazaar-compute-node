@@ -4,14 +4,14 @@ Description=Bazaar Compute Node
 
 [Service]
 Type=simple
-ExecStart=:env {{ .HomeEnvironment }} /bin/sh {{ .SupervisorPath }} --executable {{ .Executable }} --home {{ .HomeArg }}
+ExecStart=:env {{ .HomeEnvironment }} {{ .Executable }} run --home {{ .HomeArg }}
 WorkingDirectory={{ .DataDir }}
 Environment={{ .HomeEnvironment }}
 {{ if .EnvironmentFile -}}
 EnvironmentFile=-{{ .EnvironmentFile }}
 {{ end -}}
-Restart=on-failure
-RestartSec=5
+Restart=always
+RestartSec=1
 KillSignal=SIGTERM
 TimeoutStopSec=15
 StandardOutput=journal

@@ -2,7 +2,6 @@
 $ErrorActionPreference = 'Stop'
 
 $executable = {{ .Executable }}
-$runningPath = {{ .RunningPath }}
 $arguments = {{ .Arguments }}
 $environmentScript = {{ .EnvironmentScript }}
 $logPath = {{ .LogPath }}
@@ -18,7 +17,7 @@ using System.Threading.Tasks;
 
 public static class BcnNoWindowSupervisor
 {
-    public static int RunLoop(string executable, string runningPath, string arguments, string logPath)
+    public static int RunLoop(string executable, string arguments, string logPath)
     {
         string logDir = Path.GetDirectoryName(logPath);
         if (!string.IsNullOrEmpty(logDir))
@@ -30,10 +29,8 @@ public static class BcnNoWindowSupervisor
         {
             try
             {
-                Refresh(executable, runningPath);
-
                 ProcessStartInfo startInfo = new ProcessStartInfo();
-                startInfo.FileName = runningPath;
+                startInfo.FileName = executable;
                 startInfo.Arguments = arguments;
                 startInfo.UseShellExecute = false;
                 startInfo.CreateNoWindow = true;
@@ -83,44 +80,6 @@ public static class BcnNoWindowSupervisor
                 }
             }
             Thread.Sleep(1000);
-        }
-    }
-
-    private static void Refresh(string executable, string runningPath)
-    {
-        string dir = Path.GetDirectoryName(runningPath);
-        if (!string.IsNullOrEmpty(dir))
-        {
-            Directory.CreateDirectory(dir);
-        }
-        string tempPath = Path.Combine(
-            string.IsNullOrEmpty(dir) ? "." : dir,
-            "." + Path.GetFileName(runningPath) + "." + Guid.NewGuid().ToString("N")
-        );
-        try
-        {
-            File.Copy(executable, tempPath, true);
-            File.SetAttributes(tempPath, FileAttributes.Normal);
-            if (File.Exists(runningPath))
-            {
-                File.SetAttributes(runningPath, FileAttributes.Normal);
-                File.Delete(runningPath);
-            }
-            File.Move(tempPath, runningPath);
-            tempPath = null;
-        }
-        finally
-        {
-            if (tempPath != null && File.Exists(tempPath))
-            {
-                try
-                {
-                    File.Delete(tempPath);
-                }
-                catch
-                {
-                }
-            }
         }
     }
 
@@ -185,7 +144,7 @@ if ($environmentScript -and (Test-Path -LiteralPath $environmentScript)) {
 $env:BCN_HOME = {{ .HomeDir }}
 
 try {
-    $exitCode = [BcnNoWindowSupervisor]::RunLoop($executable, $runningPath, $arguments, $logPath)
+    $exitCode = [BcnNoWindowSupervisor]::RunLoop($executable, $arguments, $logPath)
 } catch {
     $_ | Out-String | Add-Content -LiteralPath $logPath -Encoding utf8
     exit 1

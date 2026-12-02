@@ -10,4 +10,4 @@ if [ -n "${BCN_ENV_FILE:-}" ] && [ -f "$BCN_ENV_FILE" ]; then
 fi
 
 export BCN_HOME="$directory"
-exec /bin/sh "$BCN_SUPERVISOR" --executable "$BCN_EXECUTABLE" --home "$BCN_HOME"
+exec "$BCN_EXECUTABLE" run --home "$BCN_HOME"

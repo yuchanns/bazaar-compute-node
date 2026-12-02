@@ -41,9 +41,6 @@ func registeredDataDir(_ context.Context) (string, bool) {
 }
 
 func platformInstall(_ context.Context, sctx Context, force bool) ([]string, error) {
-	if err := installSupervisorScript(sctx, force); err != nil {
-		return nil, err
-	}
 	plistPath, wrapperPath, err := launchdPaths()
 	if err != nil {
 		return nil, err

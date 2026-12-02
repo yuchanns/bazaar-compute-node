@@ -7,7 +7,6 @@ import (
 	"encoding/xml"
 	"errors"
 	"io"
-	"path/filepath"
 	"strings"
 	"text/template"
 	"unicode/utf16"
@@ -165,20 +164,6 @@ func renderTemplate(name string, data any) (string, error) {
 	return buf.String(), nil
 }
 
-// RenderSupervisorScript returns the POSIX shell supervisor that copies bcn to
-// bcn.running and restarts it 1 second after exit.
-func RenderSupervisorScript() (string, error) {
-	return renderTemplate("supervisor.sh", struct {
-		ManagedMarker string
-	}{
-		ManagedMarker: ManagedMarker,
-	})
-}
-
-func posixJoin(dir, name string) string {
-	return strings.TrimRight(dir, "/") + "/" + name
-}
-
 // RenderSystemdUnit renders the Linux systemd user unit for ctx.
 func RenderSystemdUnit(ctx Context) (string, error) {
 	exe, err := requireExecutable(ctx)
@@ -188,7 +173,6 @@ func RenderSystemdUnit(ctx Context) (string, error) {
 	return renderTemplate("systemd.service", struct {
 		ManagedMarker   string
 		Executable      string
-		SupervisorPath  string
 		HomeArg         string
 		DataDir         string
 		HomeEnvironment string
@@ -196,7 +180,6 @@ func RenderSystemdUnit(ctx Context) (string, error) {
 	}{
 		ManagedMarker:   ManagedMarker,
 		Executable:      systemdQuote(exe, true),
-		SupervisorPath:  systemdQuote(posixJoin(ctx.DataDir, supervisorScriptName), true),
 		HomeArg:         systemdQuote(ctx.DataDir, true),
 		DataDir:         systemdQuote(ctx.DataDir, false),
 		HomeEnvironment: systemdQuote("BCN_HOME="+ctx.DataDir, true),
@@ -227,7 +210,6 @@ func RenderLaunchdPlist(ctx Context, wrapperPath string) ([]byte, error) {
 		HomeDir         string
 		EnvironmentFile string
 		Executable      string
-		SupervisorPath  string
 		LogPath         string
 	}{
 		Label:           LaunchdLabel,
@@ -237,7 +219,6 @@ func RenderLaunchdPlist(ctx Context, wrapperPath string) ([]byte, error) {
 		HomeDir:         ctx.DataDir,
 		EnvironmentFile: ctx.EnvFile,
 		Executable:      exe,
-		SupervisorPath:  posixJoin(ctx.DataDir, supervisorScriptName),
 		LogPath:         ctx.LogPath,
 	})
 	if err != nil {
@@ -252,15 +233,10 @@ func RenderWindowsWrapper(ctx Context) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	runningPath := strings.TrimRight(ctx.DataDir, `\`) + `\` + runningWindowsName
-	if !strings.Contains(ctx.DataDir, `\`) && strings.Contains(ctx.DataDir, "/") {
-		runningPath = filepath.Join(ctx.DataDir, runningWindowsName)
-	}
 	args := windowsCommandLine([]string{"run", "--home", ctx.DataDir})
 	rendered, err := renderTemplate("windows.ps1", struct {
 		ManagedMarker     string
 		Executable        string
-		RunningPath       string
 		Arguments         string
 		HomeDir           string
 		EnvironmentScript string
@@ -268,7 +244,6 @@ func RenderWindowsWrapper(ctx Context) ([]byte, error) {
 	}{
 		ManagedMarker:     ManagedMarker,
 		Executable:        powershellLiteral(exe),
-		RunningPath:       powershellLiteral(runningPath),
 		Arguments:         powershellLiteral(args),
 		HomeDir:           powershellLiteral(ctx.DataDir),
 		EnvironmentScript: powershellLiteral(ctx.EnvFile),

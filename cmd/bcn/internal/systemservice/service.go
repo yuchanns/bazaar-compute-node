@@ -26,10 +26,6 @@ const (
 
 	NotInstalled = "system service is not installed; run `bcn system-service install` first"
 
-	supervisorScriptName = "supervisor.sh"
-	runningUnixName      = "bcn.running"
-	runningWindowsName   = "bcn.running.exe"
-
 	readyWaitTimeout   = 5 * time.Minute
 	readyPollInterval  = 50 * time.Millisecond
 	healthCheckTimeout = 500 * time.Millisecond
@@ -364,21 +360,6 @@ func isManaged(path string) bool {
 	return err == nil && containsManagedMarker(data)
 }
 
-func installSupervisorScript(ctx Context, force bool) error {
-	script, err := RenderSupervisorScript()
-	if err != nil {
-		return err
-	}
-	return WriteManagedFile(filepath.Join(ctx.DataDir, supervisorScriptName), []byte(script), 0o700, force)
-}
-
-func runningCopyPath(dataDir string) string {
-	if runtime.GOOS == "windows" {
-		return filepath.Join(dataDir, runningWindowsName)
-	}
-	return filepath.Join(dataDir, runningUnixName)
-}
-
 // Health queries the running node's readiness over IPC: "ready", "not-ready",
 // "unhealthy", or "unreachable".
 func Health(ctx context.Context, dataDir string) string {
@@ -538,28 +519,13 @@ func Stop(ctx context.Context, opts Options) ([]string, error) {
 	return []string{fmt.Sprintf("system service stopped platform=%s", runtime.GOOS)}, nil
 }
 
-// Uninstall removes the registered host service, its managed files, and bcn.running.
+// Uninstall removes the registered host service and its managed files.
 func Uninstall(ctx context.Context, opts Options) ([]string, error) {
 	sctx, err := buildContext(ctx, opts, false)
 	if err != nil {
 		return nil, err
 	}
-	if runtime.GOOS != "windows" {
-		if err := requireManaged(filepath.Join(sctx.DataDir, supervisorScriptName)); err != nil {
-			return nil, err
-		}
-	}
-	lines, err := platformUninstall(ctx, sctx)
-	if err != nil {
-		return nil, err
-	}
-	if runtime.GOOS != "windows" {
-		if err := RemoveManagedFile(filepath.Join(sctx.DataDir, supervisorScriptName)); err != nil {
-			return nil, err
-		}
-	}
-	_ = os.Remove(runningCopyPath(sctx.DataDir))
-	return lines, nil
+	return platformUninstall(ctx, sctx)
 }
 
 // Status reports host service registration and node health.

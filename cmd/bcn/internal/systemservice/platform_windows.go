@@ -123,22 +123,19 @@ func startWindows(ctx context.Context) error {
 
 func managedWindowsProcessIDs(ctx context.Context, sctx Context) ([]int, error) {
 	_, wrapperPath, launcherPath := windowsPaths(sctx.DataDir)
-	runningPath := filepath.Join(sctx.DataDir, runningWindowsName)
 	script := strings.Join([]string{
 		"$ErrorActionPreference = 'Stop'",
 		"$queryProcessId = $PID",
+		fmt.Sprintf("$selfProcessId = %d", os.Getpid()),
 		fmt.Sprintf("$wrapperPath = [IO.Path]::GetFullPath(%s).ToLowerInvariant()", powershellLiteral(wrapperPath)),
 		fmt.Sprintf("$launcherPath = [IO.Path]::GetFullPath(%s).ToLowerInvariant()", powershellLiteral(launcherPath)),
-		fmt.Sprintf("$runningPath = [IO.Path]::GetFullPath(%s).ToLowerInvariant()", powershellLiteral(runningPath)),
+		fmt.Sprintf("$homeDir = [IO.Path]::GetFullPath(%s).ToLowerInvariant()", powershellLiteral(sctx.DataDir)),
 		"Get-CimInstance -ClassName Win32_Process |",
 		"    Where-Object {",
-		"        $_.ProcessId -ne $queryProcessId -and (",
-		"            ($_.CommandLine -and (",
-		"                $_.CommandLine.ToLowerInvariant().Contains($wrapperPath) -or",
-		"                $_.CommandLine.ToLowerInvariant().Contains($launcherPath) -or",
-		"                $_.CommandLine.ToLowerInvariant().Contains($runningPath)",
-		"            )) -or",
-		"            ($_.ExecutablePath -and $_.ExecutablePath.ToLowerInvariant() -eq $runningPath)",
+		"        $_.ProcessId -ne $queryProcessId -and $_.ProcessId -ne $selfProcessId -and $_.CommandLine -and (",
+		"            $_.CommandLine.ToLowerInvariant().Contains($wrapperPath) -or",
+		"            $_.CommandLine.ToLowerInvariant().Contains($launcherPath) -or",
+		"            ($_.CommandLine.ToLowerInvariant().Contains($homeDir) -and $_.CommandLine.ToLowerInvariant().Contains('run --home'))",
 		"        )",
 		"    } |",
 		"    ForEach-Object { $_.ProcessId }",

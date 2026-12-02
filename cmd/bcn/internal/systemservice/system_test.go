@@ -34,9 +34,9 @@ func findRunningNodePID(root string) (int, bool) {
 	if runtime.GOOS == "windows" {
 		script := strings.Join([]string{
 			"[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)",
+			fmt.Sprintf("$selfPid = %d", os.Getpid()),
 			fmt.Sprintf("$root = %s.ToLowerInvariant()", powershellLiteral(root)),
-			fmt.Sprintf("$name = %s", powershellLiteral(runningWindowsName)),
-			`Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -and $_.CommandLine.ToLowerInvariant().Contains($root) -and $_.CommandLine.ToLowerInvariant().Contains($name) } | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId)" }`,
+			`Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.ProcessId -ne $selfPid -and $_.CommandLine -and $_.CommandLine.ToLowerInvariant().Contains($root) -and $_.CommandLine.ToLowerInvariant().Contains('run --home') } | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId)" }`,
 		}, "\n")
 		out, err := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script).Output()
 		if err != nil {
@@ -63,7 +63,7 @@ func findRunningNodePID(root string) (int, bool) {
 			}
 			pid, err1 := strconv.Atoi(f[0])
 			ppid, err2 := strconv.Atoi(f[1])
-			if err1 == nil && err2 == nil && strings.Contains(line, root) && strings.Contains(line, runningUnixName) {
+			if err1 == nil && err2 == nil && strings.Contains(line, root) && strings.Contains(line, "run --home") {
 				rows[pid] = ppid
 			}
 		}
@@ -113,12 +113,7 @@ func TestInstalledCommandsDriveNativeService(t *testing.T) {
 	if out, err := exec.Command("go", "build", "-o", bcnExe, "../..").CombinedOutput(); err != nil {
 		t.Fatalf("go build bcn: %v\n%s", err, string(out))
 	}
-	// Mark the installed executable read-only to verify supervisor refresh handles read-only installs.
-	_ = os.Chmod(bcnExe, 0o555)
-	t.Cleanup(func() {
-		_ = os.Chmod(bcnExe, 0o700)
-		_ = os.RemoveAll(root)
-	})
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
 
 	var env []string
 	pathVal := ""
@@ -175,11 +170,11 @@ func TestInstalledCommandsDriveNativeService(t *testing.T) {
 			u, _ := os.UserHomeDir()
 			cfg = filepath.Join(u, ".config")
 		}
-		managed = []string{filepath.Join(home, supervisorScriptName), filepath.Join(cfg, "systemd", "user", SystemdUnitName)}
+		managed = []string{filepath.Join(cfg, "systemd", "user", SystemdUnitName)}
 	case "darwin":
 		u, _ := os.UserHomeDir()
 		agents := filepath.Join(u, "Library", "LaunchAgents")
-		managed = []string{filepath.Join(home, supervisorScriptName), filepath.Join(agents, LaunchdLabel+".plist"), filepath.Join(agents, "bcn-run.sh")}
+		managed = []string{filepath.Join(agents, LaunchdLabel+".plist"), filepath.Join(agents, "bcn-run.sh")}
 	case "windows":
 		managed = []string{filepath.Join(home, "bcn-system-service.xml"), filepath.Join(home, "bcn-system-service.ps1"), filepath.Join(home, "bcn-system-service.vbs")}
 	}
@@ -244,7 +239,7 @@ func TestInstalledCommandsDriveNativeService(t *testing.T) {
 	}
 
 	run("system-service", "uninstall")
-	for _, f := range append(managed, runningCopyPath(home)) {
+	for _, f := range managed {
 		if _, err := os.Stat(f); !os.IsNotExist(err) {
 			t.Fatalf("file remains after uninstall: %s", f)
 		}
