@@ -38,6 +38,8 @@ bcn.start({
   assert(bcn.time.parse("1970-01-01T08:00:00.123+08:00") == 123)
   local doc = bcn.yaml.decode("name: demo # comment\ndescription: |\n  first\n\n  second\ntags: []\n")
   assert(doc.name == "demo" and doc.description == "first\n\nsecond\n" and bcn.json.encode(doc.tags) == "[]")
+  local rt = bcn.yaml.decode(bcn.yaml.encode(doc))
+  assert(rt.name == "demo" and rt.description == "first\n\nsecond\n" and bcn.json.encode(rt.tags) == "[]")
 
   return true
  end,

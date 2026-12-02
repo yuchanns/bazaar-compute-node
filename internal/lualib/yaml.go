@@ -13,6 +13,18 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
+func yamlEncode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
+	val, err := toGo(s, Arg(args, 0), 0, "bcn.yaml.encode", true)
+	if err != nil {
+		return moelua.Nil(), err
+	}
+	data, err := yaml.Marshal(val)
+	if err != nil {
+		return moelua.Nil(), fmt.Errorf("bcn.yaml.encode: %w", err)
+	}
+	return s.TryString(string(data))
+}
+
 func yamlDecode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	str, err := ArgString(s, args, 0)
 	if err != nil {

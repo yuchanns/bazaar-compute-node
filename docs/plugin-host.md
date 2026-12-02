@@ -23,12 +23,15 @@ local extension = bcn.mime.extension("image/jpeg") -- .jpg
 local header = bcn.mime.parse("attachment; filename*=UTF-8''photo.jpeg")
 -- header.type, header.parameters.filename
 local doc = bcn.yaml.decode("name: demo # comment\ntags: []\n")
+local text = bcn.yaml.encode(doc)
 ```
 
 Base64 variants: `standard`, `raw` (unpadded standard alphabet), `url` (padded URL
 alphabet), `rawurl`. Decode errors, invalid queries, invalid YAML and invalid RFC 3339 timestamps
 raise Lua errors. `bcn.yaml.decode` parses a single YAML document into Lua tables
-(array-marked for sequences, `bcn.json.null` for null scalars, `nil` for an empty document).
+(array-marked for sequences, `bcn.yaml.null` / `bcn.json.null` for null scalars, `nil` for an empty document);
+`bcn.yaml.encode` serializes Lua values using the same table, `bcn.yaml.array()` and
+`bcn.yaml.null` rules as `bcn.json.encode` (`bcn.yaml.null == bcn.json.null`).
 MIME lookup returns an empty string for unknown types/extensions.
 URL parsing returns `scheme`, `host`, `hostname`, `port`, decoded `path`,
 `raw_query` and decoded `fragment`. Query encoding accepts strings or string lists.

@@ -94,11 +94,11 @@ func TestYAMLDecode(t *testing.T) {
 		})
 	}
 
-	// Empty document specifically returns Lua nil (distinct from bcn.json.null).
-	if vals, err := s.DoString(`return core.yaml.decode("") == nil, core.yaml.decode("null") == core.json.null`); err != nil {
+	// Empty document specifically returns Lua nil (distinct from bcn.yaml.null / bcn.json.null).
+	if vals, err := s.DoString(`return core.yaml.decode("") == nil, core.yaml.decode("null") == core.yaml.null, core.yaml.null == core.json.null, core.yaml.encode(core.yaml.array()) == "[]\n"`); err != nil {
 		t.Fatal(err)
-	} else if !Arg(vals, 0).IsTrue() || !Arg(vals, 1).IsTrue() {
-		t.Fatalf("empty vs null check failed: %#v", vals)
+	} else if !Arg(vals, 0).IsTrue() || !Arg(vals, 1).IsTrue() || !Arg(vals, 2).IsTrue() || !Arg(vals, 3).IsTrue() {
+		t.Fatalf("empty vs null/array check failed: %#v", vals)
 	}
 
 	errCases := []struct {
@@ -120,6 +120,77 @@ func TestYAMLDecode(t *testing.T) {
 				t.Fatal(err)
 			}
 			if _, err := s.DoString(`return core.yaml.decode(input)`); err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestYAMLEncode(t *testing.T) {
+	s := moelua.New()
+	defer s.Close()
+	coreVals, err := Core(s, nil)
+	if err != nil {
+		t.Fatalf("Core: %v", err)
+	}
+	if err := s.Globals().SetString("core", coreVals[0]); err != nil {
+		t.Fatalf("set core: %v", err)
+	}
+
+	cases := []struct {
+		name     string
+		expr     string
+		wantJSON string
+	}{
+		{name: "nil", expr: `nil`, wantJSON: `null`},
+		{name: "null_sentinel", expr: `core.json.null`, wantJSON: `null`},
+		{name: "empty_object", expr: `{}`, wantJSON: `{}`},
+		{name: "empty_array", expr: `core.json.array()`, wantJSON: `[]`},
+		{name: "scalars_and_nested", expr: `{ name = "demo", big = 9007199254740993, flt = 1.5, ok = true, empty = core.json.null, items = { 1, "two", core.json.array(), {} } }`, wantJSON: `{"big":9007199254740993,"empty":null,"flt":1.5,"items":[1,"two",[],{}],"name":"demo","ok":true}`},
+		{name: "multiline_text", expr: `{ desc = "first\n\nsecond\n" }`, wantJSON: `{"desc":"first\n\nsecond\n"}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			vals, err := s.DoString(`local encoded = core.yaml.encode(` + tc.expr + `); return encoded, core.yaml.decode(encoded)`)
+			if err != nil {
+				t.Fatalf("yaml.encode(%s): %v", tc.name, err)
+			}
+			got, err := MarshalJSON(s, Arg(vals, 1))
+			if err != nil {
+				t.Fatalf("MarshalJSON: %v", err)
+			}
+			if !bytes.Equal(got, []byte(tc.wantJSON)) {
+				yamlText, _ := s.ToString(Arg(vals, 0))
+				t.Fatalf("roundtrip got %s, want %s (yaml=%q)", got, tc.wantJSON, yamlText)
+			}
+		})
+	}
+
+	// Non-finite floats and binary strings round-trip via yaml/v3.
+	if vals, err := s.DoString(`
+		local inf = core.yaml.decode(core.yaml.encode(1/0))
+		local nan = core.yaml.decode(core.yaml.encode(0/0))
+		local bin = string.char(0xff, 0x00, 0x80)
+		local bin_rt = core.yaml.decode(core.yaml.encode({ payload = bin }))
+		return inf == math.huge, nan ~= nan, bin_rt.payload == bin
+	`); err != nil {
+		t.Fatal(err)
+	} else if !Arg(vals, 0).IsTrue() || !Arg(vals, 1).IsTrue() || !Arg(vals, 2).IsTrue() {
+		t.Fatalf("special roundtrip failed: %#v", vals)
+	}
+
+	errCases := []struct {
+		name string
+		expr string
+	}{
+		{name: "function", expr: `function() end`},
+		{name: "bool_key", expr: `{ [true] = 1 }`},
+		{name: "duplicate_mixed_key", expr: `{ [1] = "numeric", ["1"] = "text" }`},
+		{name: "max_depth", expr: `(function() local t = {}; local cur = t; for i = 1, 70 do cur.next = {}; cur = cur.next end; return t end)()`},
+	}
+	for _, tc := range errCases {
+		t.Run("err_"+tc.name, func(t *testing.T) {
+			if _, err := s.DoString(`return core.yaml.encode(` + tc.expr + `)`); err == nil {
 				t.Fatalf("expected error for %s, got nil", tc.name)
 			}
 		})
