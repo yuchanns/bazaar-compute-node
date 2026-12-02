@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"maps"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -184,7 +185,7 @@ func New(opts ...Option) (*Node, error) {
 		if err != nil {
 			return nil, err
 		}
-		contribs = append(contribs, nodeconfig.Contrib(cfg.source, initial))
+		contribs = append(contribs, nodeconfig.Contrib(cfg.source, initial, filepath.Join(cfg.home, "workspaces")))
 		native, supervisor = append(native, nodeconfig.ServiceName), "on"
 	}
 	if cfg.home != "" {

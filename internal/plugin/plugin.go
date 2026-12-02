@@ -103,6 +103,9 @@ type Grant interface {
 	Read(path string) error
 	// Call is asked when starlink forwards a call to a node service.
 	Call(service, method string) error
+	// Env is asked before an option field is filled from the environment variable
+	// the user named in field_env.
+	Env(field string) error
 }
 
 // Endpoint is a connection to Host, at the address it resolved to.

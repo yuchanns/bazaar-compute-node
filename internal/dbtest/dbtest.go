@@ -46,7 +46,10 @@ func Open(t *testing.T, schemas Schemas) (*sql.DB, Dialect) {
 		return open(t, "mysql", dsn, "CREATE DATABASE "+name+" CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",
 			"DROP DATABASE "+name, server+name+"?"+query+"&multiStatements=true", schemas.MySQL), mysql{}
 	}
-	db, err := sql.Open("sqlite", "file:"+filepath.Join(t.TempDir(), "node.sqlite3"))
+	// the node's own connection settings: WAL so a test reading alongside the
+	// node does not lock it out, and a busy timeout for the writers
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(t.TempDir(), "node.sqlite3")+
+		"?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)")
 	if err != nil {
 		t.Fatal(err)
 	}

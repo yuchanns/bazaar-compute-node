@@ -54,15 +54,16 @@ func TestOpenChecksTheManifestAndLayout(t *testing.T) {
 		t.Fatalf("manifest = %+v", pkg.Manifest)
 	}
 	for name, files := range map[string]map[string]string{
-		"unknown key":      {"plugin.toml": manifest("1.0.0", "colour = \"red\"\n"), "main.lua": ""},
-		"channel exec":     {"plugin.toml": strings.Replace(manifest("1.0.0", "[permissions]\nexec = [\"sh\"]\n"), "harness", "channel", 1), "main.lua": ""},
-		"exec path":        {"plugin.toml": manifest("1.0.0", "[permissions]\nexec = [\"/bin/sh\"]\n"), "main.lua": ""},
-		"harness attaches": {"plugin.toml": manifest("1.0.0", "[permissions]\nattachments = true\n"), "main.lua": ""},
-		"no main":          {"plugin.toml": manifest("1.0.0", "")},
-		"bad version":      {"plugin.toml": manifest("1.0", ""), "main.lua": ""},
-		"outside":          {"plugin.toml": manifest("1.0.0", ""), "main.lua": "", "../x.lua": ""},
-		"twice":            {"plugin.toml": manifest("1.0.0", ""), "main.lua": "", "Main.lua": ""},
-		"nested manifest":  {"echo/plugin.toml": manifest("1.0.0", ""), "echo/main.lua": ""},
+		"unknown key":       {"plugin.toml": manifest("1.0.0", "colour = \"red\"\n"), "main.lua": ""},
+		"env not an option": {"plugin.toml": manifest("1.0.0", "[permissions]\nenv = [\"token\"]\n"), "main.lua": ""},
+		"channel exec":      {"plugin.toml": strings.Replace(manifest("1.0.0", "[permissions]\nexec = [\"sh\"]\n"), "harness", "channel", 1), "main.lua": ""},
+		"exec path":         {"plugin.toml": manifest("1.0.0", "[permissions]\nexec = [\"/bin/sh\"]\n"), "main.lua": ""},
+		"harness attaches":  {"plugin.toml": manifest("1.0.0", "[permissions]\nattachments = true\n"), "main.lua": ""},
+		"no main":           {"plugin.toml": manifest("1.0.0", "")},
+		"bad version":       {"plugin.toml": manifest("1.0", ""), "main.lua": ""},
+		"outside":           {"plugin.toml": manifest("1.0.0", ""), "main.lua": "", "../x.lua": ""},
+		"twice":             {"plugin.toml": manifest("1.0.0", ""), "main.lua": "", "Main.lua": ""},
+		"nested manifest":   {"echo/plugin.toml": manifest("1.0.0", ""), "echo/main.lua": ""},
 	} {
 		if _, err := open(t, scratch, files); err == nil {
 			t.Errorf("%s: opened", name)
@@ -130,7 +131,7 @@ func TestGrantFollowsApprovedPermissions(t *testing.T) {
 	extra, _ := filepath.EvalSymlinks(t.TempDir())
 	g := grant{name: "echo", kind: bcn.KindHarness, workspace: workspace, approved: Permissions{
 		Network: []string{"api.example.com", "*.feishu.cn"}, PrivateHosts: []string{"bazaar.lan"},
-		Exec: []string{"codex"}, FSRead: []string{extra},
+		Exec: []string{"codex"}, FSRead: []string{extra}, Env: []string{"token"},
 	}}
 	addr := func(s string) netip.AddrPort { return netip.MustParseAddrPort(s) }
 	allowed := map[string]error{
@@ -138,6 +139,7 @@ func TestGrantFollowsApprovedPermissions(t *testing.T) {
 		"dial wildcard":  g.Dial(bcn.Endpoint{Host: "open.feishu.cn", Addr: addr("1.2.3.4:443")}),
 		"dial private":   g.Dial(bcn.Endpoint{Host: "bazaar.lan", Addr: addr("10.9.60.4:443")}),
 		"exec":           g.Exec(bcn.Command{Name: "codex"}),
+		"env":            g.Env("token"),
 		"read workspace": g.Read(filepath.Join(workspace, "a.txt")),
 		"read extra":     g.Read(filepath.Join(extra, "sessions", "x")),
 		"module":         g.Module("bcn.process"),
@@ -152,6 +154,7 @@ func TestGrantFollowsApprovedPermissions(t *testing.T) {
 		"dial deep":      g.Dial(bcn.Endpoint{Host: "a.b.feishu.cn", Addr: addr("1.2.3.4:443")}),
 		"dial inward":    g.Dial(bcn.Endpoint{Host: "api.example.com", Addr: addr("127.0.0.1:443")}),
 		"exec other":     g.Exec(bcn.Command{Name: "sh"}),
+		"env other":      g.Env("secret"),
 		"read elsewhere": g.Read(filepath.Join(filepath.Dir(workspace), "other")),
 		"module":         g.Module("bcn.attachments"),
 		"call":           g.Call("node", "upgrade"),

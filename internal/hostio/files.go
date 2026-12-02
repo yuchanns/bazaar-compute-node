@@ -5,12 +5,19 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
 	"uuid"
 )
 
@@ -85,15 +92,20 @@ func (s *service) stat(c caller, session int32, args []any) {
 	})
 }
 
-// download({url, headers, name, timeout_ms}) streams the response body into a new file
-// under the workspace's .bcn/attachments, answering {path, size, sha256, content_type}.
+// download({url, headers, attachment_id, name, media_type, timeout_ms}) saves an inbound
+// attachment where 0.3's materializer does: attachments/<attachment_id><suffix> in the
+// workspace, written aside and moved into place once whole. It answers
+// {relative_path, size_bytes}.
 func (s *service) download(c caller, session int32, args []any) {
 	opts := arg[table](args, 0)
-	url, name := field[string](opts, "url"), filepath.Base(field[string](opts, "name"))
-	if name == "." || name == string(filepath.Separator) || name == "" {
-		name = "attachment"
+	url := field[string](opts, "url")
+	id, err := uuid.Parse(field[string](opts, "attachment_id"))
+	if err != nil {
+		s.reply(c.source, session, nil, fmt.Errorf("io: attachment_id: %w", err))
+		return
 	}
 	hc := s.client(c)
+	relative := path.Join("attachments", id.String()+suffix(field[string](opts, "name"), field[string](opts, "media_type")))
 	s.async(c, session, field[int64](opts, "timeout_ms"), func(ctx context.Context) ([]any, error) {
 		defer hc.release()
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -109,27 +121,65 @@ func (s *service) download(c caller, session int32, args []any) {
 		if resp.StatusCode/100 != 2 {
 			return nil, fmt.Errorf("io: download answered %d", resp.StatusCode)
 		}
-		dir := filepath.Join(c.Workspace, ".bcn", "attachments", uuid.NewV7().String())
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return nil, err
-		}
-		path := filepath.Join(dir, name)
-		file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		size, err := stage(resp.Body, filepath.Join(c.Workspace, filepath.FromSlash(relative)))
 		if err != nil {
 			return nil, err
 		}
-		sum := sha256.New()
-		size, err := io.Copy(io.MultiWriter(file, sum), resp.Body)
-		if closeErr := file.Close(); err == nil {
-			err = closeErr
-		}
-		if err != nil {
-			os.RemoveAll(dir)
-			return nil, err
-		}
-		return []any{map[string]any{"path": path, "size": size, "sha256": hex.EncodeToString(sum.Sum(nil)),
-			"content_type": resp.Header.Get("Content-Type")}}, nil
+		return []any{map[string]any{"relative_path": relative, "size_bytes": size}}, nil
 	})
+}
+
+var safeSuffix = regexp.MustCompile(`^\.[A-Za-z0-9]{1,10}$`)
+
+// preferred are the extensions Python's mimetypes.guess_extension gives, which Go's
+// table lists among others.
+var preferred = map[string]string{"image/jpeg": ".jpg", "text/plain": ".txt", "audio/mpeg": ".mp3", "video/mpeg": ".mpeg"}
+
+// suffix is 0.3's _attachment_suffix: the name's own extension when it is safe,
+// otherwise one guessed from the media type.
+func suffix(name, mediaType string) string {
+	if ext := path.Ext(name); safeSuffix.MatchString(ext) {
+		return ext
+	}
+	mediaType = strings.ToLower(strings.TrimSpace(strings.SplitN(mediaType, ";", 2)[0]))
+	if mediaType == "" || strings.HasSuffix(mediaType, "/octet-stream") {
+		return ""
+	}
+	if ext, ok := preferred[mediaType]; ok {
+		return ext
+	}
+	exts, _ := mime.ExtensionsByType(mediaType)
+	if len(exts) > 0 && safeSuffix.MatchString(exts[0]) {
+		return exts[0]
+	}
+	return ""
+}
+
+// stage is 0.3's _stage: write r aside in destination's directory, then move it into
+// place once it is whole.
+func stage(r io.Reader, destination string) (int64, error) {
+	if err := os.MkdirAll(filepath.Dir(destination), 0o700); err != nil {
+		return 0, err
+	}
+	f, err := os.CreateTemp(filepath.Dir(destination), ".bcn-*.part")
+	if err != nil {
+		return 0, err
+	}
+	size, err := io.Copy(f, r)
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Rename(f.Name(), destination)
+	}
+	if err != nil {
+		os.Remove(f.Name())
+		return 0, err
+	}
+	return size, os.Chmod(destination, 0o600)
 }
 
 // upload({path, url, method, headers, field, fields, name, timeout_ms}) sends a file:
@@ -153,6 +203,17 @@ func (s *service) upload(c caller, session int32, args []any) {
 			return nil, err
 		}
 		defer file.Close()
+		if stamp := field[int64](opts, "stamp"); stamp != 0 {
+			before, ok := s.inspected.Load(stamp)
+			now, err := file.Stat()
+			if err != nil {
+				return nil, err
+			}
+			was, valid := before.(inspectedFile)
+			if !ok || !valid || was.owner != c.source || !os.SameFile(was.info, now) || was.info.Size() != now.Size() || !was.info.ModTime().Equal(now.ModTime()) {
+				return nil, errors.New("io: the file changed after it was inspected")
+			}
+		}
 		var (
 			body        io.Reader = file
 			contentType string
@@ -213,7 +274,14 @@ func writeForm(form *multipart.Writer, opts table, part string, file io.Reader, 
 	if name == "" {
 		name = filepath.Base(path)
 	}
-	w, err := form.CreateFormFile(part, name)
+	contentType := field[string](opts, "content_type")
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	h := textproto.MIMEHeader{}
+	h.Set("Content-Disposition", mime.FormatMediaType("form-data", map[string]string{"name": part, "filename": name}))
+	h.Set("Content-Type", contentType)
+	w, err := form.CreatePart(h)
 	if err != nil {
 		return err
 	}
@@ -221,4 +289,142 @@ func writeForm(form *multipart.Writer, opts table, part string, file io.Reader, 
 		return err
 	}
 	return form.Close()
+}
+
+// stampTTL bounds how long an inspection stamp stays valid when a caller does not
+// release it explicitly, while still outliving upload retry windows.
+var stampTTL = 10 * time.Minute
+
+type inspectedFile struct {
+	owner uint32
+	info  os.FileInfo
+}
+
+type inspectedReady struct {
+	c       caller
+	session int32
+	out     map[string]any
+	info    os.FileInfo
+}
+
+type expireStamp struct {
+	owner uint32
+	stamp int64
+}
+
+func (s *service) recordStamp(r inspectedReady) {
+	handles, ok := s.owners[r.c.source]
+	if !ok {
+		return
+	}
+	stamp := s.id()
+	s.inspected.Store(stamp, inspectedFile{owner: r.c.source, info: r.info})
+	stopTimer, _ := s.timers.After(stampTTL, func() {
+		s.push(expireStamp{owner: r.c.source, stamp: stamp})
+	})
+	handles[stamp] = func() {
+		if stopTimer != nil {
+			stopTimer()
+		}
+		s.inspected.Delete(stamp)
+	}
+	r.out["stamp"] = stamp
+	s.reply(r.c.source, r.session, []any{r.out}, nil)
+}
+
+// inspect({path, max_bytes}) is what a channel checks before it sends a workspace file:
+// whether the path stays in the workspace, goes through a symbolic link, and names a
+// regular file, its size and sha256 (hashing stops past max_bytes, too_large then),
+// and a stamp upload takes to refuse the file if it changed since. The stamp may be
+// released early via close / attachments.release and expires after stampTTL.
+func (s *service) inspect(c caller, session int32, args []any) {
+	opts := arg[table](args, 0)
+	path, limit := field[string](opts, "path"), field[int64](opts, "max_bytes")
+	ctx, cancel := context.WithCancel(context.Background())
+	pendingID := s.open(c, cancel)
+	go func() {
+		defer s.push(forget{c.source, pendingID})
+		defer cancel()
+		out := map[string]any{"inside": false, "symlink": false, "regular": false}
+		root, err := filepath.EvalSymlinks(c.Workspace)
+		if err != nil {
+			s.reply(c.source, session, nil, err)
+			return
+		}
+		full := path
+		if !filepath.IsAbs(full) {
+			full = filepath.Join(c.Workspace, full)
+		}
+		rel, err := filepath.Rel(c.Workspace, filepath.Clean(full))
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			s.reply(c.source, session, []any{out}, nil)
+			return
+		}
+		out["inside"] = true
+		current := root
+		var lstatInfo os.FileInfo
+		if rel == "." {
+			lstatInfo, err = os.Lstat(current)
+			if err != nil {
+				s.reply(c.source, session, nil, err)
+				return
+			}
+		} else {
+			for _, part := range strings.Split(rel, string(filepath.Separator)) {
+				current = filepath.Join(current, part)
+				info, err := os.Lstat(current)
+				if err != nil {
+					s.reply(c.source, session, nil, err)
+					return
+				}
+				if info.Mode()&os.ModeSymlink != 0 {
+					out["symlink"] = true
+					s.reply(c.source, session, []any{out}, nil)
+					return
+				}
+				lstatInfo = info
+			}
+		}
+		if lstatInfo == nil || !lstatInfo.Mode().IsRegular() {
+			s.reply(c.source, session, []any{out}, nil)
+			return
+		}
+		if ctx.Err() != nil {
+			s.reply(c.source, session, nil, ctx.Err())
+			return
+		}
+		file, err := os.Open(current)
+		if err != nil {
+			s.reply(c.source, session, nil, err)
+			return
+		}
+		defer file.Close()
+		info, err := file.Stat()
+		if err != nil {
+			s.reply(c.source, session, nil, err)
+			return
+		}
+		if !info.Mode().IsRegular() {
+			s.reply(c.source, session, []any{out}, nil)
+			return
+		}
+		out["regular"] = true
+		sum := sha256.New()
+		var reader io.Reader = file
+		if limit > 0 {
+			reader = io.LimitReader(file, limit+1)
+		}
+		size, err := io.Copy(sum, reader)
+		if err != nil {
+			s.reply(c.source, session, nil, err)
+			return
+		}
+		if limit > 0 && size > limit {
+			out["too_large"] = true
+			s.reply(c.source, session, []any{out}, nil)
+			return
+		}
+		out["size_bytes"], out["sha256"] = size, hex.EncodeToString(sum.Sum(nil))
+		s.push(inspectedReady{c: c, session: session, out: out, info: info})
+	}()
 }

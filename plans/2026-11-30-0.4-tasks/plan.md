@@ -138,12 +138,27 @@
 
 ### Task 8：渠道契约与 telegram 插件
 
-- 0.3 来源：`legacy/contrib/channel`、agent `routing.py`。
-- 渠道插件导出的函数与 0.3 Channel 契约一一对应；入站消息字段照 0.3 `InboundMessage`；发送照 0.3
-  `ChannelSender` 的重试策略（30 秒超时、3 次、250ms 到 4 秒退避）与回执聚合。
-- agent 服务中的渠道路由、turn 与渠道目标映射、审批转发。
-- 验收：在插件仓库以真实 Telegram 完成入站、发送、审批卡片的 E2E。
-- 本 Task 同时翻译 telegram 插件（0.3 来源：telegram rc7），渠道契约以它的真实 E2E 验收。
+- 0.3 来源：`legacy/contrib/channel`、agent `routing.py`、`loop.py` 的 receive 与 accept、collaboration 的
+  `record_inbound` 与 `answer_unreviewed`。
+- 渠道插件的命令与 0.3 Channel 契约一一对应（Lua 插件的 `bcn.start` 命令表与 Go 插件的 `Handler.Call`
+  相同）：`connect(input, options)`（0.3 的启动与 get_identity）、`identity`、`dm_address`、
+  `backfill_provider_thread_id`、`prepare_send` 拆为 `prepare_send` / `send_part` / `release`（回调不能
+  跨服务）、`request_approval`、`turn`（0.3 CHANNEL_TURN）、`reviewed`（0.3 CONTACT_REVIEWED）、
+  `attachment(ref, opts)`；失败以 0.3 `ChannelErrorDetail` 作为返回值。
+- 插件向 `.agent.<id>` send `inbound(message)`，字段照 0.3 `InboundMessage`，另有字符串键值的
+  `channel_metadata` 交给 `.db` 解析连接；入站附件只带插件认得的 `ref`，会话审核通过后 agent 才经
+  `attachment` 下载到 0.3 materializer 的位置 `attachments/<id><后缀>`；插件读会话审核状态经 agent 的
+  `channel_session`。
+- agent 服务：按配置启动渠道实例并 connect（同一 bot 配置两次即报错，配置变化只替换变化的渠道）；
+  入站照 0.3 记录、审核门控与 `review.reply` 自动回复；发送照 0.3 `ChannelSender` 的重试策略（30 秒超时、
+  3 次、250ms 到 4 秒退避）与回执聚合；渠道路由、turn 与渠道目标映射、审批转发。
+- 0.3 的 `token_env`：用户在配置里写 `<字段>_env = "<变量名>"`，节点在 connect 前读出该变量，以 `<字段>` 交给插件；
+  插件只能对 `[permissions] env` 里列出的选项字段这样取值，自身没有读取环境变量的接口。
+- 主仓库以 Go 与 Lua 两种测试渠道插件验证契约，照 0.3 workbench 的测试渠道：Lua 版经 `bcn.http` 与测试里
+  的平台服务通信。
+- 本 Task 同时翻译 telegram 插件（0.3 来源：telegram rc7）到 `open-bazaar/plugin-channel-telegram`。插件
+  仓库的真实 E2E 照 0.3（驱动 bot、测试运行时、真实 bcc），经共用的 `open-bazaar/test-bazaar-plugin`
+  执行，依赖 Task 9 的 bcc 与 Task 11 的运行时契约，在 Task 11 之后补上并验收。
 
 ### Task 9：`bcc` 与消息命令
 

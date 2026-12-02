@@ -3,8 +3,6 @@ package bcn
 import (
 	"bufio"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -145,9 +143,18 @@ bcn.start({
 	end,
 	transfer = function(url)
 		local attachments = require "bcn.attachments"
-		local file = attachments.download { url = url .. "/file", name = "../photo.jpg" }
-		local sent = attachments.upload { path = file.path, url = url .. "/upload", field = "file", fields = { chat = "7" } }
-		return file.path, file.size, file.sha256, file.content_type, sent.status, sent.body
+		local file = attachments.download {
+			url = url .. "/file", attachment_id = "0193a4f2-6b1c-7d3e-8f4a-5b6c7d8e9f01", name = "../photo", media_type = "image/jpeg",
+		}
+		local facts = attachments.inspect { path = file.relative_path, max_bytes = 100 }
+		local sent = attachments.upload {
+			path = file.relative_path, url = url .. "/upload", field = "file", fields = { chat = "7" },
+			content_type = "image/jpeg", stamp = facts.stamp,
+		}
+		local small = attachments.inspect { path = file.relative_path, max_bytes = 4 }
+		local outside = attachments.inspect { path = "../elsewhere", max_bytes = 4 }
+		return file.relative_path, file.size_bytes, sent.status, sent.body,
+			facts.regular, facts.symlink, facts.size_bytes, small.too_large == true, outside.inside
 	end,
 	orphan = function(beat)
 		local process = require "bcn.process"
@@ -200,6 +207,20 @@ bcn.start({
 		local ok, err = pcall(attachments.upload, { path = path, url = url, method = method, field = "file", fields = { chat = "7" } })
 		return ok, tostring(err)
 	end,
+	inspect_path = function(path, max_bytes)
+		local attachments = require "bcn.attachments"
+		local facts = attachments.inspect { path = path, max_bytes = max_bytes or 100 }
+		return facts.inside, facts.symlink, facts.regular, facts.too_large == true, facts.stamp ~= nil
+	end,
+	stamp_retry_and_release = function(path, url)
+		local attachments = require "bcn.attachments"
+		local facts = attachments.inspect { path = path, max_bytes = 100 }
+		local r1 = attachments.upload { path = path, url = url, field = "file", stamp = facts.stamp }
+		local r2 = attachments.upload { path = path, url = url, field = "file", stamp = facts.stamp }
+		attachments.release(facts.stamp)
+		local ok3, err3 = pcall(attachments.upload, { path = path, url = url, field = "file", stamp = facts.stamp })
+		return r1.status, r2.status, ok3, tostring(err3)
+	end,
 })
 `
 
@@ -216,6 +237,7 @@ func (g ioGrant) Dial(e Endpoint) error     { return g.refuse("dial", e.Host+" "
 func (g ioGrant) Exec(c Command) error      { return g.refuse("exec", c.Name) }
 func (g ioGrant) Read(path string) error    { return g.refuse("read", path) }
 func (g ioGrant) Call(string, string) error { return nil }
+func (g ioGrant) Env(field string) error    { return g.refuse("env", field) }
 
 type ioPackage struct {
 	*LuaPlugin
@@ -401,22 +423,53 @@ func TestAttachmentsDownloadAndUpload(t *testing.T) {
 				return
 			}
 			data, _ := io.ReadAll(file)
-			fmt.Fprintf(w, "%s %s %s", r.FormValue("chat"), header.Filename, data)
+			fmt.Fprintf(w, "%s %s %s %s", r.FormValue("chat"), header.Filename, header.Header.Get("Content-Type"), data)
 		}
 	}))
 	defer server.Close()
 	node, address, workspace := ioNode(t, nil)
 	res := ioCall(t, node, address, "transfer", server.URL)
-	path := res[0].(string)
-	if !strings.HasPrefix(path, filepath.Join(workspace, ".bcn", "attachments")) || filepath.Base(path) != "photo.jpg" {
-		t.Fatalf("saved at %s", path)
-	}
-	sum := sha256.Sum256([]byte("jpeg-bytes"))
-	if res[1] != int64(10) || res[2] != hex.EncodeToString(sum[:]) || res[3] != "image/jpeg" {
+	if res[0] != "attachments/0193a4f2-6b1c-7d3e-8f4a-5b6c7d8e9f01.jpg" || res[1] != int64(10) {
 		t.Fatalf("download = %v", res)
 	}
-	if res[4] != int64(200) || res[5] != "7 photo.jpg jpeg-bytes" {
+	if data, err := os.ReadFile(filepath.Join(workspace, "attachments", "0193a4f2-6b1c-7d3e-8f4a-5b6c7d8e9f01.jpg")); err != nil || string(data) != "jpeg-bytes" {
+		t.Fatalf("saved %q %v", data, err)
+	}
+	if res[2] != int64(200) || res[3] != "7 0193a4f2-6b1c-7d3e-8f4a-5b6c7d8e9f01.jpg image/jpeg jpeg-bytes" {
 		t.Fatalf("upload = %v", res)
+	}
+	if res[4] != true || res[5] != false || res[6] != int64(10) || res[7] != true || res[8] != false {
+		t.Fatalf("inspect = %v", res[4:])
+	}
+}
+
+// An option configured as field_env reaches the instance as field, read by the node
+// from the variable the user named, when the grant allows the field.
+func TestPluginOptionsFromEnvironment(t *testing.T) {
+	node, _, _ := ioNode(t, map[string]string{"env": "secret"})
+	t.Setenv("BCN_TEST_TOKEN", "t0ken")
+	options := func(values map[string]any) ([]any, error) {
+		return nodeCall(t, node, ".plugins", "options", "agent-1/harness:0", values)
+	}
+	res, err := options(map[string]any{"token_env": "BCN_TEST_TOKEN", "name": "bot"})
+	if err != nil || res[0] != "ok" {
+		t.Fatalf("options = %v %v", res, err)
+	}
+	if got := fmt.Sprint(res[1]); got != "map[name:bot token:t0ken]" {
+		t.Fatalf("options = %s", got)
+	}
+	for _, c := range []struct {
+		values map[string]any
+		want   string
+	}{
+		{map[string]any{"secret_env": "BCN_TEST_TOKEN"}, "refused env secret"},
+		{map[string]any{"token_env": "BCN_TEST_UNSET"}, "BCN_TEST_UNSET for token is not set"},
+		{map[string]any{"token": "x", "token_env": "BCN_TEST_TOKEN"}, "configure token or token_env, not both"},
+	} {
+		res, err := options(c.values)
+		if err != nil || res[0] != "error" || !strings.Contains(fmt.Sprint(res[1]), c.want) {
+			t.Fatalf("options(%v) = %v %v, want %q", c.values, res, err, c.want)
+		}
 	}
 }
 
@@ -573,4 +626,36 @@ func TestMultipartUploadRequestErrorDoesNotLeakGoroutines(t *testing.T) {
 	waitFor(t, func() bool {
 		return runtime.NumGoroutine() <= before+5
 	})
+}
+
+func TestInspectStampRetryAndRelease(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		file, _, err := r.FormFile("file")
+		if err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		_, _ = io.Copy(io.Discard, file)
+		io.WriteString(w, "ok")
+	}))
+	defer server.Close()
+
+	node, address, workspace := ioNode(t, nil)
+	sample := filepath.Join(workspace, "retry.txt")
+	if err := os.WriteFile(sample, []byte("retry-data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res := ioCall(t, node, address, "stamp_retry_and_release", "retry.txt", server.URL)
+	if res[0] != int64(200) || res[1] != int64(200) || res[2] != false || !strings.Contains(res[3].(string), "changed after it was inspected") {
+		t.Fatalf("stamp_retry_and_release = %v", res)
+	}
+	// Rejected inspections must not return a stamp.
+	outside := ioCall(t, node, address, "inspect_path", "../outside.txt", int64(100))
+	if outside[0] != false || outside[4] != false {
+		t.Fatalf("outside inspect = %v", outside)
+	}
+	tooLarge := ioCall(t, node, address, "inspect_path", "retry.txt", int64(4))
+	if tooLarge[3] != true || tooLarge[4] != false {
+		t.Fatalf("too_large inspect = %v", tooLarge)
+	}
 }

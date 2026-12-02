@@ -102,7 +102,7 @@ func (n *native) answer(dest uint32, session int32, out []any, err error) {
 		n.node.Send(nil, n.handle, dest, runtime.PTypeError, session, nil)
 		return
 	}
-	data, err := runtime.PackGoValues(out...)
+	data, err := runtime.PackGoValues(packable(out)...)
 	if err != nil {
 		n.node.Send(nil, n.handle, dest, runtime.PTypeError, session, nil)
 		return
@@ -116,7 +116,7 @@ func (n *native) Send(address string, args ...any) error {
 	if dest == 0 {
 		return fmt.Errorf("plugins: unknown address %s", address)
 	}
-	data, err := runtime.PackGoValues(args...)
+	data, err := runtime.PackGoValues(packable(args)...)
 	if err != nil {
 		return err
 	}
@@ -132,7 +132,7 @@ func (n *native) Call(ctx context.Context, address string, args ...any) ([]any, 
 	if dest == 0 {
 		return nil, fmt.Errorf("plugins: unknown address %s", address)
 	}
-	data, err := runtime.PackGoValues(args...)
+	data, err := runtime.PackGoValues(packable(args)...)
 	if err != nil {
 		return nil, err
 	}
@@ -160,4 +160,47 @@ func (n *native) Signal(*runtime.Actor, int) {}
 
 func (n *native) Close(*runtime.Actor) {
 	n.close()
+}
+
+// packable lets a Go plugin hand back the tables it was given: they arrive as
+// map[any]any, which SpaceNet packs once their keys are strings.
+func packable(values []any) []any {
+	out := make([]any, len(values))
+	for i, v := range values {
+		out[i] = packableValue(v)
+	}
+	return out
+}
+
+func packableValue(v any) any {
+	switch t := v.(type) {
+	case map[any]any:
+		// a Lua sequence comes back a list
+		list := make([]any, len(t))
+		for i := range list {
+			item, ok := t[int64(i+1)]
+			if !ok {
+				list = nil
+				break
+			}
+			list[i] = packableValue(item)
+		}
+		if list != nil && len(t) > 0 {
+			return list
+		}
+		m := make(map[string]any, len(t))
+		for k, item := range t {
+			m[fmt.Sprint(k)] = packableValue(item)
+		}
+		return m
+	case map[string]any:
+		m := make(map[string]any, len(t))
+		for k, item := range t {
+			m[k] = packableValue(item)
+		}
+		return m
+	case []any:
+		return packable(t)
+	}
+	return v
 }

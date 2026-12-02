@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/yuchanns/moelua"
 	"github.com/yuchanns/spacenet/runtime"
@@ -44,14 +45,16 @@ func Contrib() *contrib.Contrib {
 }
 
 type service struct {
-	node    *runtime.Node
-	handle  uint32
-	timers  *timer.Timers
-	owners  map[uint32]map[int64]func()
-	procs   map[int64]*proc
-	sockets map[int64]*socket
-	clients map[uint32]*ownerClient
-	next    int64
+	node   *runtime.Node
+	handle uint32
+	timers *timer.Timers
+	owners map[uint32]map[int64]func()
+	// inspected are the files attachments.inspect looked at, by stamp
+	inspected sync.Map
+	procs     map[int64]*proc
+	sockets   map[int64]*socket
+	clients   map[uint32]*ownerClient
+	next      int64
 }
 
 // caller is the instance a request came from.
@@ -107,6 +110,15 @@ func (s *service) Dispatch(_ *runtime.Actor, msg *runtime.Message) error {
 	case opened:
 		s.opened(m)
 		return nil
+	case inspectedReady:
+		s.recordStamp(m)
+		return nil
+	case expireStamp:
+		if cleanup, ok := s.owners[m.owner][m.stamp]; ok {
+			delete(s.owners[m.owner], m.stamp)
+			cleanup()
+		}
+		return nil
 	case gone:
 		delete(s.procs, m.id)
 		delete(s.sockets, m.id)
@@ -161,6 +173,7 @@ func init() {
 		"fs.stat":              (*service).stat,
 		"attachments.download": (*service).download,
 		"attachments.upload":   (*service).upload,
+		"attachments.inspect":  (*service).inspect,
 	}
 }
 
@@ -180,6 +193,11 @@ func (s *service) exited(source uint32) {
 func (s *service) open(c caller, close func()) int64 {
 	s.next++
 	s.owners[c.source][s.next] = close
+	return s.next
+}
+
+func (s *service) id() int64 {
+	s.next++
 	return s.next
 }
 

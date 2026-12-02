@@ -1,0 +1,847 @@
+package bcn
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"testing/fstest"
+	"time"
+
+	"github.com/yuchanns/spacenet"
+	"github.com/yuchanns/spacenet/runtime/contrib"
+
+	"github.com/yuchanns/bazaar-compute-node/internal/actor"
+	"github.com/yuchanns/bazaar-compute-node/internal/dbtest"
+	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
+	"github.com/yuchanns/bazaar-compute-node/internal/messages"
+)
+
+// testChannel stands in for a chat platform, as 0.3's workbench TestChannel: the test
+// brings messages in through it and reads what the node sent out.
+type testChannel struct {
+	mu        sync.Mutex
+	peer      Peer
+	instance  Instance
+	failures  int
+	sends     int
+	sent      []string
+	reviewed  []map[any]any
+	prepared  map[string]map[any]any
+	approvals []map[any]any
+}
+
+func (c *testChannel) plugin(name string) Plugin {
+	return &GoPlugin{Name: name, Kind: KindChannel, Revision: "1",
+		New: func(ctx context.Context, instance Instance, peer Peer) (Handler, error) {
+			c.mu.Lock()
+			c.peer, c.instance = peer, instance
+			c.mu.Unlock()
+			return c, nil
+		}}
+}
+
+func (c *testChannel) Close() error { return nil }
+
+func (c *testChannel) Call(ctx context.Context, command string, args []any) ([]any, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	switch command {
+	case "connect":
+		return []any{map[string]any{"id": "bot-1", "name": "Test Bot"}}, nil
+	case "prepare_send":
+		request := args[0].(map[any]any)
+		id := fmt.Sprintf("send-%d", len(c.prepared))
+		c.prepared[id] = request
+		return []any{id, []any{map[string]any{"kind": "message", "message": request}}}, nil
+	case "send_part":
+		if c.failures > 0 {
+			c.failures--
+			return []any{nil, map[string]any{"kind": "channel_timeout", "message": "slow upstream", "phase": "send",
+				"delivery": "not_sent", "retryable": true}}, nil
+		}
+		request := c.prepared[args[0].(string)]
+		c.sends++
+		c.sent = append(c.sent, request["body"].(string))
+		return []any{map[string]any{"status": "confirmed", "provider_message_id": fmt.Sprintf("out-%d", c.sends)}}, nil
+	case "release":
+		delete(c.prepared, args[0].(string))
+		return nil, nil
+	case "attachment":
+		if args[0] == "broken" {
+			return nil, errors.New("test channel: broken attachment")
+		}
+		opts := args[1].(map[any]any)
+		relative := filepath.Join("attachments", opts["attachment_id"].(string)+".txt")
+		if err := os.MkdirAll(filepath.Join(c.instance.Workspace, "attachments"), 0o700); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(filepath.Join(c.instance.Workspace, relative), []byte(args[0].(string)), 0o600); err != nil {
+			return nil, err
+		}
+		return []any{map[string]any{"relative_path": filepath.ToSlash(relative), "size_bytes": int64(len(args[0].(string)))}}, nil
+	case "request_approval":
+		request := args[0].(map[any]any)
+		c.approvals = append(c.approvals, request)
+		return []any{map[string]any{"request_id": request["approval"].(map[any]any)["request_id"], "decision": "approved"}}, nil
+	case "reviewed":
+		c.reviewed = append(c.reviewed, args[0].(map[any]any))
+		return nil, nil
+	}
+	return nil, fmt.Errorf("test channel: unknown command %s", command)
+}
+
+// bring sends message in as the channel would.
+func (c *testChannel) bring(t *testing.T, message map[string]any) {
+	t.Helper()
+	c.mu.Lock()
+	peer, agent := c.peer, c.instance.Agent
+	c.mu.Unlock()
+	if err := peer.Send(".agent."+agent, "inbound", message); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (c *testChannel) ready() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.peer != nil
+}
+
+func (c *testChannel) state() ([]string, []map[string]any) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var reviewed []map[string]any
+	for _, r := range c.reviewed {
+		reviewed = append(reviewed, map[string]any{"thread_id": r["thread_id"], "review": r["review"]})
+	}
+	return append([]string(nil), c.sent...), reviewed
+}
+
+// platform is the chat platform a test channel plugin speaks for.
+type platform interface {
+	plugin(name string) Plugin
+	options() map[string]any
+	ready() bool
+	bring(t *testing.T, message map[string]any)
+	state() (sent []string, reviewed []map[string]any)
+}
+
+func (c *testChannel) options() map[string]any { return map[string]any{} }
+
+// luaChannel is the same platform behind an HTTP server, which a Lua test channel
+// polls and reports to through bcn.http, as 0.3's workbench channel talks to its
+// peer over TCP.
+const luaChannel = `
+local bcn = require "bcn"
+local http = require "bcn.http"
+local attachments = require "bcn.attachments"
+
+local server
+local prepared, count = {}, 0
+
+local function post(path, value)
+	return http.request { method = "POST", url = server .. path, body = bcn.json.encode(value) }
+end
+
+bcn.start({
+	connect = function(_, options)
+		server = options.server
+		bcn.fork(function()
+			while true do
+				local res = http.request { url = server .. "/updates", timeout_ms = 2000 }
+				for _, message in ipairs(bcn.json.decode(res.body)) do
+					bcn.send(".agent." .. bcn.instance.agent, "inbound", message)
+				end
+				bcn.sleep(20)
+			end
+		end)
+		post("/connected", {})
+		return { id = "bot-1", name = "Test Bot" }
+	end,
+	prepare_send = function(request)
+		count = count + 1
+		local id = "send-" .. count
+		prepared[id] = request
+		return id, { { kind = "message", message = request } }
+	end,
+	send_part = function(id)
+		local res = post("/send", { body = prepared[id].body })
+		if res.status == 503 then
+			return nil, { kind = "channel_timeout", message = "slow upstream", phase = "send", delivery = "not_sent", retryable = true }
+		end
+		return { status = "confirmed", provider_message_id = res.body }
+	end,
+	release = function(id)
+		prepared[id] = nil
+	end,
+	attachment = function(ref, opts)
+		if ref == "broken" then
+			error "test channel: broken attachment"
+		end
+		return attachments.download {
+			url = server .. "/files/" .. ref, attachment_id = opts.attachment_id, name = opts.name, media_type = opts.media_type,
+		}
+	end,
+	request_approval = function(request)
+		return { request_id = request.approval.request_id, decision = post("/approval", request).body }
+	end,
+	reviewed = function(event)
+		post("/reviewed", event)
+	end,
+})
+`
+
+type luaPlatform struct {
+	mu        sync.Mutex
+	server    *httptest.Server
+	failures  int
+	connected bool
+	updates   []map[string]any
+	sent      []string
+	reviewed  []map[string]any
+	files     map[string]string // what /files/<ref> serves; the ref itself when unset
+	held      chan struct{}     // /files/held answers once this closes
+}
+
+func newLuaPlatform(t *testing.T, failures int) *luaPlatform {
+	p := &luaPlatform{failures: failures, files: map[string]string{}, held: make(chan struct{})}
+	p.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/files/held":
+			<-p.held
+			return
+		case "/files/fail":
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		case "/files/drop":
+			// promise more than is sent, then hang up
+			w.Header().Set("Content-Length", "1024")
+			w.WriteHeader(http.StatusOK)
+			io.WriteString(w, "partial")
+			conn, _, _ := http.NewResponseController(w).Hijack()
+			conn.Close()
+			return
+		}
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		var body map[string]any
+		json.NewDecoder(r.Body).Decode(&body)
+		switch {
+		case r.URL.Path == "/connected":
+			p.connected = true
+		case r.URL.Path == "/updates":
+			data, _ := json.Marshal(append([]map[string]any{}, p.updates...))
+			p.updates = nil
+			w.Write(data)
+		case r.URL.Path == "/send":
+			if p.failures > 0 {
+				p.failures--
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			p.sent = append(p.sent, body["body"].(string))
+			fmt.Fprintf(w, "out-%d", len(p.sent))
+		case strings.HasPrefix(r.URL.Path, "/files/"):
+			ref := strings.TrimPrefix(r.URL.Path, "/files/")
+			if content, ok := p.files[ref]; ok {
+				io.WriteString(w, content)
+			} else {
+				io.WriteString(w, ref)
+			}
+		case r.URL.Path == "/approval":
+			io.WriteString(w, "approved")
+		case r.URL.Path == "/reviewed":
+			p.reviewed = append(p.reviewed, map[string]any{"thread_id": body["thread_id"], "review": body["review"]})
+		}
+	}))
+	t.Cleanup(p.server.Close)
+	t.Cleanup(func() {
+		select {
+		case <-p.held:
+		default:
+			close(p.held)
+		}
+	})
+	return p
+}
+
+func (p *luaPlatform) plugin(name string) Plugin {
+	return &LuaPlugin{Manifest: Manifest{Name: name, Version: "1.0.0", Kind: KindChannel, Main: "main.lua"},
+		Files: fstest.MapFS{"main.lua": {Data: []byte(luaChannel)}}, Revision: "1"}
+}
+
+func (p *luaPlatform) options() map[string]any { return map[string]any{"server": p.server.URL} }
+
+func (p *luaPlatform) ready() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.connected
+}
+
+func (p *luaPlatform) bring(_ *testing.T, message map[string]any) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.updates = append(p.updates, message)
+}
+
+func (p *luaPlatform) state() ([]string, []map[string]any) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.sent...), append([]map[string]any(nil), p.reviewed...)
+}
+
+func inbound(id, body string, attachments ...map[string]any) map[string]any {
+	list := []any{}
+	for _, a := range attachments {
+		list = append(list, a)
+	}
+	return map[string]any{
+		"id": id, "provider_message_id": id, "channel_session_id": "dm-erin", "thread_id": "dm-erin",
+		"target": map[string]any{"kind": "dm", "thread_id": "dm:erin"},
+		"sender": map[string]any{"id": "erin", "name": "erin", "kind": "human"},
+		"body":   body, "received_at_ms": time.Now().UnixMilli(), "attachments": list,
+		"metadata": map[string]any{},
+	}
+}
+
+func TestChannelInboundReviewAndAutoReply(t *testing.T) {
+	for name, channel := range map[string]platform{
+		"go":  &testChannel{failures: 1, prepared: map[string]map[any]any{}},
+		"lua": newLuaPlatform(t, 1),
+	} {
+		t.Run(name, func(t *testing.T) { channelScenario(t, channel) })
+	}
+}
+
+func channelScenario(t *testing.T, channel platform) {
+	socket, node, seed := startNode(t, &memory{}, WithPlugin(channel.plugin("telegram")))
+	values := map[string]any{}
+	for k, v := range agentValues {
+		values[k] = v
+	}
+	provider := map[string]any{"kind": "telegram"}
+	for k, v := range channel.options() {
+		provider[k] = v
+	}
+	values["channel"] = []any{provider}
+	if _, err := remote(socket, "agent-configuration", "add", values); err != nil {
+		t.Fatal(err)
+	}
+	id := agentIDFor(t, socket)
+	list, _ := remote(socket, "agent-configuration", "list")
+	workspace := list.([]any)[0].(map[string]any)["workspace"].(string)
+	waitFor(t, channel.ready)
+	if _, err := remote(socket, "collaboration", "set_setting", id, "review.reply", "稍等"); err != nil {
+		t.Fatal(err)
+	}
+
+	// a conversation not let in is recorded quietly, answered once, and its
+	// attachments are not fetched
+	channel.bring(t, inbound("m1", "hello", map[string]any{"name": "a.txt", "ref": "first"}))
+	waitFor(t, func() bool { sent, _ := channel.state(); return len(sent) == 1 })
+	if sent, _ := channel.state(); sent[0] != "稍等" {
+		t.Fatalf("auto reply = %v", sent)
+	}
+	var thread string
+	seed(func(s *messages.Store) {
+		m, ok, err := s.FindMessage("telegram", "dm:erin", "m1", nil, messages.Inbound)
+		if err != nil || !ok || m.NotifiesRuntime || m.Attachments[0].State != "failed" ||
+			*m.Attachments[0].Error != "Attachment download requires an approved conversation." {
+			t.Fatalf("m1 = %+v %v %v", m, ok, err)
+		}
+		thread = m.ThreadID
+	})
+
+	if review, err := remote(socket, "collaboration", "review_contact", thread, "approved"); err != nil || review != "approved" {
+		t.Fatalf("review = %v %v", review, err)
+	}
+	waitFor(t, func() bool { _, reviewed := channel.state(); return len(reviewed) == 1 })
+	if _, reviewed := channel.state(); reviewed[0]["thread_id"] != thread || reviewed[0]["review"] != "approved" {
+		t.Fatalf("reviewed = %v", reviewed)
+	}
+
+	// a conversation let in gets its attachments; one the channel cannot fetch
+	// fails alone
+	channel.bring(t, inbound("m2", "with a file", map[string]any{"name": "b.txt", "ref": "second"},
+		map[string]any{"name": "c.txt", "ref": "broken"}))
+	var path string
+	waitFor(t, func() bool {
+		ready := false
+		seed(func(s *messages.Store) {
+			m, ok, _ := s.FindMessage("telegram", "dm:erin", "m2", nil, messages.Inbound)
+			if ok && m.Attachments[0].State == "ready" && m.Attachments[1].State == "failed" {
+				ready, path = true, *m.Attachments[0].RelativePath
+			}
+		})
+		return ready
+	})
+	if data, err := os.ReadFile(filepath.Join(workspace, filepath.FromSlash(path))); err != nil || string(data) != "second" {
+		t.Fatalf("attachment %s = %q %v", path, data, err)
+	}
+
+	// an approval reaches the channel the conversation's bot speaks through
+	res, err := nodeCall(t, node, ".agent."+id, "request_approval", map[string]any{
+		"approval": map[string]any{"request_id": "r1"}, "channel": "telegram", "channel_identity": "bot-1",
+		"target": map[string]any{"kind": "dm", "thread_id": "dm:erin"}, "sender_id": "erin",
+	}, int64(1000))
+	if err != nil || res[0].(map[any]any)["decision"] != "approved" {
+		t.Fatalf("approval = %v %v", res, err)
+	}
+	if res, err := nodeCall(t, node, ".agent."+id, "request_approval", map[string]any{
+		"approval": map[string]any{"request_id": "r2"}, "channel": "telegram", "channel_identity": "bot-9",
+	}, int64(1000)); err != nil || res[0].(map[any]any)["reason"] != "channel_unavailable" {
+		t.Fatalf("unrouted approval = %v %v", res, err)
+	}
+}
+
+// letIn starts a node whose agent speaks through the Lua test channel and lets the
+// conversation with erin in.
+func letIn(t *testing.T, p *luaPlatform) (string, func(fn func(*messages.Store)), *sql.DB) {
+	t.Helper()
+	socket, _, seed, db := startNodeDB(t, &memory{}, WithPlugin(p.plugin("telegram")))
+	values := map[string]any{}
+	for k, v := range agentValues {
+		values[k] = v
+	}
+	// the server comes through the environment, as a token does
+	t.Setenv("BCN_TEST_CHANNEL_SERVER", p.server.URL)
+	values["channel"] = []any{map[string]any{"kind": "telegram", "server_env": "BCN_TEST_CHANNEL_SERVER"}}
+	if _, err := remote(socket, "agent-configuration", "add", values); err != nil {
+		t.Fatal(err)
+	}
+	list, _ := remote(socket, "agent-configuration", "list")
+	workspace := list.([]any)[0].(map[string]any)["workspace"].(string)
+	waitFor(t, p.ready)
+	p.bring(t, inbound("m0", "hello"))
+	var thread string
+	waitFor(t, func() bool {
+		seed(func(s *messages.Store) {
+			if m, ok, _ := s.FindMessage("telegram", "dm:erin", "m0", nil, messages.Inbound); ok {
+				thread = m.ThreadID
+			}
+		})
+		return thread != ""
+	})
+	if review, err := remote(socket, "collaboration", "review_contact", thread, "approved"); err != nil || review != "approved" {
+		t.Fatalf("review = %v %v", review, err)
+	}
+	return workspace, seed, db
+}
+
+// attachmentsOf waits until no attachment of the inbound message id is still
+// downloading and returns them.
+func attachmentsOf(t *testing.T, seed func(fn func(*messages.Store)), id string) []messages.Attachment {
+	t.Helper()
+	var atts []messages.Attachment
+	waitFor(t, func() bool {
+		done := false
+		seed(func(s *messages.Store) {
+			m, ok, _ := s.FindMessage("telegram", "dm:erin", id, nil, messages.Inbound)
+			if !ok {
+				return
+			}
+			atts, done = m.Attachments, true
+			for _, a := range m.Attachments {
+				if a.State == "downloading" {
+					done = false
+				}
+			}
+		})
+		return done
+	})
+	return atts
+}
+
+// A server that fails one download, or hangs up halfway through it, fails that
+// attachment alone; the rest arrive whole.
+func TestChannelAttachmentServerFailures(t *testing.T) {
+	p := newLuaPlatform(t, 0)
+	refs := []map[string]any{}
+	p.mu.Lock()
+	for i := range 5 {
+		ref := fmt.Sprintf("random-%d", i)
+		p.files[ref] = rand.Text()
+		refs = append(refs, map[string]any{"name": ref + ".txt", "ref": ref})
+	}
+	p.mu.Unlock()
+	refs = append(refs[:2], append([]map[string]any{{"name": "fail.txt", "ref": "fail"}, {"name": "drop.txt", "ref": "drop"}}, refs[2:]...)...)
+	workspace, seed, _ := letIn(t, p)
+
+	p.bring(t, inbound("m1", "files", refs...))
+	atts := attachmentsOf(t, seed, "m1")
+	for i, a := range atts {
+		ref := refs[i]["ref"].(string)
+		if ref == "fail" || ref == "drop" {
+			if a.State != "failed" {
+				t.Fatalf("%s = %+v", ref, a)
+			}
+			continue
+		}
+		if a.State != "ready" {
+			t.Fatalf("%s = %+v", ref, a)
+		}
+		data, err := os.ReadFile(filepath.Join(workspace, filepath.FromSlash(*a.RelativePath)))
+		if p.mu.Lock(); err != nil || string(data) != p.files[ref] {
+			p.mu.Unlock()
+			t.Fatalf("%s = %q %v", ref, data, err)
+		}
+		p.mu.Unlock()
+	}
+}
+
+// When storing a download fails, the downloads still out are dropped, what is left
+// fails, and the conversation carries on.
+func TestChannelAttachmentStoreFailure(t *testing.T) {
+	if os.Getenv("BCN_TEST_POSTGRES") != "" || os.Getenv("BCN_TEST_MYSQL") != "" {
+		t.Skip("the refusing trigger is SQLite's")
+	}
+	p := newLuaPlatform(t, 0)
+	_, seed, db := letIn(t, p)
+	if _, err := db.Exec(`CREATE TRIGGER refuse BEFORE UPDATE ON inbound_attachments
+		WHEN NEW.name = 'refused.txt' AND NEW.state = 'ready'
+		BEGIN SELECT RAISE(ABORT, 'test: refused'); END`); err != nil {
+		t.Fatal(err)
+	}
+
+	p.bring(t, inbound("m1", "files",
+		map[string]any{"name": "refused.txt", "ref": "refused"}, map[string]any{"name": "held.txt", "ref": "held"}))
+	atts := attachmentsOf(t, seed, "m1")
+	if atts[0].State != "failed" || !strings.Contains(*atts[0].Error, "test: refused") {
+		t.Fatalf("refused = %+v", atts[0])
+	}
+	if atts[1].State != "failed" || !strings.Contains(*atts[1].Error, "test: refused") {
+		t.Fatalf("held = %+v", atts[1])
+	}
+
+	// the conversation's queue is not stuck behind it
+	p.bring(t, inbound("m2", "next", map[string]any{"name": "next.txt", "ref": "next"}))
+	if atts := attachmentsOf(t, seed, "m2"); atts[0].State != "ready" {
+		t.Fatalf("next = %+v", atts[0])
+	}
+}
+
+func TestChannelFailedOpenStopsInstanceAndAllowsRecovery(t *testing.T) {
+	ch := &testChannel{prepared: map[string]map[any]any{}}
+	socket, _, seed := startNode(t, &memory{}, WithPlugin(ch.plugin("telegram")))
+
+	// Failing open on add via an unset *_env variable must stop the started instance so
+	// fixing the configuration can reuse the same instance ID cleanly.
+	badEnv := map[string]any{
+		"name": "kana", "mode": "dangerous_individual", "idle_timeout": 0,
+		"channel": []any{map[string]any{"kind": "telegram", "token_env": "BCN_MISSING_RECOVER_TOKEN"}},
+		"harness": []any{map[string]any{"kind": "claudecode", "model": "opus"}},
+	}
+	if _, err := remote(socket, "agent-configuration", "add", badEnv); err == nil {
+		t.Fatal("expected add with unset token_env to fail apply")
+	}
+
+	// Duplicate bot identity on position 1 must also stop the second started instance.
+	dup := map[string]any{
+		"name": "kana", "mode": "dangerous_individual", "idle_timeout": 0,
+		"channel": []any{
+			map[string]any{"kind": "telegram", "tag": "a"},
+			map[string]any{"kind": "telegram", "tag": "b"},
+		},
+		"harness": []any{map[string]any{"kind": "claudecode", "model": "opus"}},
+	}
+	if _, err := remote(socket, "agent-configuration", "edit", "kana", dup); err == nil {
+		t.Fatal("expected edit with duplicate channel identity to fail apply")
+	}
+
+	// Now configure a valid single telegram channel on the same slot (telegram:0).
+	t.Setenv("BCN_MISSING_RECOVER_TOKEN", "ok-token")
+	good := map[string]any{
+		"name": "kana", "mode": "dangerous_individual", "idle_timeout": 0,
+		"channel": []any{map[string]any{"kind": "telegram", "token_env": "BCN_MISSING_RECOVER_TOKEN"}},
+		"harness": []any{map[string]any{"kind": "claudecode", "model": "opus"}},
+	}
+	if _, err := remote(socket, "agent-configuration", "edit", "kana", good); err != nil {
+		t.Fatalf("recovery edit failed: %v", err)
+	}
+	waitFor(t, ch.ready)
+	ch.bring(t, inbound("m-recovered", "back online"))
+	waitFor(t, func() bool {
+		found := false
+		seed(func(s *messages.Store) {
+			_, ok, _ := s.FindMessage("telegram", "dm:erin", "m-recovered", nil, messages.Inbound)
+			found = ok
+		})
+		return found
+	})
+}
+
+func TestChannelBuffersInboundDuringConnect(t *testing.T) {
+	const earlyChannel = `
+local bcn = require "bcn"
+
+bcn.start({
+	connect = function()
+		bcn.send(".agent." .. bcn.instance.agent, "inbound", {
+			id = "m-early-1", provider_message_id = "m-early-1",
+			channel_session_id = "dm-erin", thread_id = "dm-erin",
+			target = { kind = "dm", thread_id = "dm:erin" },
+			sender = { id = "erin", name = "erin", kind = "human" },
+			body = "first early", received_at_ms = bcn.now(), attachments = {}, metadata = {},
+		})
+		bcn.sleep(30)
+		-- Send a follow-up right as flush_buffered yields persisting m-early-1.
+		bcn.fork(function()
+			bcn.send(".agent." .. bcn.instance.agent, "inbound", {
+				id = "m-during-flush", provider_message_id = "m-during-flush",
+				channel_session_id = "dm-erin", thread_id = "dm-erin",
+				target = { kind = "dm", thread_id = "dm:erin" },
+				sender = { id = "erin", name = "erin", kind = "human" },
+				body = "during flush", received_at_ms = bcn.now(), attachments = {}, metadata = {},
+			})
+			bcn.send(".agent." .. bcn.instance.agent, "inbound", {
+				id = "m-after-flush", provider_message_id = "m-after-flush",
+				channel_session_id = "dm-erin", thread_id = "dm-erin",
+				target = { kind = "dm", thread_id = "dm:erin" },
+				sender = { id = "erin", name = "erin", kind = "human" },
+				body = "after flush", received_at_ms = bcn.now(), attachments = {}, metadata = {},
+			})
+		end)
+		return { id = "bot-early", name = "Early Bot" }
+	end,
+})
+`
+	pkg := &LuaPlugin{
+		Manifest: Manifest{Name: "telegram", Version: "1.0.0", Kind: KindChannel, Main: "main.lua"},
+		Files:    fstest.MapFS{"main.lua": {Data: []byte(earlyChannel)}},
+		Revision: "1",
+	}
+	socket, _, seed := startNode(t, &memory{}, WithPlugin(pkg))
+	if _, err := remote(socket, "agent-configuration", "add", agentValues); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		var seq1, seq2, seq3 int64
+		var identity string
+		seed(func(s *messages.Store) {
+			if m1, ok, _ := s.FindMessage("telegram", "dm:erin", "m-early-1", nil, messages.Inbound); ok {
+				seq1 = m1.Seq
+				if cs, found, _ := s.GetChannelSession(m1.ChannelSessionID); found && cs.ChannelIdentity != nil {
+					identity = *cs.ChannelIdentity
+				}
+			}
+			if m2, ok, _ := s.FindMessage("telegram", "dm:erin", "m-during-flush", nil, messages.Inbound); ok {
+				seq2 = m2.Seq
+			}
+			if m3, ok, _ := s.FindMessage("telegram", "dm:erin", "m-after-flush", nil, messages.Inbound); ok {
+				seq3 = m3.Seq
+			}
+		})
+		return seq1 > 0 && seq2 > seq1 && seq3 > seq2 && identity == "bot-early"
+	})
+}
+
+func TestSenderReleasesLatePrepareAfterTimeout(t *testing.T) {
+	const senderProbe = `
+local bcn = require "bcn"
+local sender = require "agent.sender"
+
+local released = {}
+
+bcn.start({
+	run_late = function()
+		local ch = {
+			prepare = function()
+				bcn.sleep(120)
+				return "late-send-1", { { kind = "message", message = { body = "hi" } } }
+			end,
+			part = function()
+				return { status = "confirmed" }
+			end,
+			release = function(_, id)
+				released[#released + 1] = id
+			end,
+		}
+		local receipt = sender.send(ch, { body = "hi" }, {
+			timeout = 30, max_attempts = 1, initial_backoff = 10, maximum_backoff = 10,
+		})
+		local immediate = table.concat(released, ",")
+		bcn.sleep(160)
+		local after_late = table.concat(released, ",")
+		return receipt.status, receipt.error_kind, immediate, after_late
+	end,
+	run_error = function()
+		local err_released = {}
+		local ch = {
+			prepare = function()
+				error("boom")
+			end,
+			part = function() end,
+			release = function(_, id)
+				err_released[#err_released + 1] = id
+			end,
+		}
+		local receipt = sender.send(ch, { body = "hi" }, {
+			timeout = 100, max_attempts = 1, initial_backoff = 10, maximum_backoff = 10,
+		})
+		return receipt.status, #err_released
+	end,
+	run_callback_error = function()
+		local cb_released, part_calls = {}, 0
+		local ch = {
+			prepare = function()
+				return "send-cb-err", { { kind = "message", message = { body = "hi" } } }
+			end,
+			part = function()
+				part_calls = part_calls + 1
+				return { status = "confirmed", provider_message_id = "out-1" }
+			end,
+			release = function(_, id)
+				cb_released[#cb_released + 1] = id
+			end,
+		}
+		local ok, err = pcall(sender.send, ch, { body = "hi" }, {
+			timeout = 100, max_attempts = 3, initial_backoff = 10, maximum_backoff = 10,
+		}, function()
+			error("persist failed")
+		end)
+		return ok, tostring(err), part_calls, table.concat(cb_released, ",")
+	end,
+}, function()
+	bcn.launch("bcn_timer")
+	bcn.launch("bcn_audit")
+	bcn.register(".senderprobe")
+end)
+`
+	scripts := contrib.New("senderprobe", contrib.WithFS(fstest.MapFS{"service/senderprobe.lua": {Data: []byte(senderProbe)}}))
+	contribs, _ := services(slog.New(slog.NewJSONHandler(io.Discard, nil)), nil)
+	node, err := spacenet.New(
+		spacenet.WithContrib(append(contribs, scripts)...),
+		spacenet.WithStart("senderprobe"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = node.Close() })
+	if err := node.Start(); err != nil {
+		t.Fatal(err)
+	}
+	callProbe := func(args ...any) ([]any, error) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		return node.Call(ctx, ".senderprobe", args...)
+	}
+	waitFor(t, func() bool {
+		res, err := callProbe("run_error")
+		return err == nil && res[0] == "failed" && res[1] == int64(0)
+	})
+	res, err := callProbe("run_late")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res[0] != "failed" || res[1] != "channel_timeout" || res[2] != "" || res[3] != "late-send-1" {
+		t.Fatalf("run_late = %v", res)
+	}
+	cbRes, err := callProbe("run_callback_error")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cbRes[0] != false || !strings.Contains(cbRes[1].(string), "persist failed") || cbRes[2] != int64(1) || cbRes[3] != "send-cb-err" {
+		t.Fatalf("run_callback_error = %v", cbRes)
+	}
+}
+
+type tenantResolver struct {
+	dbs map[string]*sql.DB
+}
+
+func (r tenantResolver) Resolve(_ context.Context, meta map[string]string) (*sql.DB, error) {
+	tenant := meta["tenant"]
+	if tenant == "" {
+		return nil, errors.New("tenant metadata required")
+	}
+	db, ok := r.dbs[tenant]
+	if !ok {
+		return nil, fmt.Errorf("unknown tenant %q", tenant)
+	}
+	return db, nil
+}
+
+func TestScopedInboundContactListAndReview(t *testing.T) {
+	home, err := os.MkdirTemp("", "bcn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(home) })
+	tenantDB, dialect := dbtest.Open(t, dbtest.Schemas{SQLite: v03SQLite, Postgres: v03Postgres, MySQL: v03MySQL})
+	ch := &testChannel{prepared: map[string]map[any]any{}}
+	node, err := New(
+		WithHome(home),
+		WithConfigSource(&memory{}),
+		WithDatabase(tenantResolver{dbs: map[string]*sql.DB{"acme": tenantDB}}, dialect),
+		WithPlugin(ch.plugin("telegram")),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(func() { cancel(); _ = node.Close() })
+	go func() { _ = node.Run(ctx) }()
+	socket := ipc.Endpoint(home)
+	waitFor(t, func() bool { _, err := remote(socket, "agent-configuration", "list"); return err == nil })
+
+	if _, err := remote(socket, "agent-configuration", "add", agentValues); err != nil {
+		t.Fatal(err)
+	}
+	id := agentIDFor(t, socket)
+	waitFor(t, ch.ready)
+
+	msg := inbound("m-scoped", "hello from tenant")
+	msg["channel_metadata"] = map[string]any{"tenant": "acme"}
+	ch.bring(t, msg)
+
+	var threadID string
+	waitFor(t, func() bool {
+		pending, err := remote(socket, "collaboration", "pending_contacts", id)
+		if err != nil {
+			return false
+		}
+		list, ok := pending.([]any)
+		if !ok || len(list) != 1 {
+			return false
+		}
+		threadID, _ = list[0].(map[string]any)["thread_id"].(string)
+		return threadID != ""
+	})
+
+	review, err := remote(socket, "collaboration", "review_contact", threadID, "approved")
+	if err != nil || review != "approved" {
+		t.Fatalf("review_contact = %v %v", review, err)
+	}
+	waitFor(t, func() bool { _, reviewed := ch.state(); return len(reviewed) == 1 })
+	pendingAfter, err := remote(socket, "collaboration", "pending_contacts", id)
+	if err != nil || len(pendingAfter.([]any)) != 0 {
+		t.Fatalf("pending_contacts after review = %v %v", pendingAfter, err)
+	}
+
+	tx, err := tenantDB.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	store := messages.NewStore(t.Context(), tx, dialect, actor.Agent(id), "kana")
+	m, ok, err := store.FindMessage("telegram", "dm:erin", "m-scoped", nil, messages.Inbound)
+	if err != nil || !ok {
+		t.Fatalf("FindMessage = %+v %v %v", m, ok, err)
+	}
+	cs, ok, err := store.GetChannelSession(m.ChannelSessionID)
+	if err != nil || !ok || cs.Review != "approved" {
+		t.Fatalf("channel session after review = %+v %v %v", cs, ok, err)
+	}
+}
