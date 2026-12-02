@@ -206,7 +206,11 @@ func (s *Store) ResolveTargets(raw string) ([]ResolvedTarget, error) {
 		if err != nil {
 			return ResolvedTarget{}, err
 		}
-		return ResolvedTarget{Thread: thread, Session: raw.session(), HandleIsUnique: count == 1}, nil
+		sess, err := raw.session()
+		if err != nil {
+			return ResolvedTarget{}, err
+		}
+		return ResolvedTarget{Thread: thread, Session: sess, HandleIsUnique: count == 1}, nil
 	})
 	if err != nil {
 		return nil, err

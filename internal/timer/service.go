@@ -2,6 +2,7 @@ package timer
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"time"
 
@@ -191,7 +192,9 @@ func (t *Timers) After(delay time.Duration, fire func()) (stop func(), err error
 		return nil, ErrDelay
 	}
 	k := key{token: t.nextID.Add(1)}
-	t.node.PushTypedMessage(t.handle, runtime.Message{Type: runtime.PTypeClient, Payload: request{key: k, delay: ms, fire: fire}})
+	if !t.node.PushTypedMessage(t.handle, runtime.Message{Type: runtime.PTypeClient, Payload: request{key: k, delay: ms, fire: fire}}) {
+		return nil, errors.New("timer: service stopped")
+	}
 	return func() {
 		t.node.PushTypedMessage(t.handle, runtime.Message{Type: runtime.PTypeClient, Payload: request{cancel: true, key: k}})
 	}, nil

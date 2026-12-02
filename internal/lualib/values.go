@@ -82,32 +82,64 @@ func MarkArray(s *moelua.State, tbl *moelua.Table) error {
 // lualib.NullToken becomes nil, non-empty 1..n integer tables become []any,
 // and empty or non-sequence tables become map[string]any.
 func UnpackToGo(v any) any {
-	if v == NullToken {
+	return normalizeUnpacked(v, true)
+}
+
+// PackableValue normalizes unpacked Lua tables (map[any]any) nested inside Go values
+// into SpaceNet-packable []any / map[string]any while preserving lualib.NullToken so
+// bcn.json.null survives Go-plugin transport round-trips back to Lua.
+func PackableValue(v any) any {
+	return normalizeUnpacked(v, false)
+}
+
+func isSequenceMap(t map[any]any) bool {
+	if len(t) == 0 {
+		return false
+	}
+	for i := 1; i <= len(t); i++ {
+		if _, ok := t[int64(i)]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeUnpacked(v any, decodeNull bool) any {
+	if decodeNull && v == NullToken {
 		return nil
 	}
-	t, ok := v.(map[any]any)
-	if !ok {
-		return v
-	}
-	if len(t) > 0 {
-		items := make([]any, len(t))
-		for i := range items {
-			item, ok := t[int64(i+1)]
-			if !ok {
-				items = nil
-				break
+	switch t := v.(type) {
+	case map[any]any:
+		if isSequenceMap(t) {
+			items := make([]any, len(t))
+			for i := range items {
+				items[i] = normalizeUnpacked(t[int64(i+1)], decodeNull)
 			}
-			items[i] = UnpackToGo(item)
-		}
-		if items != nil {
 			return items
 		}
+		obj := make(map[string]any, len(t))
+		for k, item := range t {
+			ks, ok := k.(string)
+			if !ok {
+				ks = fmt.Sprint(k)
+			}
+			obj[ks] = normalizeUnpacked(item, decodeNull)
+		}
+		return obj
+	case map[string]any:
+		obj := make(map[string]any, len(t))
+		for k, item := range t {
+			obj[k] = normalizeUnpacked(item, decodeNull)
+		}
+		return obj
+	case []any:
+		items := make([]any, len(t))
+		for i, item := range t {
+			items[i] = normalizeUnpacked(item, decodeNull)
+		}
+		return items
 	}
-	obj := make(map[string]any, len(t))
-	for k, item := range t {
-		obj[fmt.Sprint(k)] = UnpackToGo(item)
-	}
-	return obj
+	return v
 }
 
 // Arg returns args[idx], or nil past the end.

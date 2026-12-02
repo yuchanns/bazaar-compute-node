@@ -3,6 +3,7 @@
 -- owning .agent.<agent_id> service. Translated from 0.3's reminder/scheduler.py.
 local bcn = require "bcn"
 local core = require "bcn.core"
+local scope_mod = require "agent.scope"
 
 local WALL_CLOCK_RECHECK_MS = 60000
 local CYCLE_RETRY_MS = 5000
@@ -15,31 +16,16 @@ local wait_co = nil
 local active_timer = nil
 local observed_scopes = {} -- canonical key -> string->string copy
 local unavailable_agents = {} -- agent_id -> retry_at_ms
+local recovered_scopes = {} -- scope_key -> true once all owners in scope recovered
+local scope_epochs = {} -- scope_key -> generation bumped when agent_ready invalidates sk
+local pending_recovery_agents = {} -- agent_id -> { [scope_key] = true } awaiting agent_ready
+local recovery_pending = true
+local recovery_gen = 0 -- generation bumped whenever agent_ready requests a fresh recovery pass
 local EMPTY_EXCLUDES = {}
 local DEFAULT_ONLY = { false }
 
-local function scope_copy(scope)
-	if type(scope) ~= "table" or next(scope) == nil then
-		return nil, ""
-	end
-	local keys, copy = {}, {}
-	for k, v in pairs(scope) do
-		local ks, vs = tostring(k), tostring(v)
-		keys[#keys + 1] = ks
-		copy[ks] = vs
-	end
-	if #keys > 1 then
-		table.sort(keys)
-	end
-	for i = 1, #keys do
-		local ks = keys[i]
-		keys[i] = ks .. "=" .. copy[ks]
-	end
-	return copy, table.concat(keys, "\0")
-end
-
 local function remember_scope(scope)
-	local copy, key = scope_copy(scope)
+	local copy, key = scope_mod.copy_and_key(scope)
 	if copy ~= nil and observed_scopes[key] == nil then
 		observed_scopes[key] = copy
 	end
@@ -57,7 +43,7 @@ local function scopes_for(job)
 		list[1] = false
 	elseif type(sets) == "table" then
 		for i = 1, #sets do
-			local copy, key = scope_copy(sets[i])
+			local copy, key = scope_mod.copy_and_key(sets[i])
 			if not seen[key] then
 				seen[key] = true
 				list[#list + 1] = copy or false
@@ -147,27 +133,85 @@ local function wait_for_frontier(delay_ms)
 end
 
 local function publish_pending_recovery()
+	local start_gen = recovery_gen
+	local had_error = false
+	local pending_any = false
 	local scopes = scopes_for("unread.recover")
 	for i = 1, #scopes do
 		if stopping then
-			return
+			return false
 		end
-		local scope = scopes[i] or nil
-		local ok, owners = pcall(bcn.db.messages.unread_owners, scope, nil, "")
-		if not ok then
-			bcn.log.error("unread recovery scan failed: %s", tostring(owners))
-		elseif type(owners) == "table" then
-			for _, owner in ipairs(owners) do
-				if stopping then
-					return
+		local scope, sk = scope_mod.copy_and_key(scopes[i] or nil)
+		if not recovered_scopes[sk] then
+			local start_epoch = scope_epochs[sk] or 0
+			local ok, owners = pcall(bcn.db.messages.unread_owners, scope, nil, "")
+			if not ok then
+				had_error = true
+				pending_any = true
+				bcn.log.error("unread recovery scan failed: %s", tostring(owners))
+			else
+				local scope_ok = true
+				local has_waiting = false
+				if type(owners) == "table" then
+					local req <close> = bcn.request()
+					local calls = {}
+					for _, owner in ipairs(owners) do
+						if stopping then
+							return false
+						end
+						if type(owner) == "table" and type(owner.agent) == "string" and owner.trigger_message ~= nil then
+							local aid = bcn.actor.id(owner.agent)
+							local addr = bcn.localname(".agent." .. aid)
+							if addr == nil then
+								has_waiting = true
+								local waiting = pending_recovery_agents[aid]
+								if waiting == nil then
+									waiting = {}
+									pending_recovery_agents[aid] = waiting
+								end
+								waiting[sk] = true
+							else
+								local added, call = pcall(req.add, req, addr, "recover_unread", owner.trigger_message, scope)
+								if added then
+									calls[call] = aid
+								else
+									scope_ok = false
+									had_error = true
+									pending_any = true
+									bcn.log.warning("unread recovery request failed (agent=%s): %s", tostring(aid), tostring(call))
+								end
+							end
+						end
+					end
+					if next(calls) ~= nil then
+						for call, answer in req:select() do
+							local aid = calls[call]
+							if answer == false then
+								scope_ok = false
+								had_error = true
+								pending_any = true
+								bcn.log.warning("unread recovery agent failed (agent=%s)", tostring(aid))
+							elseif answer[1] ~= true then
+								scope_ok = false
+								had_error = true
+								pending_any = true
+							end
+						end
+					end
 				end
-				if type(owner) == "table" and type(owner.agent) == "string" and owner.trigger_message ~= nil then
-					local aid = bcn.actor.id(owner.agent)
-					pcall(bcn.send, ".agent." .. aid, "recover_unread", owner.trigger_message, scope)
+				if stopping then
+					return false
+				end
+				if (scope_epochs[sk] or 0) ~= start_epoch then
+					pending_any = true
+				elseif scope_ok and not has_waiting then
+					recovered_scopes[sk] = true
 				end
 			end
 		end
 	end
+	recovery_pending = pending_any or (recovery_gen ~= start_gen)
+	return had_error
 end
 
 local function dispatch_due_batch(due, scope)
@@ -300,11 +344,22 @@ local function next_frontier_delay_ms(had_error, made_no_progress)
 end
 
 local function run_cycle()
+	local recovery_err = false
+	if recovery_pending then
+		recovery_err = publish_pending_recovery()
+		if stopping then
+			return
+		end
+	end
 	local had_error, made_no_progress = materialize_due_batches()
 	if stopping then
 		return
 	end
-	local delay_ms = next_frontier_delay_ms(had_error, made_no_progress)
+	if recovery_pending and not recovery_err then
+		poked = false
+		return
+	end
+	local delay_ms = next_frontier_delay_ms(had_error or recovery_err, made_no_progress)
 	if stopping then
 		return
 	end
@@ -312,7 +367,6 @@ local function run_cycle()
 end
 
 local function run()
-	publish_pending_recovery()
 	while not stopping do
 		local ok, err = pcall(run_cycle)
 		if not ok and not stopping then
@@ -352,6 +406,16 @@ bcn.start({
 	agent_ready = function(agent_id)
 		if type(agent_id) == "string" and agent_id ~= "" then
 			unavailable_agents[agent_id] = nil
+			local waiting = pending_recovery_agents[agent_id]
+			if waiting ~= nil then
+				pending_recovery_agents[agent_id] = nil
+				for sk in pairs(waiting) do
+					recovered_scopes[sk] = nil
+					scope_epochs[sk] = (scope_epochs[sk] or 0) + 1
+				end
+				recovery_gen = recovery_gen + 1
+				recovery_pending = true
+			end
 		end
 		poke()
 	end,

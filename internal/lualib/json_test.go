@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -112,6 +114,7 @@ func TestToGoMatchesMarshalJSONContract(t *testing.T) {
 		{name: "inf", expr: `1/0`},
 		{name: "function", expr: `function() end`},
 		{name: "bool_key", expr: `{ [true] = 1 }`},
+		{name: "duplicate_mixed_key", expr: `{ [1] = "numeric", ["1"] = "text" }`},
 		{name: "max_depth", expr: `(function() local t = {}; local cur = t; for i = 1, 70 do cur.next = {}; cur = cur.next end; return t end)()`},
 	}
 	for _, tc := range errCases {
@@ -152,5 +155,154 @@ func TestUnpackToGoContract(t *testing.T) {
 	}
 	if UnpackToGo(NullToken) != nil {
 		t.Fatalf("top-level NullToken = %#v, want nil", UnpackToGo(NullToken))
+	}
+}
+
+func TestPackableValuePreservesNullTokenAndNormalizesNested(t *testing.T) {
+	in := map[string]any{
+		"null_val": NullToken,
+		"raw_seq":  map[any]any{int64(1): "a", int64(2): NullToken},
+		"raw_map":  map[any]any{"k": NullToken, int64(2): "two"},
+		"slice":    []any{NullToken, map[any]any{"nested": map[any]any{int64(1): "x"}}},
+	}
+
+	gotPack := PackableValue(in)
+	wantPack := map[string]any{
+		"null_val": NullToken,
+		"raw_seq":  []any{"a", NullToken},
+		"raw_map":  map[string]any{"k": NullToken, "2": "two"},
+		"slice":    []any{NullToken, map[string]any{"nested": []any{"x"}}},
+	}
+	if !reflect.DeepEqual(gotPack, wantPack) {
+		t.Fatalf("PackableValue:\ngot  %#v\nwant %#v", gotPack, wantPack)
+	}
+	if PackableValue(NullToken) != NullToken {
+		t.Fatalf("top-level PackableValue(NullToken) = %#v, want NullToken", PackableValue(NullToken))
+	}
+
+	gotUnpack := UnpackToGo(in)
+	wantUnpack := map[string]any{
+		"null_val": nil,
+		"raw_seq":  []any{"a", nil},
+		"raw_map":  map[string]any{"k": nil, "2": "two"},
+		"slice":    []any{nil, map[string]any{"nested": []any{"x"}}},
+	}
+	if !reflect.DeepEqual(gotUnpack, wantUnpack) {
+		t.Fatalf("UnpackToGo:\ngot  %#v\nwant %#v", gotUnpack, wantUnpack)
+	}
+}
+
+func TestScopeLuaInjectivityAndAllocation(t *testing.T) {
+	src, err := os.ReadFile(filepath.Join("..", "..", "lua", "lualib", "agent", "scope.lua"))
+	if err != nil {
+		t.Fatalf("read scope.lua: %v", err)
+	}
+	s := moelua.New()
+	defer s.Close()
+	vals, err := s.DoString(string(src))
+	if err != nil {
+		t.Fatalf("load scope.lua: %v", err)
+	}
+	if err := s.Globals().SetString("scope", Arg(vals, 0)); err != nil {
+		t.Fatalf("set scope global: %v", err)
+	}
+
+	res, err := s.DoString(`
+		-- R1: delimiter-containing keys/values must never collide
+		assert(scope.key(nil) == "", "nil scope key")
+		assert(scope.key({}) == "", "empty scope key")
+		local k_nul_a = scope.key({ a = "b\0c=d" })
+		local k_nul_b = scope.key({ a = "b", c = "d" })
+		assert(k_nul_a ~= k_nul_b, "NUL delimiter collision: " .. k_nul_a)
+
+		local k_eq_a = scope.key({ ["a=1"] = "b" })
+		local k_eq_b = scope.key({ a = "1=b" })
+		assert(k_eq_a ~= k_eq_b, "equals delimiter collision: " .. k_eq_a)
+
+		local k_lp_a = scope.key({ ["1:a=1:b;"] = "x" })
+		local k_lp_b = scope.key({ a = "b", c = "d" })
+		assert(k_lp_a ~= k_lp_b, "length-prefix collision")
+
+		-- Deterministic ordering for 2-key and 3-key scopes
+		assert(scope.key({ b = "2", a = "1" }) == scope.key({ a = "1", b = "2" }), "2-key order")
+		assert(scope.key({ c = "3", a = "1", b = "2" }) == scope.key({ a = "1", b = "2", c = "3" }), "3-key order")
+
+		-- R1: scoped(sk, id) must never collide between default and non-empty scopes or embedded \1
+		local sk_ab = scope.key({ a = "b" })
+		assert(scope.scoped("", #sk_ab .. ":" .. sk_ab .. ":x") ~= scope.scoped(sk_ab, "x"), "empty vs non-empty scoped collision")
+		assert(scope.scoped(scope.key({ a = "b\1c" }), "d") ~= scope.scoped(scope.key({ a = "b" }), "c\1d"), "SOH scoped collision")
+
+		-- equal fast path and value comparison
+		local t1 = { tenant = "a", workspace = "w" }
+		local t2 = { tenant = "a", workspace = "w" }
+		local t3 = { tenant = "a", workspace = "x" }
+		assert(scope.equal(t1, t1), "equal identity")
+		assert(scope.equal(t1, t2), "equal value")
+		assert(not scope.equal(t1, t3), "not equal")
+		assert(scope.equal(nil, {}), "nil equals empty")
+
+		-- R5: measure Lua-accounted bytes/call for 0-key and 2-key scope.key
+		local two = { tenant = "tenant-a", workspace = "workspace-a" }
+		local empty = {}
+		local n = 10000
+		-- warm up
+		for i = 1, 200 do
+			scope.key(two)
+			scope.key(empty)
+		end
+
+		collectgarbage("collect")
+		collectgarbage("stop")
+		local before_empty = collectgarbage("count")
+		for i = 1, n do
+			scope.key(empty)
+		end
+		local after_empty = collectgarbage("count")
+		collectgarbage("restart")
+
+		collectgarbage("collect")
+		collectgarbage("stop")
+		local before_two = collectgarbage("count")
+		for i = 1, n do
+			scope.key(two)
+		end
+		local after_two = collectgarbage("count")
+		collectgarbage("restart")
+
+		return (after_empty - before_empty) * 1024 / n, (after_two - before_two) * 1024 / n
+	`)
+	if err != nil {
+		t.Fatalf("scope.lua assertions failed: %v", err)
+	}
+	asFloat := func(v moelua.Value) float64 {
+		if v.IsInt() {
+			return float64(v.Int())
+		}
+		return v.Float()
+	}
+	emptyB := asFloat(Arg(res, 0))
+	twoB := asFloat(Arg(res, 1))
+	t.Logf("scope.key Lua-accounted bytes/call: empty=%.2f, 2-key=%.2f", emptyB, twoB)
+	if emptyB > 1 {
+		t.Fatalf("empty scope.key allocated %.2f bytes/call, want ~0", emptyB)
+	}
+	if twoB > 100 {
+		t.Fatalf("2-key scope.key allocated %.2f bytes/call, want <= 100 (zero intermediate tables)", twoB)
+	}
+}
+
+func BenchmarkUnpackToGoObject(b *testing.B) {
+	record := map[any]any{
+		"agent_id": "agent-1",
+		"thread":   "thread-1",
+		"seq":      int64(42),
+		"ok":       true,
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		out := UnpackToGo(record)
+		if out == nil {
+			b.Fatal("nil output")
+		}
 	}
 }

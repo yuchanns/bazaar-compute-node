@@ -1,10 +1,10 @@
 package messages
 
 import (
-	"fmt"
 	"strings"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/actor"
+	"github.com/yuchanns/bazaar-compute-node/internal/lualib"
 )
 
 // table is a Lua table as runtime.UnpackGoValues delivers it.
@@ -60,35 +60,8 @@ func list(t table, key string) []table {
 	}
 }
 
-// plain turns an unpacked Lua table into JSON-shaped Go values for metadata.
-func plain(v any) any {
-	t, ok := v.(table)
-	if !ok {
-		return v
-	}
-	if len(t) > 0 {
-		items := make([]any, len(t))
-		for i := range items {
-			item, ok := t[int64(i+1)]
-			if !ok {
-				items = nil
-				break
-			}
-			items[i] = plain(item)
-		}
-		if items != nil {
-			return items
-		}
-	}
-	obj := make(map[string]any, len(t))
-	for k, item := range t {
-		obj[fmt.Sprint(k)] = plain(item)
-	}
-	return obj
-}
-
 func metadataOf(t table, key string) map[string]any {
-	if m, ok := plain(t[key]).(map[string]any); ok {
+	if m, ok := lualib.UnpackToGo(t[key]).(map[string]any); ok {
 		return m
 	}
 	return map[string]any{}

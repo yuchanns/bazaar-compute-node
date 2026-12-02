@@ -90,6 +90,17 @@ func (s *service) Dispatch(_ *runtime.Actor, msg *runtime.Message) error {
 			}
 			s.reply(source, session, []any{out}, nil)
 		}(msg.Source, msg.Session)
+	case "attachments.reconcile":
+		workspace, _ := argAt(args, 1).(string)
+		rawRefs := listVal(argAt(args, 2))
+		refs := make([]string, len(rawRefs))
+		for i, r := range rawRefs {
+			refs[i] = strVal(r)
+		}
+		go func(source uint32, session int32) {
+			err := ReconcileAttachments(workspace, refs)
+			s.reply(source, session, nil, err)
+		}(msg.Source, msg.Session)
 	case "format.freshness_hold":
 		hold := mapVal(argAt(args, 1))
 		s.reply(msg.Source, msg.Session, []any{FormatFreshnessHold(hold, time.Local)}, nil)

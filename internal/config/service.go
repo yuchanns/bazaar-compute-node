@@ -1,17 +1,16 @@
 package config
 
 import (
-	"bytes"
 	"context"
-	stdjson "encoding/json"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"io"
 	"path/filepath"
 
 	"github.com/yuchanns/spacenet/runtime"
 	"github.com/yuchanns/spacenet/runtime/contrib"
+
+	"github.com/yuchanns/bazaar-compute-node/internal/lualib"
 )
 
 // ServiceName is the native service that registers itself as .config.
@@ -131,17 +130,11 @@ func agentFromArg(v any) (Agent, error) {
 }
 
 func agentFromJSON(raw string) (Agent, error) {
-	dec := stdjson.NewDecoder(bytes.NewReader([]byte(raw)))
-	dec.UseNumber()
-	var parsed any
-	if err := dec.Decode(&parsed); err != nil {
+	parsed, err := lualib.UnmarshalJSONAny([]byte(raw))
+	if err != nil {
 		return Agent{}, fmt.Errorf("config: invalid agent values: %w", err)
 	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		return Agent{}, errors.New("config: invalid agent values: unexpected trailing data")
-	}
-	m, ok := normalizeJSONNumbers(parsed).(map[string]any)
+	m, ok := parsed.(map[string]any)
 	if !ok {
 		return Agent{}, errors.New("config: agent values must be an object")
 	}
@@ -214,30 +207,6 @@ func agentScalarsFrom(get func(string) (any, bool)) (Agent, error) {
 		}
 	}
 	return a, nil
-}
-
-func normalizeJSONNumbers(v any) any {
-	switch x := v.(type) {
-	case stdjson.Number:
-		if i, err := x.Int64(); err == nil {
-			return i
-		}
-		if f, err := x.Float64(); err == nil {
-			return f
-		}
-		return x.String()
-	case []any:
-		for i, item := range x {
-			x[i] = normalizeJSONNumbers(item)
-		}
-		return x
-	case map[string]any:
-		for k, item := range x {
-			x[k] = normalizeJSONNumbers(item)
-		}
-		return x
-	}
-	return v
 }
 
 func agentJSON(a Agent) string {
@@ -380,38 +349,10 @@ func providersFromLua(scope string, v any) ([]Provider, error) {
 		if !ok {
 			return nil, fmt.Errorf("config: %s entry must be an object", scope)
 		}
-		m, ok := plain(item).(map[string]any)
+		m, ok := lualib.UnpackToGo(item).(map[string]any)
 		if !ok {
 			return nil, fmt.Errorf("config: %s entry must be an object", scope)
 		}
 		out = append(out, Provider(m))
 	}
-}
-
-// plain turns an unpacked Lua table into TOML-shaped values: 1..n keyed tables become
-// lists, any other table a string-keyed map.
-func plain(v any) any {
-	t, ok := v.(map[any]any)
-	if !ok {
-		return v
-	}
-	if len(t) > 0 {
-		items := make([]any, len(t))
-		for i := range items {
-			item, ok := t[int64(i+1)]
-			if !ok {
-				items = nil
-				break
-			}
-			items[i] = plain(item)
-		}
-		if items != nil {
-			return items
-		}
-	}
-	obj := make(map[string]any, len(t))
-	for k, item := range t {
-		obj[fmt.Sprint(k)] = plain(item)
-	}
-	return obj
 }

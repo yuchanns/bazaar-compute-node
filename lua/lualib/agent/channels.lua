@@ -4,7 +4,11 @@
 -- receive and accept, routing.py, and collaboration's record_inbound and
 -- answer_unreviewed.
 local bcn = require "bcn"
+local provider_util = require "agent.provider"
 local sender = require "agent.sender"
+local scope_mod = require "agent.scope"
+
+local handle, same, options = provider_util.handle, provider_util.same, provider_util.options
 
 local channels = {}
 local EMPTY = {}
@@ -20,14 +24,6 @@ local function by_priority(a, b)
 	return a.priority < b.priority
 end
 
--- handle is an address as bcn.caller() gives it: .plugins answers ":0000001a".
-local function handle(address)
-	if type(address) == "string" then
-		return tonumber(address:sub(2), 16)
-	end
-	return address
-end
-
 local function new_buffer()
 	return { head = 1, tail = 0 }
 end
@@ -36,43 +32,6 @@ local function push_buffer(buf, msg)
 	local tail = buf.tail + 1
 	buf.tail = tail
 	buf[tail] = msg
-end
-
-local function scope_equal(cached, scope)
-	local count = 0
-	for k, v in pairs(scope) do
-		local ks = type(k) == "string" and k or tostring(k)
-		local vs = type(v) == "string" and v or tostring(v)
-		if cached[ks] ~= vs then
-			return false
-		end
-		count = count + 1
-	end
-	for _ in pairs(cached) do
-		count = count - 1
-	end
-	return count == 0
-end
-
-local function scope_key(scope)
-	if type(scope) ~= "table" or next(scope) == nil then
-		return nil, ""
-	end
-	local keys, copy = {}, {}
-	for k, v in pairs(scope) do
-		local ks = type(k) == "string" and k or tostring(k)
-		local vs = type(v) == "string" and v or tostring(v)
-		keys[#keys + 1] = ks
-		copy[ks] = vs
-	end
-	if #keys > 1 then
-		table.sort(keys)
-	end
-	for i = 1, #keys do
-		local ks = keys[i]
-		keys[i] = ks .. "=" .. copy[ks]
-	end
-	return copy, table.concat(keys, "\0")
 end
 
 local Channels = {}
@@ -88,8 +47,8 @@ function channels.new(agent, db)
 		connections = {}, -- key → connection
 		addresses = {}, -- instance address → connection
 		turns = {}, -- session_id → { turn_id → { thread_id → { key, target } } }
-		ingress = setmetatable({}, { __mode = "v" }), -- thread_id → ingress queue
-		thread_scopes = {}, -- actor thread → scope table or false (default)
+		ingress = setmetatable({}, { __mode = "v" }), -- scoped thread_id → ingress queue
+		thread_scopes = {}, -- actor thread → { [scope_key] = canonical scope table or false }
 		scopes = {}, -- canonical key → scope table
 		pending = 0,
 		-- wake(message, connection, runtime, scope) is the ActorLoop's, once it runs
@@ -97,60 +56,58 @@ function channels.new(agent, db)
 	}, Channels)
 end
 
-function Channels:remember_scope(thread, scope)
+-- intern_scope returns the cached canonical scope table (or nil for default scope)
+-- and its canonical scope key, copying scope only on cache miss.
+function Channels:intern_scope(scope, sk)
 	if type(scope) ~= "table" or next(scope) == nil then
-		if thread ~= nil then
-			self.thread_scopes[thread] = false
-		end
-		return
+		return nil, ""
 	end
-	if thread ~= nil then
-		local cached = self.thread_scopes[thread]
-		if type(cached) == "table" and scope_equal(cached, scope) then
-			return
-		end
+	if sk == nil then
+		sk = scope_mod.key(scope)
 	end
-	local copy, key = scope_key(scope)
-	local canonical = self.scopes[key]
+	local canonical = self.scopes[sk]
 	if canonical == nil then
-		canonical = copy
-		self.scopes[key] = canonical
+		canonical = scope_mod.copy(scope)
+		self.scopes[sk] = canonical
 	end
+	return canonical, sk
+end
+
+function Channels:remember_scope(thread, scope, sk)
+	local canonical
+	canonical, sk = self:intern_scope(scope, sk)
 	if thread ~= nil then
-		self.thread_scopes[thread] = canonical
+		local val = canonical or false
+		local by_scope = self.thread_scopes[thread]
+		if by_scope == nil then
+			self.thread_scopes[thread] = { [sk] = val }
+		else
+			by_scope[sk] = val
+		end
 	end
+	return canonical, sk
+end
+
+-- single_thread_scope returns the unique remembered scope for thread, or nil if none
+-- or ambiguous across multiple scopes.
+function Channels:single_thread_scope(thread)
+	local by_scope = self.thread_scopes[thread]
+	if by_scope == nil then
+		return nil
+	end
+	local k, v = next(by_scope)
+	if k == nil or next(by_scope, k) ~= nil then
+		return nil
+	end
+	if v == false then
+		return nil
+	end
+	return v
 end
 
 -- local_id is routing.py's: an id of the provider's, scoped to this agent.
 function Channels:local_id(kind, id)
 	return bcn.uuid.v5(bcn.uuid.url, "bcn:" .. self.agent.id .. ":" .. kind .. ":" .. id)
-end
-
-local function same(a, b)
-	if type(a) ~= "table" or type(b) ~= "table" then
-		return a == b
-	end
-	for k, v in pairs(a) do
-		if not same(v, b[k]) then
-			return false
-		end
-	end
-	for k in pairs(b) do
-		if a[k] == nil then
-			return false
-		end
-	end
-	return true
-end
-
-local function options(provider)
-	local out = {}
-	for k, v in pairs(provider) do
-		if k ~= "kind" then
-			out[k] = v
-		end
-	end
-	return out
 end
 
 -- apply runs the channels providers names, as 0.3's registry: each provider is
@@ -539,8 +496,8 @@ function Channels:flush_buffered(connection)
 	end)
 end
 
-local function accept_inbound(self, inbound, connection)
-	local ok, err = pcall(self.accept, self, inbound, connection)
+local function accept_inbound(self, inbound, connection, sk)
+	local ok, err = pcall(self.accept, self, inbound, connection, sk)
 	self.pending = self.pending - 1
 	if not ok then
 		bcn.log.error("agent could not accept inbound message: %s", tostring(err))
@@ -551,12 +508,14 @@ function Channels:dispatch_inbound(connection, inbound)
 	inbound.channel_session_id = self:local_id("channel-session", inbound.channel_session_id)
 	inbound.thread_id = self:local_id("bcn-session", inbound.thread_id)
 	self.pending = self.pending + 1
-	local q = self.ingress[inbound.thread_id]
+	local sk = scope_mod.key(inbound.channel_metadata)
+	local ik = scope_mod.scoped(sk, inbound.thread_id)
+	local q = self.ingress[ik]
 	if q == nil then
 		q = bcn.newqueue()
-		self.ingress[inbound.thread_id] = q
+		self.ingress[ik] = q
 	end
-	q(accept_inbound, self, inbound, connection)
+	q(accept_inbound, self, inbound, connection, sk)
 end
 
 local function delivered(message)
@@ -565,9 +524,10 @@ end
 
 -- accept is loop.py's: record the message, keep a conversation not let in from
 -- reaching the runtime, fetch the attachments of one let in, then wake.
-function Channels:accept(inbound, connection)
+function Channels:accept(inbound, connection, sk)
 	local identity = connection.identity
-	local scope = inbound.channel_metadata
+	local scope
+	scope, sk = self:intern_scope(inbound.channel_metadata, sk)
 	bcn.audit.publish("channel.received", {
 		agent_id = self.agent.id, channel = connection.kind, connection = connection.key,
 		target_kind = inbound.target.kind, thread_id = inbound.thread_id, message_id = inbound.id,
@@ -627,9 +587,9 @@ function Channels:accept(inbound, connection)
 	}
 	connection.received_at_ms = message.received_at_ms
 	local thread = bcn.actor.thread(message.thread_id)
-	local recorded = bcn.queue(thread)(self.record, self, scope, message)
+	local recorded = bcn.queue(scope_mod.scoped(sk, thread))(self.record, self, scope, message)
 	if recorded ~= nil then
-		self:remember_scope(thread, scope)
+		self:remember_scope(thread, scope, sk)
 	end
 	if recorded == nil or not recorded.message_created then
 		return
@@ -655,7 +615,7 @@ function Channels:accept(inbound, connection)
 	end
 	self:download(scope, message, inbound, connection)
 	if message.notifies_runtime then
-		self.wake(message, connection, nil, scope)
+		self.wake(message, connection, nil, scope, sk)
 	end
 end
 

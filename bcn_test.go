@@ -2,15 +2,33 @@ package bcn
 
 import (
 	"context"
+	"encoding/json/v2"
+	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
 	"uuid"
+
+	"github.com/yuchanns/bazaar-compute-node/internal/dbtest"
+	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
 )
 
+func testHome(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "bcn-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 func TestNodeAnswersAfterStart(t *testing.T) {
-	node, err := New()
+	node, err := New(WithHome(testHome(t)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +57,7 @@ func TestNodeAnswersAfterStart(t *testing.T) {
 }
 
 func TestNodeCloseWithoutRun(t *testing.T) {
-	node, err := New()
+	node, err := New(WithHome(testHome(t)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,5 +269,125 @@ bcn.start({
 		if got := len(auditLog.byName(event)); got != 1 {
 			t.Fatalf("%s = %d, want 1", event, got)
 		}
+	}
+}
+
+func TestNodeClosePropagatesQuitFailure(t *testing.T) {
+	node, err := New(WithHome(testHome(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() { _ = node.Run(ctx) }()
+
+	waitFor(t, func() bool {
+		c, done := context.WithTimeout(t.Context(), time.Second)
+		defer done()
+		res, err := node.sn.Call(c, ".bcn", "ping")
+		return err == nil && len(res) == 1 && res[0] == "pong"
+	})
+
+	// Stop .bcn ahead of Node.Close so graceful quit fails inside Close.
+	qCtx, qCancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer qCancel()
+	if _, err := node.sn.Call(qCtx, ".bcn", "quit"); err != nil {
+		t.Fatalf("pre-quit .bcn: %v", err)
+	}
+	err = node.Close()
+	if err == nil || !strings.Contains(err.Error(), "graceful quit failed") {
+		t.Fatalf("node.Close err = %v, want graceful quit failure", err)
+	}
+}
+
+func TestDefaultHomeUsesUserHomeDirAndInjectsBCC(t *testing.T) {
+	fakeUserHome := testHome(t)
+	t.Setenv("HOME", fakeUserHome)
+	t.Setenv("USERPROFILE", fakeUserHome)
+	wantHome := filepath.Join(fakeUserHome, ".bcn")
+	wantEndpoint := ipc.Endpoint(wantHome)
+
+	storeDB, dialect := dbtest.Open(t, dbtest.Schemas{SQLite: v03SQLite, Postgres: v03Postgres, MySQL: v03MySQL})
+	agentID := uuid.NewV7().String()
+	wantWS := filepath.Join(wantHome, "workspaces", agentID)
+	cfgTOML := fmt.Sprintf(`version = "6"
+
+[[agents]]
+id = %q
+name = "DefaultHomeBot"
+mode = "session"
+
+[[agents.channel]]
+kind = "telegram"
+
+[[agents.harness]]
+kind = "codex"
+`, agentID)
+
+	ch := newBCCTestChannel("bot-defhome")
+	h := newTestHarness()
+	// Omit WithHome so New must resolve ~/.bcn via os.UserHomeDir and wire IPC + BCC + workspaces.
+	node, err := New(
+		WithConfigSource(&memory{data: []byte(cfgTOML)}),
+		WithDatabase(&flakyResolver{db: storeDB}, dialect),
+		WithPlugin(ch.plugin("telegram")),
+		WithPlugin(h.plugin("codex")),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(func() { cancel(); _ = node.Close() })
+	go func() { _ = node.Run(ctx) }()
+
+	// IPC endpoint must be live at ~/.bcn/bcn.sock (or Windows named pipe) and resolve agent workspace under ~/.bcn/workspaces.
+	var listRes any
+	waitFor(t, func() bool {
+		var callErr error
+		listRes, callErr = remote(wantEndpoint, "agent-configuration", "list")
+		return callErr == nil
+	})
+	rawList, err := json.Marshal(listRes)
+	if err != nil {
+		t.Fatalf("marshal list: %v", err)
+	}
+	var agents []struct {
+		ID        string `json:"id"`
+		Workspace string `json:"workspace"`
+	}
+	if err := json.Unmarshal(rawList, &agents); err != nil {
+		t.Fatalf("unmarshal agent list %q: %v", rawList, err)
+	}
+	if len(agents) != 1 || agents[0].ID != agentID || agents[0].Workspace != wantWS {
+		t.Fatalf("agents = %+v, want workspace %q", agents, wantWS)
+	}
+
+	// Bring in one approved message and verify harness session receives BCN_ENDPOINT and working bcc shim.
+	waitFor(t, ch.ready)
+	now := time.Now().UnixMilli()
+	ch.bring(t, map[string]any{
+		"id": uuid.NewV7().String(), "provider_message_id": "dh-1", "channel_session_id": "dm-dh", "thread_id": "dm-dh",
+		"target":              map[string]any{"kind": "dm", "thread_id": "dm:dh"},
+		"target_presentation": map[string]any{"handle": "alice"},
+		"sender":              map[string]any{"id": "u1", "name": "alice", "kind": "human"},
+		"body":                "hello default home", "occurred_at_ms": now, "received_at_ms": now,
+		"attachments":         []any{}, "metadata": map[string]any{"review": "approved"},
+	})
+	waitForTimeout(t, 15*time.Second, func() bool { return h.turnsFinished() >= 1 })
+
+	h.mu.Lock()
+	if len(h.sessions) == 0 {
+		h.mu.Unlock()
+		t.Fatal("expected harness session to start")
+	}
+	sessEnv := h.sessions[0].Environment
+	h.mu.Unlock()
+
+	if sessEnv["BCN_ENDPOINT"] != wantEndpoint {
+		t.Fatalf("BCN_ENDPOINT = %q, want %q", sessEnv["BCN_ENDPOINT"], wantEndpoint)
+	}
+	out, errOut, code := runShim(t, wantWS, sessEnv, "", "message", "check")
+	if code != 0 || errOut != "" || !strings.Contains(out, "hello default home") {
+		t.Fatalf("bcc message check via default home failed: code=%d out=%q err=%q", code, out, errOut)
 	}
 }

@@ -336,3 +336,65 @@ func TestReminderCLIRequestPayloads(t *testing.T) {
 		t.Fatalf("bad delay-seconds = %+v, want exit 2", bad)
 	}
 }
+
+func TestReconcileAttachments(t *testing.T) {
+	ws := t.TempDir()
+	root := filepath.Join(ws, "attachments")
+	if err := os.MkdirAll(filepath.Join(root, "nested-dir"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	keepUUID := "01950123-4567-789a-bcde-000000000001.png"
+	orphanUUID := "01950123-4567-789a-bcde-000000000002.pdf"
+	orphanNoExt := "01950123-4567-789a-bcde-000000000003"
+	partFile := ".bcn-staging-123.part"
+	userFile := "notes.txt"
+	for _, name := range []string{keepUUID, orphanUUID, orphanNoExt, partFile, userFile} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte("data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	symlinkName := "01950123-4567-789a-bcde-000000000004.txt"
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink(filepath.Join(root, userFile), filepath.Join(root, symlinkName)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := ReconcileAttachments(ws, []string{"attachments/" + keepUUID}); err != nil {
+		t.Fatal(err)
+	}
+
+	mustExist := []string{keepUUID, userFile, "nested-dir"}
+	if runtime.GOOS != "windows" {
+		mustExist = append(mustExist, symlinkName)
+	}
+	for _, name := range mustExist {
+		if _, err := os.Lstat(filepath.Join(root, name)); err != nil {
+			t.Fatalf("expected %s to remain after reconcile: %v", name, err)
+		}
+	}
+	for _, name := range []string{orphanUUID, orphanNoExt, partFile} {
+		if _, err := os.Lstat(filepath.Join(root, name)); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be deleted by reconcile, err=%v", name, err)
+		}
+	}
+
+	// Reject a symlinked attachments directory without deleting files in its target.
+	if runtime.GOOS != "windows" {
+		extDir := t.TempDir()
+		extFile := filepath.Join(extDir, orphanUUID)
+		if err := os.WriteFile(extFile, []byte("keep-external"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		symWS := t.TempDir()
+		if err := os.Symlink(extDir, filepath.Join(symWS, "attachments")); err != nil {
+			t.Fatal(err)
+		}
+		if err := ReconcileAttachments(symWS, nil); err == nil {
+			t.Fatal("expected ReconcileAttachments to reject symlinked attachments directory")
+		}
+		if _, err := os.Lstat(extFile); err != nil {
+			t.Fatalf("external file behind symlinked attachments dir was touched: %v", err)
+		}
+	}
+}

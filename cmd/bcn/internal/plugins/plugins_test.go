@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	bcn "github.com/yuchanns/bazaar-compute-node"
@@ -248,5 +249,82 @@ func TestRemoveRetainsArchiveUntilPrune(t *testing.T) {
 	}
 	if _, err := os.Stat(store.dir("echo")); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("dir after Prune = %v, want ErrNotExist", err)
+	}
+}
+
+func TestStorePrunePreservesActiveStageAndConcurrentMutations(t *testing.T) {
+	store := Store{Dir: t.TempDir()}
+	files := map[string]string{
+		"plugin.toml": manifest("1.0.0", "permissions = { network = [\"example.com\"] }\n"),
+		"main.lua":    "return",
+	}
+
+	// Stage an active package and create an abandoned unlocked staging file alongside it.
+	active, err := open(t, store, files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Discard(active)
+	staleZip := filepath.Join(store.Dir, ".staging", "abandoned.zip")
+	if err := os.WriteFile(staleZip, []byte("junk"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(staleZip+".lock", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.Prune(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(staleZip); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("abandoned staging file should be removed by Prune, err=%v", err)
+	}
+	if _, err := os.Stat(active.path); err != nil {
+		t.Fatalf("active locked staging file was removed by Prune: %v", err)
+	}
+	if _, err := store.Install(active, "local", true); err != nil {
+		t.Fatalf("Install active stage after Prune: %v", err)
+	}
+
+	// Concurrent Install and Prune mutations must serialize cleanly without colliding on
+	// receipt temp files or deleting actively staged packages.
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for i := range 8 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for range 4 {
+				if idx%2 == 0 {
+					pkg, err := store.Stage(bytes.NewReader(zipped(t, files)))
+					if err != nil {
+						errs <- err
+						return
+					}
+					if _, err := store.Install(pkg, "local", true); err != nil {
+						errs <- err
+						return
+					}
+				} else {
+					if err := store.Prune(); err != nil {
+						errs <- err
+						return
+					}
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent store mutation failed: %v", err)
+	}
+
+	list, err := store.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 || list[0].Package.Manifest.Name != "echo" {
+		t.Fatalf("List after concurrent mutations = %+v", list)
 	}
 }

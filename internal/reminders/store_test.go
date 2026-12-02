@@ -147,9 +147,15 @@ func TestStoreLifecycleAndMultiAgentFrontier(t *testing.T) {
 	})
 
 	// Materialize one-time reminder A atomically with a system message.
-	firedA, err := remA.RecordFire(5000, 5050, nil)
-	if err != nil {
-		t.Fatalf("RecordFire: %v", err)
+	firedA := remA
+	firedA.State = StateFired
+	firedA.NextFireAtMs = nil
+	firedA.Revision = remA.Revision + 1
+	firedA.LastOccurrenceNo = remA.LastOccurrenceNo + 1
+	firedA.UpdatedAtMs = 5050
+	firedA.LastFiredAtMs = intPtr(5050)
+	if err := firedA.Validate(); err != nil {
+		t.Fatalf("firedA.Validate: %v", err)
 	}
 	bodyA, err := RenderFireBody(firedA.ReminderID, firedA.Title, nil, "dm:sess-a", nil)
 	if err != nil {
@@ -196,12 +202,14 @@ func TestStoreLifecycleAndMultiAgentFrontier(t *testing.T) {
 		return nil
 	})
 
-	// Snooze fired reminder A back to scheduled, then update title, then cancel.
+	// Persist fired -> scheduled -> renamed -> canceled transitions via SaveReminderTransition.
 	f.tx("agent-a", func(s *Store, _ *messages.Store) error {
-		snoozed, err := firedA.Snooze(60_000, 6000)
-		if err != nil {
-			return err
-		}
+		snoozed := firedA
+		snoozed.State = StateScheduled
+		snoozed.NextFireAtMs = intPtr(66_000)
+		snoozed.Revision = firedA.Revision + 1
+		snoozed.UpdatedAtMs = 6000
+		snoozed.CanceledAtMs = nil
 		saved, err := s.SaveReminderTransition(firedA.Revision, snoozed)
 		if err != nil {
 			return err
@@ -209,25 +217,27 @@ func TestStoreLifecycleAndMultiAgentFrontier(t *testing.T) {
 		if saved.State != StateScheduled || *saved.NextFireAtMs != 66_000 {
 			t.Fatalf("snoozed = %+v", saved)
 		}
-		renamed, err := saved.UpdateTitle("Renamed task", 6100)
-		if err != nil {
-			return err
-		}
+		renamed := saved
+		renamed.Title = "Renamed task"
+		renamed.Revision = saved.Revision + 1
+		renamed.UpdatedAtMs = 6100
 		saved, err = s.SaveReminderTransition(saved.Revision, renamed)
 		if err != nil {
 			return err
 		}
-		canceled, err := saved.Cancel(6200)
-		if err != nil {
-			return err
-		}
+		canceled := saved
+		canceled.State = StateCanceled
+		canceled.NextFireAtMs = nil
+		canceled.Revision = saved.Revision + 1
+		canceled.UpdatedAtMs = 6200
+		canceled.CanceledAtMs = intPtr(6200)
 		saved, err = s.SaveReminderTransition(saved.Revision, canceled)
 		if err != nil {
 			return err
 		}
-		// Canceled reminder cannot transition further.
-		if _, err := saved.Snooze(60_000, 6300); err == nil {
-			t.Fatal("expected canceled snooze to fail")
+		// Stale revision must be rejected by SaveReminderTransition.
+		if _, err := s.SaveReminderTransition(saved.Revision-1, canceled); err == nil {
+			t.Fatal("expected stale transition revision to fail")
 		}
 		listed, err := s.ListReminders("thread-a", []string{StateCanceled})
 		if err != nil || len(listed) != 1 || listed[0].Title != "Renamed task" {

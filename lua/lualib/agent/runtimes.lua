@@ -3,42 +3,11 @@
 -- and graceful retirement. Translated from 0.3's agent harness_lifespan and loop.py's
 -- Runtime / select.
 local bcn = require "bcn"
+local provider_util = require "agent.provider"
+
+local handle, same, extract_options = provider_util.handle, provider_util.same, provider_util.options
 
 local runtimes = {}
-
-local function handle(address)
-	if type(address) == "string" then
-		return tonumber(address:sub(2), 16)
-	end
-	return address
-end
-
-local function same(a, b)
-	if type(a) ~= "table" or type(b) ~= "table" then
-		return a == b
-	end
-	for k, v in pairs(a) do
-		if not same(v, b[k]) then
-			return false
-		end
-	end
-	for k in pairs(b) do
-		if a[k] == nil then
-			return false
-		end
-	end
-	return true
-end
-
-local function extract_options(provider)
-	local out = {}
-	for k, v in pairs(provider) do
-		if k ~= "kind" then
-			out[k] = v
-		end
-	end
-	return out
-end
 
 local Runtimes = {}
 Runtimes.__index = Runtimes

@@ -26,18 +26,26 @@ function io.call(op, ...)
 	return unwrap(spacenet.call(".io", "lua", op, ...))
 end
 
+-- io.send(op, ...) sends a non-yielding fire-and-forget .io operation (safe in __gc).
+function io.send(op, ...)
+	spacenet.send(".io", "lua", op, ...)
+end
+
 -- io.open(op, ...) opens a handle and starts queueing its events.
+-- Native .io handlers always enqueue the open reply onto this actor's FIFO mailbox before
+-- spawning any event-producing goroutine, and SpaceNet resumes io.call synchronously on
+-- PTYPE_RESPONSE before dispatching later mailbox events, so handles[id] is always
+-- registered before any event for id can arrive.
 function io.open(op, ...)
 	local id = io.call(op, ...)
-	handles[id] = handles[id] or { queues = {}, waiting = {} }
+	handles[id] = { queues = {}, waiting = {} }
 	return id
 end
 
 function io.event(id, kind, ...)
 	local h = handles[id]
 	if not h then
-		h = { queues = {}, waiting = {} }
-		handles[id] = h
+		return
 	end
 	local q = h.queues[kind]
 	if not q then
@@ -79,11 +87,15 @@ spacenet.register_protocol {
 	end,
 }
 
--- io.next(id, kind) waits for the next event of kind on id and returns its values.
+-- io.next(id, kind) waits for the next event of kind on id and returns its values,
+-- or nil once the handle has been forgotten.
 function io.next(id, kind)
-	local h = handles[id]
 	local co = coroutine.running()
 	while true do
+		local h = handles[id]
+		if not h then
+			return nil
+		end
 		local q = h.queues[kind]
 		if q and q.head <= q.tail then
 			local head = q.head
@@ -133,12 +145,25 @@ end
 
 -- io.peek(id, kind) reports whether an event of kind is waiting on id.
 function io.peek(id, kind)
-	local q = handles[id].queues[kind]
+	local h = handles[id]
+	if not h then
+		return false
+	end
+	local q = h.queues[kind]
 	return q ~= nil and q.head <= q.tail
 end
 
+-- io.forget(id) releases all queued events for id, wakes any waiting coroutines,
+-- and prevents late events from recreating an entry.
 function io.forget(id)
+	local h = handles[id]
 	handles[id] = nil
+	if h then
+		for kind, co in pairs(h.waiting) do
+			h.waiting[kind] = nil
+			spacenet.wakeup(co)
+		end
+	end
 end
 
 return io

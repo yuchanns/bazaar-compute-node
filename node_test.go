@@ -431,5 +431,153 @@ func TestRemoteKwargsIntegerOptionsAndEditRevision(t *testing.T) {
 	}
 }
 
+func TestActivityAgentsEmptyMapAndStructuredRemoteErrors(t *testing.T) {
+	ch := newBCCTestChannel("bot-empty-act")
+	h := newTestHarness()
+	socket, _, _ := startNode(t, &memory{},
+		WithPlugin(ch.plugin("telegram")),
+		WithPlugin(h.plugin("codex")),
+	)
+
+	// With zero configured agents, agent-activity.agents must encode as JSON object {} (map[string]any), never [].
+	res, err := remote(socket, "agent-activity", "agents")
+	if err != nil {
+		t.Fatalf("agent-activity.agents (empty): %v", err)
+	}
+	agentsMap, ok := res.(map[string]any)
+	if !ok || len(agentsMap) != 0 {
+		t.Fatalf("agent-activity.agents (empty) = %#v (%T), want empty map[string]any", res, res)
+	}
+
+	// Add an agent with no active channels/harnesses/turns and verify array fields stay JSON arrays [].
+	if _, err := remote(socket, "agent-configuration", "add", map[string]any{
+		"name": "empty-arrays-bot", "mode": "session",
+		"channel": []any{map[string]any{"kind": "telegram"}},
+		"harness": []any{map[string]any{"kind": "codex"}},
+	}); err != nil {
+		t.Fatalf("add agent: %v", err)
+	}
+	id := agentIDFor(t, socket)
+	res, err = remote(socket, "agent-activity", "agents")
+	if err != nil {
+		t.Fatalf("agent-activity.agents (populated): %v", err)
+	}
+	agentsMap, ok = res.(map[string]any)
+	if !ok {
+		t.Fatalf("agent-activity.agents = %#v (%T), want map[string]any", res, res)
+	}
+	snap, ok := agentsMap[id].(map[string]any)
+	if !ok {
+		t.Fatalf("missing snapshot for %s in %#v", id, agentsMap)
+	}
+	for _, field := range []string{"turns", "channels", "runtimes"} {
+		if _, isSlice := snap[field].([]any); !isSlice {
+			t.Fatalf("activity snapshot.%s = %#v (%T), want []any", field, snap[field], snap[field])
+		}
+	}
+
+	// Empty pending_contacts must remain a JSON array []any, not {}.
+	pending, err := remote(socket, "collaboration", "pending_contacts", id)
+	if err != nil {
+		t.Fatalf("pending_contacts: %v", err)
+	}
+	if list, ok := pending.([]any); !ok || len(list) != 0 {
+		t.Fatalf("pending_contacts = %#v (%T), want empty []any", pending, pending)
+	}
+
+	// Supervisor remote errors must preserve structured error codes in ipc.RemoteError.Type.
+	_, err = remote(socket, "agent-configuration", "remove", "does-not-exist")
+	var remErr *ipc.RemoteError
+	if !errors.As(err, &remErr) || remErr.Type != "CONFIG_ERROR" {
+		t.Fatalf("remove nonexistent err = %#v, want RemoteError{Type: CONFIG_ERROR}", err)
+	}
+	_, err = remote(socket, "collaboration", "review_contact", "does-not-exist", "approved")
+	if !errors.As(err, &remErr) || remErr.Type != "NOT_FOUND" {
+		t.Fatalf("review nonexistent err = %#v, want RemoteError{Type: NOT_FOUND}", err)
+	}
+	_, err = remote(socket, "conversation", "conversations", 12345)
+	if !errors.As(err, &remErr) || remErr.Type != "INVALID_ARGUMENTS" {
+		t.Fatalf("invalid conversation.conversations err = %#v, want RemoteError{Type: INVALID_ARGUMENTS}", err)
+	}
+}
+
+func TestMessagesAndReminderIPCRequestsPreserveEmptyArrays(t *testing.T) {
+	ch := newBCCTestChannel("bot-ipc-arrays")
+	h := newTestHarness()
+	socket, node, _ := startNode(t, &memory{},
+		WithPlugin(ch.plugin("telegram")),
+		WithPlugin(h.plugin("codex")),
+	)
+	if _, err := remote(socket, "agent-configuration", "add", map[string]any{
+		"name":    "ipc-empty-arrays",
+		"mode":    "dangerous_individual",
+		"channel": []any{map[string]any{"kind": "telegram"}},
+		"harness": []any{map[string]any{"kind": "codex"}},
+	}); err != nil {
+		t.Fatalf("add agent: %v", err)
+	}
+	id := agentIDFor(t, socket)
+	if _, err := nodeCall(t, node, ".agent."+id, "bind_session", "agent:"+id, map[string]any{
+		"session_id": "sess-empty-arrays",
+		"capability": "cap-empty-arrays",
+	}); err != nil {
+		t.Fatalf("bind_session: %v", err)
+	}
+
+	req := func(resource, command string, extra map[string]any) map[string]any {
+		t.Helper()
+		payload := map[string]any{
+			"kind":               "command",
+			"resource":           resource,
+			"command":            command,
+			"agent_id":           id,
+			"actor_id":           id,
+			"runtime_session_id": "sess-empty-arrays",
+			"session_capability": "cap-empty-arrays",
+		}
+		for k, v := range extra {
+			payload[k] = v
+		}
+		svc := "messages"
+		if resource == "reminder" {
+			svc = "reminder"
+		}
+		res, err := remote(socket, svc, "request", payload)
+		if err != nil {
+			t.Fatalf("%s.%s IPC error: %v", resource, command, err)
+		}
+		env, ok := res.(map[string]any)
+		if !ok || env["ok"] != true {
+			t.Fatalf("%s.%s response = %#v, want ok=true", resource, command, res)
+		}
+		body, ok := env["result"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s.%s result = %#v (%T), want object", resource, command, env["result"], env["result"])
+		}
+		return body
+	}
+
+	assertEmptyArray := func(label string, v any) {
+		t.Helper()
+		list, ok := v.([]any)
+		if !ok || len(list) != 0 {
+			t.Fatalf("%s = %#v (%T), want empty []any", label, v, v)
+		}
+	}
+
+	checkRes := req("message", "check", nil)
+	assertEmptyArray("message.check.messages", checkRes["messages"])
+	assertEmptyArray("message.check.referenced_messages", checkRes["referenced_messages"])
+
+	inboxRes := req("inbox", "check", nil)
+	assertEmptyArray("inbox.check.targets", inboxRes["targets"])
+
+	searchRes := req("message", "search", map[string]any{"query": "nothing-matches"})
+	assertEmptyArray("message.search.messages", searchRes["messages"])
+
+	remRes := req("reminder", "list", nil)
+	assertEmptyArray("reminder.list.reminders", remRes["reminders"])
+}
+
 func strp(s string) *string { return &s }
 func intp(i int64) *int64   { return &i }

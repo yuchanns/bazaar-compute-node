@@ -11,15 +11,18 @@ import (
 	"os"
 	"path"
 	"strings"
+
+	"github.com/gofrs/flock"
 )
 
 // Package is a plugin.zip on disk. Its files are read from the archive when they are
 // opened, so neither the archive nor its files are held in memory.
 type Package struct {
-	Manifest Manifest
-	Files    fs.FS
-	SHA256   string
-	path     string
+	Manifest  Manifest
+	Files     fs.FS
+	SHA256    string
+	path      string
+	stageLock *flock.Flock
 }
 
 // OpenFile reads the plugin.zip at file: plugin.toml at its root, its main file

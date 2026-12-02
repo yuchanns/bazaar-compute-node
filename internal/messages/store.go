@@ -183,6 +183,10 @@ func (s *Store) SaveChannelSession(c ChannelSession) error {
 	if err != nil {
 		return err
 	}
+	encodedMeta, err := encodeMetadata(c.Metadata)
+	if err != nil {
+		return err
+	}
 	if !ok {
 		if dup, found, err := s.FindChannelSession(c.Channel, c.ChannelIdentity, c.ProviderThreadID); err != nil {
 			return err
@@ -193,7 +197,7 @@ func (s *Store) SaveChannelSession(c ChannelSession) error {
 			following, review, provider_identity_ref_json, target_display_name, target_handle, target_handle_key,
 			created_at_ms, updated_at_ms, last_inbound_at_ms, last_outbound_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			s.agent, c.ID, c.Channel, c.ChannelIdentity, c.ProviderThreadID, c.TargetKind, boolInt(c.Following), c.Review,
-			encodeMetadata(c.Metadata), c.TargetDisplayName, c.TargetHandle, c.TargetHandleKey,
+			encodedMeta, c.TargetDisplayName, c.TargetHandle, c.TargetHandleKey,
 			c.CreatedAtMs, c.UpdatedAtMs, c.LastInboundAtMs, c.LastOutboundAtMs)
 	}
 	if existing.Channel != c.Channel || !samePtr(existing.ChannelIdentity, c.ChannelIdentity) ||
@@ -207,7 +211,7 @@ func (s *Store) SaveChannelSession(c ChannelSession) error {
 		last_inbound_at_ms = ?, last_outbound_at_ms = ?, provider_identity_ref_json = ?, target_display_name = ?,
 		target_handle = ?, target_handle_key = ? WHERE id = ?`,
 		c.TargetKind, boolInt(c.Following), c.Review, c.UpdatedAtMs, c.LastInboundAtMs, c.LastOutboundAtMs,
-		encodeMetadata(c.Metadata), c.TargetDisplayName, c.TargetHandle, c.TargetHandleKey, c.ID)
+		encodedMeta, c.TargetDisplayName, c.TargetHandle, c.TargetHandleKey, c.ID)
 }
 
 func samePtr[T comparable](a, b *T) bool {
@@ -227,6 +231,10 @@ func (s *Store) SaveThread(t Thread) error {
 	if err != nil {
 		return err
 	}
+	encodedMeta, err := encodeMetadata(t.Metadata)
+	if err != nil {
+		return err
+	}
 	if !ok {
 		if dup, found, err := s.FindThread(t.ChannelSessionID); err != nil {
 			return err
@@ -235,7 +243,7 @@ func (s *Store) SaveThread(t Thread) error {
 		}
 		return s.exec(`INSERT INTO threads (agent_id, id, channel_session_id, workspace_id, created_at_ms, updated_at_ms,
 			last_activity_at_ms, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			s.agent, t.ID, t.ChannelSessionID, t.WorkspaceID, t.CreatedAtMs, t.UpdatedAtMs, t.LastActivityAtMs, encodeMetadata(t.Metadata))
+			s.agent, t.ID, t.ChannelSessionID, t.WorkspaceID, t.CreatedAtMs, t.UpdatedAtMs, t.LastActivityAtMs, encodedMeta)
 	}
 	if existing.ChannelSessionID != t.ChannelSessionID || existing.WorkspaceID != t.WorkspaceID || existing.CreatedAtMs != t.CreatedAtMs {
 		return errorf("bcn session binding cannot change")
@@ -244,7 +252,7 @@ func (s *Store) SaveThread(t Thread) error {
 		return errorf("session updated_at_ms cannot move backwards")
 	}
 	return s.exec(`UPDATE threads SET updated_at_ms = ?, last_activity_at_ms = ?, metadata_json = ? WHERE id = ?`,
-		t.UpdatedAtMs, t.LastActivityAtMs, encodeMetadata(t.Metadata), t.ID)
+		t.UpdatedAtMs, t.LastActivityAtMs, encodedMeta, t.ID)
 }
 
 // filter is 0.3's _message_filters.
@@ -318,7 +326,11 @@ func (s *Store) ListThreadIDs(thread *actor.Thread) ([]actor.Thread, error) {
 		query, args = query+` AND thread.id = ?`, append(args, *thread)
 	}
 	rows, err := s.query(query+` ORDER BY thread.id`, args...)
-	return all(rows, err, func(r scanner) (actor.Thread, error) { var id string; return actor.Thread(id), r.Scan(&id) })
+	return all(rows, err, func(r scanner) (actor.Thread, error) {
+		var id string
+		err := r.Scan(&id)
+		return actor.Thread(id), err
+	})
 }
 
 // messagesFromRows loads inbound attachments for rows, as 0.3's messages_from_rows.

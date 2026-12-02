@@ -96,7 +96,7 @@ func (handlerFunc) Close() error { return nil }
 
 func pluginNode(t *testing.T, plugins ...Plugin) *Node {
 	t.Helper()
-	node, err := New(WithPlugin(plugins...))
+	node, err := New(WithHome(testHome(t)), WithPlugin(plugins...))
 	if err != nil {
 		t.Fatal(err)
 	}

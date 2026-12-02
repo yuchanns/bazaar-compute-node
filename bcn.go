@@ -6,14 +6,17 @@ import (
 	"embed"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"io/fs"
 	"log/slog"
 	"maps"
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yuchanns/moelua"
@@ -61,8 +64,10 @@ func WithConfigSource(source ConfigSource) Option {
 	return func(c *config) { c.source = source }
 }
 
-// WithHome is the node's directory: it serves bcn and bcc on the endpoint home names,
-// home/bcn.sock, or a named pipe on Windows.
+// WithHome is the node's directory: it stores default agent workspaces under
+// home/workspaces and serves bcn and bcc on the endpoint home names (home/bcn.sock,
+// or a named pipe on Windows). When omitted or empty, New defaults to ~/.bcn via
+// os.UserHomeDir.
 func WithHome(home string) Option {
 	return func(c *config) { c.home = home }
 }
@@ -175,6 +180,7 @@ const (
 // Node is a running Bazaar Compute Node.
 type Node struct {
 	sn        *spacenet.Node
+	started   atomic.Bool
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -186,17 +192,19 @@ func New(opts ...Option) (*Node, error) {
 		opt(&cfg)
 	}
 	contribs, native := services(cfg.logger, cfg.background)
-	endpoint := ""
-	if cfg.home != "" {
-		endpoint = ipc.Endpoint(cfg.home)
+	home := strings.TrimSpace(cfg.home)
+	if home == "" {
+		dir, err := os.UserHomeDir()
+		if err != nil {
+			return nil, fmt.Errorf("bcn: resolve home directory: %w", err)
+		}
+		home = filepath.Join(dir, ".bcn")
 	}
+	endpoint := ipc.Endpoint(home)
+	workspaces := filepath.Join(home, "workspaces")
 	contribs = append(contribs, plugin.Contrib(cfg.plugins), hostio.Contrib(), bcc.Contrib(endpoint))
 	native = append(native, plugin.ServiceName, hostio.ServiceName, bcc.ServiceName)
 	dbEnabled := "off"
-	workspaces := ""
-	if cfg.home != "" {
-		workspaces = filepath.Join(cfg.home, "workspaces")
-	}
 	if cfg.resolver != nil {
 		ops := slices.Concat(messages.Ops, reminders.Ops, conversation.Ops(workspaces))
 		contribs = append(contribs, db.Contrib(cfg.resolver, cfg.dialect, ops))
@@ -213,19 +221,16 @@ func New(opts ...Option) (*Node, error) {
 		if err != nil {
 			return nil, err
 		}
-		contribs = append(contribs, nodeconfig.Contrib(cfg.source, initial, filepath.Join(cfg.home, "workspaces")))
+		contribs = append(contribs, nodeconfig.Contrib(cfg.source, initial, workspaces))
 		native, supervisor = append(native, nodeconfig.ServiceName), "on"
 	}
-	var ipcOpts []ipc.ServerOption
-	if cfg.home != "" {
-		ipcOpts = append(ipcOpts,
-			ipc.WithHTTP(func(invoke ipc.Invoke) http.Handler { return bcc.HTTPHandler(bcc.Invoker(invoke)) }),
-			ipc.WithInternalRemote("bcc", func(invoke ipc.Invoke) ipc.Handler {
-				return func(ctx context.Context, r ipc.Request) (any, error) {
-					return bcc.HandleRemote(ctx, r.Method, r.Args, bcc.Invoker(invoke))
-				}
-			}),
-		)
+	ipcOpts := []ipc.ServerOption{
+		ipc.WithHTTP(func(invoke ipc.Invoke) http.Handler { return bcc.HTTPHandler(bcc.Invoker(invoke)) }),
+		ipc.WithInternalRemote("bcc", func(invoke ipc.Invoke) ipc.Handler {
+			return func(ctx context.Context, r ipc.Request) (any, error) {
+				return bcc.HandleRemote(ctx, r.Method, r.Args, bcc.Invoker(invoke))
+			}
+		}),
 	}
 	contribs = append(contribs, ipc.Contrib(endpoint, route, cfg.remotes, ipcOpts...))
 	native = append(native, ipc.ServiceName)
@@ -314,6 +319,7 @@ func (n *Node) Run(ctx context.Context) error {
 	if err := n.sn.Start(); err != nil {
 		return err
 	}
+	n.started.Store(true)
 	<-ctx.Done()
 	return nil
 }
@@ -330,17 +336,35 @@ func (n *Node) Apply(ctx context.Context, plugins ...Plugin) error {
 
 // Close stops the node gracefully, waiting for services and plugins to finish
 // cleanup and flushing pending audit events before tearing down the runtime.
+// Any graceful-quit, audit-flush, or runtime-close error is returned.
 func (n *Node) Close() error {
 	n.closeOnce.Do(func() {
-		quitCtx, cancelQuit := context.WithTimeout(context.Background(), shutdownTimeout)
-		_, _ = n.sn.Call(quitCtx, ".bcn", "quit")
-		cancelQuit()
+		var errs []error
+		if n.started.Load() {
+			quitCtx, cancelQuit := context.WithTimeout(context.Background(), shutdownTimeout)
+			if _, err := n.sn.Call(quitCtx, ".bcn", "quit"); err != nil {
+				if errors.Is(err, context.DeadlineExceeded) {
+					errs = append(errs, fmt.Errorf("bcn: graceful quit timed out after %s: %w", shutdownTimeout, err))
+				} else {
+					errs = append(errs, fmt.Errorf("bcn: graceful quit failed: %w", err))
+				}
+			}
+			cancelQuit()
 
-		flushCtx, cancelFlush := context.WithTimeout(context.Background(), auditFlushTimeout)
-		_, _ = n.sn.Call(flushCtx, ".audit", "flush")
-		cancelFlush()
-
-		n.closeErr = n.sn.Close()
+			flushCtx, cancelFlush := context.WithTimeout(context.Background(), auditFlushTimeout)
+			if _, err := n.sn.Call(flushCtx, ".audit", "flush"); err != nil {
+				if errors.Is(err, context.DeadlineExceeded) {
+					errs = append(errs, fmt.Errorf("bcn: audit flush timed out after %s: %w", auditFlushTimeout, err))
+				} else {
+					errs = append(errs, fmt.Errorf("bcn: audit flush failed: %w", err))
+				}
+			}
+			cancelFlush()
+		}
+		if err := n.sn.Close(); err != nil {
+			errs = append(errs, err)
+		}
+		n.closeErr = errors.Join(errs...)
 	})
 	return n.closeErr
 }

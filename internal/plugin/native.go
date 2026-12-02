@@ -7,6 +7,8 @@ import (
 	"sync"
 
 	"github.com/yuchanns/spacenet/runtime"
+
+	"github.com/yuchanns/bazaar-compute-node/internal/lualib"
 )
 
 // native runs one instance of a Go plugin: calls reach its Handler in their own
@@ -163,44 +165,12 @@ func (n *native) Close(*runtime.Actor) {
 }
 
 // packable lets a Go plugin hand back the tables it was given: they arrive as
-// map[any]any, which SpaceNet packs once their keys are strings.
+// map[any]any, which SpaceNet packs once their keys are strings, while preserving
+// lualib.NullToken across the Go↔Lua transport boundary.
 func packable(values []any) []any {
 	out := make([]any, len(values))
 	for i, v := range values {
-		out[i] = packableValue(v)
+		out[i] = lualib.PackableValue(v)
 	}
 	return out
-}
-
-func packableValue(v any) any {
-	switch t := v.(type) {
-	case map[any]any:
-		// a Lua sequence comes back a list
-		list := make([]any, len(t))
-		for i := range list {
-			item, ok := t[int64(i+1)]
-			if !ok {
-				list = nil
-				break
-			}
-			list[i] = packableValue(item)
-		}
-		if list != nil && len(t) > 0 {
-			return list
-		}
-		m := make(map[string]any, len(t))
-		for k, item := range t {
-			m[fmt.Sprint(k)] = packableValue(item)
-		}
-		return m
-	case map[string]any:
-		m := make(map[string]any, len(t))
-		for k, item := range t {
-			m[k] = packableValue(item)
-		}
-		return m
-	case []any:
-		return packable(t)
-	}
-	return v
 }

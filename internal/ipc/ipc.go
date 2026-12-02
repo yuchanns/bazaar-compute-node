@@ -3,9 +3,7 @@
 package ipc
 
 import (
-	"bytes"
 	"context"
-	stdjson "encoding/json"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -76,45 +74,6 @@ func writeReply(w io.Writer, r reply) error {
 	}
 	_, err = w.Write(append(data, '\n'))
 	return err
-}
-
-// unmarshalJSON decodes a single JSON value while keeping numbers as json.Number so
-// integer values survive IPC decoding without float64 conversion or precision loss.
-func unmarshalJSON(data []byte, dst any) error {
-	dec := stdjson.NewDecoder(bytes.NewReader(data))
-	dec.UseNumber()
-	if err := dec.Decode(dst); err != nil {
-		return err
-	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		return errors.New("ipc: unexpected trailing data")
-	}
-	return nil
-}
-
-func normalizeJSONNumbers(v any) any {
-	switch x := v.(type) {
-	case stdjson.Number:
-		if i, err := x.Int64(); err == nil {
-			return i
-		}
-		if f, err := x.Float64(); err == nil {
-			return f
-		}
-		return x.String()
-	case []any:
-		for i, item := range x {
-			x[i] = normalizeJSONNumbers(item)
-		}
-		return x
-	case map[string]any:
-		for k, item := range x {
-			x[k] = normalizeJSONNumbers(item)
-		}
-		return x
-	}
-	return v
 }
 
 // Route names the service and command a request reaches.

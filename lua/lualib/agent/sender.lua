@@ -49,49 +49,6 @@ local function within_call(ms, on_late, late_ctx, fn, a1, a2, a3, a4)
 	return ok, v1, v2
 end
 
--- within runs fn(...) in its own coroutine and returns its pcall results, or false and
--- a timeout once ms have passed, as 0.3's wait_for on the timer.
-function sender.within(ms, fn, ...)
-	local args = select("#", ...) > 0 and table.pack(...) or nil
-	local done, waiting, timed_out, result = false, false, false, nil
-	local co = coroutine.running()
-	local deadline = bcn.timeout(ms, function()
-		if not done then
-			done, timed_out = true, true
-			if waiting then
-				waiting = false
-				bcn.wakeup(co)
-			end
-		end
-	end)
-	if not done then
-		bcn.fork(function()
-			local r
-			if args ~= nil then
-				r = table.pack(pcall(fn, table.unpack(args, 1, args.n)))
-			else
-				r = table.pack(pcall(fn))
-			end
-			if not done then
-				done, result = true, r
-				if waiting then
-					waiting = false
-					bcn.wakeup(co)
-				end
-			end
-		end)
-		if not done then
-			waiting = true
-			bcn.wait(co)
-		end
-	end
-	deadline.cancel()
-	if timed_out then
-		return false, "timeout"
-	end
-	return table.unpack(result, 1, result.n)
-end
-
 -- failure is 0.3's _error: what went wrong at phase, as an error detail.
 local function failure(cause, phase, delivery)
 	if cause == TIMEOUT then

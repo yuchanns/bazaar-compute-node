@@ -88,6 +88,14 @@ func classifyTable(s *moelua.State, tbl *moelua.Table) (fields []field, asArray 
 	if sequence && len(fields) > 0 && int64(len(fields)) == n {
 		return nil, true, n, nil
 	}
+	if len(fields) > 1 {
+		slices.SortFunc(fields, func(a, b field) int { return cmp.Compare(a.key, b.key) })
+		for i := 1; i < len(fields); i++ {
+			if fields[i].key == fields[i-1].key {
+				return nil, false, 0, fmt.Errorf("bcn.json.encode: duplicate object key %q", fields[i].key)
+			}
+		}
+	}
 	return fields, false, 0, nil
 }
 
@@ -109,7 +117,6 @@ func (j luaJSON) table(enc *jsontext.Encoder, tbl *moelua.Table) error {
 		}
 		return enc.WriteToken(jsontext.EndArray)
 	}
-	slices.SortFunc(fields, func(a, b field) int { return cmp.Compare(a.key, b.key) })
 	if err := enc.WriteToken(jsontext.BeginObject); err != nil {
 		return err
 	}

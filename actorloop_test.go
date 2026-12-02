@@ -3,7 +3,8 @@ package bcn
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
+	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -11,11 +12,13 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
 	"uuid"
 
+	"github.com/yuchanns/bazaar-compute-node/internal/actor"
 	"github.com/yuchanns/bazaar-compute-node/internal/dbtest"
 	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
 	"github.com/yuchanns/bazaar-compute-node/internal/messages"
@@ -651,13 +654,15 @@ func TestActorLoopMidTurnSteering(t *testing.T) {
 
 	h.mu.Lock()
 	steers := append([]string(nil), h.steers...)
-	turnCount := len(h.turns)
 	h.mu.Unlock()
 	if len(steers) != 1 || !strings.Contains(steers[0], midID1[:8]) || !strings.Contains(steers[0], midID2[:8]) || strings.HasSuffix(steers[0], "\n]") {
 		t.Fatalf("unexpected steer text: %q", steers)
 	}
 	// Steered message was consumed into the active turn, so no 2nd turn should start.
 	time.Sleep(150 * time.Millisecond)
+	h.mu.Lock()
+	turnCount := len(h.turns)
+	h.mu.Unlock()
 	if turnCount != 1 {
 		t.Fatalf("turnCount = %d, want 1", turnCount)
 	}
@@ -1375,15 +1380,13 @@ func TestActorLoopSandboxChangeCancelUnavailableRedactionAndScopePartition(t *te
 		firstStarted := make(chan struct{})
 		releaseFirst := make(chan struct{})
 		var mu sync.Mutex
-		turnScopes := []string{}
+		startedCount := 0
 		h.onStartTurn = func(h *testHarness, inst Instance, peer Peer, session, turn map[any]any, streamID string) (map[string]any, error) {
 			sid, _ := session["id"].(string)
 			tid, _ := turn["id"].(string)
 			mu.Lock()
-			turnIdx := len(turnScopes)
-			if len(h.turns) > 0 {
-				turnScopes = append(turnScopes, h.turns[len(h.turns)-1].Scope["tenant"])
-			}
+			turnIdx := startedCount
+			startedCount++
 			mu.Unlock()
 			go func() {
 				if turnIdx == 0 {
@@ -1482,16 +1485,367 @@ func TestActorLoopSandboxChangeCancelUnavailableRedactionAndScopePartition(t *te
 		turns := append([]recordedTurn(nil), h.turns...)
 		h.mu.Unlock()
 		sawAlpha, sawBeta := 0, 0
+		alphaSessions := map[string]bool{}
+		betaSessions := map[string]bool{}
 		for _, turn := range turns {
 			switch turn.Scope["tenant"] {
 			case "alpha":
 				sawAlpha++
+				alphaSessions[turn.SessionID] = true
 			case "beta":
 				sawBeta++
+				betaSessions[turn.SessionID] = true
 			}
 		}
 		if sawAlpha < 2 || sawBeta < 1 {
 			t.Fatalf("expected partitioned turns across alpha and beta scopes, got %+v", turns)
 		}
+		if len(alphaSessions) != 1 || len(betaSessions) != 1 {
+			t.Fatalf("expected one persistent session per scope: alpha=%v beta=%v", alphaSessions, betaSessions)
+		}
+		for sid := range alphaSessions {
+			if betaSessions[sid] {
+				t.Fatalf("alpha and beta scopes must not share runtime session %q", sid)
+			}
+		}
 	})
+}
+
+func TestMultiScopeSameThreadConcurrentSessionsAndBCC(t *testing.T) {
+	dbAlpha, dialect := dbtest.Open(t, dbtest.Schemas{SQLite: v03SQLite, Postgres: v03Postgres, MySQL: v03MySQL})
+	dbBeta, _ := dbtest.Open(t, dbtest.Schemas{SQLite: v03SQLite, Postgres: v03Postgres, MySQL: v03MySQL})
+	resolver := tenantResolver{dbs: map[string]*sql.DB{"alpha": dbAlpha, "beta": dbBeta}}
+
+	home, err := os.MkdirTemp("", "bcn-same-thread")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(home) })
+	ch := newBCCTestChannel("bot-shared")
+	h := newTestHarness()
+
+	bothStarted := make(chan struct{})
+	var startedCount atomic.Int32
+	var checkMu sync.Mutex
+	checkByTenant := map[string]string{}
+	sessionByTenant := map[string]string{}
+	capByTenant := map[string]string{}
+
+	h.onStartTurn = func(h *testHarness, inst Instance, peer Peer, session, turn map[any]any, streamID string) (map[string]any, error) {
+		sid, _ := session["id"].(string)
+		tid, _ := turn["id"].(string)
+		h.mu.Lock()
+		var env map[string]string
+		var tenant string
+		for _, s := range h.sessions {
+			if s.ID == sid {
+				env = s.Environment
+				tenant = s.Scope["tenant"]
+				break
+			}
+		}
+		h.mu.Unlock()
+		go func() {
+			target := ".agent." + inst.Agent
+			_ = peer.Send(target, "turn_event", streamID, map[string]any{
+				"session_id": sid, "turn_id": tid, "provider": "codex",
+				"payload": map[string]any{"type": "started", "event_name": "codex.turn.started"},
+			})
+			// Barrier: both scopes must be active simultaneously on the same thread_id!
+			if startedCount.Add(1) == 2 {
+				close(bothStarted)
+			}
+			select {
+			case <-bothStarted:
+			case <-time.After(10 * time.Second):
+				t.Errorf("tenant %s timed out waiting for concurrent peer turn", tenant)
+				return
+			}
+			out, errOut, code := runShim(t, inst.Workspace, env, "", "message", "check")
+			if code != 0 || errOut != "" {
+				t.Errorf("tenant %s bcc message check failed: code=%d out=%q err=%q", tenant, code, out, errOut)
+			}
+			_, sendErr, sendCode := runShim(t, inst.Workspace, env, "reply-for-"+tenant, "message", "send", "--target", "dm:@user")
+			if sendCode != 0 || sendErr != "" {
+				t.Errorf("tenant %s bcc message send failed: code=%d err=%q", tenant, sendCode, sendErr)
+			}
+			checkMu.Lock()
+			checkByTenant[tenant] = out
+			sessionByTenant[tenant] = sid
+			capByTenant[tenant] = env["BCN_COMMAND_CAPABILITY"]
+			checkMu.Unlock()
+
+			_ = peer.Send(target, "turn_event", streamID, map[string]any{
+				"session_id": sid, "turn_id": tid, "provider": "codex",
+				"payload": map[string]any{"type": "completed", "event_name": "codex.turn.completed"},
+			})
+			_ = peer.Send(target, "turn_event", streamID, nil)
+			h.mu.Lock()
+			h.turnsDone++
+			h.mu.Unlock()
+		}()
+		return map[string]any{"ok": true}, nil
+	}
+
+	node, err := New(
+		WithHome(home),
+		WithConfigSource(&memory{}),
+		WithDatabase(resolver, dialect),
+		WithBackgroundMetadata(func(string) []map[string]string {
+			return []map[string]string{{"tenant": "alpha"}, {"tenant": "beta"}}
+		}),
+		WithPlugin(ch.plugin("telegram")),
+		WithPlugin(h.plugin("codex")),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(func() { cancel(); _ = node.Close() })
+	go func() { _ = node.Run(ctx) }()
+	socket := ipc.Endpoint(home)
+	waitFor(t, func() bool { _, err := remote(socket, "agent-configuration", "list"); return err == nil })
+
+	if _, err := remote(socket, "agent-configuration", "add", map[string]any{
+		"name": "SameThreadMT", "mode": "session",
+		"channel": []any{map[string]any{"kind": "telegram"}},
+		"harness": []any{map[string]any{"kind": "codex"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, ch.ready)
+
+	now := time.Now().UnixMilli()
+	// Both tenants deliver to the exact same channel_session_id & thread_id ("shared-dm").
+	for _, tenant := range []string{"alpha", "beta"} {
+		ch.bring(t, map[string]any{
+			"id": uuid.NewV7().String(), "provider_message_id": "pm-" + tenant,
+			"channel_session_id": "shared-dm", "thread_id": "shared-dm",
+			"target":              map[string]any{"kind": "dm", "thread_id": "dm:shared"},
+			"target_presentation": map[string]any{"handle": "user"},
+			"sender":              map[string]any{"id": "u1", "name": "user", "kind": "human"},
+			"body":                "secret-for-" + tenant, "occurred_at_ms": now, "received_at_ms": now,
+			"attachments":         []any{}, "metadata": map[string]any{"review": "approved"},
+			"channel_metadata":    map[string]any{"tenant": tenant},
+		})
+	}
+
+	waitForTimeout(t, 15*time.Second, func() bool { return h.turnsFinished() >= 2 })
+
+	checkMu.Lock()
+	defer checkMu.Unlock()
+	if sessionByTenant["alpha"] == "" || sessionByTenant["beta"] == "" || sessionByTenant["alpha"] == sessionByTenant["beta"] {
+		t.Fatalf("expected distinct runtime sessions across scopes: %v", sessionByTenant)
+	}
+	if capByTenant["alpha"] == "" || capByTenant["beta"] == "" || capByTenant["alpha"] == capByTenant["beta"] {
+		t.Fatalf("expected distinct command capabilities across scopes: %v", capByTenant)
+	}
+	if !strings.Contains(checkByTenant["alpha"], "secret-for-alpha") || strings.Contains(checkByTenant["alpha"], "secret-for-beta") {
+		t.Fatalf("alpha check leaked cross-scope message: %q", checkByTenant["alpha"])
+	}
+	if !strings.Contains(checkByTenant["beta"], "secret-for-beta") || strings.Contains(checkByTenant["beta"], "secret-for-alpha") {
+		t.Fatalf("beta check leaked cross-scope message: %q", checkByTenant["beta"])
+	}
+
+	// Verify outbound replies were written strictly to their own tenant database.
+	var alphaOut, betaOut, crossA, crossB int
+	if err := dbAlpha.QueryRow(`SELECT COUNT(*) FROM messages WHERE direction = 'outbound' AND body = 'reply-for-alpha'`).Scan(&alphaOut); err != nil {
+		t.Fatal(err)
+	}
+	if err := dbBeta.QueryRow(`SELECT COUNT(*) FROM messages WHERE direction = 'outbound' AND body = 'reply-for-beta'`).Scan(&betaOut); err != nil {
+		t.Fatal(err)
+	}
+	if err := dbAlpha.QueryRow(`SELECT COUNT(*) FROM messages WHERE body = 'reply-for-beta'`).Scan(&crossA); err != nil {
+		t.Fatal(err)
+	}
+	if err := dbBeta.QueryRow(`SELECT COUNT(*) FROM messages WHERE body = 'reply-for-alpha'`).Scan(&crossB); err != nil {
+		t.Fatal(err)
+	}
+	if alphaOut != 1 || betaOut != 1 || crossA != 0 || crossB != 0 {
+		t.Fatalf("outbound isolation counts: alphaOut=%d betaOut=%d crossA=%d crossB=%d", alphaOut, betaOut, crossA, crossB)
+	}
+}
+
+type flakyResolver struct {
+	remaining atomic.Int32
+	db        *sql.DB
+}
+
+func (f *flakyResolver) Resolve(_ context.Context, _ map[string]string) (*sql.DB, error) {
+	if f.remaining.Add(-1) >= 0 {
+		return nil, errors.New("transient db unavailable")
+	}
+	return f.db, nil
+}
+
+func TestStartupUnreadRecoveryRetriesAfterTransientDBError(t *testing.T) {
+	storeDB, dialect := dbtest.Open(t, dbtest.Schemas{SQLite: v03SQLite, Postgres: v03Postgres, MySQL: v03MySQL})
+	home, err := os.MkdirTemp("", "bcn-recover-retry")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(home) })
+
+	agentID := uuid.NewV7().String()
+	ws := filepath.Join(home, "workspaces", agentID)
+	if err := os.MkdirAll(ws, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-seed one approved unread message in the database before the node boots.
+	tx, err := storeDB.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := messages.NewStore(t.Context(), tx, dialect, actor.Agent(agentID), "RecoverBot")
+	now := time.Now().UnixMilli()
+	if _, err := st.RecordInbound(messages.Message{
+		Direction: messages.Inbound, MessageID: uuid.NewV7().String(), ThreadID: "th-recover",
+		ChannelSessionID: "cs-recover", Target: "dm:cs-recover", Body: "wake me after db recovers",
+		MessageType: "text", TargetKind: messages.KindDM, Channel: strp("telegram"),
+		ChannelIdentity: strp("bot-rec"), ProviderThreadID: strp("dm:rec"),
+		ProviderMessageID: strp("pm-rec"), ReceivedAtMs: intp(now),
+		Sender: &messages.Sender{ID: strp("u1"), Name: strp("alice")},
+		NotifiesRuntime: true, Metadata: map[string]any{"sender_kind": messages.SenderHuman},
+	}, now, messages.ReviewApproved); err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgTOML := fmt.Sprintf(`version = "6"
+
+[[agents]]
+id = %q
+name = "RecoverBot"
+mode = "session"
+workspace = %q
+
+[[agents.channel]]
+kind = "telegram"
+
+[[agents.harness]]
+kind = "codex"
+`, agentID, ws)
+
+	resolver := &flakyResolver{db: storeDB}
+	resolver.remaining.Store(3) // fail initial startup recovery & reconcile probes, then succeed
+
+	ch := newBCCTestChannel("bot-rec")
+	h := newTestHarness()
+	node, err := New(
+		WithHome(home),
+		WithConfigSource(&memory{data: []byte(cfgTOML)}),
+		WithDatabase(resolver, dialect),
+		WithPlugin(ch.plugin("telegram")),
+		WithPlugin(h.plugin("codex")),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(func() { cancel(); _ = node.Close() })
+	go func() { _ = node.Run(ctx) }()
+
+	// Recovery must retry after the initial DB failures and wake the unread message.
+	waitForTimeout(t, 15*time.Second, func() bool { return h.turnsFinished() >= 1 })
+}
+
+type failOnceDialect struct {
+	dbtest.Dialect
+	match   string
+	failed  atomic.Int32
+	failFor int32
+}
+
+func (d *failOnceDialect) Rebind(query string) string {
+	if strings.Contains(query, d.match) && d.failed.Add(1) <= d.failFor {
+		return "SELECT * FROM nonexistent_transient_fault_table"
+	}
+	return d.Dialect.Rebind(query)
+}
+
+func TestStartupUnreadRecoveryWakeDBErrorDoesNotPoisonNotified(t *testing.T) {
+	storeDB, baseDialect := dbtest.Open(t, dbtest.Schemas{SQLite: v03SQLite, Postgres: v03Postgres, MySQL: v03MySQL})
+	home, err := os.MkdirTemp("", "bcn-recover-wake-err")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(home) })
+
+	agentID := uuid.NewV7().String()
+	ws := filepath.Join(home, "workspaces", agentID)
+	if err := os.MkdirAll(ws, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-seed one approved unread message in the database before the node boots.
+	tx, err := storeDB.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := messages.NewStore(t.Context(), tx, baseDialect, actor.Agent(agentID), "RecoverWakeBot")
+	now := time.Now().UnixMilli()
+	if _, err := st.RecordInbound(messages.Message{
+		Direction: messages.Inbound, MessageID: uuid.NewV7().String(), ThreadID: "th-recover-wake",
+		ChannelSessionID: "cs-recover-wake", Target: "dm:cs-recover-wake", Body: "wake after wake db error",
+		MessageType: "text", TargetKind: messages.KindDM, Channel: strp("telegram"),
+		ChannelIdentity: strp("bot-rec-wake"), ProviderThreadID: strp("dm:rec-wake"),
+		ProviderMessageID: strp("pm-rec-wake"), ReceivedAtMs: intp(now),
+		Sender: &messages.Sender{ID: strp("u1"), Name: strp("alice")},
+		NotifiesRuntime: true, Metadata: map[string]any{"sender_kind": messages.SenderHuman},
+	}, now, messages.ReviewApproved); err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgTOML := fmt.Sprintf(`version = "6"
+
+[[agents]]
+id = %q
+name = "RecoverWakeBot"
+mode = "session"
+workspace = %q
+
+[[agents.channel]]
+kind = "telegram"
+
+[[agents.harness]]
+kind = "codex"
+`, agentID, ws)
+
+	// Allow unread_owners to succeed immediately, but fail get_channel_session inside wake
+	// on the first two attempts (covering both initial agent recovery and .reminder recovery).
+	// Neither self.notified nor .reminder's recovered_scopes may be poisoned by the error.
+	faultDialect := &failOnceDialect{
+		Dialect: baseDialect,
+		match:   "FROM channel_sessions WHERE agent_id = ? AND id = ?",
+		failFor: 2,
+	}
+
+	ch := newBCCTestChannel("bot-rec-wake")
+	h := newTestHarness()
+	node, err := New(
+		WithHome(home),
+		WithConfigSource(&memory{data: []byte(cfgTOML)}),
+		WithDatabase(&flakyResolver{db: storeDB}, faultDialect),
+		WithPlugin(ch.plugin("telegram")),
+		WithPlugin(h.plugin("codex")),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(func() { cancel(); _ = node.Close() })
+	go func() { _ = node.Run(ctx) }()
+
+	waitForTimeout(t, 15*time.Second, func() bool { return h.turnsFinished() >= 1 })
+	if got := faultDialect.failed.Load(); got < 3 {
+		t.Fatalf("expected at least 2 injected get_channel_session failures plus 1 success, got %d calls", got)
+	}
 }

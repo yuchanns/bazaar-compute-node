@@ -11,6 +11,7 @@ import (
 
 	"github.com/yuchanns/bazaar-compute-node/internal/actor"
 	"github.com/yuchanns/bazaar-compute-node/internal/dbtest"
+	"github.com/yuchanns/bazaar-compute-node/internal/lualib"
 )
 
 // v03_schema.sql is a live 0.3 database's schema, without its FTS5 shadow tables; the
@@ -538,4 +539,116 @@ func TestRuntimeAttempts(t *testing.T) {
 		}
 		return nil
 	})
+}
+
+func TestMetadataPrecisionNullAndCorruptionErrors(t *testing.T) {
+	f := newFixture(t)
+
+	// Record inbound message via MessageFromLua carrying explicit JSON null and >2^53 int64.
+	const bigID int64 = 9007199254740993 // 2^53 + 1
+	rawLua := map[any]any{
+		"direction":          Inbound,
+		"message_id":         "msg-meta-1",
+		"thread_id":          "thread-meta-1",
+		"channel_session_id": "cs-meta-1",
+		"channel":            "telegram",
+		"channel_identity":   "bot-1",
+		"provider_thread_id": "chat-meta-1",
+		"provider_message_id": "p-meta-1",
+		"received_at_ms":     int64(100),
+		"sender":             map[any]any{"id": "u1", "name": "alice"},
+		"message_type":       "text",
+		"target":             "dm:@alice",
+		"target_kind":        "dm",
+		"body":               "hello",
+		"metadata": map[any]any{
+			"snowflake":     bigID,
+			"explicit_null": lualib.NullToken,
+			"nested":        map[any]any{"empty_obj": map[any]any{}},
+		},
+	}
+	msg := MessageFromLua(rawLua)
+	if v, ok := msg.Metadata["explicit_null"]; !ok || v != nil {
+		t.Fatalf("MessageFromLua dropped explicit null: %#v", msg.Metadata)
+	}
+	var threadID, canonicalTarget string
+	f.tx(func(s *Store) error {
+		res, err := s.RecordInbound(msg, 100, ReviewApproved)
+		if err != nil {
+			return err
+		}
+		threadID = res.Thread.ID
+		canonicalTarget = res.Session.CanonicalTarget()
+		loaded, ok, err := s.GetMessage("msg-meta-1", Inbound)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("loaded message not found")
+		}
+		if got, ok := loaded.Metadata["snowflake"].(int64); !ok || got != bigID {
+			return fmt.Errorf("snowflake = %T(%v), want int64(%d)", loaded.Metadata["snowflake"], loaded.Metadata["snowflake"], bigID)
+		}
+		if v, ok := loaded.Metadata["explicit_null"]; !ok || v != nil {
+			return fmt.Errorf("explicit_null not preserved on roundtrip: %#v", loaded.Metadata)
+		}
+
+		// Unserializable metadata must fail instead of silently encoding "{}".
+		badMsg := msg
+		badMsg.MessageID = "msg-meta-bad"
+		badMsg.ProviderMessageID = ptr("p-meta-bad")
+		badMsg.Metadata = map[string]any{"bad": math.NaN()}
+		if _, err := s.RecordInbound(badMsg, 101, ReviewApproved); err == nil {
+			return fmt.Errorf("expected error for NaN metadata, got nil")
+		}
+		return nil
+	})
+
+	// Corrupted metadata_json on read must return an error rather than silently returning {}.
+	if _, err := f.db.Exec(f.dialect.Rebind(`UPDATE messages SET metadata_json = ? WHERE message_id = ?`), "{corrupt", "msg-meta-1"); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := f.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := NewStore(context.Background(), tx, f.dialect, agent, "Ada")
+	if _, _, err := s.GetMessage("msg-meta-1", Inbound); err == nil {
+		_ = tx.Rollback()
+		t.Fatal("expected error reading corrupted metadata_json, got nil")
+	}
+	_ = tx.Rollback()
+
+	// Restore valid metadata_json and verify corrupted attachments_json on outbound message returns an error.
+	if _, err := f.db.Exec(f.dialect.Rebind(`UPDATE messages SET metadata_json = ? WHERE message_id = ?`), "{}", "msg-meta-1"); err != nil {
+		t.Fatal(err)
+	}
+	var outID string
+	f.tx(func(s *Store) error {
+		mat, err := s.MaterializeOutbound(actor.Thread(threadID), 1, Draft{
+			Target: canonicalTarget, Thread: actor.Thread(threadID), Body: "reply", CreatedAtMs: 102,
+		}, 102)
+		if err != nil {
+			return err
+		}
+		saved, err := s.SaveMessage(*mat.Outbound)
+		if err != nil {
+			return err
+		}
+		outID = saved.MessageID
+		return nil
+	})
+	if _, err := f.db.Exec(f.dialect.Rebind(`UPDATE messages SET attachments_json = ? WHERE message_id = ?`), "[corrupt", outID); err != nil {
+		t.Fatal(err)
+	}
+	tx, err = f.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s = NewStore(context.Background(), tx, f.dialect, agent, "Ada")
+	if _, _, err := s.GetMessage(outID, Outbound); err == nil {
+		_ = tx.Rollback()
+		t.Fatal("expected error reading corrupted attachments_json, got nil")
+	}
+	_ = tx.Rollback()
 }
