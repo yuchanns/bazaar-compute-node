@@ -759,7 +759,7 @@ bcn.start({
 end)
 `
 	scripts := contrib.New("senderprobe", contrib.WithFS(fstest.MapFS{"service/senderprobe.lua": {Data: []byte(senderProbe)}}))
-	contribs, _ := services(slog.New(slog.NewJSONHandler(io.Discard, nil)), nil, nil)
+	contribs, _ := services(slog.New(slog.NewJSONHandler(io.Discard, nil)), nil)
 	node, err := spacenet.New(
 		spacenet.WithContrib(append(contribs, scripts)...),
 		spacenet.WithStart("senderprobe"),

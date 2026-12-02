@@ -176,68 +176,22 @@ const (
 	auditFlushTimeout = 2 * time.Second
 )
 
+type noticeEntry struct {
+	text string
+	seq  int64
+}
+
 // Node is a running Bazaar Compute Node.
 type Node struct {
-	sn        *spacenet.Node
-	notices   *noticeStore
-	started   atomic.Bool
-	closeOnce sync.Once
-	closeErr  error
-}
-
-type noticeStore struct {
-	mu       sync.Mutex
-	entries  map[string]string
-	snapshot atomic.Pointer[[]agentprompt.HostNotice]
-}
-
-func (s *noticeStore) Set(key, text string) {
-	key = strings.TrimSpace(key)
-	if key == "" {
-		return
-	}
-	text = strings.TrimSpace(text)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if text == "" {
-		if len(s.entries) == 0 {
-			return
-		}
-		if _, ok := s.entries[key]; !ok {
-			return
-		}
-		delete(s.entries, key)
-	} else {
-		if s.entries == nil {
-			s.entries = map[string]string{}
-		}
-		if s.entries[key] == text {
-			return
-		}
-		s.entries[key] = text
-	}
-	if len(s.entries) == 0 {
-		s.snapshot.Store(nil)
-		return
-	}
-	keys := make([]string, 0, len(s.entries))
-	for k := range s.entries {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	snap := make([]agentprompt.HostNotice, 0, len(keys))
-	for _, k := range keys {
-		snap = append(snap, agentprompt.HostNotice{Key: k, Text: s.entries[k]})
-	}
-	s.snapshot.Store(&snap)
-}
-
-func (s *noticeStore) List() []agentprompt.HostNotice {
-	p := s.snapshot.Load()
-	if p == nil {
-		return nil
-	}
-	return *p
+	sn            *spacenet.Node
+	hasSupervisor bool
+	noticeMu      sync.Mutex
+	noticeReady   bool
+	noticeSeq     int64
+	notices       map[string]noticeEntry
+	started       atomic.Bool
+	closeOnce     sync.Once
+	closeErr      error
 }
 
 // New assembles a Node.
@@ -246,8 +200,7 @@ func New(opts ...Option) (*Node, error) {
 	for _, opt := range opts {
 		opt(&cfg)
 	}
-	notices := &noticeStore{}
-	contribs, native := services(cfg.logger, cfg.background, notices.List)
+	contribs, native := services(cfg.logger, cfg.background)
 	home := strings.TrimSpace(cfg.home)
 	if home == "" {
 		dir, err := os.UserHomeDir()
@@ -301,7 +254,7 @@ func New(opts ...Option) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Node{sn: sn, notices: notices}, nil
+	return &Node{sn: sn, hasSupervisor: supervisor == "on"}, nil
 }
 
 // logLevel is the lowest level logger records, named as bcn.log names levels; Lua
@@ -321,14 +274,14 @@ func logLevel(logger *slog.Logger) string {
 
 // services are the template every Lua service starts from with its scripts, and the
 // native services the start service launches.
-func services(logger *slog.Logger, background func(job string) []map[string]string, notices func() []agentprompt.HostNotice) ([]*contrib.Contrib, []string) {
+func services(logger *slog.Logger, background func(job string) []map[string]string) ([]*contrib.Contrib, []string) {
 	scripts, _ := fs.Sub(luaFS, "lua")
 	return []*contrib.Contrib{
 		contrib.New("bcn", contrib.WithFS(scripts), contrib.WithPreloads(map[string]moelua.GoFunc{
 			lualib.CoreModule:       lualib.Core,
 			lualib.BackgroundModule: lualib.Background(background),
 			reminders.CoreModule:    reminders.Preload,
-			agentprompt.CoreModule:  agentprompt.Preload(notices),
+			agentprompt.CoreModule:  agentprompt.Preload,
 		})),
 		audit.Contrib(logger),
 	}, []string{audit.ServiceName}
@@ -375,19 +328,63 @@ func (n *Node) Run(ctx context.Context) error {
 		return err
 	}
 	n.started.Store(true)
+	if n.hasSupervisor {
+		type queuedNotice struct {
+			key  string
+			text string
+			seq  int64
+		}
+		n.noticeMu.Lock()
+		n.noticeReady = true
+		var pending []queuedNotice
+		for k, e := range n.notices {
+			if e.text != "" {
+				pending = append(pending, queuedNotice{key: k, text: e.text, seq: e.seq})
+			}
+		}
+		n.noticeMu.Unlock()
+		for _, p := range pending {
+			n.pushNotice(p.key, p.text, p.seq)
+		}
+	}
 	<-ctx.Done()
 	return nil
 }
 
-// SetNotice sets or updates an in-memory host notice piggybacked onto the next
-// inbox notice delivered to each agent session. Each distinct non-empty text for
-// key is shown at most once per session; calling SetNotice with an empty text
-// clears the notice for key.
+// SetNotice pushes an in-memory host notice to the node's running agents so
+// each runtime session sees each distinct non-empty text for key at most once
+// on its next inbox notice. Calling SetNotice with an empty text clears key.
 func (n *Node) SetNotice(key, text string) {
-	if n == nil || n.notices == nil {
+	if n == nil || !n.hasSupervisor {
 		return
 	}
-	n.notices.Set(key, text)
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return
+	}
+	text = strings.TrimSpace(text)
+	n.noticeMu.Lock()
+	n.noticeSeq++
+	seq := n.noticeSeq
+	if text == "" {
+		delete(n.notices, key)
+	} else {
+		if n.notices == nil {
+			n.notices = map[string]noticeEntry{}
+		}
+		n.notices[key] = noticeEntry{text: text, seq: seq}
+	}
+	ready := n.noticeReady
+	n.noticeMu.Unlock()
+	if ready {
+		n.pushNotice(key, text, seq)
+	}
+}
+
+func (n *Node) pushNotice(key, text string, seq int64) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, _ = n.sn.Call(ctx, ".supervisor", "set_notice", key, text, seq)
 }
 
 // Apply replaces the node's plugins with plugins: instances of a plugin that is gone
@@ -405,6 +402,9 @@ func (n *Node) Apply(ctx context.Context, plugins ...Plugin) error {
 // Any graceful-quit, audit-flush, or runtime-close error is returned.
 func (n *Node) Close() error {
 	n.closeOnce.Do(func() {
+		n.noticeMu.Lock()
+		n.noticeReady = false
+		n.noticeMu.Unlock()
 		var errs []error
 		if n.started.Load() {
 			quitCtx, cancelQuit := context.WithTimeout(context.Background(), shutdownTimeout)

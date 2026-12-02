@@ -22,6 +22,7 @@ local wrapper_mode
 local wrapper_dir
 local bcn_endpoint
 local channels_started = false
+local initial_notices = nil
 
 -- db runs a storage operation as the agent, in the databases the channel metadata
 -- scope resolves to, or the default one when scope is nil.
@@ -220,6 +221,12 @@ bcn.start({
 			msg_service = messages.new(info, db, agent)
 			rem_service = reminders.new(info, db, rem_db, agent, msg_service)
 			actor_loop = loop_mod.new(info, db, rem_db, agent, runtimes, msg_service, candidate_scopes)
+			if initial_notices ~= nil then
+				for k, item in pairs(initial_notices) do
+					actor_loop:set_notice(k, item.text, item.seq)
+				end
+				initial_notices = nil
+			end
 			activity = activity_mod.new(info, agent, runtimes, actor_loop)
 			agent.wake = function(message, connection, runtime, scope, sk)
 				return actor_loop:wake(message, connection, runtime, scope, sk)
@@ -428,6 +435,24 @@ bcn.start({
 			end
 			return session.review
 		end)
+	end,
+	set_notice = function(key, text, seq)
+		if actor_loop ~= nil then
+			actor_loop:set_notice(key, text, seq)
+			return
+		end
+		if type(key) ~= "string" or key == "" then
+			return
+		end
+		seq = tonumber(seq) or 0
+		if initial_notices == nil then
+			initial_notices = {}
+		end
+		local prev = initial_notices[key]
+		if prev ~= nil and seq > 0 and seq < prev.seq then
+			return
+		end
+		initial_notices[key] = { text = text, seq = seq }
 	end,
 	setting = function(key)
 		return db(nil, "get_setting", key)

@@ -135,12 +135,6 @@ type noticeRow struct {
 	latestSeq       int64
 }
 
-// HostNotice is one in-memory host notice piggybacked onto inbox notices.
-type HostNotice struct {
-	Key  string
-	Text string
-}
-
 type inboxNoticeView struct {
 	TotalUnreadCount        int64
 	Rows                    []noticeRow

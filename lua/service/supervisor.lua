@@ -4,6 +4,8 @@ local bcn = require "bcn"
 local provider = require "agent.provider"
 
 local agents = {}
+local host_notices = {}
+local host_notice_seqs = {}
 local reminder_addr
 local starlink
 local stopped = false
@@ -31,6 +33,9 @@ local function apply(list, json_by_id)
 				config = agent,
 				json = agent_json,
 			}
+			for k, text in pairs(host_notices) do
+				pcall(bcn.call, running.address, "set_notice", k, text, host_notice_seqs[k] or 0)
+			end
 		end
 		-- an agent applies a new order in place: 0.3 changes priorities without restarting
 		local ok, err = pcall(bcn.call, running.address, "configure", agent)
@@ -485,6 +490,27 @@ bcn.start({
 			return "ok_json", value
 		end
 		return "ok", value
+	end,
+	set_notice = function(key, text, seq)
+		changes(function()
+			if stopped or type(key) ~= "string" or key == "" then
+				return
+			end
+			seq = tonumber(seq) or 0
+			local prev_seq = host_notice_seqs[key] or 0
+			if seq > 0 and seq < prev_seq then
+				return
+			end
+			host_notice_seqs[key] = seq
+			if type(text) == "string" and text ~= "" then
+				host_notices[key] = text
+			else
+				host_notices[key] = nil
+			end
+			for _, running in pairs(agents) do
+				pcall(bcn.call, running.address, "set_notice", key, text, seq)
+			end
+		end)
 	end,
 	-- plugin(id, address) is .plugins reporting that a node-level plugin instance
 	-- (starlink) stopped or restarted after Node.Apply.

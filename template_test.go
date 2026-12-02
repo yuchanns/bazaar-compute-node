@@ -166,7 +166,7 @@ func startProbe(t *testing.T) (*spacenet.Node, *syncBuffer) {
 	scripts := contrib.New("probe", contrib.WithFS(fstest.MapFS{"service/probe.lua": {Data: []byte(probe)}}))
 	contribs, _ := services(slog.New(slog.NewJSONHandler(logs, nil)), func(job string) []map[string]string {
 		return []map[string]string{{"tenant": "a", "job": job}, {"tenant": "b", "job": job}}
-	}, nil)
+	})
 	store, err := sql.Open("sqlite", "file:"+filepath.Join(t.TempDir(), "node.sqlite3"))
 	if err != nil {
 		t.Fatal(err)

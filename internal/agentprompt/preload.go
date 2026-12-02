@@ -12,72 +12,19 @@ import (
 // CoreModule is the preload module name required by agent Lua libraries.
 const CoreModule = "bcn.agent.core"
 
-// Preload returns a preload loader for bcn.agent.core with pure Go template
-// rendering, local calendar helpers, and optional host-supplied notices.
-func Preload(notices func() []HostNotice) moelua.GoFunc {
-	return func(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
-		module, err := lualib.Namespace(s, map[string]any{
-			"render_developer_instructions": moelua.GoFunc1(luaRenderDeveloperInstructions),
-			"render_inbox_notice":           moelua.GoFunc1(luaRenderInboxNotice),
-			"render_runtime_failed":         moelua.GoFunc1(luaRenderRuntimeFailed),
-			"render_approval_no_person":     moelua.GoFunc1(luaRenderApprovalNoPerson),
-			"local_day":                     moelua.GoFunc1(luaLocalDay),
-			"notices":                       moelua.GoFunc1(luaNotices(notices)),
-		})
-		if err != nil {
-			return nil, err
-		}
-		return []moelua.Value{module}, nil
+// Preload loads bcn.agent.core with pure Go template rendering and local calendar helpers.
+func Preload(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+	module, err := lualib.Namespace(s, map[string]any{
+		"render_developer_instructions": moelua.GoFunc1(luaRenderDeveloperInstructions),
+		"render_inbox_notice":           moelua.GoFunc1(luaRenderInboxNotice),
+		"render_runtime_failed":         moelua.GoFunc1(luaRenderRuntimeFailed),
+		"render_approval_no_person":     moelua.GoFunc1(luaRenderApprovalNoPerson),
+		"local_day":                     moelua.GoFunc1(luaLocalDay),
+	})
+	if err != nil {
+		return nil, err
 	}
-}
-
-func luaNotices(fn func() []HostNotice) func(*moelua.State, []moelua.Value) (moelua.Value, error) {
-	return func(s *moelua.State, _ []moelua.Value) (moelua.Value, error) {
-		if fn == nil {
-			return moelua.Nil(), nil
-		}
-		list := fn()
-		if len(list) == 0 {
-			return moelua.Nil(), nil
-		}
-		tbl, err := s.TryNewTable(len(list), 0)
-		if err != nil {
-			return moelua.Nil(), err
-		}
-		pin := s.Pin(tbl.Value())
-		defer pin.Release()
-		for i, item := range list {
-			entry, err := s.TryNewTable(0, 2)
-			if err != nil {
-				return moelua.Nil(), err
-			}
-			entryPin := s.Pin(entry.Value())
-			kv, err := s.TryString(item.Key)
-			if err != nil {
-				entryPin.Release()
-				return moelua.Nil(), err
-			}
-			tv, err := s.TryString(item.Text)
-			if err != nil {
-				entryPin.Release()
-				return moelua.Nil(), err
-			}
-			if err := entry.SetString("key", kv); err != nil {
-				entryPin.Release()
-				return moelua.Nil(), err
-			}
-			if err := entry.SetString("text", tv); err != nil {
-				entryPin.Release()
-				return moelua.Nil(), err
-			}
-			err = tbl.SetInt(int64(i+1), entry.Value())
-			entryPin.Release()
-			if err != nil {
-				return moelua.Nil(), err
-			}
-		}
-		return tbl.Value(), nil
-	}
+	return []moelua.Value{module}, nil
 }
 
 func luaRenderDeveloperInstructions(s *moelua.State, args []moelua.Value) (moelua.Value, error) {

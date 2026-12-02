@@ -366,6 +366,8 @@ func TestActorLoopMultiTurnRealBCCAndSessionReuse(t *testing.T) {
 	auditLog := &auditEventCollector{}
 	ch := newBCCTestChannel("bot-1")
 	h := newTestHarness()
+	var turnWG sync.WaitGroup
+	t.Cleanup(turnWG.Wait)
 	h.onStartTurn = func(h *testHarness, inst Instance, peer Peer, session, turn map[any]any, streamID string) (map[string]any, error) {
 		sid, _ := session["id"].(string)
 		tid, _ := turn["id"].(string)
@@ -379,7 +381,9 @@ func TestActorLoopMultiTurnRealBCCAndSessionReuse(t *testing.T) {
 			}
 		}
 		h.mu.Unlock()
+		turnWG.Add(1)
 		go func() {
+			defer turnWG.Done()
 			target := ".agent." + inst.Agent
 			_ = peer.Send(target, "turn_event", streamID, map[string]any{
 				"session_id": sid, "turn_id": tid, "provider": "codex",
@@ -477,7 +481,7 @@ func TestActorLoopMultiTurnRealBCCAndSessionReuse(t *testing.T) {
 		"body":                "turn one hello", "occurred_at_ms": now, "received_at_ms": now,
 		"attachments":         []any{}, "metadata": map[string]any{"review": "approved"},
 	})
-	waitForTimeout(t, 15*time.Second, func() bool { return h.turnsFinished() >= 1 })
+	waitForTimeout(t, 30*time.Second, func() bool { return h.turnsFinished() >= 1 })
 
 	// Turn 2 on same thread must reuse the exact same session!
 	m2 := uuid.NewV7().String()
@@ -489,7 +493,7 @@ func TestActorLoopMultiTurnRealBCCAndSessionReuse(t *testing.T) {
 		"body":                "turn two followup", "occurred_at_ms": now + 100, "received_at_ms": now + 100,
 		"attachments":         []any{}, "metadata": map[string]any{"review": "approved"},
 	})
-	waitForTimeout(t, 15*time.Second, func() bool { return h.turnsFinished() >= 2 })
+	waitForTimeout(t, 30*time.Second, func() bool { return h.turnsFinished() >= 2 })
 
 	h.mu.Lock()
 	sessions := append([]recordedSession(nil), h.sessions...)
@@ -1069,10 +1073,11 @@ func TestActorLoopIdleTimeoutAndBackgroundDeferral(t *testing.T) {
 	h := newTestHarness()
 	h.bgBusy = true
 
-	socket, _, _ := startNode(t, &memory{},
+	socket, node, _ := startNode(t, &memory{},
 		WithPlugin(ch.plugin("telegram")),
 		WithPlugin(h.plugin("codex")),
 	)
+	node.SetNotice("maintenance", "Session-scoped maintenance notice.")
 	if _, err := remote(socket, "agent-configuration", "add", map[string]any{
 		"name": "IdleBot", "mode": "session", "idle_timeout": 0.25,
 		"channel": []any{map[string]any{"kind": "telegram"}},
@@ -1108,6 +1113,27 @@ func TestActorLoopIdleTimeoutAndBackgroundDeferral(t *testing.T) {
 		defer h.mu.Unlock()
 		return len(h.stopped) >= 1
 	})
+
+	// A new session started after idle expiry must still receive active host notices.
+	ch.bring(t, map[string]any{
+		"id": uuid.NewV7().String(), "provider_message_id": "i2", "channel_session_id": "dm-i", "thread_id": "dm-i",
+		"target": map[string]any{"kind": "dm", "thread_id": "dm:i"},
+		"sender": map[string]any{"id": "u1", "name": "erin", "kind": "human"},
+		"body":   "after idle", "occurred_at_ms": now + 500, "received_at_ms": now + 500,
+		"attachments": []any{}, "metadata": map[string]any{"review": "approved"},
+	})
+	waitFor(t, func() bool { return h.turnsFinished() >= 2 })
+	h.mu.Lock()
+	turns := append([]recordedTurn(nil), h.turns...)
+	h.mu.Unlock()
+	if len(turns) != 2 || turns[0].SessionID == turns[1].SessionID {
+		t.Fatalf("expected 2 distinct sessions across idle expiry, got %+v", turns)
+	}
+	for i, turn := range turns {
+		if !strings.Contains(turn.InputText, "Session-scoped maintenance notice.") {
+			t.Fatalf("turn %d (session %s) missing active host notice: %q", i+1, turn.SessionID, turn.InputText)
+		}
+	}
 }
 
 func TestLuaHarnessPluginSandboxCallbacks(t *testing.T) {

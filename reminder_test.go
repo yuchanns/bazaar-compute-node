@@ -943,7 +943,7 @@ bcn.start({
 end)
 `
 
-	contribs, _ := services(slog.Default(), nil, nil)
+	contribs, _ := services(slog.Default(), nil)
 	contribs = append(contribs,
 		db.Contrib(&flakyResolver{db: storeDB}, dialect, slices.Concat(messages.Ops, reminders.Ops)),
 		contrib.New("rem_ready_test", contrib.WithFS(fstest.MapFS{
