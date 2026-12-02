@@ -4,7 +4,9 @@ local bcn = require "bcn"
 
 local agents = {}
 local reminder_addr
+local starlink
 local stopped = false
+local db_enabled = bcn.getenv("bcn_db") == "on"
 
 local function apply(list, json_by_id)
 	local wanted = {}
@@ -162,6 +164,61 @@ local function agent_request(command, payload)
 	return bcn.call(running.address, command, payload)
 end
 
+local function require_db()
+	if not db_enabled then
+		bcn.error("DB_UNAVAILABLE", "database is not configured")
+	end
+end
+
+local function starlink_options(cfg)
+	local opts = {}
+	for k, v in pairs(cfg) do
+		if k ~= "kind" then
+			opts[k] = v
+		end
+	end
+	return opts
+end
+
+local function open_starlink(entry)
+	local resolved = bcn.native(".plugins", "options", entry.id, entry.options)
+	bcn.call(entry.address, "start", resolved)
+end
+
+local function stop_starlink()
+	local current = starlink
+	if current == nil then
+		return
+	end
+	starlink = nil
+	pcall(bcn.native, ".plugins", "stop", current.id)
+end
+
+local function start_starlink(cfg)
+	if type(cfg) ~= "table" or type(cfg.kind) ~= "string" or cfg.kind == "" then
+		return
+	end
+	local id = "node/starlink:" .. cfg.kind
+	local entry = {
+		id = id,
+		kind = cfg.kind,
+		options = starlink_options(cfg),
+	}
+	local ok_start, addr = pcall(bcn.native, ".plugins", "start", id, cfg.kind, "", "")
+	if not ok_start then
+		bcn.log.error("supervisor could not start starlink %s: %s", cfg.kind, tostring(addr))
+		return
+	end
+	entry.address = addr
+	local ok_open, err = pcall(open_starlink, entry)
+	if not ok_open then
+		pcall(bcn.native, ".plugins", "stop", id)
+		bcn.log.error("supervisor could not initialize starlink %s: %s", cfg.kind, tostring(err))
+		return
+	end
+	starlink = entry
+end
+
 local remotes = {
 	["agent-configuration"] = {
 		list = {
@@ -258,12 +315,78 @@ local remotes = {
 			end,
 		},
 	},
+	conversation = {
+		conversations = {
+			params = { "agent_id", "review", "offset", "limit" },
+			required = 2,
+			raw_json = true,
+			fn = function(agent_id, review, offset, limit)
+				require_db()
+				return bcn.db.conversation.page(nil, agent_id, review, offset, limit)
+			end,
+		},
+		conversation = {
+			params = { "agent_id", "thread_id" },
+			required = 2,
+			raw_json = true,
+			fn = function(agent_id, thread_id)
+				require_db()
+				return bcn.db.conversation.detail(nil, agent_id, thread_id)
+			end,
+		},
+		history = {
+			params = { "agent_id", "thread_id", "around", "limit" },
+			required = 2,
+			raw_json = true,
+			fn = function(agent_id, thread_id, around, limit)
+				require_db()
+				return bcn.db.conversation.history(nil, agent_id, thread_id, around, limit)
+			end,
+		},
+		timeline = {
+			params = { "agent_id", "thread_id", "position", "side", "limit", "around" },
+			required = 2,
+			raw_json = true,
+			fn = function(agent_id, thread_id, position, side, limit, around)
+				require_db()
+				return bcn.db.conversation.timeline(nil, agent_id, thread_id, position, side, limit, around)
+			end,
+		},
+		search = {
+			params = { "agent_id", "query", "sort", "thread_id", "sender", "after_ms", "before_ms", "offset", "limit" },
+			required = 3,
+			raw_json = true,
+			fn = function(agent_id, query, sort, thread_id, sender, after_ms, before_ms, offset, limit)
+				require_db()
+				return bcn.db.conversation.search(nil, agent_id, query, sort, thread_id, sender, after_ms, before_ms, offset, limit)
+			end,
+		},
+		attachment = {
+			params = { "agent_id", "attachment_id", "offset" },
+			required = 2,
+			raw_json = true,
+			fn = function(agent_id, attachment_id, offset)
+				require_db()
+				return bcn.db.conversation.attachment(nil, agent_id, attachment_id, offset)
+			end,
+		},
+		reminders = {
+			params = { "agent_id", "thread_id" },
+			required = 1,
+			raw_json = true,
+			fn = function(agent_id, thread_id)
+				require_db()
+				return bcn.db.conversation.reminders(nil, agent_id, thread_id)
+			end,
+		},
+	},
 }
 
 local quit = bcn.quit
 bcn.quit = function()
 	changes(function()
 		stopped = true
+		stop_starlink()
 		if reminder_addr ~= nil then
 			local addr = reminder_addr
 			reminder_addr = nil
@@ -287,11 +410,11 @@ end
 bcn.start({
 	-- remote(service, method, args, argc, kwargs) is a call that came in through .ipc;
 	-- it binds positional and keyword arguments and answers ("ok", value),
-	-- ("ok_json", json) or ("error", message).
+	-- ("ok_json", json) or ("error", message[, type]).
 	remote = function(service, method, pos_args, pos_n, kwargs)
 		local spec = remotes[service] and remotes[service][method]
 		if not spec then
-			return "error", "unknown remote " .. tostring(service) .. "." .. tostring(method)
+			return "error", "unknown remote " .. tostring(service) .. "." .. tostring(method), "LookupError"
 		end
 		local ok, bound, n = pcall(bind_args, spec, pos_args, pos_n, kwargs)
 		if not ok then
@@ -313,6 +436,32 @@ bcn.start({
 		end
 		return "ok", value
 	end,
+	-- plugin(id, address) is .plugins reporting that a node-level plugin instance
+	-- (starlink) stopped or restarted after Node.Apply.
+	plugin = function(id, address)
+		changes(function()
+			if stopped then
+				if address ~= nil then
+					pcall(bcn.native, ".plugins", "stop", id)
+				end
+				return
+			end
+			if starlink == nil or starlink.id ~= id then
+				return
+			end
+			if address == nil then
+				starlink = nil
+				return
+			end
+			starlink.address = address
+			local ok, err = pcall(open_starlink, starlink)
+			if not ok then
+				starlink = nil
+				pcall(bcn.native, ".plugins", "stop", id)
+				bcn.log.error("supervisor could not reopen starlink %s: %s", id, tostring(err))
+			end
+		end)
+	end,
 }, function()
 	bcn.register(".supervisor")
 	changes(function()
@@ -321,8 +470,12 @@ bcn.start({
 		end
 		local list, list_json = bcn.native(".config", "agents")
 		apply(list, list_json)
-		if bcn.getenv("bcn_db") == "on" then
+		if db_enabled then
 			reminder_addr = bcn.newservice("reminder")
+		end
+		local sl_cfg = bcn.native(".config", "starlink")
+		if sl_cfg ~= nil then
+			start_starlink(sl_cfg)
 		end
 	end)
 end)

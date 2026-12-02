@@ -8,8 +8,14 @@ local sandbox = require "bcn.sandbox"
 local id = ...
 local spec = sandbox.spec(id)
 
+local audit_api = { publish = bcn.audit.publish }
+if spec.kind == "starlink" then
+	audit_api.subscribe = bcn.audit.subscribe
+	audit_api.unsubscribe = bcn.audit.unsubscribe
+end
+
 local template = {
-	audit = { publish = bcn.audit.publish },
+	audit = audit_api,
 	instance = {
 		plugin = spec.plugin,
 		version = spec.version,
@@ -35,7 +41,7 @@ end
 local function check_message(address, ...)
 	local denied = sandbox.call(id, address, ...)
 	if denied then
-		error(denied, 3)
+		bcn.error("GRANT_DENIED", denied)
 	end
 end
 

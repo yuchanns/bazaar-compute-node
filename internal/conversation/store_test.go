@@ -1,0 +1,512 @@
+package conversation
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json/v2"
+	"os"
+	"path/filepath"
+	"testing"
+	"uuid"
+
+	"github.com/yuchanns/bazaar-compute-node/internal/actor"
+	"github.com/yuchanns/bazaar-compute-node/internal/dbtest"
+	"github.com/yuchanns/bazaar-compute-node/internal/messages"
+	"github.com/yuchanns/bazaar-compute-node/internal/reminders"
+)
+
+type fixture struct {
+	t       *testing.T
+	db      *sql.DB
+	dialect dbtest.Dialect
+}
+
+func readSchema(t *testing.T, name string) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("..", "messages", "testdata", name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	d, dialect := dbtest.Open(t, dbtest.Schemas{
+		SQLite:   readSchema(t, "v03_schema.sql"),
+		Postgres: readSchema(t, "v03_schema_postgres.sql"),
+		MySQL:    readSchema(t, "v03_schema_mysql.sql"),
+	})
+	return &fixture{t: t, db: d, dialect: dialect}
+}
+
+func (f *fixture) write(agentID string, fn func(*messages.Store, *reminders.Store) error) {
+	f.t.Helper()
+	tx, err := f.db.Begin()
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	ctx := context.Background()
+	ag := actor.Agent(agentID)
+	if err := fn(messages.NewStore(ctx, tx, f.dialect, ag, "Kana"), reminders.NewStore(ctx, tx, f.dialect, ag)); err != nil {
+		_ = tx.Rollback()
+		f.t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *fixture) read(agentID string, fn func(*Store) error) {
+	f.t.Helper()
+	tx, err := f.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err := fn(NewStore(context.Background(), tx, f.dialect, agentID)); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func ptr[T any](v T) *T { return &v }
+
+func TestConversationsPageDetailHistoryTimelineSearchAttachmentsAndReminders(t *testing.T) {
+	f := newFixture(t)
+	agentID := "agent-kana"
+	dmThread := "thread-dm-hanchin"
+	dmSession := "sess-dm-hanchin"
+	grpThread := "thread-grp-design"
+	grpSession := "sess-grp-design"
+	pendingThread := "thread-dm-lilei"
+	pendingSession := "sess-dm-lilei"
+	deniedThread := "thread-grp-guest"
+	deniedSession := "sess-grp-guest"
+
+	var dmMsg1, dmMsg3, dmAttMsg, grpMsg1, attID string
+	var rem1ID, rem2ID string
+
+	f.write(agentID, func(ms *messages.Store, rs *reminders.Store) error {
+		ch := "telegram"
+		bot := "bot-1"
+		recordIn := func(threadID, sessID, provThread, kind string, targetPres *messages.TargetPresentation,
+			sender messages.Sender, body, provMsgID string, atMs int64, review string, atts []messages.Attachment) (string, error) {
+			msgID := uuid.NewV7().String()
+			res, err := ms.RecordInbound(messages.Message{
+				Direction:          messages.Inbound,
+				MessageID:          msgID,
+				ThreadID:           threadID,
+				ChannelSessionID:   sessID,
+				Target:             kind + ":" + sessID,
+				Body:               body,
+				Sender:             &sender,
+				MessageType:        "text",
+				TargetKind:         kind,
+				TargetPresentation: targetPres,
+				Channel:            &ch,
+				ChannelIdentity:    &bot,
+				ProviderThreadID:   &provThread,
+				ProviderMessageID:  &provMsgID,
+				ProviderTimeMs:     &atMs,
+				ReceivedAtMs:       &atMs,
+				NotifiesRuntime:    true,
+				Attachments:        atts,
+				Metadata:           map[string]any{"sender_kind": "human"},
+			}, atMs, review)
+			if err != nil {
+				return "", err
+			}
+			return res.Message.MessageID, nil
+		}
+
+		hanchin := messages.Sender{ID: ptr("u-hanchin"), Name: ptr("hanchin"), DisplayName: ptr("Hanchin")}
+		aerith := messages.Sender{ID: ptr("u-aerith"), Name: ptr("aerith"), DisplayName: ptr("Aerith")}
+		tifa := messages.Sender{ID: ptr("u-tifa"), Name: ptr("tifa"), DisplayName: ptr("Tifa")}
+		lilei := messages.Sender{ID: ptr("u-lilei"), Name: ptr("lilei"), DisplayName: ptr("李雷")}
+		guest := messages.Sender{ID: ptr("u-guest"), Name: ptr("guest")}
+
+		var err error
+		dmMsg1, err = recordIn(dmThread, dmSession, "prov-hanchin", "dm",
+			&messages.TargetPresentation{Handle: ptr("hanchin")},
+			hanchin, "周五下午三点开评审会，记得带上排期表。", "pm-1", 1000, "approved", nil)
+		if err != nil {
+			return err
+		}
+		if _, err := recordIn(dmThread, dmSession, "prov-hanchin", "dm",
+			&messages.TargetPresentation{Handle: ptr("hanchin")},
+			hanchin, "评审会就在周五下午，地点不变。", "pm-2", 2000, "approved", nil); err != nil {
+			return err
+		}
+		dmMsg3, err = recordIn(dmThread, dmSession, "prov-hanchin", "dm",
+			&messages.TargetPresentation{Handle: ptr("hanchin")},
+			hanchin, "周五下午的会开完，再对一遍周五下午的发布清单。", "pm-3", 3000, "approved", nil)
+		if err != nil {
+			return err
+		}
+
+		grpMsg1, err = recordIn(grpThread, grpSession, "prov-design", "group",
+			&messages.TargetPresentation{DisplayName: ptr("Design room")},
+			aerith, "设计稿放在共享盘里了。", "pm-4", 4000, "approved", nil)
+		if err != nil {
+			return err
+		}
+		if _, err := recordIn(grpThread, grpSession, "prov-design", "group",
+			&messages.TargetPresentation{DisplayName: ptr("Design room")},
+			tifa, "周五下午之前我把反馈整理好。", "pm-5", 5000, "approved", nil); err != nil {
+			return err
+		}
+
+		// Pending DM
+		if _, err := recordIn(pendingThread, pendingSession, "prov-lilei", "dm",
+			&messages.TargetPresentation{Handle: ptr("lilei")},
+			lilei, "你好，我是李雷，排期表在共享盘里。", "pm-6", 6000, "pending", nil); err != nil {
+			return err
+		}
+		// Denied group
+		if _, err := recordIn(deniedThread, deniedSession, "prov-guest", "group",
+			&messages.TargetPresentation{DisplayName: ptr("Guest room")},
+			guest, "大家好，这个群想请你来答疑。", "pm-7", 7000, "denied", nil); err != nil {
+			return err
+		}
+
+		// Outbound reply in Hanchin DM (sent + failed; failed must be excluded from history)
+		outAttSize := int64(42)
+		if _, err := ms.SaveMessage(messages.Message{
+			Direction:         messages.Outbound,
+			MessageID:         uuid.NewV7().String(),
+			ThreadID:          dmThread,
+			ChannelSessionID:  dmSession,
+			Target:            "dm:" + dmSession,
+			Body:              "收到，周五下午见。",
+			MessageType:       "text",
+			TargetKind:        "dm",
+			Channel:           &ch,
+			ChannelIdentity:   &bot,
+			ProviderThreadID:  ptr("prov-hanchin"),
+			ProviderMessageID: ptr("pm-out-1"),
+			DeliveryState:     ptr("sent"),
+			CreatedAtMs:       ptr(int64(8000)),
+			AttemptedAtMs:     ptr(int64(8000)),
+			CompletedAtMs:     ptr(int64(8001)),
+			Attachments: []messages.Attachment{{
+				Name: "summary.txt", Kind: "file", State: "ready",
+				MediaType: ptr("text/plain"), SizeBytes: &outAttSize,
+			}},
+		}); err != nil {
+			return err
+		}
+		if _, err := ms.SaveMessage(messages.Message{
+			Direction:        messages.Outbound,
+			MessageID:        uuid.NewV7().String(),
+			ThreadID:         dmThread,
+			ChannelSessionID: dmSession,
+			Target:           "dm:" + dmSession,
+			Body:             "这条失败的消息不该出现在历史里。",
+			MessageType:      "text",
+			TargetKind:       "dm",
+			Channel:          &ch,
+			ChannelIdentity:  &bot,
+			ProviderThreadID: ptr("prov-hanchin"),
+			DeliveryState:    ptr("failed"),
+			CreatedAtMs:      ptr(int64(8500)),
+			AttemptedAtMs:    ptr(int64(8500)),
+			CompletedAtMs:    ptr(int64(8501)),
+		}); err != nil {
+			return err
+		}
+
+		// Inbound with ready attachment
+		attID = uuid.NewV7().String()
+		attSize := int64(1_300_000)
+		dmAttMsg, err = recordIn(dmThread, dmSession, "prov-hanchin", "dm",
+			&messages.TargetPresentation{Handle: ptr("hanchin")},
+			hanchin, "检查结果截图在这里，麻烦看一下。", "pm-8", 9000, "approved", []messages.Attachment{{
+				AttachmentID: &attID,
+				Name:         "checks.png",
+				Kind:         "image",
+				State:        "ready",
+				MediaType:    ptr("image/png"),
+				RelativePath: ptr("attachments/" + attID + ".png"),
+				SizeBytes:    &attSize,
+			}})
+		if err != nil {
+			return err
+		}
+
+		// Reminders
+		saved1, err := rs.SaveNewReminder(reminders.Reminder{
+			OwnerThreadID: grpThread, AnchorMessageID: grpMsg1,
+			Title: "每天看一眼设计稿", State: reminders.StateScheduled,
+			NextFireAtMs: ptr(int64(20_000)), RepeatRule: ptr("daily@09:00"), Timezone: "Asia/Shanghai",
+			Revision: 1, CreatedAtMs: 9100, UpdatedAtMs: 9100,
+		})
+		if err != nil {
+			return err
+		}
+		rem1ID = saved1.ReminderID
+		saved2, err := rs.SaveNewReminder(reminders.Reminder{
+			OwnerThreadID: dmThread, AnchorMessageID: dmMsg1,
+			Title: "跟进评审会的结论", State: reminders.StateScheduled,
+			NextFireAtMs: ptr(int64(50_000)), Timezone: "UTC",
+			Revision: 1, CreatedAtMs: 9200, UpdatedAtMs: 9200,
+		})
+		if err != nil {
+			return err
+		}
+		rem2ID = saved2.ReminderID
+		return nil
+	})
+
+	f.read(agentID, func(s *Store) error {
+		// 1. Page (approved / pending / pagination)
+		approved, err := s.Page("approved", 0, 50)
+		if err != nil {
+			return err
+		}
+		if approved.Total != 2 || approved.PendingReview != 1 || approved.HasMore || len(approved.Conversations) != 2 {
+			t.Fatalf("unexpected approved page: %+v", approved)
+		}
+		if approved.Conversations[0].ThreadID != dmThread || approved.Conversations[1].ThreadID != grpThread {
+			t.Fatalf("unexpected ordering: %+v", approved.Conversations)
+		}
+		dm := approved.Conversations[0]
+		grp := approved.Conversations[1]
+		if dm.Name == nil || *dm.Name != "Hanchin" || dm.Handle == nil || *dm.Handle != "hanchin" || dm.MemberCount != 2 {
+			t.Fatalf("unexpected dm summary: %+v", dm)
+		}
+		if grp.Name == nil || *grp.Name != "Design room" || grp.MemberCount != 2 {
+			t.Fatalf("unexpected grp summary: %+v", grp)
+		}
+		if dm.First == nil || dm.First.MessageID != dmMsg1 || dm.Latest == nil || dm.Latest.MessageID != dmAttMsg {
+			t.Fatalf("unexpected first/latest: %+v %+v", dm.First, dm.Latest)
+		}
+
+		p1, err := s.Page("approved", 0, 1)
+		if err != nil {
+			return err
+		}
+		p2, err := s.Page("approved", 1, 1)
+		if err != nil {
+			return err
+		}
+		if !p1.HasMore || p2.HasMore || len(p1.Conversations) != 1 || len(p2.Conversations) != 1 {
+			t.Fatalf("unexpected pagination: p1=%+v p2=%+v", p1, p2)
+		}
+
+		pending, err := s.Page("pending", 0, 50)
+		if err != nil {
+			return err
+		}
+		if pending.Total != 1 || len(pending.Conversations) != 1 || *pending.Conversations[0].Name != "李雷" {
+			t.Fatalf("unexpected pending page: %+v", pending)
+		}
+
+		// 2. Detail
+		detail, err := s.Detail(dmThread)
+		if err != nil {
+			return err
+		}
+		if detail.MessageCount != 5 || len(detail.Members) != 2 {
+			t.Fatalf("unexpected detail: %+v", detail)
+		}
+		if detail.Members[0].IsSelf || !detail.Members[1].IsSelf {
+			t.Fatalf("unexpected members ordering: %+v", detail.Members)
+		}
+		if _, err := s.Detail("nonexistent-thread"); err == nil {
+			t.Fatal("expected error for unknown thread")
+		}
+
+		// 3. History (seq-ordered, failed outbound excluded)
+		whole, err := s.History(dmThread, nil, 50)
+		if err != nil {
+			return err
+		}
+		if len(whole.Messages) != 5 || whole.HasBefore || whole.HasAfter {
+			t.Fatalf("unexpected whole history: %+v", whole)
+		}
+		// Outbound message carries its attachment without attachment_id
+		if len(whole.Messages[3].Attachments) != 1 || whole.Messages[3].Attachments[0].AttachmentID != nil || whole.Messages[3].Attachments[0].Name != "summary.txt" {
+			t.Fatalf("unexpected outbound attachment: %+v", whole.Messages[3].Attachments)
+		}
+		// Inbound message carries inbound_attachments row with attachment_id
+		if len(whole.Messages[4].Attachments) != 1 || whole.Messages[4].Attachments[0].AttachmentID == nil || *whole.Messages[4].Attachments[0].AttachmentID != attID {
+			t.Fatalf("unexpected inbound attachment: %+v", whole.Messages[4].Attachments)
+		}
+		earliest, err := s.History(dmThread, nil, 2)
+		if err != nil {
+			return err
+		}
+		if len(earliest.Messages) != 2 || earliest.HasBefore || !earliest.HasAfter || earliest.Messages[0].MessageID != dmMsg1 {
+			t.Fatalf("unexpected earliest history: %+v", earliest)
+		}
+		aroundLast, err := s.History(dmThread, &dmAttMsg, 2)
+		if err != nil {
+			return err
+		}
+		if len(aroundLast.Messages) != 2 || !aroundLast.HasBefore || aroundLast.HasAfter || aroundLast.Messages[1].MessageID != dmAttMsg {
+			t.Fatalf("unexpected around history: %+v", aroundLast)
+		}
+
+		// 4. Timeline (chronological, latest by default, before/after cursor)
+		latest, err := s.Timeline(dmThread, nil, "around", 2, nil)
+		if err != nil {
+			return err
+		}
+		if len(latest.Messages) != 2 || !latest.HasBefore || latest.HasAfter || latest.Messages[1].MessageID != dmAttMsg {
+			t.Fatalf("unexpected latest timeline: %+v", latest)
+		}
+		anchor := latest.Messages[0]
+		pos := &Position{AtMs: anchor.AtMs, MessageKey: *anchor.ProviderMessageID, EditVersion: ""}
+		before, err := s.Timeline(dmThread, pos, "before", 2, nil)
+		if err != nil {
+			return err
+		}
+		if len(before.Messages) != 2 || !before.HasBefore || !before.HasAfter || before.Messages[1].MessageID != dmMsg3 {
+			t.Fatalf("unexpected before timeline: %+v", before)
+		}
+		after, err := s.Timeline(dmThread, pos, "after", 2, nil)
+		if err != nil {
+			return err
+		}
+		if len(after.Messages) != 1 || !after.HasBefore || after.HasAfter || after.Messages[0].MessageID != dmAttMsg {
+			t.Fatalf("unexpected after timeline: %+v", after)
+		}
+
+		// 5. Search (relevance, time, sender, thread, short CJK fragments, parts JSON tuple)
+		rel, err := s.Search(SearchParams{Query: "周五下午", Sort: "relevance", Offset: 0, Limit: 2})
+		if err != nil {
+			return err
+		}
+		if !rel.HasMore || rel.Total != 5 || len(rel.Messages) != 2 || rel.NextOffset == nil || *rel.NextOffset != 2 {
+			t.Fatalf("unexpected relevance page 1: %+v", rel)
+		}
+		relAll, err := s.Search(SearchParams{Query: "周五下午", Sort: "relevance", Offset: 0, Limit: rel.Total})
+		if err != nil {
+			return err
+		}
+		if relAll.HasMore || len(relAll.Messages) != 5 {
+			t.Fatalf("unexpected relevance all: %+v", relAll)
+		}
+		for i := 1; i < len(relAll.Messages); i++ {
+			if relAll.Messages[i].Score > relAll.Messages[i-1].Score {
+				t.Fatalf("scores not descending: %+v", relAll.Messages)
+			}
+		}
+		if relAll.Messages[len(relAll.Messages)-1].Score <= 0 {
+			t.Fatalf("expected positive relevance scores: %+v", relAll.Messages)
+		}
+		// Verify Part encodes as 2-element JSON array [text, bool]
+		rawFound, err := json.Marshal(relAll)
+		if err != nil {
+			return err
+		}
+		var roundTripped Found
+		if err := json.Unmarshal(rawFound, &roundTripped); err != nil {
+			return err
+		}
+		if len(roundTripped.Messages) != 5 || len(roundTripped.Messages[0].Parts) == 0 {
+			t.Fatalf("unexpected round-tripped Found: %+v", roundTripped)
+		}
+
+		// Short CJK fragments (< 3 runes) use Contains path
+		shortFound, err := s.Search(SearchParams{Query: "设计 盘", Sort: "relevance", Offset: 0, Limit: 20})
+		if err != nil {
+			return err
+		}
+		if shortFound.Total != 1 || shortFound.Messages[0].ThreadID != grpThread {
+			t.Fatalf("unexpected short search: %+v", shortFound)
+		}
+
+		// Sender filters: "self" and "@Hanchin"
+		mine, err := s.Search(SearchParams{Query: "周五下午", Sort: "time", Sender: ptr("self"), Offset: 0, Limit: 20})
+		if err != nil {
+			return err
+		}
+		if mine.Total != 1 || mine.Messages[0].Direction != "outbound" {
+			t.Fatalf("unexpected self search: %+v", mine)
+		}
+		theirs, err := s.Search(SearchParams{Query: "周五下午", Sort: "time", Sender: ptr("@Hanchin"), Offset: 0, Limit: 20})
+		if err != nil {
+			return err
+		}
+		if theirs.Total != 3 {
+			t.Fatalf("unexpected sender search: %+v", theirs)
+		}
+
+		// 6. Reminders
+		rems, err := s.Reminders(nil)
+		if err != nil {
+			return err
+		}
+		if len(rems) != 2 || rems[0].ReminderID != rem1ID || rems[1].ReminderID != rem2ID {
+			t.Fatalf("unexpected reminders: %+v", rems)
+		}
+		if *rems[0].Conversation != "Design room" || rems[0].Kind != "group" || *rems[1].Conversation != "Hanchin" || rems[1].Kind != "dm" {
+			t.Fatalf("unexpected reminder conversation metadata: %+v", rems)
+		}
+		grpRems, err := s.Reminders(&grpThread)
+		if err != nil {
+			return err
+		}
+		if len(grpRems) != 1 || grpRems[0].ReminderID != rem1ID {
+			t.Fatalf("unexpected filtered reminders: %+v", grpRems)
+		}
+
+		// 7. Attachment DB lookup
+		relPath, mediaType, found, err := s.Attachment(attID)
+		if err != nil || !found || relPath != "attachments/"+attID+".png" || mediaType == nil || *mediaType != "image/png" {
+			t.Fatalf("unexpected attachment lookup: path=%q media=%v found=%v err=%v", relPath, mediaType, found, err)
+		}
+		return nil
+	})
+
+	// 8. Attachment segment reading & path traversal protection
+	workspaces := t.TempDir()
+	agentWS := filepath.Join(workspaces, agentID, "attachments")
+	if err := os.MkdirAll(agentWS, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	payload := bytes.Repeat([]byte("BCN-IMAGE-DATA-"), 90_000) // ~1.35 MB (> 2 segments)
+	attFile := filepath.Join(agentWS, attID+".png")
+	if err := os.WriteFile(attFile, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var assembled []byte
+	for {
+		chunk, size, err := readSegment(workspaces, agentID, "attachments/"+attID+".png", int64(len(assembled)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if size != int64(len(payload)) {
+			t.Fatalf("size mismatch: got %d want %d", size, len(payload))
+		}
+		encoded := base64.StdEncoding.EncodeToString(chunk)
+		decoded, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assembled = append(assembled, decoded...)
+		if int64(len(assembled)) >= size {
+			break
+		}
+	}
+	if !bytes.Equal(assembled, payload) {
+		t.Fatal("reassembled attachment payload does not match original")
+	}
+	// Traversal & symlink escape refused
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(outside, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := readSegment(workspaces, agentID, "../secret.txt", 0); err == nil {
+		t.Fatal("expected traversal path to be rejected")
+	}
+	sym := filepath.Join(agentWS, "escape.txt")
+	if err := os.Symlink(outside, sym); err == nil {
+		if _, _, err := readSegment(workspaces, agentID, "attachments/escape.txt", 0); err == nil {
+			t.Fatal("expected symlink escape to be rejected")
+		}
+	}
+}

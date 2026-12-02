@@ -1,0 +1,717 @@
+package bcn
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/fstest"
+	"time"
+	"uuid"
+
+	"github.com/yuchanns/bazaar-compute-node/internal/actor"
+	"github.com/yuchanns/bazaar-compute-node/internal/audit"
+	"github.com/yuchanns/bazaar-compute-node/internal/conversation"
+	"github.com/yuchanns/bazaar-compute-node/internal/dbtest"
+	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
+	"github.com/yuchanns/bazaar-compute-node/internal/messages"
+	"github.com/yuchanns/bazaar-compute-node/internal/reminders"
+)
+
+type starlinkGrant struct {
+	allowAPI []string
+	allowEnv []string
+}
+
+func (g starlinkGrant) Module(name string) error {
+	if name == "bcn.http" {
+		return nil
+	}
+	return fmt.Errorf("module %s denied", name)
+}
+
+func (g starlinkGrant) Dial(Endpoint) error { return nil }
+func (g starlinkGrant) Exec(Command) error  { return errors.New("exec denied") }
+func (g starlinkGrant) Read(string) error   { return errors.New("read denied") }
+func (g starlinkGrant) Env(field string) error {
+	if slices.Contains(g.allowEnv, field) {
+		return nil
+	}
+	return fmt.Errorf("env %s denied", field)
+}
+func (g starlinkGrant) Call(service, method string) error {
+	if slices.Contains(g.allowAPI, service+"."+method) || slices.Contains(g.allowAPI, service+".*") {
+		return nil
+	}
+	return fmt.Errorf("call %s.%s denied", service, method)
+}
+
+type grantedStarlink struct {
+	*LuaPlugin
+	grant Grant
+}
+
+func (g grantedStarlink) Grant(Instance) (Grant, error) { return g.grant, nil }
+
+const testStarlinkLua = `
+local bcn = require "bcn"
+local http = require "bcn.http"
+
+local server_url
+local token
+local rev = REV_TAG
+local stopped = false
+
+local quit = bcn.quit
+bcn.quit = function()
+	stopped = true
+	pcall(bcn.audit.unsubscribe)
+	pcall(bcn.call, ".ipc", "cancel")
+	quit()
+end
+
+local function post_json(path, body_str)
+	pcall(http.request, {
+		method = "POST",
+		url = server_url .. path,
+		headers = {
+			["Authorization"] = "Bearer " .. token,
+			["Content-Type"] = "application/json",
+		},
+		body = body_str,
+		timeout_ms = 5000,
+	})
+end
+
+local function run_call(number, req)
+	local args_json = req.args ~= nil and bcn.json.encode(req.args) or "[]"
+	local kwargs_json = req.kwargs ~= nil and bcn.json.encode(req.kwargs) or "{}"
+	local timeout_ms = req.timeout_ms or 5000
+	local ok, status, wire_or_err = pcall(bcn.call, ".ipc", "call", req.service, req.method, args_json, kwargs_json, timeout_ms)
+	local body
+	if not ok then
+		local kind = "RuntimeError"
+		if type(status) == "table" and status.code == "GRANT_DENIED" then
+			kind = "PermissionError"
+		end
+		body = bcn.json.encode({ kind = "error", type = kind, message = tostring(status) })
+	elseif status ~= "ok" then
+		body = bcn.json.encode({ kind = "error", type = "ValueError", message = tostring(wire_or_err) })
+	else
+		body = wire_or_err
+	end
+	if not stopped then
+		post_json("/announce/" .. tostring(number), body)
+	end
+end
+
+bcn.start({
+	start = function(opts)
+		server_url = opts.server
+		token = opts.token
+		bcn.audit.subscribe("raw")
+		post_json("/started", bcn.json.encode({ rev = rev, token = token }))
+		bcn.fork(function()
+			while not stopped do
+				local ok, res = pcall(http.request, {
+					method = "GET",
+					url = server_url .. "/poll",
+					headers = { ["Authorization"] = "Bearer " .. token },
+					timeout_ms = 2000,
+				})
+				if not stopped and ok and res.status == 200 and res.body ~= "" then
+					local decoded = bcn.json.decode(res.body)
+					if decoded and decoded.calls then
+						for i = 1, #decoded.calls do
+							local c = decoded.calls[i]
+							bcn.fork(function()
+								run_call(c.number, c.request)
+							end)
+						end
+					end
+				elseif not stopped then
+					bcn.sleep(20)
+				end
+			end
+		end)
+		return true
+	end,
+	audit = function(run_id, seq, json_line)
+		if stopped then
+			return
+		end
+		post_json("/report", '{"run_id":' .. bcn.json.encode(run_id) .. ',"sequence":' .. tostring(seq) .. ',"event":' .. json_line .. '}')
+	end,
+})
+`
+
+func TestStarlinkLifecycleCallsAuditReloadAndShutdown(t *testing.T) {
+	const secretToken = "sl-test-secret-token"
+	t.Setenv("BCN_TEST_STARLINK_TOKEN", secretToken)
+
+	type pendingCall struct {
+		Number  int64          `json:"number"`
+		Request map[string]any `json:"request"`
+	}
+	var (
+		mu       sync.Mutex
+		started  []map[string]any
+		queued   []pendingCall
+		answers  = map[string]string{}
+		reported []map[string]any
+		pollWait = make(chan struct{}, 8)
+	)
+	enqueue := func(num int64, req map[string]any) {
+		mu.Lock()
+		queued = append(queued, pendingCall{Number: num, Request: req})
+		mu.Unlock()
+		select {
+		case pollWait <- struct{}{}:
+		default:
+		}
+	}
+	getAnswer := func(num string) (string, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		v, ok := answers[num]
+		return v, ok
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+secretToken {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/started":
+			var body map[string]any
+			_ = json.UnmarshalRead(r.Body, &body)
+			mu.Lock()
+			started = append(started, body)
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && r.URL.Path == "/poll":
+			for {
+				mu.Lock()
+				if len(queued) > 0 {
+					batch := queued
+					queued = nil
+					mu.Unlock()
+					raw, _ := json.Marshal(map[string]any{"calls": batch})
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write(raw)
+					return
+				}
+				mu.Unlock()
+				select {
+				case <-pollWait:
+				case <-r.Context().Done():
+					return
+				case <-time.After(150 * time.Millisecond):
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+			}
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/announce/"):
+			num := strings.TrimPrefix(r.URL.Path, "/announce/")
+			var buf bytes.Buffer
+			_, _ = buf.ReadFrom(r.Body)
+			mu.Lock()
+			answers[num] = buf.String()
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && r.URL.Path == "/report":
+			var body map[string]any
+			_ = json.UnmarshalRead(r.Body, &body)
+			mu.Lock()
+			reported = append(reported, body)
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	makePlugin := func(rev string) Plugin {
+		src := strings.ReplaceAll(testStarlinkLua, "REV_TAG", fmt.Sprintf("%q", rev))
+		return grantedStarlink{
+			LuaPlugin: &LuaPlugin{
+				Manifest: Manifest{Name: "starlink", Version: "0.1.0", Kind: KindStarlink, Main: "main.lua"},
+				Files:    fstest.MapFS{"main.lua": {Data: []byte(src)}},
+				Revision: rev,
+			},
+			grant: starlinkGrant{
+				allowAPI: []string{"probe.*", "agent-configuration.*", "conversation.*"},
+				allowEnv: []string{"token"},
+			},
+		}
+	}
+
+	// Non-starlink plugin must NOT receive bcn.audit.subscribe.
+	channelCheck := &LuaPlugin{
+		Manifest: Manifest{Name: "chk", Version: "0.1.0", Kind: KindChannel, Main: "main.lua"},
+		Files: fstest.MapFS{"main.lua": {Data: []byte(`
+local bcn = require "bcn"
+bcn.start({
+	has_subscribe = function()
+		return bcn.audit.subscribe ~= nil
+	end,
+})
+`)}},
+		Revision: "1",
+	}
+
+	var slowInFlight atomic.Int32
+	slowStarted := make(chan struct{}, 1)
+	probeRemote := func(ctx context.Context, r Request) (any, error) {
+		switch r.Method {
+		case "echo":
+			return r.Args, nil
+		case "slow":
+			slowInFlight.Add(1)
+			defer slowInFlight.Add(-1)
+			select {
+			case slowStarted <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		default:
+			return nil, &RemoteError{Type: "LookupError", Message: "unknown probe." + r.Method}
+		}
+	}
+
+	cfg := fmt.Sprintf(`version = "6"
+
+[starlink]
+kind = "starlink"
+server = %q
+token_env = "BCN_TEST_STARLINK_TOKEN"
+`, srv.URL)
+	src := &memory{data: []byte(cfg)}
+
+	node, err := New(
+		WithConfigSource(src),
+		WithPlugin(makePlugin("rev-1"), channelCheck),
+		WithRemote("probe", probeRemote),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	go func() { _ = node.Run(runCtx) }()
+	defer func() {
+		cancelRun()
+		_ = node.Close()
+	}()
+
+	// Wait for starlink rev-1 to boot and receive resolved token_env.
+	waitFor(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(started) == 1 && started[0]["rev"] == "rev-1" && started[0]["token"] == secretToken
+	})
+
+	// Verify channel plugin cannot access bcn.audit.subscribe.
+	chkAddr := startInstance(t, node, "agent-x/channel:0", "chk")
+	res, err := nodeCall(t, node, chkAddr, "has_subscribe")
+	if err != nil || len(res) != 1 || res[0] != false {
+		t.Fatalf("channel has_subscribe = %v %v, want false", res, err)
+	}
+
+	// 1. Go WithRemote call (echo)
+	enqueue(1, map[string]any{"service": "probe", "method": "echo", "args": []any{"hello", 42}, "kwargs": map[string]any{}})
+	waitFor(t, func() bool { _, ok := getAnswer("1"); return ok })
+	ans1, _ := getAnswer("1")
+	var dec1 map[string]any
+	if err := json.Unmarshal([]byte(ans1), &dec1); err != nil {
+		t.Fatalf("invalid json %q: %v", ans1, err)
+	}
+	if dec1["kind"] != "result" || len(dec1["value"].([]any)) != 2 || dec1["value"].([]any)[0] != "hello" {
+		t.Fatalf("echo answer = %s", ans1)
+	}
+
+	// 2. LookupError from Go remote (must NOT have extra "value" field)
+	enqueue(2, map[string]any{"service": "probe", "method": "kept", "args": []any{}, "kwargs": map[string]any{}})
+	waitFor(t, func() bool { _, ok := getAnswer("2"); return ok })
+	ans2, _ := getAnswer("2")
+	var dec2 map[string]any
+	if err := json.Unmarshal([]byte(ans2), &dec2); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasVal := dec2["value"]; hasVal {
+		t.Fatalf("error wire response must not include value field: %s", ans2)
+	}
+	if dec2["kind"] != "error" || dec2["type"] != "LookupError" {
+		t.Fatalf("kept answer = %s", ans2)
+	}
+
+	// 3. Supervisor Lua remote (agent-configuration.list -> exact empty array [])
+	enqueue(3, map[string]any{"service": "agent-configuration", "method": "list", "args": []any{}, "kwargs": map[string]any{}})
+	waitFor(t, func() bool { _, ok := getAnswer("3"); return ok })
+	ans3, _ := getAnswer("3")
+	if ans3 != `{"kind":"result","value":[]}` {
+		t.Fatalf("agent-configuration.list answer = %s, want empty array result", ans3)
+	}
+
+	// 4. Unknown method on supervisor -> LookupError
+	enqueue(4, map[string]any{"service": "agent-configuration", "method": "nonexistent", "args": []any{}, "kwargs": map[string]any{}})
+	waitFor(t, func() bool { _, ok := getAnswer("4"); return ok })
+	ans4, _ := getAnswer("4")
+	var dec4 map[string]any
+	_ = json.Unmarshal([]byte(ans4), &dec4)
+	if dec4["kind"] != "error" || dec4["type"] != "LookupError" {
+		t.Fatalf("unknown supervisor method answer = %s", ans4)
+	}
+
+	// 5. Grant.Call denial -> structured GRANT_DENIED -> PermissionError
+	enqueue(5, map[string]any{"service": "secret", "method": "steal", "args": []any{}, "kwargs": map[string]any{}})
+	waitFor(t, func() bool { _, ok := getAnswer("5"); return ok })
+	ans5, _ := getAnswer("5")
+	var dec5 map[string]any
+	_ = json.Unmarshal([]byte(ans5), &dec5)
+	if dec5["kind"] != "error" || dec5["type"] != "PermissionError" {
+		t.Fatalf("denied call answer = %s", ans5)
+	}
+
+	// 6. TimeoutError bounded by .timer wheel
+	enqueue(6, map[string]any{"service": "probe", "method": "slow", "args": []any{}, "kwargs": map[string]any{}, "timeout_ms": 80})
+	waitFor(t, func() bool { _, ok := getAnswer("6"); return ok })
+	ans6, _ := getAnswer("6")
+	var dec6 map[string]any
+	_ = json.Unmarshal([]byte(ans6), &dec6)
+	if dec6["kind"] != "error" || dec6["type"] != "TimeoutError" {
+		t.Fatalf("timeout call answer = %s", ans6)
+	}
+
+	// 7. Raw audit subscription receives exact JSON (incl. empty array + defaulted agent_id)
+	aud, ok := audit.From(node.sn.Runtime())
+	if !ok {
+		t.Fatal("audit ext not found")
+	}
+	aud.Publish(audit.Event{
+		Name:    "probe.spoke",
+		Context: nil,
+		Payload: map[string]any{"items": []any{}, "empty_obj": map[string]any{}, "n": int64(7)},
+	})
+	waitFor(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, r := range reported {
+			ev, _ := r["event"].(map[string]any)
+			if ev != nil && ev["event_name"] == "probe.spoke" {
+				return true
+			}
+		}
+		return false
+	})
+	mu.Lock()
+	var foundEv map[string]any
+	for _, r := range reported {
+		ev, _ := r["event"].(map[string]any)
+		if ev != nil && ev["event_name"] == "probe.spoke" {
+			foundEv = ev
+			break
+		}
+	}
+	mu.Unlock()
+	if ctxMap, ok := foundEv["context"].(map[string]any); !ok || ctxMap["agent_id"] != "" {
+		t.Fatalf("audit context missing default agent_id: %#v", foundEv["context"])
+	}
+	if payloadMap, ok := foundEv["payload"].(map[string]any); !ok {
+		t.Fatalf("unexpected payload: %#v", foundEv["payload"])
+	} else {
+		if items, ok := payloadMap["items"].([]any); !ok || len(items) != 0 {
+			t.Fatalf("empty array lost across raw audit: %#v", payloadMap["items"])
+		}
+		if obj, ok := payloadMap["empty_obj"].(map[string]any); !ok || len(obj) != 0 {
+			t.Fatalf("empty object lost across raw audit: %#v", payloadMap["empty_obj"])
+		}
+	}
+
+	// 8. Node.Apply hot-reloads starlink cleanly to rev-2
+	if err := node.Apply(context.Background(), makePlugin("rev-2"), channelCheck); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(started) == 2 && started[1]["rev"] == "rev-2"
+	})
+
+	// 9. Node.Close() cancels in-flight starlink .ipc calls promptly
+	enqueue(7, map[string]any{"service": "probe", "method": "slow", "args": []any{}, "kwargs": map[string]any{}, "timeout_ms": 60000})
+	select {
+	case <-slowStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("slow call did not start")
+	}
+	closeStart := time.Now()
+	cancelRun()
+	if err := node.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(closeStart) > 5*time.Second {
+		t.Fatalf("Node.Close() took too long with in-flight starlink call: %v", time.Since(closeStart))
+	}
+	if n := slowInFlight.Load(); n != 0 {
+		t.Fatalf("in-flight slow call still running after Node.Close(): %d", n)
+	}
+}
+
+func TestConversationRemoteWorksWhileAgentRunsAndAfterAgentRemoved(t *testing.T) {
+	home, err := os.MkdirTemp("", "bcn-conv-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(home) })
+	store, dialect := dbtest.Open(t, dbtest.Schemas{SQLite: v03SQLite, Postgres: v03Postgres, MySQL: v03MySQL})
+
+	agentID := "agent-conv-1"
+	cfg := fmt.Sprintf(`version = "6"
+
+[[agents]]
+id = %q
+name = "Kana"
+mode = "session"
+idle_timeout = 30
+channel = [{ kind = "dummy-ch" }]
+harness = [{ kind = "dummy-hr" }]
+`, agentID)
+	src := &memory{data: []byte(cfg)}
+
+	dummyCh := &LuaPlugin{
+		Manifest: Manifest{Name: "dummy-ch", Version: "0.1.0", Kind: KindChannel, Main: "main.lua"},
+		Files: fstest.MapFS{"main.lua": {Data: []byte(`
+local bcn = require "bcn"
+bcn.start({
+	connect = function() return { id = "bot-1", name = "kana_bot" } end,
+	identity = function() return { id = "bot-1", name = "kana_bot" } end,
+})
+`)}},
+		Revision: "1",
+	}
+	dummyHr := &LuaPlugin{
+		Manifest: Manifest{Name: "dummy-hr", Version: "0.1.0", Kind: KindHarness, Main: "main.lua"},
+		Files: fstest.MapFS{"main.lua": {Data: []byte(`
+local bcn = require "bcn"
+bcn.start({
+	start = function() return {} end,
+})
+`)}},
+		Revision: "1",
+	}
+
+	// Seed conversation data, attachment file, and reminder
+	dmThread := "t-dm-1"
+	dmSession := "s-dm-1"
+	attID := uuid.NewV7().String()
+	attBytes := bytes.Repeat([]byte("ATTACHMENT-PAYLOAD-"), 40_000) // ~760 KiB (> 1 segment)
+	attDir := filepath.Join(home, "workspaces", agentID, "attachments")
+	if err := os.MkdirAll(attDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(attDir, attID+".bin"), attBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var msgID string
+	tx, err := store.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ms := messages.NewStore(context.Background(), tx, dialect, actor.Agent(agentID), "Kana")
+	rs := reminders.NewStore(context.Background(), tx, dialect, actor.Agent(agentID))
+	ch, bot, provThread, provMsg, media, relPath := "dummy-ch", "bot-1", "p-chat-1", "p-msg-1", "application/octet-stream", "attachments/"+attID+".bin"
+	hName, hID, hDisp := "hanchin", "u-hanchin", "Hanchin"
+	atMs := int64(10_000)
+	attSize := int64(len(attBytes))
+	rec, err := ms.RecordInbound(messages.Message{
+		Direction:          messages.Inbound,
+		MessageID:          uuid.NewV7().String(),
+		ThreadID:           dmThread,
+		ChannelSessionID:   dmSession,
+		Target:             "dm:" + dmSession,
+		Body:               "检查结果截图在这里，请看排期表。",
+		Sender:             &messages.Sender{ID: &hID, Name: &hName, DisplayName: &hDisp},
+		MessageType:        "text",
+		TargetKind:         "dm",
+		TargetPresentation: &messages.TargetPresentation{Handle: &hName},
+		Channel:            &ch,
+		ChannelIdentity:    &bot,
+		ProviderThreadID:   &provThread,
+		ProviderMessageID:  &provMsg,
+		ProviderTimeMs:     &atMs,
+		ReceivedAtMs:       &atMs,
+		NotifiesRuntime:    false,
+		Attachments: []messages.Attachment{{
+			AttachmentID: &attID, Name: "report.bin", Kind: "file", State: "ready",
+			MediaType: &media, RelativePath: &relPath, SizeBytes: &attSize,
+		}},
+		Metadata: map[string]any{"sender_kind": "human"},
+	}, atMs, "approved")
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	msgID = rec.Message.MessageID
+	fireMs := time.Now().Add(24 * time.Hour).UnixMilli()
+	if _, err := rs.SaveNewReminder(reminders.Reminder{
+		OwnerThreadID: dmThread, AnchorMessageID: msgID, Title: "跟进检查结果",
+		State: reminders.StateScheduled, NextFireAtMs: &fireMs, Timezone: "UTC",
+		Revision: 1, CreatedAtMs: atMs, UpdatedAtMs: atMs,
+	}); err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	node, err := New(
+		WithHome(home),
+		WithConfigSource(src),
+		WithDatabase(fixed{store}, dialect),
+		WithPlugin(dummyCh, dummyHr),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { _ = node.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		_ = node.Close()
+	})
+	socket := ipc.Endpoint(home)
+	waitFor(t, func() bool {
+		_, err := remote(socket, "agent-configuration", "list")
+		return err == nil
+	})
+
+	callConv := func(method string, args []any, kwargs map[string]any) []byte {
+		t.Helper()
+		val, err := remoteReq(socket, ipc.Request{Service: "conversation", Method: method, Args: args, Kwargs: kwargs})
+		if err != nil {
+			t.Fatalf("conversation.%s failed: %v", method, err)
+		}
+		raw, err := json.Marshal(val)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+
+	verifyAll := func() []byte {
+		var page conversation.Page
+		if err := json.Unmarshal(callConv("conversations", []any{agentID, "approved"}, nil), &page); err != nil {
+			t.Fatal(err)
+		}
+		if page.Total != 1 || len(page.Conversations) != 1 || *page.Conversations[0].Name != "Hanchin" {
+			t.Fatalf("unexpected page: %+v", page)
+		}
+		var detail conversation.Detail
+		if err := json.Unmarshal(callConv("conversation", []any{agentID, dmThread}, nil), &detail); err != nil {
+			t.Fatal(err)
+		}
+		if detail.MessageCount != 1 {
+			t.Fatalf("unexpected detail: %+v", detail)
+		}
+		var hist conversation.History
+		if err := json.Unmarshal(callConv("history", []any{agentID, dmThread}, map[string]any{"limit": 10}), &hist); err != nil {
+			t.Fatal(err)
+		}
+		if len(hist.Messages) != 1 || hist.Messages[0].MessageID != msgID {
+			t.Fatalf("unexpected history: %+v", hist)
+		}
+		var tl conversation.History
+		if err := json.Unmarshal(callConv("timeline", []any{agentID, dmThread}, map[string]any{"limit": 10}), &tl); err != nil {
+			t.Fatal(err)
+		}
+		if len(tl.Messages) != 1 || tl.Messages[0].MessageID != msgID {
+			t.Fatalf("unexpected timeline: %+v", tl)
+		}
+		var found conversation.Found
+		if err := json.Unmarshal(callConv("search", []any{agentID, "排期表", "relevance"}, nil), &found); err != nil {
+			t.Fatal(err)
+		}
+		if found.Total != 1 || len(found.Messages) != 1 {
+			t.Fatalf("unexpected search: %+v", found)
+		}
+		var reassembled []byte
+		for {
+			var seg conversation.Segment
+			if err := json.Unmarshal(callConv("attachment", []any{agentID, attID, len(reassembled)}, nil), &seg); err != nil {
+				t.Fatal(err)
+			}
+			chunk, err := base64.StdEncoding.DecodeString(seg.Data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reassembled = append(reassembled, chunk...)
+			if int64(len(reassembled)) >= seg.SizeBytes {
+				break
+			}
+		}
+		if !bytes.Equal(reassembled, attBytes) {
+			t.Fatal("reassembled attachment mismatch")
+		}
+		var rems []conversation.Reminder
+		if err := json.Unmarshal(callConv("reminders", []any{agentID}, nil), &rems); err != nil {
+			t.Fatal(err)
+		}
+		if len(rems) != 1 || rems[0].Title != "跟进检查结果" {
+			t.Fatalf("unexpected reminders: %+v", rems)
+		}
+		snap, _ := json.Marshal(map[string]any{"page": page, "detail": detail, "hist": hist, "tl": tl, "found": found, "rems": rems}, json.Deterministic(true))
+		return snap
+	}
+
+	whileRunning := verifyAll()
+
+	// Remove the agent so it is no longer running; conversation reads must keep returning the exact same snapshot.
+	if _, err := remote(socket, "agent-configuration", "remove", agentID); err != nil {
+		t.Fatal(err)
+	}
+	res, err := remote(socket, "messages", "request", map[string]any{"agent_id": agentID, "op": "message.check"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m, _ := res.(map[string]any); m["code"] != "AGENT_NOT_AVAILABLE" {
+		t.Fatalf("expected AGENT_NOT_AVAILABLE after remove, got %#v", res)
+	}
+	whileStopped := verifyAll()
+	if !bytes.Equal(whileRunning, whileStopped) {
+		t.Fatalf("conversation snapshot changed after agent stopped:\nrunning=%s\nstopped=%s", whileRunning, whileStopped)
+	}
+}
+
+func TestStarlinkStartFailureDoesNotCrashNode(t *testing.T) {
+	cfg := `version = "6"
+
+[starlink]
+kind = "missing-starlink"
+server = "http://127.0.0.1:1"
+token = "unused"
+`
+	src := &memory{data: []byte(cfg)}
+	socket, _, _ := startNode(t, src)
+	list, err := remote(socket, "agent-configuration", "list")
+	if err != nil {
+		t.Fatalf("agent-configuration.list failed when starlink failed to start: %v", err)
+	}
+	if len(list.([]any)) != 0 {
+		t.Fatalf("expected empty agent list, got %#v", list)
+	}
+}
