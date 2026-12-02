@@ -104,8 +104,6 @@ local function new_queue()
 		tail = 0,
 		closed = false,
 		wait_co = nil,
-		wait_seq = 0,
-		wait_timed_out = false,
 		notify = nil,
 	}, Queue)
 end
@@ -184,36 +182,20 @@ function Queue:pop_wait(timeout_ms)
 		return nil, false
 	end
 	local co = coroutine.running()
-	local seq = self.wait_seq + 1
-	self.wait_seq = seq
-	self.wait_timed_out = false
-	local handle = nil
+	self.wait_co = co
+	local timed_out = false
 	if timeout_ms ~= nil then
-		handle = bcn.timeout(timeout_ms, function()
-			if self.wait_seq == seq then
-				self.wait_timed_out = true
-				if self.wait_co == co then
-					self.wait_co = nil
-					bcn.wakeup(co)
-				end
-			end
-		end)
-	end
-	if not self.wait_timed_out and self.head > self.tail and not self.closed then
-		self.wait_co = co
+		timed_out = (bcn.sleep(timeout_ms, co) ~= "BREAK")
+	else
 		bcn.wait(co)
-		if self.wait_co == co then
-			self.wait_co = nil
-		end
 	end
-	self.wait_seq = seq + 1
-	if handle ~= nil then
-		handle.cancel()
+	if self.wait_co == co then
+		self.wait_co = nil
 	end
 	if self.head <= self.tail then
 		return self:pop(), false
 	end
-	return nil, self.wait_timed_out
+	return nil, timed_out
 end
 
 -- Event stream buffered from harness turn_event pushes.
@@ -972,25 +954,14 @@ function AgentLoop:establish(loop, runtime, connection, scope)
 		end
 		local ceiling = math.min(1000 * (2 ^ attempt), bcn.timer_max_delay_ms)
 		local delay = bcn.random_int(ceiling + 1)
-		local sleep_state = { co = coroutine.running(), waiting = true }
-		loop.sleep_waiter = sleep_state
-		local h = bcn.timeout(delay, function()
-			if sleep_state.waiting then
-				sleep_state.waiting = false
-				if loop.sleep_waiter == sleep_state then
-					loop.sleep_waiter = nil
-				end
-				bcn.wakeup(sleep_state.co)
+		if not self.stopping then
+			local co = coroutine.running()
+			loop.sleep_co = co
+			bcn.sleep(delay, co)
+			if loop.sleep_co == co then
+				loop.sleep_co = nil
 			end
-		end)
-		if sleep_state.waiting and not self.stopping then
-			bcn.wait(sleep_state.co)
 		end
-		if loop.sleep_waiter == sleep_state then
-			loop.sleep_waiter = nil
-		end
-		sleep_state.waiting = false
-		h.cancel()
 	end
 	return false
 end
@@ -1968,11 +1939,10 @@ function AgentLoop:stop()
 	end
 	for _, loop in pairs(self.actor_loops) do
 		loop.queue:close()
-		if loop.sleep_waiter ~= nil and loop.sleep_waiter.waiting then
-			local w = loop.sleep_waiter
-			loop.sleep_waiter = nil
-			w.waiting = false
-			bcn.wakeup(w.co)
+		if loop.sleep_co ~= nil then
+			local co = loop.sleep_co
+			loop.sleep_co = nil
+			bcn.wakeup(co)
 		end
 		if loop.monitor_wake ~= nil then
 			loop.monitor_wake()

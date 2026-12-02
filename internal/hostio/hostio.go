@@ -14,7 +14,6 @@ import (
 
 	"github.com/yuchanns/bazaar-compute-node/internal/lualib"
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
-	"github.com/yuchanns/bazaar-compute-node/internal/timer"
 )
 
 const ServiceName = "bcn_io"
@@ -46,7 +45,6 @@ func Contrib() *contrib.Contrib {
 type service struct {
 	node   *runtime.Node
 	handle uint32
-	timers *timer.Timers
 	owners map[uint32]map[int64]func()
 	// inspected are the files attachments.inspect looked at, by stamp
 	inspected sync.Map
@@ -78,11 +76,6 @@ type forget struct {
 
 func (s *service) Init(actor *runtime.Actor, _ string) error {
 	s.node, s.handle = actor.Node(), actor.Handle()
-	timers, ok := timer.From(s.node)
-	if !ok {
-		return errors.New("io: .timer is not running")
-	}
-	s.timers = timers
 	reg, ok := plugin.From(s.node)
 	if !ok {
 		return errors.New("io: .plugins is not running")
@@ -210,7 +203,12 @@ func (s *service) async(c caller, session int32, timeoutMs int64, fn func(ctx co
 		defer cancel()
 		run := ctx
 		if timeoutMs > 0 {
-			bounded, stop, err := s.timers.Context(ctx, msDuration(timeoutMs))
+			dur, err := timeoutDuration(timeoutMs)
+			if err != nil {
+				s.reply(c.source, session, nil, err)
+				return
+			}
+			bounded, stop, err := s.node.Timer().WithTimeout(ctx, dur)
 			if err != nil {
 				s.reply(c.source, session, nil, err)
 				return

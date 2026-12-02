@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"slices"
 	"time"
+
+	"github.com/yuchanns/spacenet/runtime"
 )
 
 type table = map[any]any
@@ -54,4 +56,9 @@ func pairs(t table, key string) [][2]string {
 	return out
 }
 
-func msDuration(ms int64) time.Duration { return time.Duration(ms) * time.Millisecond }
+func timeoutDuration(ms int64) (time.Duration, error) {
+	if ms < 0 || ms > runtime.MaxTimerDelay.Milliseconds() {
+		return 0, coded(CodeInvalidArgument, runtime.ErrInvalidTimerDelay)
+	}
+	return time.Duration(ms) * time.Millisecond, nil
+}

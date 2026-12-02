@@ -242,7 +242,11 @@ var Ops = []db.Op{
 		store := c.store
 		searchCtx := store.ctx
 		if budget := floatPtr(t, "query_budget"); budget != nil && *budget > 0 {
-			dur := time.Duration(math.Ceil(*budget*1000)) * time.Millisecond
+			ms := math.Ceil(*budget * 1000)
+			if math.IsInf(ms, 0) || ms > float64(math.MaxInt64/int64(time.Millisecond)) {
+				return nil, codedf("INVALID_ARGUMENT", "search query_budget out of range")
+			}
+			dur := time.Duration(ms) * time.Millisecond
 			bounded, stop, err := db.WithTimeout(store.ctx, dur)
 			if err != nil {
 				return nil, err

@@ -935,7 +935,6 @@ bcn.start({
 		return true
 	end,
 }, function()
-	bcn.launch("bcn_timer")
 	bcn.launch("bcn_audit")
 	bcn.launch("bcn_db")
 	bcn.newservice("rem_fake_agent", slow_id, "slow", late_id)

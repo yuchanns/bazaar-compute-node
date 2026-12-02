@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json/v2"
+	"errors"
 	"log/slog"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/yuchanns/spacenet"
+	"github.com/yuchanns/spacenet/runtime"
 	"github.com/yuchanns/spacenet/runtime/contrib"
 	_ "modernc.org/sqlite"
 
@@ -36,17 +38,42 @@ bcn.start({
 	end,
 	timeouts = function()
 		local fired = {}
+		bcn.timeout(0, function() fired[#fired + 1] = "zero" end)
+		local zero_dropped = bcn.timeout(0, function() fired[#fired + 1] = "zero_dropped" end)
+		zero_dropped.cancel()
 		bcn.timeout(20, function() fired[#fired + 1] = "kept" end)
 		local dropped = bcn.timeout(20, function() fired[#fired + 1] = "dropped" end)
 		dropped.cancel()
 		dropped.cancel()
 		local dropped_colon = bcn.timeout(20, function() fired[#fired + 1] = "dropped_colon" end)
 		dropped_colon:cancel()
+		local async_dropped = bcn.timeout(80, function() fired[#fired + 1] = "async_dropped" end)
+		local sleep_token = {}
+		local wake_res
+		bcn.fork(function()
+			wake_res = bcn.sleep(5000, sleep_token)
+		end)
 		bcn.sleep(0)
-		local bad_sleep = pcall(bcn.sleep, -1)
-		local bad_timeout = pcall(bcn.timeout, -1, function() fired[#fired + 1] = "bad" end)
+		local t0 = bcn.monotonic_ms()
+		local ns0 = bcn.monotonic_ns()
+		bcn.sleep(20)
+		local elapsed = bcn.monotonic_ms() - t0
+		local ns_delta = bcn.monotonic_ns() - ns0
+		async_dropped.cancel()
+		bcn.wakeup(sleep_token)
+		local bad_sleep, bad_sleep_err = pcall(bcn.sleep, -1)
+		local bad_timeout, bad_timeout_err = pcall(bcn.timeout, -1, function() fired[#fired + 1] = "bad" end)
+		local bad_nan, bad_nan_err = pcall(bcn.sleep, 0 / 0)
+		local bad_float, bad_float_err = pcall(bcn.sleep, 1.5)
+		local bad_over, bad_over_err = pcall(bcn.timeout, bcn.timer_max_delay_ms + 1, function() fired[#fired + 1] = "over" end)
 		bcn.sleep(100)
-		return table.concat(fired, ","), bad_sleep, bad_timeout
+		return table.concat(fired, ","),
+			bad_sleep, type(bad_sleep_err) == "table" and bad_sleep_err.code or "",
+			bad_timeout, type(bad_timeout_err) == "table" and bad_timeout_err.code or "",
+			bad_nan, type(bad_nan_err) == "table" and bad_nan_err.code or "",
+			bad_float, type(bad_float_err) == "table" and bad_float_err.code or "",
+			bad_over, type(bad_over_err) == "table" and bad_over_err.code or "",
+			wake_res, elapsed >= 20, ns_delta >= 20000000
 	end,
 	helpers = function()
 		local decoded = bcn.json.decode(bcn.json.encode({ name = "x", list = bcn.json.array({}) }))
@@ -90,7 +117,6 @@ bcn.start({
 		return table.concat(events, ",")
 	end,
 }, function()
-	bcn.launch("bcn_timer")
 	bcn.launch("bcn_audit")
 	bcn.launch("bcn_db")
 	bcn.call(".audit", "subscribe")
@@ -212,8 +238,65 @@ func TestTemplateJSON(t *testing.T) {
 
 func TestTemplateTimeoutAndCancel(t *testing.T) {
 	node, _ := startProbe(t)
-	if got := call(t, node, "timeouts"); got[0] != "kept" || got[1] != false || got[2] != false {
-		t.Fatalf("fired %v", got)
+	got := call(t, node, "timeouts")
+	want := []any{
+		"zero,kept",
+		false, "INVALID_DELAY",
+		false, "INVALID_DELAY",
+		false, "INVALID_DELAY",
+		false, "INVALID_DELAY",
+		false, "INVALID_DELAY",
+		"BREAK", true, true,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("timeouts len = %d (%v), want %d", len(got), got, len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("timeouts[%d] = %v (%v), want %v", i, got[i], got, want[i])
+		}
+	}
+}
+
+func TestSpaceNetWheelGoTimers(t *testing.T) {
+	node, _ := startProbe(t)
+
+	ctx, cancel, err := node.WithTimeout(t.Context(), 30*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cancel()
+	select {
+	case <-ctx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("wheel context did not expire")
+	}
+	if !errors.Is(ctx.Err(), context.DeadlineExceeded) || !errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
+		t.Fatalf("err=%v cause=%v", ctx.Err(), context.Cause(ctx))
+	}
+
+	ran := make(chan struct{}, 1)
+	h, err := node.After(30*time.Millisecond, func() { ran <- struct{}{} })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !h.Cancel() {
+		t.Fatal("Cancel returned false for pending timer")
+	}
+	select {
+	case <-ran:
+		t.Fatal("canceled timer fired")
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	if err := node.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := node.After(10*time.Millisecond, func() {}); !errors.Is(err, runtime.ErrTimerClosed) {
+		t.Fatalf("After after Close = %v, want ErrTimerClosed", err)
+	}
+	if _, _, err := node.WithTimeout(t.Context(), 10*time.Millisecond); !errors.Is(err, runtime.ErrTimerClosed) {
+		t.Fatalf("WithTimeout after Close = %v, want ErrTimerClosed", err)
 	}
 }
 

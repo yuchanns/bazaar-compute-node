@@ -21,7 +21,6 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/audit"
 	"github.com/yuchanns/bazaar-compute-node/internal/lualib"
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
-	"github.com/yuchanns/bazaar-compute-node/internal/timer"
 )
 
 func TestInspectStampExpiresAfterTTL(t *testing.T) {
@@ -64,14 +63,13 @@ bcn.start({
 		Files:    fstest.MapFS{"main.lua": {Data: []byte(script)}},
 		Revision: "1",
 	}
-	native := strings.Join([]string{timer.ServiceName, audit.ServiceName, plugin.ServiceName, ServiceName}, " ")
+	native := strings.Join([]string{audit.ServiceName, plugin.ServiceName, ServiceName}, " ")
 	node, err := spacenet.New(
 		spacenet.WithContrib(
 			contrib.New("bcn", contrib.WithFS(os.DirFS("../../lua")), contrib.WithPreloads(map[string]moelua.GoFunc{
 				lualib.CoreModule:       lualib.Core,
 				lualib.BackgroundModule: lualib.Background(nil),
 			})),
-			timer.Contrib(),
 			audit.Contrib(slog.New(slog.NewJSONHandler(io.Discard, nil))),
 			plugin.Contrib([]plugin.Plugin{pkg}),
 			Contrib(),
@@ -167,14 +165,13 @@ bcn.start({
 		Files:    fstest.MapFS{"main.lua": {Data: []byte(script)}},
 		Revision: "1",
 	}
-	native := strings.Join([]string{timer.ServiceName, audit.ServiceName, plugin.ServiceName, ServiceName}, " ")
+	native := strings.Join([]string{audit.ServiceName, plugin.ServiceName, ServiceName}, " ")
 	node, err := spacenet.New(
 		spacenet.WithContrib(
 			contrib.New("bcn", contrib.WithFS(os.DirFS("../../lua")), contrib.WithPreloads(map[string]moelua.GoFunc{
 				lualib.CoreModule:       lualib.Core,
 				lualib.BackgroundModule: lualib.Background(nil),
 			})),
-			timer.Contrib(),
 			audit.Contrib(slog.New(slog.NewJSONHandler(io.Discard, nil))),
 			plugin.Contrib([]plugin.Plugin{pkg}),
 			Contrib(),

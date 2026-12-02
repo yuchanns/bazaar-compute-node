@@ -16,10 +16,7 @@ import (
 	"github.com/yuchanns/moelua"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/ids"
-	"github.com/yuchanns/bazaar-compute-node/internal/timer"
 )
-
-var monotonicOrigin = time.Now()
 
 // CoreModule is the name required by bcn.lua for the Go-backed helpers.
 const CoreModule = "bcn.core"
@@ -43,8 +40,6 @@ func Core(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 			"url": "6ba7b811-9dad-11d1-80b4-00c04fd430c8",
 		},
 		"now":                 moelua.GoFunc1(now),
-		"monotonic_ms":        moelua.GoFunc1(monotonicMs),
-		"monotonic_ns":        moelua.GoFunc1(monotonicNs),
 		"sha256":              moelua.GoFunc1(sha256Hex),
 		"constant_time_equal": moelua.GoFunc1(constantTimeEqual),
 		"random_token":        moelua.GoFunc1(randomToken),
@@ -52,9 +47,6 @@ func Core(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 		"host_path":           moelua.GoFunc1(hostPath),
 		"pathsep":             string(os.PathListSeparator),
 		"dirsep":              string(os.PathSeparator),
-		// the protocol .timer sends expiries on, and its upper delay bound
-		"timer_protocol":     moelua.Int(timer.PType),
-		"timer_max_delay_ms": moelua.Int(timer.MaxDelayMs),
 	})
 	if err != nil {
 		return nil, err
@@ -115,14 +107,6 @@ func uuidV5(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 
 func now(_ *moelua.State, _ []moelua.Value) (moelua.Value, error) {
 	return moelua.Int(time.Now().UnixMilli()), nil
-}
-
-func monotonicMs(_ *moelua.State, _ []moelua.Value) (moelua.Value, error) {
-	return moelua.Int(time.Since(monotonicOrigin).Milliseconds()), nil
-}
-
-func monotonicNs(_ *moelua.State, _ []moelua.Value) (moelua.Value, error) {
-	return moelua.Int(time.Since(monotonicOrigin).Nanoseconds()), nil
 }
 
 func randomToken(s *moelua.State, args []moelua.Value) (moelua.Value, error) {

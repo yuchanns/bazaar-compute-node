@@ -157,7 +157,12 @@ func (s *service) connect(c caller, session int32, args []any) {
 		defer hc.release()
 		ctx := dialCtx
 		if timeout > 0 {
-			bounded, stop, err := s.timers.Context(ctx, msDuration(timeout))
+			dur, err := timeoutDuration(timeout)
+			if err != nil {
+				s.reply(c.source, session, nil, err)
+				return
+			}
+			bounded, stop, err := s.node.Timer().WithTimeout(ctx, dur)
 			if err != nil {
 				s.reply(c.source, session, nil, err)
 				return

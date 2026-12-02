@@ -16,7 +16,6 @@ import (
 	"github.com/yuchanns/spacenet/runtime/contrib"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/lualib"
-	"github.com/yuchanns/bazaar-compute-node/internal/timer"
 )
 
 // ServiceName is the native service that serves the socket.
@@ -80,7 +79,6 @@ type server struct {
 	listener        net.Listener
 	node            *runtime.Node
 	handle          uint32
-	timers          *timer.Timers
 
 	ctx      context.Context
 	cancel   context.CancelFunc
@@ -95,7 +93,6 @@ type server struct {
 // refusing one another node still serves, as 0.3's sidecars do.
 func (s *server) Init(actor *runtime.Actor, _ string) error {
 	s.node, s.handle = actor.Node(), actor.Handle()
-	s.timers, _ = timer.From(s.node)
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.conns = map[net.Conn]struct{}{}
 	s.luaCalls = map[uint32]map[uint64]*luaCall{}
@@ -474,8 +471,13 @@ func (s *server) dispatchCall(source uint32, session int32, args []any) {
 			close(lc.done)
 		}()
 		runCtx := callCtx
-		if timeoutMs > 0 && s.timers != nil {
-			bounded, stop, err := s.timers.Context(callCtx, time.Duration(timeoutMs)*time.Millisecond)
+		if timeoutMs > 0 {
+			if timeoutMs > runtime.MaxTimerDelay.Milliseconds() {
+				raw, _ := marshalWireResponse(Response{Kind: "error", Type: "ValueError", Message: runtime.ErrInvalidTimerDelay.Error()})
+				s.replyLua(source, session, "ok", string(raw))
+				return
+			}
+			bounded, stop, err := s.node.Timer().WithTimeout(callCtx, time.Duration(timeoutMs)*time.Millisecond)
 			if err != nil {
 				raw, _ := marshalWireResponse(Response{Kind: "error", Type: "ValueError", Message: err.Error()})
 				s.replyLua(source, session, "ok", string(raw))
@@ -516,13 +518,8 @@ func (s *server) dispatchCancel(source uint32, session int32) {
 	}
 	go func() {
 		waitCtx := s.ctx
-		var stop func()
-		if s.timers != nil {
-			if bounded, cancel, err := s.timers.Context(s.ctx, 5*time.Second); err == nil {
-				waitCtx, stop = bounded, cancel
-			}
-		}
-		if stop != nil {
+		if bounded, stop, err := s.node.Timer().WithTimeout(s.ctx, 5*time.Second); err == nil {
+			waitCtx = bounded
 			defer stop()
 		}
 		for _, done := range dones {
