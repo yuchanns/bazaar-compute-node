@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
 )
 
 func TestFormatCheckReminderSuffix(t *testing.T) {
@@ -396,5 +398,82 @@ func TestReconcileAttachments(t *testing.T) {
 		if _, err := os.Lstat(extFile); err != nil {
 			t.Fatalf("external file behind symlinked attachments dir was touched: %v", err)
 		}
+	}
+}
+
+func TestNodeVersionAndUpgradeCLI(t *testing.T) {
+	env := map[string]string{
+		"BCN_ENDPOINT":           "/tmp/test.sock",
+		"BCN_AGENT_ID":           "a1",
+		"BCN_AGENT_MODE":         "session",
+		"BCN_ACTOR_ID":           "t1",
+		"BCN_RUNTIME_SESSION_ID": "s1",
+		"BCN_COMMAND_CAPABILITY": "c1",
+	}
+
+	var calls []string
+	var avail any = "0.4.0-rc.2"
+	var installErr, restartErr error
+	invoke := func(_ context.Context, service, method string, args ...any) (any, error) {
+		calls = append(calls, service+"."+method)
+		switch service + "." + method {
+		case "node.version":
+			return "0.4.0-rc.1", nil
+		case "node.available":
+			return avail, nil
+		case "node.install":
+			if installErr != nil {
+				return nil, installErr
+			}
+			return map[string]any{"version": args[0]}, nil
+		case "reminder.request":
+			return map[string]any{"ok": true, "result": map[string]any{"reminder": map[string]any{"reminder_id": "rem-1"}}}, nil
+		case "system-service.restart":
+			return nil, restartErr
+		}
+		return nil, &ipc.RemoteError{Type: "LookupError", Message: "unknown"}
+	}
+
+	// bcc node version
+	verOut := Run(context.Background(), Invocation{Args: []string{"node", "version"}, Env: env}, invoke)
+	if verOut.ExitCode != 0 || strings.TrimSpace(verOut.Stdout) != "This node is running bazaar-compute 0.4.0-rc.1." {
+		t.Fatalf("node version = %+v", verOut)
+	}
+
+	// missing --message-id is usage exit 2
+	if missing := Run(context.Background(), Invocation{Args: []string{"node", "upgrade"}, Env: env}, invoke); missing.ExitCode != 2 {
+		t.Fatalf("missing --message-id = %+v, want exit 2", missing)
+	}
+
+	// happy path: version -> available -> install -> reminder.schedule -> system-service.restart
+	calls = nil
+	upOut := Run(context.Background(), Invocation{Args: []string{"node", "upgrade", "--message-id", "msg-1"}, Env: env}, invoke)
+	if upOut.ExitCode != 0 ||
+		!strings.Contains(upOut.Stdout, "Upgrade started: bazaar-compute 0.4.0-rc.2 replaces 0.4.0-rc.1.") ||
+		!strings.Contains(upOut.Stdout, "Reminder #rem-1 wakes you afterwards.") {
+		t.Fatalf("node upgrade = %+v", upOut)
+	}
+	if strings.Join(calls, ",") != "node.version,node.available,node.install,reminder.request,system-service.restart" {
+		t.Fatalf("unexpected call order: %v", calls)
+	}
+
+	// error paths
+	avail = nil
+	if got := Run(context.Background(), Invocation{Args: []string{"node", "upgrade", "--message-id", "msg-1"}, Env: env}, invoke); got.ExitCode != 1 || !strings.Contains(got.Stderr, "Code: UPGRADE_NOT_AVAILABLE") {
+		t.Fatalf("no available = %+v", got)
+	}
+	avail = "0.4.0-rc.2"
+	installErr = &ipc.RemoteError{Type: "UnsupportedUpgrade", Message: "foreground"}
+	if got := Run(context.Background(), Invocation{Args: []string{"node", "upgrade", "--message-id", "msg-1"}, Env: env}, invoke); got.ExitCode != 1 || !strings.Contains(got.Stderr, "Code: UPGRADE_UNSUPPORTED") {
+		t.Fatalf("unsupported = %+v", got)
+	}
+	installErr = &ipc.RemoteError{Type: "ManagementError", Message: "checksum mismatch"}
+	if got := Run(context.Background(), Invocation{Args: []string{"node", "upgrade", "--message-id", "msg-1"}, Env: env}, invoke); got.ExitCode != 1 || !strings.Contains(got.Stderr, "Code: UPGRADE_INSTALL_FAILED") {
+		t.Fatalf("install failed = %+v", got)
+	}
+	installErr = nil
+	restartErr = &ipc.RemoteError{Type: "LookupError", Message: "unknown"}
+	if got := Run(context.Background(), Invocation{Args: []string{"node", "upgrade", "--message-id", "msg-1"}, Env: env}, invoke); got.ExitCode != 1 || !strings.Contains(got.Stderr, "Code: UPGRADE_RESTART_UNAVAILABLE") {
+		t.Fatalf("restart unavailable = %+v", got)
 	}
 }

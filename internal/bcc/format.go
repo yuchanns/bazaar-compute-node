@@ -541,6 +541,36 @@ func FormatReminderCancel(result map[string]any) string {
 	return formatReminderMutation(result, "canceled", false)
 }
 
+type nodeVersionView struct {
+	Distribution string
+	Version      string
+}
+
+type nodeUpgradeView struct {
+	Distribution     string
+	InstalledVersion string
+	UpgradeVersion   string
+	ReminderID       string
+}
+
+// FormatNodeVersion renders 0.3's bcc/node/version.tpl.
+func FormatNodeVersion(distribution, version string) string {
+	return renderTemplate("node_version.tpl", nodeVersionView{
+		Distribution: distribution,
+		Version:      version,
+	})
+}
+
+// FormatNodeUpgrade renders 0.3's bcc/node/upgrade.tpl.
+func FormatNodeUpgrade(distribution, installedVersion, upgradeVersion, reminderID string) string {
+	return renderTemplate("node_upgrade.tpl", nodeUpgradeView{
+		Distribution:     distribution,
+		InstalledVersion: installedVersion,
+		UpgradeVersion:   upgradeVersion,
+		ReminderID:       reminderID,
+	})
+}
+
 func mapVal(v any) map[string]any {
 	switch m := v.(type) {
 	case map[string]any:

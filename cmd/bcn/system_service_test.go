@@ -56,6 +56,10 @@ func TestSystemServiceCLIAndForegroundRestart(t *testing.T) {
 	}
 
 	var re *ipc.RemoteError
+	if gotVer, err := ipc.Call(ctx, ipc.Endpoint(home), ipc.Request{Service: "node", Method: "version"}); err != nil || gotVer != version {
+		cancel()
+		t.Fatalf("node.version = %v err=%v, want %q", gotVer, err, version)
+	}
 	if _, err := ipc.Call(ctx, ipc.Endpoint(home), ipc.Request{Service: "system-service", Method: "nope"}); !errors.As(err, &re) || re.Type != "LookupError" {
 		cancel()
 		t.Fatalf("unknown method err = %v, want LookupError", err)

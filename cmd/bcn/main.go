@@ -17,6 +17,7 @@ import (
 	bcn "github.com/yuchanns/bazaar-compute-node"
 	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/logging"
 	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/sqlite"
+	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/upgrade"
 )
 
 var version = "dev"
@@ -55,6 +56,7 @@ func command(n *node) *cobra.Command {
 }
 
 func run(ctx context.Context, n *node) error {
+	upgrade.CleanupOldExecutable()
 	if err := os.MkdirAll(n.home, 0o700); err != nil {
 		return err
 	}
@@ -128,12 +130,30 @@ func run(ctx context.Context, n *node) error {
 		return nil, nil
 	}
 
+	upgrader := &upgrade.Manager{
+		Running: version,
+		Logger:  logger,
+	}
+
 	node, err = bcn.New(bcn.WithLogger(logger), bcn.WithHome(n.home), bcn.WithConfigSource(source),
 		bcn.WithDatabase(database, database), bcn.WithPlugin(installed...),
-		bcn.WithRemote("plugins", apply), bcn.WithRemote("system-service", systemService))
+		bcn.WithRemote("plugins", apply),
+		bcn.WithRemote("system-service", systemService),
+		bcn.WithRemote("node", upgrader.Handle))
 	if err != nil {
 		return err
 	}
 	defer node.Close()
+
+	watchCtx, cancelWatch := context.WithCancel(runCtx)
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		upgrader.Watch(watchCtx, time.Hour)
+	}()
+	defer func() {
+		cancelWatch()
+		<-watchDone
+	}()
 	return node.Run(runCtx)
 }

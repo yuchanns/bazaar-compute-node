@@ -966,10 +966,26 @@ function AgentLoop:establish(loop, runtime, connection, scope)
 	return false
 end
 
+local function ipc_remote_call(service, method)
+	local ok, raw = pcall(bcn.native, ".ipc", "call", service, method, "[]", "", 5000)
+	if not ok or type(raw) ~= "string" then
+		return false, nil
+	end
+	local dec_ok, resp = pcall(bcn.json.decode, raw)
+	if not dec_ok or type(resp) ~= "table" or resp.kind ~= "result" then
+		return false, nil
+	end
+	local value = resp.value
+	if value == bcn.json.null then
+		return true, nil
+	end
+	return true, value
+end
+
 function AgentLoop:upgrade(loop)
-	local ok, status, available = pcall(bcn.call, ".supervisor", "remote", "node", "available", EMPTY, 0, nil)
-	if not ok or status ~= "ok" or available == nil then
-		if ok and status == "ok" and available == nil then
+	local ok, available = ipc_remote_call("node", "available")
+	if not ok or available == nil or available == "" then
+		if ok and (available == nil or available == "") then
 			loop.upgrade_announced = nil
 		end
 		return nil, nil
@@ -978,8 +994,8 @@ function AgentLoop:upgrade(loop)
 	if loop.upgrade_announced == avail_str then
 		return nil, nil
 	end
-	local ok2, status2, installed = pcall(bcn.call, ".supervisor", "remote", "node", "version", EMPTY, 0, nil)
-	if not ok2 or status2 ~= "ok" or installed == nil then
+	local ok2, installed = ipc_remote_call("node", "version")
+	if not ok2 or installed == nil or installed == "" then
 		return nil, nil
 	end
 	loop.upgrade_announced = avail_str
