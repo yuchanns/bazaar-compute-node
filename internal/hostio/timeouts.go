@@ -240,6 +240,9 @@ func (g *phaseGuard) armReadLocked(dur time.Duration) {
 			}
 		}
 		elapsed := time.Duration(monoNowNS() - last)
+		if elapsed < 0 {
+			elapsed = 0
+		}
 		if elapsed < g.cfg.readDur {
 			rem := g.cfg.readDur - elapsed
 			if rem < time.Millisecond {
@@ -305,7 +308,7 @@ func (g *phaseGuard) onWroteRequest() {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.closed {
+	if g.closed || g.bodyActive.Load() {
 		return
 	}
 	g.lastReadNS.Store(monoNowNS())
@@ -314,8 +317,20 @@ func (g *phaseGuard) onWroteRequest() {
 }
 
 func (g *phaseGuard) beginBody() {
+	if g.cfg.readDur <= 0 {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed {
+		return
+	}
 	g.lastReadNS.Store(monoNowNS())
 	g.bodyActive.Store(true)
+	if !g.reading {
+		g.reading = true
+		g.armReadLocked(g.cfg.readDur)
+	}
 }
 
 func (g *phaseGuard) enterBodyRead() {

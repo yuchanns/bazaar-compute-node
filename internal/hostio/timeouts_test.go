@@ -918,3 +918,192 @@ func TestSlowLocalPauseBetweenBodyReadsDoesNotTriggerReadTimeout(t *testing.T) {
 		t.Fatalf("stalled read after local pause took %v, want ~60ms", elapsed)
 	}
 }
+
+func TestEarlyResponseBeforePostBodyCompletesHonorsReadTimeout(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				// Read only HTTP request headers without draining the large POST body,
+				// then send response headers immediately and stall the response body.
+				br := bufio.NewReader(c)
+				for {
+					line, err := br.ReadString('\n')
+					if err != nil || line == "\r\n" || line == "\n" {
+						break
+					}
+				}
+				_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n")
+				select {
+				case <-done:
+				case <-time.After(3 * time.Second):
+				}
+			}(conn)
+		}
+	}()
+
+	const script = `
+local bcn = require "bcn"
+local http = require "bcn.http"
+
+bcn.start({
+	post_large = function(url, read_ms, total_ms)
+		local body = string.rep("x", 8 * 1024 * 1024)
+		local ok, res = pcall(http.request, {
+			method = "POST",
+			url = url,
+			body = body,
+			read_timeout_ms = read_ms,
+			timeout_ms = total_ms,
+		})
+		if ok then
+			return true, "", ""
+		end
+		return false, type(res) == "table" and res.code or "", tostring(res)
+	end,
+})
+`
+	_, addr, call := startHostIOTestPlugin(t, script)
+
+	t0 := time.Now()
+	res, err := call(addr, "post_large", "http://"+ln.Addr().String()+"/early", int64(60), int64(1500))
+	elapsed := time.Since(t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res[0] != false || res[1] != CodeTimeout || !strings.Contains(res[2].(string), "read timed out after 60ms") {
+		t.Fatalf("early-response POST = %v, want read timeout after 60ms", res)
+	}
+	if elapsed > 800*time.Millisecond {
+		t.Fatalf("early-response POST took %v, expected read_timeout_ms (~60ms) not total timeout (1500ms)", elapsed)
+	}
+}
+
+func TestWebSocketHeartbeatPreservesSlowSingleLargeFrame(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	const frameSize = 24576
+	const chunkSize = 2048
+	payload := bytes.Repeat([]byte("A"), frameSize)
+
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				br := bufio.NewReader(c)
+				reqLine, err := br.ReadString('\n')
+				if err != nil {
+					return
+				}
+				var key string
+				for {
+					line, err := br.ReadString('\n')
+					if err != nil || line == "\r\n" || line == "\n" {
+						break
+					}
+					if strings.HasPrefix(strings.ToLower(line), "sec-websocket-key:") {
+						key = strings.TrimSpace(strings.SplitN(line, ":", 2)[1])
+					}
+				}
+				h := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+				accept := base64.StdEncoding.EncodeToString(h[:])
+				_, _ = fmt.Fprintf(c, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", accept)
+
+				// Send a single unmasked text frame (FIN=1, opcode=1, 16-bit extended length).
+				hdr := []byte{0x81, 126, byte(frameSize >> 8), byte(frameSize & 0xff)}
+				if _, err := c.Write(hdr); err != nil {
+					return
+				}
+				if strings.Contains(reqLine, "/stall") {
+					// Write 4 KiB then stall mid-frame so heartbeat must close.
+					_, _ = c.Write(payload[:4096])
+					select {
+					case <-done:
+					case <-time.After(3 * time.Second):
+					}
+					return
+				}
+				// Trickle 2 KiB every 25ms (~300ms total > heartbeat_ms 80 + pong_timeout_ms 40).
+				for off := 0; off < frameSize; off += chunkSize {
+					end := min(off+chunkSize, frameSize)
+					if _, err := c.Write(payload[off:end]); err != nil {
+						return
+					}
+					if end < frameSize {
+						time.Sleep(25 * time.Millisecond)
+					}
+				}
+				select {
+				case <-done:
+				case <-time.After(3 * time.Second):
+				}
+			}(conn)
+		}
+	}()
+
+	const script = `
+local bcn = require "bcn"
+local websocket = require "bcn.websocket"
+
+bcn.start({
+	recv_one = function(url, hb_ms, pong_ms)
+		local ws = websocket.connect(url, {
+			heartbeat_ms = hb_ms,
+			pong_timeout_ms = pong_ms,
+		})
+		local data, reason = ws:receive()
+		ws:close()
+		if data == nil then
+			return false, 0, tostring(reason)
+		end
+		return true, #data, ""
+	end,
+})
+`
+	_, addr, call := startHostIOTestPlugin(t, script)
+
+	// Slow single 24 KiB frame arriving continuously must NOT be aborted by heartbeat.
+	res, err := call(addr, "recv_one", "ws://"+ln.Addr().String()+"/slow", int64(80), int64(40))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res[0] != true || res[1] != int64(frameSize) {
+		t.Fatalf("slow single large WS frame = %v, want true %d", res, frameSize)
+	}
+
+	// Mid-frame stall must still be aborted by heartbeat.
+	t0 := time.Now()
+	res, err = call(addr, "recv_one", "ws://"+ln.Addr().String()+"/stall", int64(80), int64(40))
+	elapsed := time.Since(t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res[0] != false {
+		t.Fatalf("stalled mid-frame WS = %v, want closed", res)
+	}
+	if elapsed < 70*time.Millisecond || elapsed > 1000*time.Millisecond {
+		t.Fatalf("stalled mid-frame WS closed in %v, want ~120ms", elapsed)
+	}
+}

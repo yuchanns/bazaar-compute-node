@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/netip"
 	"strings"
 	"sync/atomic"
@@ -286,23 +287,26 @@ func (s *service) connect(c caller, session int32, args []any) {
 		if guard != nil {
 			defer guard.finish()
 		}
-		var activity chan struct{}
+		var lastActivity *atomic.Int64
+		var wireConn atomic.Pointer[phaseConn]
 		dialOpts := &websocket.DialOptions{HTTPClient: wsClient(hc), HTTPHeader: header(opts)}
 		if heartbeatDur > 0 {
-			activity = make(chan struct{}, 1)
-			signalActivity := func() {
-				select {
-				case activity <- struct{}{}:
-				default:
-				}
+			lastActivity = &atomic.Int64{}
+			recordActivity := func() {
+				lastActivity.Store(monoNowNS())
 			}
 			dialOpts.OnPingReceived = func(context.Context, []byte) bool {
-				signalActivity()
+				recordActivity()
 				return true
 			}
 			dialOpts.OnPongReceived = func(context.Context, []byte) {
-				signalActivity()
+				recordActivity()
 			}
+			reqCtx = httptrace.WithClientTrace(reqCtx, &httptrace.ClientTrace{
+				GotConn: func(info httptrace.GotConnInfo) {
+					wireConn.Store(unwrapPhaseConn(info.Conn))
+				},
+			})
 		}
 		conn, _, err := websocket.Dial(reqCtx, url, dialOpts)
 		if guard != nil {
@@ -324,6 +328,9 @@ func (s *service) connect(c caller, session int32, args []any) {
 			return
 		}
 		conn.SetReadLimit(-1)
+		if lastActivity != nil {
+			lastActivity.Store(monoNowNS())
+		}
 		life, cancel := context.WithCancel(context.Background())
 		s.push(opened{
 			c:            c,
@@ -332,7 +339,8 @@ func (s *service) connect(c caller, session int32, args []any) {
 			life:         life,
 			heartbeatDur: heartbeatDur,
 			pongDur:      pongDur,
-			activity:     activity,
+			lastActivity: lastActivity,
+			wire:         wireConn.Load(),
 		})
 	}()
 }
@@ -345,7 +353,8 @@ type opened struct {
 	life         context.Context
 	heartbeatDur time.Duration
 	pongDur      time.Duration
-	activity     chan struct{}
+	lastActivity *atomic.Int64
+	wire         *phaseConn
 }
 
 func (s *service) opened(o opened) {
@@ -357,7 +366,7 @@ func (s *service) opened(o opened) {
 	s.sockets[id] = o.socket
 	s.reply(o.c.source, o.session, []any{id}, nil)
 	if o.heartbeatDur > 0 {
-		go s.wsHeartbeat(o.socket, o.life, o.heartbeatDur, o.pongDur, o.activity)
+		go s.wsHeartbeat(o.socket, o.life, o.heartbeatDur, o.pongDur, o.lastActivity, o.wire)
 	}
 	go func() {
 		defer o.socket.close()
@@ -377,21 +386,29 @@ func (s *service) opened(o opened) {
 				s.event(o.c.source, id, "message", nil, reason)
 				return
 			}
-			if o.activity != nil {
-				select {
-				case o.activity <- struct{}{}:
-				default:
-				}
+			if o.lastActivity != nil {
+				o.lastActivity.Store(monoNowNS())
 			}
 			s.event(o.c.source, id, "message", string(data), kind == websocket.MessageBinary)
 		}
 	}()
 }
 
+func latestWSActivityNS(lastActivity *atomic.Int64, wire *phaseConn) int64 {
+	last := lastActivity.Load()
+	if wire != nil {
+		if w := wire.lastReadNS.Load(); w > last {
+			last = w
+		}
+	}
+	return last
+}
+
 // wsHeartbeat implements aiohttp-compatible idle protocol PING/PONG: after
-// interval without incoming traffic, send a WebSocket PING and close the socket
-// if neither PONG nor inbound traffic arrives within pongTimeout (default interval/2).
-func (s *service) wsHeartbeat(w *socket, life context.Context, interval, pongTimeout time.Duration, activity <-chan struct{}) {
+// interval without incoming wire or frame traffic, send a WebSocket PING and
+// close the socket if neither PONG nor inbound traffic arrives within
+// pongTimeout (default interval/2).
+func (s *service) wsHeartbeat(w *socket, life context.Context, interval, pongTimeout time.Duration, lastActivity *atomic.Int64, wire *phaseConn) {
 	if pongTimeout <= 0 {
 		pongTimeout = max(time.Millisecond, interval/2)
 	}
@@ -414,57 +431,34 @@ func (s *service) wsHeartbeat(w *socket, life context.Context, interval, pongTim
 		case <-life.Done():
 			handle.Cancel()
 			return
-		case <-activity:
-			handle.Cancel()
-			wait = interval
-			continue
 		case <-fired:
+		}
+		prev := latestWSActivityNS(lastActivity, wire)
+		elapsed := max(time.Duration(0), time.Duration(monoNowNS()-prev))
+		if elapsed < interval {
+			wait = max(time.Millisecond, interval-elapsed)
+			continue
 		}
 		pingCtx, stop, err := s.node.Timer().WithTimeout(life, pongTimeout)
 		if err != nil {
 			return
 		}
-		pingDone := make(chan error, 1)
-		go func() {
-			pingDone <- w.conn.Ping(pingCtx)
-		}()
-		activitySeen := false
-		var lastActivity time.Time
-		var pingErr error
-		waiting := true
-		for waiting {
-			select {
-			case <-life.Done():
-				stop()
-				return
-			case <-activity:
-				activitySeen = true
-				lastActivity = time.Now()
-			case pingErr = <-pingDone:
-				waiting = false
-			}
-		}
+		pingErr := w.conn.Ping(pingCtx)
 		stop()
-		select {
-		case <-activity:
-			activitySeen = true
-			lastActivity = time.Now()
-		default:
-		}
 		if pingErr != nil {
-			if activitySeen && errors.Is(pingErr, context.DeadlineExceeded) && life.Err() == nil {
-				rem := interval - time.Since(lastActivity)
-				if rem <= 0 {
-					rem = time.Millisecond
+			if errors.Is(pingErr, context.DeadlineExceeded) && life.Err() == nil {
+				if last := latestWSActivityNS(lastActivity, wire); last > prev {
+					sinceLast := max(time.Duration(0), time.Duration(monoNowNS()-last))
+					wait = max(time.Millisecond, interval-sinceLast)
+					continue
 				}
-				wait = rem
-				continue
 			}
 			if life.Err() == nil {
 				w.close()
 			}
 			return
 		}
+		lastActivity.Store(monoNowNS())
 		wait = interval
 	}
 }
