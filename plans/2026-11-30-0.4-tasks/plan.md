@@ -100,7 +100,7 @@
   照 config-filesystem。
 - `.ipc` 的传输层与路由（Unix socket，Windows 为命名管道；0.3 sidecar 的按行 JSON 协议，`call` / `cancel`
   帧与 `response` 帧；按服务名路由），供 `bcn agent` 连到运行中的节点；节点未运行时 `add` / `edit` /
-  `remove` 直接写配置，照 0.3。
+  `remove` 经配置源的 `Save` 写入，照 0.3。
 - `.supervisor`：按配置启停 agent 服务，处理配置变更与停机顺序。
 - `bcn agent list / add / edit / remove / review list / approve / deny`；联系人审核与 `review.reply`。
 - 验收：配置变更后服务按差异启停；审核状态写入 `channel_sessions.review`。

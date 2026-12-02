@@ -1,0 +1,418 @@
+package bcn
+
+import (
+	"context"
+	"database/sql"
+	_ "embed"
+	"errors"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/yuchanns/bazaar-compute-node/internal/actor"
+	nodeconfig "github.com/yuchanns/bazaar-compute-node/internal/config"
+	"github.com/yuchanns/bazaar-compute-node/internal/dbtest"
+	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
+	"github.com/yuchanns/bazaar-compute-node/internal/messages"
+)
+
+var (
+	//go:embed internal/messages/testdata/v03_schema.sql
+	v03SQLite string
+	//go:embed internal/messages/testdata/v03_schema_postgres.sql
+	v03Postgres string
+	//go:embed internal/messages/testdata/v03_schema_mysql.sql
+	v03MySQL string
+)
+
+// memory is a configuration source kept in memory; refuse makes Save fail.
+type memory struct {
+	mu       sync.Mutex
+	data     []byte
+	revision int
+	refuse   error
+}
+
+func (m *memory) Load(context.Context) ([]byte, string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.data == nil {
+		return nil, "", nil
+	}
+	return m.data, string(rune('a' + m.revision)), nil
+}
+
+func (m *memory) Save(_ context.Context, data []byte, expected string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.refuse != nil {
+		return "", m.refuse
+	}
+	current := ""
+	if m.data != nil {
+		current = string(rune('a' + m.revision))
+	}
+	if current != expected {
+		return "", nodeconfig.ErrConflict
+	}
+	m.data, m.revision = data, m.revision+1
+	return string(rune('a' + m.revision)), nil
+}
+
+type fixed struct{ db *sql.DB }
+
+func (f fixed) Resolve(context.Context, map[string]string) (*sql.DB, error) { return f.db, nil }
+
+func startNode(t *testing.T, source *memory) (string, *Node, func(fn func(*messages.Store))) {
+	t.Helper()
+	home, err := os.MkdirTemp("", "bcn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(home) })
+	store, dialect := dbtest.Open(t, dbtest.Schemas{SQLite: v03SQLite, Postgres: v03Postgres, MySQL: v03MySQL})
+	node, err := New(WithHome(home), WithConfigSource(source), WithDatabase(fixed{store}, dialect))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go node.Run(ctx)
+	t.Cleanup(func() {
+		cancel()
+		node.Close()
+	})
+	socket := ipc.Endpoint(home)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := remote(socket, "agent-configuration", "list"); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("node did not answer on its socket")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	seed := func(fn func(*messages.Store)) {
+		tx, err := store.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		fn(messages.NewStore(context.Background(), tx, dialect, actor.Agent(agentIDFor(t, socket)), "agent"))
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return socket, node, seed
+}
+
+func agentIDFor(t *testing.T, socket string) string {
+	list, err := remote(socket, "agent-configuration", "list")
+	if err != nil || len(list.([]any)) == 0 {
+		t.Fatalf("no agent to seed: %v %v", list, err)
+	}
+	return list.([]any)[0].(map[string]any)["id"].(string)
+}
+
+func remote(socket, service, method string, args ...any) (any, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return ipc.Call(ctx, socket, ipc.Request{Service: service, Method: method, Args: args})
+}
+
+func remoteReq(socket string, req ipc.Request) (any, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return ipc.Call(ctx, socket, req)
+}
+
+var agentValues = map[string]any{
+	"name": "kana", "mode": "dangerous_individual", "idle_timeout": 0,
+	"channel": []any{map[string]any{"kind": "telegram"}},
+	"harness": []any{map[string]any{"kind": "claudecode", "model": "opus"}},
+}
+
+func TestAgentsAreConfiguredThroughTheSocket(t *testing.T) {
+	source := &memory{}
+	socket, _, _ := startNode(t, source)
+
+	added, err := remote(socket, "agent-configuration", "add", agentValues)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := added.(map[string]any)["id"].(string)
+	if _, err := remote(socket, "agent-configuration", "add", agentValues); err == nil || !strings.Contains(err.Error(), "agents.name values must be unique") {
+		t.Fatalf("duplicate name: %v", err)
+	}
+	list, _ := remote(socket, "agent-configuration", "list")
+	if got := list.([]any); len(got) != 1 || got[0].(map[string]any)["name"] != "kana" {
+		t.Fatalf("list = %v", list)
+	}
+	saved, err := nodeconfig.Parse(source.data)
+	if err != nil || len(saved.Agents) != 1 || saved.Agents[0].ID != id || saved.Agents[0].Harness[0]["model"] != "opus" {
+		t.Fatalf("saved %+v %v", saved, err)
+	}
+
+	edited := map[string]any{}
+	for k, v := range agentValues {
+		edited[k] = v
+	}
+	edited["name"] = "arima"
+	if _, err := remote(socket, "agent-configuration", "edit", "kana", edited); err != nil {
+		t.Fatal(err)
+	}
+	source.refuse = errors.New("read-only source")
+	if _, err := remote(socket, "agent-configuration", "remove", "arima"); err == nil || !strings.Contains(err.Error(), "read-only source") {
+		t.Fatalf("refused save: %v", err)
+	}
+	list, _ = remote(socket, "agent-configuration", "list")
+	if got := list.([]any); len(got) != 1 || got[0].(map[string]any)["name"] != "arima" {
+		t.Fatalf("a refused change was applied: %v", list)
+	}
+	source.refuse = nil
+	if _, err := remote(socket, "agent-configuration", "remove", "arima"); err != nil {
+		t.Fatal(err)
+	}
+	if list, _ = remote(socket, "agent-configuration", "list"); len(list.([]any)) != 0 {
+		t.Fatalf("after remove: %v", list)
+	}
+}
+
+func TestContactsAreReviewedThroughTheSocket(t *testing.T) {
+	socket, _, seed := startNode(t, &memory{})
+	if _, err := remote(socket, "agent-configuration", "add", agentValues); err != nil {
+		t.Fatal(err)
+	}
+	var thread string
+	seed(func(s *messages.Store) {
+		r, err := s.RecordInbound(messages.Message{
+			Direction: messages.Inbound, MessageID: "m1", ThreadID: "t1", ChannelSessionID: "c1", Target: "dm:c1",
+			Body: "hello", MessageType: "text", TargetKind: messages.KindDM, Channel: strp("telegram"),
+			ProviderThreadID: strp("telegram:bot:1:0"), ProviderMessageID: strp("1"), ReceivedAtMs: intp(1),
+			NotifiesRuntime: true, Metadata: map[string]any{"sender_kind": "human"},
+		}, 1, messages.ReviewPending)
+		if err != nil {
+			t.Fatal(err)
+		}
+		thread = r.Thread.ID
+	})
+	id := agentIDFor(t, socket)
+	pending, err := remote(socket, "collaboration", "pending_contacts", id)
+	if err != nil || len(pending.([]any)) != 1 || pending.([]any)[0].(map[string]any)["thread_id"] != thread {
+		t.Fatalf("pending = %v %v", pending, err)
+	}
+	if review, err := remote(socket, "collaboration", "review_contact", thread, "approved"); err != nil || review != "approved" {
+		t.Fatalf("review = %v %v", review, err)
+	}
+	if pending, err = remote(socket, "collaboration", "pending_contacts", id); err != nil || len(pending.([]any)) != 0 {
+		t.Fatalf("still pending: %v %v", pending, err)
+	}
+	if _, err := remote(socket, "collaboration", "review_contact", "no-such-thread", "approved"); err == nil {
+		t.Fatal("reviewed a conversation nobody owns")
+	}
+	if _, err := remote(socket, "collaboration", "set_setting", id, "review.reply", "稍等"); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := remote(socket, "collaboration", "setting", id, "review.reply"); err != nil || v != "稍等" {
+		t.Fatalf("setting = %v %v", v, err)
+	}
+}
+
+func TestRemoteKwargsIntegerOptionsAndEditRevision(t *testing.T) {
+	source := &memory{}
+	socket, _, seed := startNode(t, source)
+
+	const bigInt int64 = 9007199254740993 // 2^53 + 1: loses precision if decoded as float64
+	withInts := map[string]any{
+		"name": "kana", "mode": "dangerous_individual", "idle_timeout": int64(0),
+		"channel": []any{map[string]any{"kind": "telegram", "poll_interval": int64(15)}},
+		"harness": []any{map[string]any{
+			"kind": "claudecode", "model": "opus", "max_tokens": int64(4096), "large_id": bigInt,
+			"tags": []any{}, "env": map[string]any{},
+		}},
+	}
+	if _, err := remoteReq(socket, ipc.Request{
+		Service: "agent-configuration", Method: "add",
+		Kwargs: map[string]any{"values": withInts},
+	}); err != nil {
+		t.Fatalf("keyword add: %v", err)
+	}
+
+	// Verify integer provider options and empty arrays vs empty maps survive IPC -> Lua -> TOML.
+	saved, err := nodeconfig.Parse(source.data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := saved.Agents[0].Harness[0]["max_tokens"].(int64); !ok || got != 4096 {
+		t.Fatalf("max_tokens = %#v (%T), want int64(4096)", saved.Agents[0].Harness[0]["max_tokens"], saved.Agents[0].Harness[0]["max_tokens"])
+	}
+	if got, ok := saved.Agents[0].Harness[0]["large_id"].(int64); !ok || got != bigInt {
+		t.Fatalf("large_id = %#v (%T), want int64(%d)", saved.Agents[0].Harness[0]["large_id"], saved.Agents[0].Harness[0]["large_id"], bigInt)
+	}
+	if tags, ok := saved.Agents[0].Harness[0]["tags"].([]any); !ok || len(tags) != 0 {
+		t.Fatalf("tags in TOML = %#v (%T), want empty []any", saved.Agents[0].Harness[0]["tags"], saved.Agents[0].Harness[0]["tags"])
+	}
+	if env, ok := saved.Agents[0].Harness[0]["env"].(map[string]any); !ok || len(env) != 0 {
+		t.Fatalf("env in TOML = %#v (%T), want empty map[string]any", saved.Agents[0].Harness[0]["env"], saved.Agents[0].Harness[0]["env"])
+	}
+	listed, err := remote(socket, "agent-configuration", "list")
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	listedHarness := listed.([]any)[0].(map[string]any)["harness"].([]any)[0].(map[string]any)
+	if tags, ok := listedHarness["tags"].([]any); !ok || len(tags) != 0 {
+		t.Fatalf("tags in list = %#v (%T), want empty []any", listedHarness["tags"], listedHarness["tags"])
+	}
+	if env, ok := listedHarness["env"].(map[string]any); !ok || len(env) != 0 {
+		t.Fatalf("env in list = %#v (%T), want empty map[string]any", listedHarness["env"], listedHarness["env"])
+	}
+
+	// Verify expected_revision rejects stale snapshot edits and accepts current revision.
+	_, rev1, err := source.Load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstEdit := map[string]any{}
+	for k, v := range withInts {
+		firstEdit[k] = v
+	}
+	firstEdit["name"] = "arima"
+	if _, err := remoteReq(socket, ipc.Request{
+		Service: "agent-configuration", Method: "edit",
+		Args:   []any{"kana", firstEdit},
+		Kwargs: map[string]any{"expected_revision": rev1},
+	}); err != nil {
+		t.Fatalf("edit with matching revision: %v", err)
+	}
+	staleEdit := map[string]any{}
+	for k, v := range withInts {
+		staleEdit[k] = v
+	}
+	staleEdit["name"] = "stale-name"
+	if _, err := remoteReq(socket, ipc.Request{
+		Service: "agent-configuration", Method: "edit",
+		Args:   []any{"arima", staleEdit},
+		Kwargs: map[string]any{"expected_revision": rev1},
+	}); err == nil || !strings.Contains(err.Error(), "source changed") {
+		t.Fatalf("stale edit error = %v, want conflict", err)
+	}
+	saved, err = nodeconfig.Parse(source.data)
+	if err != nil || saved.Agents[0].Name != "arima" {
+		t.Fatalf("stale edit overwrote config: %+v %v", saved, err)
+	}
+	if got, ok := saved.Agents[0].Harness[0]["large_id"].(int64); !ok || got != bigInt {
+		t.Fatalf("large_id after edit = %#v (%T), want int64(%d)", saved.Agents[0].Harness[0]["large_id"], saved.Agents[0].Harness[0]["large_id"], bigInt)
+	}
+	if tags, ok := saved.Agents[0].Harness[0]["tags"].([]any); !ok || len(tags) != 0 {
+		t.Fatalf("tags after edit = %#v (%T), want empty []any", saved.Agents[0].Harness[0]["tags"], saved.Agents[0].Harness[0]["tags"])
+	}
+	if env, ok := saved.Agents[0].Harness[0]["env"].(map[string]any); !ok || len(env) != 0 {
+		t.Fatalf("env after edit = %#v (%T), want empty map[string]any", saved.Agents[0].Harness[0]["env"], saved.Agents[0].Harness[0]["env"])
+	}
+
+	// Reject non-numeric idle_timeout over IPC instead of silently zeroing it.
+	badTimeout := map[string]any{}
+	for k, v := range withInts {
+		badTimeout[k] = v
+	}
+	badTimeout["name"] = "arima"
+	badTimeout["idle_timeout"] = "30s"
+	if _, err := remoteReq(socket, ipc.Request{
+		Service: "agent-configuration", Method: "edit",
+		Args: []any{"arima", badTimeout},
+	}); err == nil || !strings.Contains(err.Error(), "idle_timeout must be a number") {
+		t.Fatalf("non-numeric idle_timeout edit err = %v", err)
+	}
+
+	// Verify concurrent agent additions and listing never observe nil/uninitialized metadata.
+	var listWG sync.WaitGroup
+	listErrs := make(chan error, 10)
+	for range 8 {
+		listWG.Add(1)
+		go func() {
+			defer listWG.Done()
+			res, err := remote(socket, "agent-configuration", "list")
+			if err != nil {
+				listErrs <- err
+				return
+			}
+			items, ok := res.([]any)
+			if !ok {
+				listErrs <- errors.New("list did not return array")
+				return
+			}
+			for _, item := range items {
+				m, ok := item.(map[string]any)
+				if !ok || m["id"] == "" || m["name"] == "" {
+					listErrs <- errors.New("list observed incomplete agent entry")
+					return
+				}
+			}
+		}()
+	}
+	second := map[string]any{
+		"name": "ruby", "mode": "session", "idle_timeout": int64(10),
+		"channel": []any{map[string]any{"kind": "telegram"}},
+		"harness": []any{map[string]any{"kind": "codex"}},
+	}
+	if _, err := remote(socket, "agent-configuration", "add", second); err != nil {
+		t.Fatalf("concurrent add ruby: %v", err)
+	}
+	listWG.Wait()
+	close(listErrs)
+	for err := range listErrs {
+		t.Fatalf("concurrent list error: %v", err)
+	}
+
+	// Verify mixed positional + keyword args and keyword-only calls on collaboration remotes.
+	var thread string
+	seed(func(s *messages.Store) {
+		r, err := s.RecordInbound(messages.Message{
+			Direction: messages.Inbound, MessageID: "m-kw", ThreadID: "t-kw", ChannelSessionID: "c-kw", Target: "dm:c-kw",
+			Body: "hello", MessageType: "text", TargetKind: messages.KindDM, Channel: strp("telegram"),
+			ProviderThreadID: strp("telegram:bot:kw:0"), ProviderMessageID: strp("kw1"), ReceivedAtMs: intp(1),
+			NotifiesRuntime: true, Metadata: map[string]any{"sender_kind": "human"},
+		}, 1, messages.ReviewPending)
+		if err != nil {
+			t.Fatal(err)
+		}
+		thread = r.Thread.ID
+	})
+	id := agentIDFor(t, socket)
+	if review, err := remoteReq(socket, ipc.Request{
+		Service: "collaboration", Method: "review_contact",
+		Args:   []any{thread},
+		Kwargs: map[string]any{"decision": "approved"},
+	}); err != nil || review != "approved" {
+		t.Fatalf("mixed kwargs review_contact = %v, %v", review, err)
+	}
+	if _, err := remoteReq(socket, ipc.Request{
+		Service: "collaboration", Method: "set_setting",
+		Kwargs: map[string]any{"agent_id": id, "key": "review.reply", "value": "kwarg-val"},
+	}); err != nil {
+		t.Fatalf("keyword-only set_setting = %v", err)
+	}
+	if got, err := remoteReq(socket, ipc.Request{
+		Service: "collaboration", Method: "setting",
+		Kwargs: map[string]any{"agent_id": id, "key": "review.reply"},
+	}); err != nil || got != "kwarg-val" {
+		t.Fatalf("keyword-only setting = %v, %v", got, err)
+	}
+	if _, err := remoteReq(socket, ipc.Request{
+		Service: "collaboration", Method: "setting",
+		Args:   []any{id},
+		Kwargs: map[string]any{"agent_id": id, "key": "review.reply"},
+	}); err == nil || !strings.Contains(err.Error(), "multiple values") {
+		t.Fatalf("duplicate positional+kwarg error = %v", err)
+	}
+	if _, err := remoteReq(socket, ipc.Request{
+		Service: "collaboration", Method: "setting",
+		Kwargs: map[string]any{"agent_id": id, "key": "review.reply", "bogus": true},
+	}); err == nil || !strings.Contains(err.Error(), "unexpected keyword argument") {
+		t.Fatalf("unexpected kwarg error = %v", err)
+	}
+}
+
+func strp(s string) *string { return &s }
+func intp(i int64) *int64   { return &i }

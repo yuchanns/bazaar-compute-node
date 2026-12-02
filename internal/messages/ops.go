@@ -318,6 +318,23 @@ var Ops = []db.Op{
 		}
 		return []any{out}, err
 	}),
+	op("review_contact", true, func(c call) ([]any, error) {
+		session, previous, err := c.store.ReviewContact(c.thread(0), c.str(1), c.int(2))
+		if err != nil {
+			return nil, err
+		}
+		return []any{sessionToLua(session), previous}, nil
+	}),
+	op("get_setting", false, func(c call) ([]any, error) {
+		v, err := c.store.GetSetting(c.str(0))
+		if err != nil || v == nil {
+			return []any{nil}, err
+		}
+		return []any{*v}, nil
+	}),
+	op("set_setting", true, func(c call) ([]any, error) {
+		return nil, c.store.SetSetting(c.str(0), c.str(1), c.int(2))
+	}),
 	op("backfill_channel_identity", true, func(c call) ([]any, error) {
 		return nil, c.store.BackfillChannelIdentity(c.str(0), c.str(1), c.str(2))
 	}),

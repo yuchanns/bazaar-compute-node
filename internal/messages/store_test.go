@@ -491,3 +491,29 @@ func TestSearchAndListRejectInvalidPagination(t *testing.T) {
 		return nil
 	})
 }
+
+func TestReviewContactWakesQuietMessagesAndSettingsPersist(t *testing.T) {
+	f := newFixture(t)
+	r := f.record(inbound{kind: KindDM, chat: "800", id: "1", body: "hi?", sender: "lee", at: 10}, ReviewPending)
+	f.tx(func(s *Store) error {
+		session, previous, err := s.ReviewContact(actor.Thread(r.Thread.ID), ReviewApproved, 20)
+		if err != nil || previous != ReviewPending || session.Review != ReviewApproved {
+			return fmt.Errorf("review = %+v %s %v", session, previous, err)
+		}
+		if summary, err := s.ReadUnreadSummary(ptr(actor.Thread(r.Thread.ID)), 5); err != nil || summary.Total != 1 {
+			return fmt.Errorf("approved conversation unread = %+v %v", summary, err)
+		}
+		if v, err := s.GetSetting("review.reply"); err != nil || v != nil {
+			return fmt.Errorf("unset setting = %v %v", v, err)
+		}
+		for _, value := range []string{"稍等", "please wait", "please wait"} {
+			if err := s.SetSetting("review.reply", value, 30); err != nil {
+				return err
+			}
+		}
+		if v, err := s.GetSetting("review.reply"); err != nil || *v != "please wait" {
+			return fmt.Errorf("setting = %v %v", v, err)
+		}
+		return nil
+	})
+}
