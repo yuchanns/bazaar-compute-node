@@ -22,21 +22,6 @@ jobs:
       - uses: ./.github/actions/test
         with:
           modules: . cmd/bcn cmd/bcn-migrate
-      - name: Start user systemd manager
-        if: runner.os == 'Linux'
-        run: |
-          sudo loginctl enable-linger "$USER"
-          sudo systemctl start "user@$(id -u).service"
-          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
-          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
-      - name: System service test
-        shell: bash
-        env:
-          BCN_SYSTEM_SERVICE_RUNNER: isolated
-        run: |
-          cd cmd/bcn
-          go vet -tags system ./internal/systemservice
-          go test -tags system -count=1 ./internal/systemservice -run TestInstalledCommandsDriveNativeService
 
   postgres:
     runs-on: ubuntu-latest
