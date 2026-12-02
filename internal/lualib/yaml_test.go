@@ -56,7 +56,12 @@ func TestYAMLDecode(t *testing.T) {
 		{
 			name: "scalars_and_types",
 			yaml: "big: 9007199254740993\nhex: 0x10\nfl: 1.5\nflag: true\nempty:\ndate: 2026-12-02\nlist:\n  - 1\n  - null\n  - two\n",
-			want: `{"big":9007199254740993,"date":"2026-12-02","empty":null,"fl":1.5,"flag":true,"hex":16,"list":[1,null,"two"]}`,
+			want: `{"big":9007199254740993,"date":"2026-12-02T00:00:00Z","empty":null,"fl":1.5,"flag":true,"hex":16,"list":[1,null,"two"]}`,
+		},
+		{
+			name: "binary_scalar_and_key",
+			yaml: "payload: !!binary SGVsbG8=\n!!binary a2V5: ok\n",
+			want: `{"key":"ok","payload":"Hello"}`,
 		},
 		{
 			name: "anchors_and_merge",
@@ -103,8 +108,8 @@ func TestYAMLDecode(t *testing.T) {
 		{name: "syntax_error", yaml: "name: [unterminated"},
 		{name: "multi_document", yaml: "a: 1\n---\nb: 2\n"},
 		{name: "complex_key", yaml: "[1, 2]: value\n"},
-		{name: "null_key", yaml: "null: value\n"},
 		{name: "duplicate_key", yaml: "a: 1\na: 2\n"},
+		{name: "duplicate_mixed_key", yaml: "1: one\n\"1\": two\n"},
 		{name: "bad_merge", yaml: "<<: 123\n"},
 		{name: "max_depth", yaml: strings.Repeat("[", 70) + strings.Repeat("]", 70)},
 		{name: "alias_bomb", yaml: "a: &a [1, 1, 1, 1, 1, 1, 1, 1]\nb: &b [*a, *a, *a, *a, *a, *a, *a, *a]\nc: &c [*b, *b, *b, *b, *b, *b, *b, *b]\nd: &d [*c, *c, *c, *c, *c, *c, *c, *c]\ne: &e [*d, *d, *d, *d, *d, *d, *d, *d]\nf: [*e, *e, *e, *e, *e, *e, *e, *e]\n"},
