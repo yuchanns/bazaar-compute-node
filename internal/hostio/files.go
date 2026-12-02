@@ -11,6 +11,7 @@ import (
 	"mime"
 	"mime/multipart"
 	"net/http"
+	"net/http/httptrace"
 	"net/textproto"
 	"os"
 	"path"
@@ -92,10 +93,10 @@ func (s *service) stat(c caller, session int32, args []any) {
 	})
 }
 
-// download({url, headers, attachment_id, name, media_type, timeout_ms}) saves an inbound
-// attachment where 0.3's materializer does: attachments/<attachment_id><suffix> in the
-// workspace, written aside and moved into place once whole. It answers
-// {relative_path, size_bytes, name, media_type}.
+// download({url, headers, attachment_id, name, media_type, timeout_ms, connect_timeout_ms,
+// read_timeout_ms}) saves an inbound attachment where 0.3's materializer does:
+// attachments/<attachment_id><suffix> in the workspace, written aside and moved into
+// place once whole. It answers {relative_path, size_bytes, name, media_type}.
 func (s *service) download(c caller, session int32, args []any) {
 	opts := arg[table](args, 0)
 	url := field[string](opts, "url")
@@ -104,16 +105,43 @@ func (s *service) download(c caller, session int32, args []any) {
 		s.reply(c.source, session, nil, codef(CodeInvalidArgument, "io: attachment_id: %w", err))
 		return
 	}
+	_, connectDur, err := optTimeout(opts, "connect_timeout_ms")
+	if err != nil {
+		s.reply(c.source, session, nil, err)
+		return
+	}
+	readMs, readDur, err := optTimeout(opts, "read_timeout_ms")
+	if err != nil {
+		s.reply(c.source, session, nil, err)
+		return
+	}
 	hc := s.client(c)
 	s.async(c, session, field[int64](opts, "timeout_ms"), func(ctx context.Context) ([]any, error) {
 		defer hc.release()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		reqCtx := withConnectTimeout(ctx, connectDur)
+		var cancelRead context.CancelCauseFunc
+		var guard *readTimeoutGuard
+		if readDur > 0 {
+			reqCtx, cancelRead = context.WithCancelCause(reqCtx)
+			defer cancelRead(nil)
+			guard = newReadTimeoutGuard(s.node.Timer(), readMs, readDur, cancelRead)
+			reqCtx = httptrace.WithClientTrace(reqCtx, guard.clientTrace())
+		}
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
 		if err != nil {
 			return nil, coded(CodeInvalidArgument, err)
 		}
 		req.Header = header(opts)
 		resp, err := requestClient(hc, opts).Do(req)
+		if guard != nil {
+			guard.finishHeaders()
+		}
 		if err != nil {
+			if guard != nil {
+				if timeoutErr := guard.timeoutErr(); timeoutErr != nil {
+					return nil, timeoutErr
+				}
+			}
 			return nil, transportError(err)
 		}
 		defer resp.Body.Close()
@@ -122,7 +150,17 @@ func (s *service) download(c caller, session int32, args []any) {
 		}
 		name, mediaType := attachmentMetadata(opts, resp.Header)
 		relative := path.Join("attachments", id.String()+suffix(name, mediaType))
-		reader, err := downloadReader(resp.Body, field[table](opts, "decrypt"))
+		var respBody io.ReadCloser = resp.Body
+		if readDur > 0 {
+			respBody = &idleReadCloser{
+				base:   resp.Body,
+				timer:  s.node.Timer(),
+				dur:    readDur,
+				ms:     readMs,
+				cancel: cancelRead,
+			}
+		}
+		reader, err := downloadReader(respBody, field[table](opts, "decrypt"))
 		if err != nil {
 			return nil, err
 		}
@@ -181,9 +219,15 @@ func (s *service) upload(c caller, session int32, args []any) {
 	if method == "" {
 		method = http.MethodPost
 	}
+	_, connectDur, err := optTimeout(opts, "connect_timeout_ms")
+	if err != nil {
+		s.reply(c.source, session, nil, err)
+		return
+	}
 	hc := s.client(c)
 	s.async(c, session, field[int64](opts, "timeout_ms"), func(ctx context.Context) ([]any, error) {
 		defer hc.release()
+		ctx = withConnectTimeout(ctx, connectDur)
 		resolved, err := readable(c, field[string](opts, "path"))
 		if err != nil {
 			return nil, err

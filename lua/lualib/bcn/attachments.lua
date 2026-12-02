@@ -3,9 +3,10 @@ local io = require "bcn.io"
 
 local attachments = {}
 
--- attachments.download{url, headers, attachment_id, name, media_type, timeout_ms}
--- saves an inbound attachment the agent asked for at attachments/<attachment_id><suffix>
--- in the workspace, and is {relative_path, size_bytes, name, media_type}.
+-- attachments.download{url, headers, attachment_id, name, media_type, timeout_ms,
+-- connect_timeout_ms, read_timeout_ms} saves an inbound attachment the agent asked for
+-- at attachments/<attachment_id><suffix> in the workspace, and is
+-- {relative_path, size_bytes, name, media_type}.
 function attachments.download(opts)
 	return io.call("attachments.download", opts)
 end
