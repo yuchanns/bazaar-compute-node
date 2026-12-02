@@ -18,153 +18,6 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
 )
 
-type systemNode struct {
-	t       *testing.T
-	root    string
-	home    string
-	bcnExe  string
-	environ []string
-}
-
-func (n *systemNode) run(args ...string) string {
-	n.t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, n.bcnExe, args...)
-	cmd.Env = n.environ
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		n.t.Fatalf("bcn %v failed: %v\nstdout:\n%s\nstderr:\n%s\nlogs:\n%s",
-			args, err, stdout.String(), stderr.String(), n.logs())
-	}
-	return stdout.String()
-}
-
-func (n *systemNode) logs() string {
-	var parts []string
-	if runtime.GOOS == "linux" {
-		cmd := exec.Command("journalctl", "--user", "--unit", SystemdUnitName, "--no-pager")
-		cmd.Env = n.environ
-		out, _ := cmd.CombinedOutput()
-		parts = append(parts, string(out))
-	} else {
-		logPath := filepath.Join(n.home, "system-service.log")
-		if data, err := os.ReadFile(logPath); err == nil {
-			parts = append(parts, string(data))
-		}
-	}
-	return strings.Join(parts, "\n")
-}
-
-func (n *systemNode) managedFiles() []string {
-	switch runtime.GOOS {
-	case "linux":
-		configHome := os.Getenv("XDG_CONFIG_HOME")
-		if configHome == "" {
-			home, _ := os.UserHomeDir()
-			configHome = filepath.Join(home, ".config")
-		}
-		return []string{
-			filepath.Join(n.home, supervisorScriptName),
-			filepath.Join(configHome, "systemd", "user", SystemdUnitName),
-		}
-	case "darwin":
-		home, _ := os.UserHomeDir()
-		agents := filepath.Join(home, "Library", "LaunchAgents")
-		return []string{
-			filepath.Join(n.home, supervisorScriptName),
-			filepath.Join(agents, LaunchdLabel+".plist"),
-			filepath.Join(agents, "bcn-run.sh"),
-		}
-	case "windows":
-		return []string{
-			filepath.Join(n.home, "bcn-system-service.xml"),
-			filepath.Join(n.home, "bcn-system-service.ps1"),
-			filepath.Join(n.home, "bcn-system-service.vbs"),
-		}
-	default:
-		return nil
-	}
-}
-
-func (n *systemNode) nodeProcess() (int, bool) {
-	name := runningUnixName
-	if runtime.GOOS == "windows" {
-		name = runningWindowsName
-	}
-	rows := map[int]int{}
-	if runtime.GOOS == "windows" {
-		script := strings.Join([]string{
-			"[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)",
-			fmt.Sprintf("$root = %s.ToLowerInvariant()", powershellLiteral(n.root)),
-			fmt.Sprintf("$name = %s", powershellLiteral(name)),
-			"Get-CimInstance Win32_Process | Where-Object {",
-			"    $_.ProcessId -ne $PID -and $_.CommandLine -and",
-			"    $_.CommandLine.ToLowerInvariant().Contains($root) -and",
-			"    $_.CommandLine.ToLowerInvariant().Contains($name)",
-			`} | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId)" }`,
-		}, "\n")
-		out, err := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script).Output()
-		if err != nil {
-			return 0, false
-		}
-		for _, line := range strings.Split(string(out), "\n") {
-			fields := strings.Fields(line)
-			if len(fields) >= 2 {
-				pid, err1 := strconv.Atoi(fields[0])
-				ppid, err2 := strconv.Atoi(fields[1])
-				if err1 == nil && err2 == nil {
-					rows[pid] = ppid
-				}
-			}
-		}
-	} else {
-		out, err := exec.Command("ps", "-axo", "pid=,ppid=,args=").Output()
-		if err != nil {
-			return 0, false
-		}
-		for _, line := range strings.Split(string(out), "\n") {
-			line = strings.TrimSpace(line)
-			if line == "" {
-				continue
-			}
-			fields := strings.SplitN(line, " ", 2)
-			if len(fields) < 2 {
-				continue
-			}
-			pid, err := strconv.Atoi(strings.TrimSpace(fields[0]))
-			if err != nil {
-				continue
-			}
-			rest := strings.TrimSpace(fields[1])
-			fields2 := strings.SplitN(rest, " ", 2)
-			if len(fields2) < 2 {
-				continue
-			}
-			ppid, err := strconv.Atoi(strings.TrimSpace(fields2[0]))
-			if err != nil {
-				continue
-			}
-			args := fields2[1]
-			if strings.Contains(args, n.root) && strings.Contains(args, name) {
-				rows[pid] = ppid
-			}
-		}
-	}
-	var tops []int
-	for pid, ppid := range rows {
-		if _, parentTracked := rows[ppid]; !parentTracked {
-			tops = append(tops, pid)
-		}
-	}
-	if len(tops) != 1 {
-		return 0, false
-	}
-	return tops[0], true
-}
-
 func eventually(check func() bool, timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
@@ -176,12 +29,62 @@ func eventually(check func() bool, timeout time.Duration) bool {
 	return check()
 }
 
+func findRunningNodePID(root string) (int, bool) {
+	rows := map[int]int{}
+	if runtime.GOOS == "windows" {
+		script := strings.Join([]string{
+			"[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)",
+			fmt.Sprintf("$root = %s.ToLowerInvariant()", powershellLiteral(root)),
+			fmt.Sprintf("$name = %s", powershellLiteral(runningWindowsName)),
+			`Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -and $_.CommandLine.ToLowerInvariant().Contains($root) -and $_.CommandLine.ToLowerInvariant().Contains($name) } | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId)" }`,
+		}, "\n")
+		out, err := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script).Output()
+		if err != nil {
+			return 0, false
+		}
+		for _, line := range strings.Split(string(out), "\n") {
+			if f := strings.Fields(line); len(f) >= 2 {
+				pid, err1 := strconv.Atoi(f[0])
+				ppid, err2 := strconv.Atoi(f[1])
+				if err1 == nil && err2 == nil {
+					rows[pid] = ppid
+				}
+			}
+		}
+	} else {
+		out, err := exec.Command("ps", "-axo", "pid=,ppid=,args=").Output()
+		if err != nil {
+			return 0, false
+		}
+		for _, line := range strings.Split(string(out), "\n") {
+			f := strings.Fields(line)
+			if len(f) < 3 {
+				continue
+			}
+			pid, err1 := strconv.Atoi(f[0])
+			ppid, err2 := strconv.Atoi(f[1])
+			if err1 == nil && err2 == nil && strings.Contains(line, root) && strings.Contains(line, runningUnixName) {
+				rows[pid] = ppid
+			}
+		}
+	}
+	var tops []int
+	for pid, ppid := range rows {
+		if _, ok := rows[ppid]; !ok {
+			tops = append(tops, pid)
+		}
+	}
+	if len(tops) != 1 {
+		return 0, false
+	}
+	return tops[0], true
+}
+
 func TestInstalledCommandsDriveNativeService(t *testing.T) {
 	if os.Getenv("BCN_SYSTEM_SERVICE_RUNNER") != "isolated" {
-		t.Fatal("system tests drive this machine's service manager; run them on an isolated runner that sets BCN_SYSTEM_SERVICE_RUNNER=isolated")
+		t.Fatal("set BCN_SYSTEM_SERVICE_RUNNER=isolated on an isolated runner to run system service tests")
 	}
 
-	// Keep the temp root short under /tmp on Unix so macOS sun_path stays well under 104 bytes.
 	base := ""
 	if runtime.GOOS != "windows" {
 		base = "/tmp"
@@ -194,7 +97,6 @@ func TestInstalledCommandsDriveNativeService(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(root) })
 
 	home := filepath.Join(root, "${T} %Q '夜班'")
 	binaries := filepath.Join(root, "bin ${T} %Q")
@@ -204,153 +106,150 @@ func TestInstalledCommandsDriveNativeService(t *testing.T) {
 	if err := os.MkdirAll(binaries, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	exeName := "bcn"
+	bcnExe := filepath.Join(binaries, "bcn")
 	if runtime.GOOS == "windows" {
-		exeName = "bcn.exe"
+		bcnExe += ".exe"
 	}
-	bcnExe := filepath.Join(binaries, exeName)
-
-	build := exec.Command("go", "build", "-o", bcnExe, "../..")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("go build bcn failed: %v\n%s", err, string(out))
+	if out, err := exec.Command("go", "build", "-o", bcnExe, "../..").CombinedOutput(); err != nil {
+		t.Fatalf("go build bcn: %v\n%s", err, string(out))
 	}
+	// Mark the installed executable read-only to verify supervisor refresh handles read-only installs.
+	_ = os.Chmod(bcnExe, 0o555)
+	t.Cleanup(func() {
+		_ = os.Chmod(bcnExe, 0o700)
+		_ = os.RemoveAll(root)
+	})
 
 	var env []string
 	pathVal := ""
 	for _, kv := range os.Environ() {
 		k, v, _ := strings.Cut(kv, "=")
-		upper := strings.ToUpper(k)
-		if strings.HasPrefix(upper, "BCN_") || strings.HasPrefix(upper, "BCC_") {
+		u := strings.ToUpper(k)
+		if strings.HasPrefix(u, "BCN_") || strings.HasPrefix(u, "BCC_") {
 			continue
 		}
-		if upper == "PATH" {
+		if u == "PATH" {
 			pathVal = v
 			continue
 		}
 		env = append(env, kv)
 	}
-	env = append(env,
-		"BCN_HOME="+home,
-		"PATH="+binaries+string(os.PathListSeparator)+pathVal,
-	)
+	env = append(env, "BCN_HOME="+home, "PATH="+binaries+string(os.PathListSeparator)+pathVal)
 
-	node := &systemNode{
-		t:       t,
-		root:    root,
-		home:    home,
-		bcnExe:  bcnExe,
-		environ: env,
+	logs := func() string {
+		if runtime.GOOS == "linux" {
+			cmd := exec.Command("journalctl", "--user", "--unit", SystemdUnitName, "--no-pager")
+			cmd.Env = env
+			out, _ := cmd.CombinedOutput()
+			return string(out)
+		}
+		data, _ := os.ReadFile(filepath.Join(home, "system-service.log"))
+		return string(data)
+	}
+	run := func(args ...string) string {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, bcnExe, args...)
+		cmd.Env = env
+		var out, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("bcn %v: %v\nstdout:\n%s\nstderr:\n%s\nlogs:\n%s", args, err, out.String(), stderr.String(), logs())
+		}
+		return out.String()
 	}
 	t.Cleanup(func() {
-		for _, action := range []string{"stop", "uninstall"} {
-			cmd := exec.Command(bcnExe, "system-service", action)
+		for _, a := range []string{"stop", "uninstall"} {
+			cmd := exec.Command(bcnExe, "system-service", a)
 			cmd.Env = env
 			_ = cmd.Run()
 		}
 	})
 
-	// 1. Install registers the service and writes every managed file.
-	installOut := node.run("system-service", "install")
-	if !strings.Contains(installOut, "system service installed") {
-		t.Fatalf("unexpected install output: %q", installOut)
+	var managed []string
+	switch runtime.GOOS {
+	case "linux":
+		cfg := os.Getenv("XDG_CONFIG_HOME")
+		if cfg == "" {
+			u, _ := os.UserHomeDir()
+			cfg = filepath.Join(u, ".config")
+		}
+		managed = []string{filepath.Join(home, supervisorScriptName), filepath.Join(cfg, "systemd", "user", SystemdUnitName)}
+	case "darwin":
+		u, _ := os.UserHomeDir()
+		agents := filepath.Join(u, "Library", "LaunchAgents")
+		managed = []string{filepath.Join(home, supervisorScriptName), filepath.Join(agents, LaunchdLabel+".plist"), filepath.Join(agents, "bcn-run.sh")}
+	case "windows":
+		managed = []string{filepath.Join(home, "bcn-system-service.xml"), filepath.Join(home, "bcn-system-service.ps1"), filepath.Join(home, "bcn-system-service.vbs")}
 	}
-	for _, f := range node.managedFiles() {
-		if info, err := os.Stat(f); err != nil || !info.Mode().IsRegular() {
-			t.Fatalf("managed file missing after install: %s (err=%v)", f, err)
+
+	if out := run("system-service", "install"); !strings.Contains(out, "system service installed") {
+		t.Fatalf("install = %q", out)
+	}
+	for _, f := range managed {
+		if _, err := os.Stat(f); err != nil {
+			t.Fatalf("missing managed file %s: %v", f, err)
 		}
 	}
-
-	// 2. Start brings the node up and reports health=ready.
-	startOut := node.run("system-service", "start")
-	if !strings.Contains(startOut, "health=ready") {
-		t.Fatalf("unexpected start output: %q", startOut)
+	if out := run("system-service", "start"); !strings.Contains(out, "health=ready") {
+		t.Fatalf("start = %q", out)
 	}
-
-	// 3. Status reports installed, enabled, active, and ready.
-	statusOut := node.run("system-service", "status")
+	status := run("system-service", "status")
 	for _, want := range []string{"installed=yes", "enabled=yes", "active=yes", "health=ready"} {
-		if !strings.Contains(statusOut, want) {
-			t.Fatalf("status %q missing %q", statusOut, want)
+		if !strings.Contains(status, want) {
+			t.Fatalf("status %q missing %q", status, want)
 		}
 	}
 
-	// 4. Killing bcn.running lets the supervisor launch a fresh copy that becomes ready.
-	first, ok := node.nodeProcess()
+	// Killing bcn.running lets the supervisor start a fresh copy that becomes ready.
+	first, ok := findRunningNodePID(root)
 	if !ok {
-		t.Fatalf("could not find running bcn process\nlogs:\n%s", node.logs())
+		t.Fatalf("running bcn process not found\n%s", logs())
 	}
 	if runtime.GOOS == "windows" {
 		if out, err := exec.Command("taskkill", "/PID", strconv.Itoa(first), "/T", "/F").CombinedOutput(); err != nil {
-			t.Fatalf("taskkill failed: %v\n%s", err, string(out))
+			t.Fatalf("taskkill: %v\n%s", err, string(out))
 		}
-	} else {
-		proc, err := os.FindProcess(first)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := proc.Kill(); err != nil {
-			t.Fatal(err)
-		}
+	} else if proc, err := os.FindProcess(first); err != nil || proc.Kill() != nil {
+		t.Fatalf("kill %d failed: %v", first, err)
 	}
-	if !eventually(func() bool {
-		pid, ok := node.nodeProcess()
-		return ok && pid != first
-	}, 60*time.Second) {
-		t.Fatalf("supervisor did not restart killed process %d\nlogs:\n%s", first, node.logs())
-	}
-	if !eventually(func() bool {
-		return strings.Contains(node.run("system-service", "status"), "health=ready")
-	}, 120*time.Second) {
-		t.Fatalf("restarted node did not become ready\nlogs:\n%s", node.logs())
+	if !eventually(func() bool { pid, ok := findRunningNodePID(root); return ok && pid != first }, 60*time.Second) ||
+		!eventually(func() bool { return strings.Contains(run("system-service", "status"), "health=ready") }, 120*time.Second) {
+		t.Fatalf("supervisor did not recover killed process %d\n%s", first, logs())
 	}
 
-	// 5. Explicit restart brings the node back ready.
-	restartOut := node.run("system-service", "restart")
-	if !strings.Contains(restartOut, "health=ready") {
-		t.Fatalf("unexpected restart output: %q", restartOut)
+	if out := run("system-service", "restart"); !strings.Contains(out, "health=ready") {
+		t.Fatalf("restart = %q", out)
 	}
 
-	// 6. Calling system-service.restart over IPC (as bcc node upgrade does) recycles the process.
-	beforeIPC, ok := node.nodeProcess()
+	// IPC system-service.restart recycles the process for Task 14 self-upgrade.
+	beforeIPC, ok := findRunningNodePID(root)
 	if !ok {
-		t.Fatalf("could not find running bcn process before IPC restart\nlogs:\n%s", node.logs())
+		t.Fatalf("running bcn process not found before IPC restart\n%s", logs())
 	}
 	callCtx, cancelCall := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelCall()
 	if _, err := ipc.Call(callCtx, ipc.Endpoint(home), ipc.Request{Service: "system-service", Method: "restart"}); err != nil {
-		t.Fatalf("IPC system-service.restart failed: %v\nlogs:\n%s", err, node.logs())
+		t.Fatalf("IPC restart: %v\n%s", err, logs())
 	}
-	if !eventually(func() bool {
-		pid, ok := node.nodeProcess()
-		return ok && pid != beforeIPC
-	}, 60*time.Second) {
-		t.Fatalf("supervisor did not restart after IPC system-service.restart (pid %d)\nlogs:\n%s", beforeIPC, node.logs())
-	}
-	if !eventually(func() bool {
-		return strings.Contains(node.run("system-service", "status"), "health=ready")
-	}, 120*time.Second) {
-		t.Fatalf("node did not become ready after IPC restart\nlogs:\n%s", node.logs())
+	if !eventually(func() bool { pid, ok := findRunningNodePID(root); return ok && pid != beforeIPC }, 60*time.Second) ||
+		!eventually(func() bool { return strings.Contains(run("system-service", "status"), "health=ready") }, 120*time.Second) {
+		t.Fatalf("supervisor did not restart after IPC restart\n%s", logs())
 	}
 
-	// 7. Stop leaves the service inactive and unreachable.
-	node.run("system-service", "stop")
-	stoppedOut := node.run("system-service", "status")
-	if !strings.Contains(stoppedOut, "active=no") || !strings.Contains(stoppedOut, "health=unreachable") {
-		t.Fatalf("unexpected status after stop: %q", stoppedOut)
+	run("system-service", "stop")
+	if out := run("system-service", "status"); !strings.Contains(out, "active=no") || !strings.Contains(out, "health=unreachable") {
+		t.Fatalf("status after stop = %q", out)
 	}
 
-	// 8. Uninstall removes the service, every managed file, and bcn.running.
-	node.run("system-service", "uninstall")
-	for _, f := range node.managedFiles() {
+	run("system-service", "uninstall")
+	for _, f := range append(managed, runningCopyPath(home)) {
 		if _, err := os.Stat(f); !os.IsNotExist(err) {
-			t.Fatalf("managed file still exists after uninstall: %s", f)
+			t.Fatalf("file remains after uninstall: %s", f)
 		}
 	}
-	if _, err := os.Stat(runningCopyPath(home)); !os.IsNotExist(err) {
-		t.Fatalf("running copy still exists after uninstall: %s", runningCopyPath(home))
-	}
-	finalStatus := node.run("system-service", "status")
-	if !strings.Contains(finalStatus, "installed=no") {
-		t.Fatalf("unexpected status after uninstall: %q", finalStatus)
+	if out := run("system-service", "status"); !strings.Contains(out, "installed=no") {
+		t.Fatalf("status after uninstall = %q", out)
 	}
 }

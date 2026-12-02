@@ -3,11 +3,8 @@
 package systemservice
 
 import (
-	"bytes"
 	"context"
-	"encoding/xml"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,52 +26,6 @@ func launchdDomain() string {
 
 func launchdTarget() string {
 	return fmt.Sprintf("%s/%s", launchdDomain(), LaunchdLabel)
-}
-
-func parsePlistWorkingDirectory(data []byte) (string, bool) {
-	dec := xml.NewDecoder(bytes.NewReader(data))
-	dictDepth := 0
-	expectValue := false
-	for {
-		tok, err := dec.Token()
-		if err != nil {
-			if err == io.EOF {
-				return "", false
-			}
-			return "", false
-		}
-		switch t := tok.(type) {
-		case xml.StartElement:
-			switch t.Name.Local {
-			case "dict":
-				dictDepth++
-			case "key":
-				if dictDepth == 1 {
-					var key string
-					if err := dec.DecodeElement(&key, &t); err != nil {
-						return "", false
-					}
-					expectValue = key == "WorkingDirectory"
-				}
-			case "string":
-				if dictDepth == 1 && expectValue {
-					var val string
-					if err := dec.DecodeElement(&val, &t); err != nil {
-						return "", false
-					}
-					return val, val != ""
-				}
-			default:
-				if dictDepth == 1 && expectValue {
-					expectValue = false
-				}
-			}
-		case xml.EndElement:
-			if t.Name.Local == "dict" && dictDepth > 0 {
-				dictDepth--
-			}
-		}
-	}
 }
 
 func registeredDataDir(_ context.Context) (string, bool) {
