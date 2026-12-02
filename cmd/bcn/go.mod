@@ -36,10 +36,10 @@ require (
 	github.com/rivo/uniseg v0.4.7 // indirect
 	github.com/spf13/pflag v1.0.9 // indirect
 	github.com/xo/terminfo v0.0.0-20220910002029-abceb7e1c41e // indirect
-	github.com/yuchanns/moelua v0.1.4 // indirect
-	github.com/yuchanns/spacenet v0.0.0-20261130093017-ed82608dc923 // indirect
+	github.com/yuchanns/moelua v0.1.5 // indirect
+	github.com/yuchanns/spacenet v0.0.0-20261202005923-fdccfef4b0bf // indirect
 	golang.org/x/sync v0.25.0 // indirect
-	golang.org/x/sys v0.49.0 // indirect
+	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
 	modernc.org/libc v1.80.1 // indirect
 	modernc.org/mathutil v1.7.1 // indirect

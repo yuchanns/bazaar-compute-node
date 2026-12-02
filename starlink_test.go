@@ -388,7 +388,7 @@ token_env = "BCN_TEST_STARLINK_TOKEN"
 		t.Fatalf("denied call answer = %s", ans5)
 	}
 
-	// 6. TimeoutError bounded by .timer wheel
+	// 6. TimeoutError bounded by SpaceNet timer wheel
 	enqueue(6, map[string]any{"service": "probe", "method": "slow", "args": []any{}, "kwargs": map[string]any{}, "timeout_ms": 80})
 	waitFor(t, func() bool { _, ok := getAnswer("6"); return ok })
 	ans6, _ := getAnswer("6")

@@ -754,7 +754,6 @@ bcn.start({
 		return receipt.status, receipt.error_kind
 	end,
 }, function()
-	bcn.launch("bcn_timer")
 	bcn.launch("bcn_audit")
 	bcn.register(".senderprobe")
 end)

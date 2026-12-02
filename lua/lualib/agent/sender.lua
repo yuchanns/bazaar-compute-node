@@ -15,37 +15,32 @@ local function detail(kind, message, phase, delivery, retryable)
 end
 
 local function within_call(ms, on_late, late_ctx, fn, a1, a2, a3, a4)
+	if type(ms) ~= "number" or ms ~= ms or ms < 0 or ms > bcn.timer_max_delay_ms or ms ~= math.floor(ms) then
+		bcn.error("INVALID_DELAY", "timer delay out of range")
+	end
 	local done, waiting = false, false
 	local ok, v1, v2
 	local co = coroutine.running()
-	local deadline = bcn.timeout(ms, function()
+	bcn.fork(function()
+		local call_ok, r1, r2 = pcall(fn, a1, a2, a3, a4)
 		if not done then
-			done, ok, v1 = true, false, TIMEOUT
+			done, ok, v1, v2 = true, call_ok, r1, r2
 			if waiting then
 				waiting = false
 				bcn.wakeup(co)
 			end
+		elseif on_late ~= nil then
+			pcall(on_late, late_ctx, call_ok, r1, r2)
 		end
 	end)
 	if not done then
-		bcn.fork(function()
-			local call_ok, r1, r2 = pcall(fn, a1, a2, a3, a4)
-			if not done then
-				done, ok, v1, v2 = true, call_ok, r1, r2
-				if waiting then
-					waiting = false
-					bcn.wakeup(co)
-				end
-			elseif on_late ~= nil then
-				pcall(on_late, late_ctx, call_ok, r1, r2)
-			end
-		end)
+		waiting = true
+		bcn.sleep(ms, co)
+		waiting = false
 		if not done then
-			waiting = true
-			bcn.wait(co)
+			done, ok, v1 = true, false, TIMEOUT
 		end
 	end
-	deadline.cancel()
 	return ok, v1, v2
 end
 

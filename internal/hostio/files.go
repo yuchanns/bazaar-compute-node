@@ -317,13 +317,11 @@ func (s *service) recordStamp(r inspectedReady) {
 	}
 	stamp := s.id()
 	s.inspected.Store(stamp, inspectedFile{owner: r.c.source, info: r.info})
-	stopTimer, _ := s.timers.After(stampTTL, func() {
+	timerHandle, _ := s.node.Timer().After(stampTTL, func() {
 		s.push(expireStamp{owner: r.c.source, stamp: stamp})
 	})
 	handles[stamp] = func() {
-		if stopTimer != nil {
-			stopTimer()
-		}
+		timerHandle.Cancel()
 		s.inspected.Delete(stamp)
 	}
 	r.out["stamp"] = stamp

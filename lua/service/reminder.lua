@@ -1,19 +1,17 @@
 -- .reminder holds the node-wide reminder frontier across all background metadata sets,
--- registering at most one nearest expiry on .timer and dispatching due batches to each
--- owning .agent.<agent_id> service. Translated from 0.3's reminder/scheduler.py.
+-- sleeping on SpaceNet's timing wheel until the nearest expiry and dispatching due batches
+-- to each owning .agent.<agent_id> service. Translated from 0.3's reminder/scheduler.py.
 local bcn = require "bcn"
-local core = require "bcn.core"
 local scope_mod = require "agent.scope"
 
 local WALL_CLOCK_RECHECK_MS = 60000
 local CYCLE_RETRY_MS = 5000
 local DUE_BATCH_SIZE = 100
-local MAX_DELAY_MS = core.timer_max_delay_ms
+local MAX_DELAY_MS = bcn.timer_max_delay_ms
 
 local stopping = false
 local poked = false
 local wait_co = nil
-local active_timer = nil
 local observed_scopes = {} -- canonical key -> string->string copy
 local unavailable_agents = {} -- agent_id -> retry_at_ms
 local recovered_scopes = {} -- scope_key -> true once all owners in scope recovered
@@ -104,30 +102,14 @@ local function wait_for_frontier(delay_ms)
 		return
 	end
 	local co = coroutine.running()
-	local fired = false
-	local handle
+	wait_co = co
 	if delay_ms ~= nil then
-		handle = bcn.timeout(delay_ms, function()
-			fired = true
-			if wait_co == co then
-				wait_co = nil
-				bcn.wakeup(co)
-			end
-		end)
-		active_timer = handle
-	end
-	if not fired and not poked and not stopping then
-		wait_co = co
+		bcn.sleep(delay_ms, co)
+	else
 		bcn.wait(co)
-		if wait_co == co then
-			wait_co = nil
-		end
 	end
-	if handle ~= nil then
-		handle.cancel()
-		if active_timer == handle then
-			active_timer = nil
-		end
+	if wait_co == co then
+		wait_co = nil
 	end
 	poked = false
 end
@@ -379,10 +361,6 @@ end
 local quit = bcn.quit
 bcn.quit = function()
 	stopping = true
-	if active_timer ~= nil then
-		active_timer.cancel()
-		active_timer = nil
-	end
 	if wait_co ~= nil then
 		local co = wait_co
 		wait_co = nil

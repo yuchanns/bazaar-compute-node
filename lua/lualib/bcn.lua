@@ -5,12 +5,18 @@ local newqueue = require "spacenet.queue"
 local core = require "bcn.core"
 local audit_core = require "bcn.audit.core"
 
+-- SpaceNet's TIMEOUT command takes signed int32 centiseconds (10ms ticks).
+-- Reserve 1 tick for upward partial-tick rounding so positive delays never fire early.
+local MAX_DELAY_MS = (0x7fffffff - 1) * 10
+
 local bcn = {
 	json = core.json,
 	uuid = core.uuid,
 	now = core.now,
-	monotonic_ms = core.monotonic_ms,
-	monotonic_ns = core.monotonic_ns,
+	monotonic_ms = function()
+		return spacenet.hpc() // 1000000
+	end,
+	monotonic_ns = spacenet.hpc,
 	sha256 = core.sha256,
 	constant_time_equal = core.constant_time_equal,
 	random_token = core.random_token,
@@ -18,7 +24,7 @@ local bcn = {
 	host_path = core.host_path,
 	pathsep = core.pathsep,
 	dirsep = core.dirsep,
-	timer_max_delay_ms = core.timer_max_delay_ms,
+	timer_max_delay_ms = MAX_DELAY_MS,
 	fork = spacenet.fork,
 	wait = spacenet.wait,
 	wakeup = spacenet.wakeup,
@@ -103,45 +109,27 @@ function bcn.queue(key)
 	return q
 end
 
-local next_token = 0
-local sleeping = {}
-local timeouts = {}
-local max_delay_ms = core.timer_max_delay_ms
-
-local function token()
-	next_token = next_token + 1
-	return next_token
-end
-
-local function check_delay(ms)
-	if type(ms) ~= "number" or ms ~= ms or ms < 0 or ms > max_delay_ms or ms ~= math.floor(ms) then
+local function ms_to_cs(ms)
+	if type(ms) ~= "number" or ms ~= ms or ms < 0 or ms > MAX_DELAY_MS or ms ~= math.floor(ms) then
 		bcn.error("INVALID_DELAY", "timer delay out of range")
 	end
-	return math.tointeger(ms)
+	local delay = math.tointeger(ms)
+	if delay == 0 then
+		return 0
+	end
+	return (delay + 9) // 10 + 1
 end
 
-function bcn.sleep(ms)
-	local delay = check_delay(ms)
-	local t = token()
-	sleeping[t] = "pending"
-	local err = spacenet.call(".timer", "lua", "create", delay, t)
-	if err ~= nil then
-		sleeping[t] = nil
-		bcn.error("TIMER_ERROR", err)
-	end
-	if sleeping[t] == "fired" then
-		sleeping[t] = nil
-		return
-	end
-	sleeping[t] = "waiting"
-	spacenet.wait(t)
+-- bcn.sleep(ms[, token]) yields on SpaceNet's timing wheel for at least ms milliseconds,
+-- returning "BREAK" if woken early via bcn.wakeup(token).
+function bcn.sleep(ms, token)
+	return spacenet.sleep(ms_to_cs(ms), token)
 end
 
 local function cancel_timeout(self)
-	local t = self[1]
-	if timeouts[t] then
-		timeouts[t] = nil
-		spacenet.send(".timer", "lua", "cancel", t)
+	if self[1] ~= nil then
+		self[1] = nil
+		spacenet.wakeup(self)
 	end
 end
 
@@ -159,42 +147,36 @@ local timeout_mt = {
 
 -- bcn.timeout(ms, fn) runs fn in its own coroutine after ms unless the handle is canceled.
 function bcn.timeout(ms, fn)
-	local delay = check_delay(ms)
-	local t = token()
-	timeouts[t] = fn
-	local err = spacenet.call(".timer", "lua", "create", delay, t)
-	if err ~= nil then
-		timeouts[t] = nil
-		bcn.error("TIMER_ERROR", err)
+	local ti = ms_to_cs(ms)
+	local handle = setmetatable({ fn }, timeout_mt)
+	if fn == nil then
+		return handle
 	end
-	return setmetatable({ t }, timeout_mt)
-end
-
-local function expire(t)
-	local fn = timeouts[t]
-	if fn then
-		timeouts[t] = nil
-		spacenet.fork(fn)
-	else
-		local state = sleeping[t]
-		if state == "waiting" then
-			sleeping[t] = nil
-			spacenet.wakeup(t)
-		elseif state == "pending" then
-			sleeping[t] = "fired"
+	if ti == 0 then
+		spacenet.timeout(0, function()
+			local cb = handle[1]
+			if cb ~= nil then
+				handle[1] = nil
+				cb()
+			end
+		end)
+		return handle
+	end
+	spacenet.fork(function()
+		if handle[1] == nil then
+			return
 		end
-	end
+		if spacenet.sleep(ti, handle) == "BREAK" then
+			return
+		end
+		local cb = handle[1]
+		if cb ~= nil then
+			handle[1] = nil
+			cb()
+		end
+	end)
+	return handle
 end
-
--- expiries come on a protocol of their own, so no command name is taken by them
-spacenet.register_protocol {
-	name = "timer",
-	id = core.timer_protocol,
-	unpack = spacenet.unpack,
-	dispatch = function(_, _, token)
-		expire(token)
-	end,
-}
 
 -- The node passes the lowest level its logger records as bcn_log_level ("debug",
 -- "info", "warning", "error" or "off"), read once here; without it every level logs.

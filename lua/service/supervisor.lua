@@ -1,6 +1,7 @@
 -- .supervisor runs one agent service per configured agent and applies configuration
 -- changes one at a time, as 0.3's agent registry does under its lock.
 local bcn = require "bcn"
+local provider = require "agent.provider"
 
 local agents = {}
 local reminder_addr
@@ -196,16 +197,6 @@ local function format_error(err)
 	return "error", tostring(err)
 end
 
-local function starlink_options(cfg)
-	local opts = {}
-	for k, v in pairs(cfg) do
-		if k ~= "kind" then
-			opts[k] = v
-		end
-	end
-	return opts
-end
-
 local function open_starlink(entry)
 	local resolved = bcn.native(".plugins", "options", entry.id, entry.options)
 	bcn.call(entry.address, "start", resolved)
@@ -228,7 +219,7 @@ local function start_starlink(cfg)
 	local entry = {
 		id = id,
 		kind = cfg.kind,
-		options = starlink_options(cfg),
+		options = provider.options(cfg),
 	}
 	local ok_start, addr = pcall(bcn.native, ".plugins", "start", id, cfg.kind, "", "")
 	if not ok_start then

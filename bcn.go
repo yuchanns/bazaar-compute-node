@@ -35,7 +35,6 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/messages"
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
 	"github.com/yuchanns/bazaar-compute-node/internal/reminders"
-	"github.com/yuchanns/bazaar-compute-node/internal/timer"
 )
 
 //go:embed lua
@@ -274,9 +273,8 @@ func services(logger *slog.Logger, background func(job string) []map[string]stri
 			reminders.CoreModule:    reminders.Preload,
 			agentprompt.CoreModule:  agentprompt.Preload,
 		})),
-		timer.Contrib(),
 		audit.Contrib(logger),
-	}, []string{timer.ServiceName, audit.ServiceName}
+	}, []string{audit.ServiceName}
 }
 
 // route sends every remote service to .supervisor, which answers or forwards it.

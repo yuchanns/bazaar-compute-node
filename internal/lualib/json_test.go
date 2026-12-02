@@ -190,6 +190,31 @@ func TestPackableValuePreservesNullTokenAndNormalizesNested(t *testing.T) {
 	if !reflect.DeepEqual(gotUnpack, wantUnpack) {
 		t.Fatalf("UnpackToGo:\ngot  %#v\nwant %#v", gotUnpack, wantUnpack)
 	}
+	// Copy-on-write must leave caller's original containers untouched when normalizing nested tables.
+	if _, ok := in["raw_seq"].(map[any]any); !ok {
+		t.Fatalf("PackableValue/UnpackToGo mutated original input: %#v", in)
+	}
+
+	// Already-packable Go containers must be returned without cloning or heap allocations.
+	clean := []any{
+		"turn_event",
+		"sess-1",
+		"turn-1",
+		map[string]any{
+			"type":  "text.delta",
+			"delta": "hello",
+			"meta":  map[string]any{"seq": int64(7), "null": NullToken},
+			"items": []any{"a", int64(2), NullToken},
+		},
+	}
+	if allocs := testing.AllocsPerRun(200, func() {
+		out := PackableValues(clean)
+		if len(out) != len(clean) {
+			t.Fatal("unexpected length")
+		}
+	}); allocs != 0 {
+		t.Fatalf("PackableValues on already-packable Go values allocated %.2f allocs/run, want 0", allocs)
+	}
 }
 
 func TestScopeLuaInjectivityAndAllocation(t *testing.T) {
@@ -303,6 +328,27 @@ func BenchmarkUnpackToGoObject(b *testing.B) {
 		out := UnpackToGo(record)
 		if out == nil {
 			b.Fatal("nil output")
+		}
+	}
+}
+
+func BenchmarkPackableValuesClean(b *testing.B) {
+	args := []any{
+		"turn_event",
+		"sess-1",
+		"turn-1",
+		map[string]any{
+			"type":  "text.delta",
+			"delta": "hello",
+			"meta":  map[string]any{"seq": int64(7), "null": NullToken},
+			"items": []any{"a", int64(2), NullToken},
+		},
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		out := PackableValues(args)
+		if len(out) != len(args) {
+			b.Fatal("unexpected length")
 		}
 	}
 }

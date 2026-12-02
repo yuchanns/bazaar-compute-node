@@ -81,6 +81,16 @@ var ops = []db.Op{
 		}
 		return nil, fmt.Errorf("no such thread")
 	}},
+	{Name: "wait_budget", Run: func(ctx context.Context, _ db.Querier, _ db.Dialect, args []any) ([]any, error) {
+		ms, _ := args[0].(int64)
+		bounded, stop, err := db.WithTimeout(ctx, time.Duration(ms)*time.Millisecond)
+		if err != nil {
+			return nil, err
+		}
+		defer stop()
+		<-bounded.Done()
+		return nil, context.Cause(bounded)
+	}},
 }
 
 var schemas = dbtest.Schemas{
@@ -433,5 +443,17 @@ func TestDelimiterContainingMetadataMapsDoNotCollideWriteLanes(t *testing.T) {
 	close(resolver.release)
 	if err := <-slowDone; err != nil {
 		t.Fatalf("slow write failed: %v", err)
+	}
+}
+
+func TestWithTimeoutUsesSpaceNetWheel(t *testing.T) {
+	a1, dialect := open(t)
+	node := start(t, tenants{"a": a1}, dialect)
+	res, err := call(t, node, "wait_budget", map[string]any{"tenant": "a"}, int64(40))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res) < 2 || res[0] != "error" || res[1] != context.DeadlineExceeded.Error() {
+		t.Fatalf("wait_budget = %v, want error %q", res, context.DeadlineExceeded.Error())
 	}
 }
