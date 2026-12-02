@@ -3,6 +3,7 @@ package messages
 import (
 	"database/sql"
 	"math"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -188,10 +189,18 @@ func (s *Store) SearchMessages(r SearchRequest, thread *actor.Thread, review str
 		if at == nil {
 			at = m.CreatedAtMs
 		}
+		var atMs int64
+		if at != nil {
+			atMs = *at
+		}
+		var channel string
+		if m.Channel != nil {
+			channel = *m.Channel
+		}
 		result.Hits = append(result.Hits, SearchHit{
 			MessageID: m.MessageID, ThreadID: m.ThreadID, Target: display[m.Target], CanonicalTarget: m.Target,
-			Channel: *m.Channel, TargetKind: m.TargetKind, Direction: m.Direction, Sender: m.Sender,
-			SenderKind: m.SenderKind(), AtMs: *at, Body: m.Body, Snippet: snippet(m.Body, fragments),
+			Channel: channel, TargetKind: m.TargetKind, Direction: m.Direction, Sender: m.Sender,
+			SenderKind: m.SenderKind(), AtMs: atMs, Body: m.Body, Snippet: snippet(m.Body, fragments),
 		})
 	}
 	if hasMore {
@@ -245,6 +254,56 @@ func runeIndex(haystack, needle []rune) int {
 }
 
 func runeLen(s string) int { return len([]rune(s)) }
+
+var queryTokenRE = regexp.MustCompile(`"[^"]+"|\S+`)
+
+// SearchPart is one contiguous span of a search snippet and whether it matched query.
+type SearchPart struct {
+	Text    string
+	Matched bool
+}
+
+// HighlightParts splits snippet into alternating unmatched and matched spans for query,
+// mirroring 0.3's serialize_search.
+func HighlightParts(snippet, query string) []SearchPart {
+	raw := queryTokenRE.FindAllString(query, -1)
+	seen := map[string]bool{}
+	var fragments []string
+	for _, token := range raw {
+		f := strings.TrimSpace(strings.Trim(token, `"`))
+		if f != "" && !seen[f] {
+			seen[f] = true
+			fragments = append(fragments, f)
+		}
+	}
+	if len(fragments) == 0 {
+		return []SearchPart{{Text: snippet, Matched: false}}
+	}
+	slices.SortFunc(fragments, func(a, b string) int {
+		if diff := runeLen(b) - runeLen(a); diff != 0 {
+			return diff
+		}
+		return strings.Compare(a, b)
+	})
+	escaped := make([]string, len(fragments))
+	for i, f := range fragments {
+		escaped[i] = regexp.QuoteMeta(f)
+	}
+	re := regexp.MustCompile("(?i)(" + strings.Join(escaped, "|") + ")")
+	matches := re.FindAllStringIndex(snippet, -1)
+	if len(matches) == 0 {
+		return []SearchPart{{Text: snippet, Matched: false}}
+	}
+	parts := make([]SearchPart, 0, len(matches)*2+1)
+	pos := 0
+	for _, m := range matches {
+		parts = append(parts, SearchPart{Text: snippet[pos:m[0]], Matched: false})
+		parts = append(parts, SearchPart{Text: snippet[m[0]:m[1]], Matched: true})
+		pos = m[1]
+	}
+	parts = append(parts, SearchPart{Text: snippet[pos:], Matched: false})
+	return parts
+}
 
 // ResolveTarget is 0.3's resolve_inbox_target: exactly one conversation.
 func (s *Store) ResolveTarget(raw string) (ResolvedTarget, error) {

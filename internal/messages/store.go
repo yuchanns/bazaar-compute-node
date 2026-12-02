@@ -454,6 +454,12 @@ func (s *Store) FindMessage(channel, providerThreadID, providerMessageID string,
 	return msgs[0], true, nil
 }
 
+// HasInbound reports whether thread has at least one inbound message for target.
+func (s *Store) HasInbound(thread actor.Thread, target string) (bool, error) {
+	msgs, err := s.ListMessages(filter{thread: &thread, target: target, direction: Inbound}, listOptions{limit: 1})
+	return len(msgs) > 0, err
+}
+
 // localID is 0.3's _agent_local_id: an id scoped to this agent when another owns it.
 func (s *Store) localID(kind, id string) string {
 	return ids.V5(ids.URL, "bcn:"+s.agent.ID()+":"+kind+":"+id)

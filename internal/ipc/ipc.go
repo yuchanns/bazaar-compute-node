@@ -123,3 +123,6 @@ type Route func(r Request) (target string, args []any)
 // Handler answers the requests to one service in Go; .ipc runs each in its own
 // goroutine.
 type Handler func(ctx context.Context, r Request) (any, error)
+
+// Invoke calls any service served by the .ipc server (remotes first, then routed Lua services).
+type Invoke func(ctx context.Context, service, method string, args ...any) (any, error)

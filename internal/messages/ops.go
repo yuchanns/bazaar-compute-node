@@ -3,6 +3,8 @@ package messages
 import (
 	"context"
 	"errors"
+	"math"
+	"time"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/actor"
 	"github.com/yuchanns/bazaar-compute-node/internal/db"
@@ -27,13 +29,22 @@ func (c call) strPtr(i int) *string {
 }
 
 func (c call) int(i int) int64 {
-	v, _ := c.arg(i).(int64)
-	return v
+	switch v := c.arg(i).(type) {
+	case int64:
+		return v
+	case float64:
+		return int64(v)
+	}
+	return 0
 }
 
 func (c call) intPtr(i int) *int64 {
-	if v, ok := c.arg(i).(int64); ok {
+	switch v := c.arg(i).(type) {
+	case int64:
 		return &v
+	case float64:
+		n := int64(v)
+		return &n
 	}
 	return nil
 }
@@ -179,14 +190,21 @@ var Ops = []db.Op{
 		}
 		return []any{out}, nil
 	}),
-	op("check_freshness", false, func(c call) ([]any, error) {
+	op("resolve_target", false, func(c call) ([]any, error) {
+		target, err := c.store.ResolveTarget(c.str(0))
+		if err != nil {
+			return nil, err
+		}
+		return []any{targetToLua(target)}, nil
+	}),
+	op("check_freshness", true, func(c call) ([]any, error) {
 		current, hold, err := c.store.CheckOutboundFreshness(c.thread(0), c.intPtr(1), draftFromLua(c.table(2)), c.arg(3) == true)
 		if err != nil || hold == nil {
 			return []any{current, nil}, err
 		}
 		return []any{current, holdToLua(hold)}, nil
 	}),
-	op("materialize", false, func(c call) ([]any, error) {
+	op("materialize", true, func(c call) ([]any, error) {
 		r, err := c.store.MaterializeOutbound(c.thread(0), c.int(1), draftFromLua(c.table(2)), c.int(3))
 		if err != nil {
 			return nil, err
@@ -220,15 +238,43 @@ var Ops = []db.Op{
 		if r.Sort == "" {
 			r.Sort = "time"
 		}
-		res, err := c.store.SearchMessages(r, c.scope(1), c.str(2))
+		scope := c.scope(1)
+		store := c.store
+		searchCtx := store.ctx
+		if budget := floatPtr(t, "query_budget"); budget != nil && *budget > 0 {
+			dur := time.Duration(math.Ceil(*budget*1000)) * time.Millisecond
+			bounded, stop, err := db.WithTimeout(store.ctx, dur)
+			if err != nil {
+				return nil, err
+			}
+			defer stop()
+			searchCtx = bounded
+			store = NewStore(bounded, store.q, store.d, store.agent, store.name)
+		}
+		res, err := store.SearchMessages(r, scope, c.str(2))
 		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) ||
+				errors.Is(searchCtx.Err(), context.DeadlineExceeded) ||
+				errors.Is(context.Cause(searchCtx), context.DeadlineExceeded) {
+				msg := "Search exceeded its execution budget; narrow the keywords or time range"
+				if scope == nil && r.RawTarget == nil {
+					msg += ", or specify a target"
+				}
+				return nil, codedf("SEARCH_TIMEOUT", "%s", msg)
+			}
 			return nil, err
 		}
 		hits := make([]any, len(res.Hits))
 		for i, h := range res.Hits {
+			parts := HighlightParts(h.Snippet, res.Query)
+			luaParts := make([]any, len(parts))
+			for j, p := range parts {
+				luaParts[j] = []any{p.Text, p.Matched}
+			}
 			hit := map[string]any{"message_id": h.MessageID, "thread_id": h.ThreadID, "target": h.Target,
 				"canonical_target": h.CanonicalTarget, "channel": h.Channel, "target_kind": h.TargetKind,
-				"direction": h.Direction, "sender_kind": h.SenderKind, "at_ms": h.AtMs, "body": h.Body, "snippet": h.Snippet}
+				"direction": h.Direction, "sender_kind": h.SenderKind, "at_ms": h.AtMs, "body": h.Body,
+				"snippet": h.Snippet, "parts": luaParts}
 			if h.Sender != nil {
 				hit["sender"] = senderToLua(h.Sender)
 			}
@@ -282,6 +328,17 @@ var Ops = []db.Op{
 	op("get_thread", false, func(c call) ([]any, error) {
 		t, ok, err := c.store.GetThread(c.thread(0))
 		return found(threadToLua(t), ok, err)
+	}),
+	op("find_thread", false, func(c call) ([]any, error) {
+		t, ok, err := c.store.FindThread(c.str(0))
+		return found(threadToLua(t), ok, err)
+	}),
+	op("save_thread", true, func(c call) ([]any, error) {
+		return nil, c.store.SaveThread(threadFromLua(c.table(0)))
+	}),
+	op("has_inbound", false, func(c call) ([]any, error) {
+		ok, err := c.store.HasInbound(c.thread(0), c.str(1))
+		return []any{ok}, err
 	}),
 	op("get_channel_session", false, func(c call) ([]any, error) {
 		s, ok, err := c.store.GetChannelSession(c.str(0))
