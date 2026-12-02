@@ -3,7 +3,6 @@ package hostio
 import (
 	"bufio"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -28,8 +27,9 @@ func (p *proc) end() {
 
 // spawn({command, args, dir, env}) starts command, a bare executable name found on
 // PATH, in the workspace or dir relative to it; env adds its entries to the node's
-// own environment. Lines arrive as stdout and stderr events, each stream ending with
-// an event that has no line, then exit with the exit code.
+// own environment. Lines arrive as stdout and stderr events, newline included unless
+// trim_newline is true, each stream ending with an event that has no line, then exit
+// with the exit code.
 func (s *service) spawn(c caller, session int32, args []any) {
 	opts := arg[table](args, 0)
 	command := plugin.Command{
@@ -37,11 +37,12 @@ func (s *service) spawn(c caller, session int32, args []any) {
 		Args: list(opts, "args"),
 		Dir:  field[string](opts, "dir"),
 	}
+	trim := field[bool](opts, "trim_newline")
 	for _, kv := range pairs(opts, "env") {
 		command.Env = append(command.Env, kv[0]+"="+kv[1])
 	}
 	if command.Name == "" || filepath.Base(command.Name) != command.Name {
-		s.reply(c.source, session, nil, fmt.Errorf("io: command must be a bare executable name: %q", command.Name))
+		s.reply(c.source, session, nil, codef(CodeInvalidArgument, "io: command must be a bare executable name: %q", command.Name))
 		return
 	}
 	dir, err := within(c.Workspace, command.Dir)
@@ -52,7 +53,7 @@ func (s *service) spawn(c caller, session int32, args []any) {
 	command.Dir = dir
 	if c.grant != nil {
 		if err := c.grant.Exec(command); err != nil {
-			s.reply(c.source, session, nil, err)
+			s.reply(c.source, session, nil, coded(CodeGrantDenied, err))
 			return
 		}
 	}
@@ -118,6 +119,9 @@ func (s *service) spawn(c caller, session int32, args []any) {
 			for {
 				line, err := reader.ReadString('\n')
 				if line != "" {
+					if trim {
+						line = trimNewline(line)
+					}
 					s.event(c.source, id, kind, line)
 				}
 				if err != nil {
@@ -158,10 +162,10 @@ func (s *service) proc(c caller, args []any) (*proc, error) {
 	id := arg[int64](args, 0)
 	p, ok := s.procs[id]
 	if !ok {
-		return nil, fmt.Errorf("io: no process %d", id)
+		return nil, codef(CodeNotFound, "io: no process %d", id)
 	}
 	if _, ok := s.owners[c.source][id]; !ok {
-		return nil, fmt.Errorf("io: no process %d", id)
+		return nil, codef(CodeNotFound, "io: no process %d", id)
 	}
 	return p, nil
 }
@@ -206,4 +210,16 @@ func within(workspace, dir string) (string, error) {
 		dir = filepath.Join(workspace, dir)
 	}
 	return filepath.Clean(dir), nil
+}
+
+// trimNewline drops one trailing "\n" or "\r\n".
+func trimNewline(line string) string {
+	n := len(line)
+	if n > 0 && line[n-1] == '\n' {
+		n--
+		if n > 0 && line[n-1] == '\r' {
+			n--
+		}
+	}
+	return line[:n]
 }

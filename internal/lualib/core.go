@@ -2,9 +2,14 @@
 package lualib
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
+	"fmt"
+	"math/big"
+	"os"
 	"time"
 	"uuid"
 
@@ -13,6 +18,8 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/ids"
 	"github.com/yuchanns/bazaar-compute-node/internal/timer"
 )
+
+var monotonicOrigin = time.Now()
 
 // CoreModule is the name required by bcn.lua for the Go-backed helpers.
 const CoreModule = "bcn.core"
@@ -36,8 +43,15 @@ func Core(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 			"url": "6ba7b811-9dad-11d1-80b4-00c04fd430c8",
 		},
 		"now":                 moelua.GoFunc1(now),
+		"monotonic_ms":        moelua.GoFunc1(monotonicMs),
+		"monotonic_ns":        moelua.GoFunc1(monotonicNs),
 		"sha256":              moelua.GoFunc1(sha256Hex),
 		"constant_time_equal": moelua.GoFunc1(constantTimeEqual),
+		"random_token":        moelua.GoFunc1(randomToken),
+		"random_int":          moelua.GoFunc1(randomInt),
+		"host_path":           moelua.GoFunc1(hostPath),
+		"pathsep":             string(os.PathListSeparator),
+		"dirsep":              string(os.PathSeparator),
 		// the protocol .timer sends expiries on, and its upper delay bound
 		"timer_protocol":     moelua.Int(timer.PType),
 		"timer_max_delay_ms": moelua.Int(timer.MaxDelayMs),
@@ -101,6 +115,52 @@ func uuidV5(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 
 func now(_ *moelua.State, _ []moelua.Value) (moelua.Value, error) {
 	return moelua.Int(time.Now().UnixMilli()), nil
+}
+
+func monotonicMs(_ *moelua.State, _ []moelua.Value) (moelua.Value, error) {
+	return moelua.Int(time.Since(monotonicOrigin).Milliseconds()), nil
+}
+
+func monotonicNs(_ *moelua.State, _ []moelua.Value) (moelua.Value, error) {
+	return moelua.Int(time.Since(monotonicOrigin).Nanoseconds()), nil
+}
+
+func randomToken(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
+	n := int64(32)
+	if len(args) > 0 && !args[0].IsNil() {
+		v, err := ArgInt(args, 0)
+		if err != nil {
+			return moelua.Nil(), err
+		}
+		if v <= 0 || v > 1024 {
+			return moelua.Nil(), fmt.Errorf("random_token length out of range: %d", v)
+		}
+		n = v
+	}
+	buf := make([]byte, n)
+	if _, err := rand.Read(buf); err != nil {
+		return moelua.Nil(), err
+	}
+	return s.TryString(base64.RawURLEncoding.EncodeToString(buf))
+}
+
+func randomInt(_ *moelua.State, args []moelua.Value) (moelua.Value, error) {
+	bound, err := ArgInt(args, 0)
+	if err != nil {
+		return moelua.Nil(), err
+	}
+	if bound <= 0 {
+		return moelua.Nil(), fmt.Errorf("random_int bound must be positive: %d", bound)
+	}
+	n, err := rand.Int(rand.Reader, big.NewInt(bound))
+	if err != nil {
+		return moelua.Nil(), err
+	}
+	return moelua.Int(n.Int64()), nil
+}
+
+func hostPath(s *moelua.State, _ []moelua.Value) (moelua.Value, error) {
+	return s.TryString(os.Getenv("PATH"))
 }
 
 func sha256Hex(s *moelua.State, args []moelua.Value) (moelua.Value, error) {

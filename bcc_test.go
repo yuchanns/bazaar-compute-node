@@ -211,9 +211,11 @@ func runShim(t *testing.T, workspace string, env map[string]string, stdin string
 func TestBCCRealShimEndToEnd(t *testing.T) {
 	bot1 := newBCCTestChannel("bot-1")
 	bot2 := newBCCTestChannel("bot-2")
-	socket, node, seed := startNode(t, &memory{},
+	h := newTestHarness()
+	socket, _, seed := startNode(t, &memory{},
 		WithPlugin(bot1.plugin("telegram")),
 		WithPlugin(bot2.plugin("lark")),
+		WithPlugin(h.plugin("codex")),
 	)
 
 	values := map[string]any{
@@ -270,13 +272,6 @@ func TestBCCRealShimEndToEnd(t *testing.T) {
 		t.Fatalf("unbound session: code=%d err=%q", code, errOut)
 	}
 
-	// Bind active session on .agent.<id>
-	if _, err := nodeCall(t, node, ".agent."+id, "bind_session", "agent:"+id, map[string]any{
-		"session_id": "sess-1", "capability": "cap-secret-123",
-	}); err != nil {
-		t.Fatal(err)
-	}
-
 	// Bring in an approved DM with erin (on bot-1) and an approved group #dev with alice + erin
 	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC).UnixMilli()
 	bot1.bring(t, map[string]any{
@@ -310,8 +305,11 @@ func TestBCCRealShimEndToEnd(t *testing.T) {
 				grpTarget = "#dev:" + m.ChannelSessionID
 			}
 		})
-		return ok1 && ok2
+		return ok1 && ok2 && h.sessionEnv(id) != nil && h.turnsFinished() >= 1
 	})
+	sessEnv := h.sessionEnv(id)
+	env["BCN_RUNTIME_SESSION_ID"] = sessEnv["BCN_RUNTIME_SESSION_ID"]
+	env["BCN_COMMAND_CAPABILITY"] = sessEnv["BCN_COMMAND_CAPABILITY"]
 
 	// 5. inbox check (non-draining)
 	out, errOut, code = runShim(t, workspace, env, "", "inbox", "check")
@@ -590,14 +588,16 @@ func TestBCCRealShimEndToEnd(t *testing.T) {
 	if _, err := remote(socket, "agent-configuration", "remove", id); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(wrapperPath); !os.IsNotExist(err) {
-		t.Fatalf("wrapper still exists after agent remove: %v", err)
-	}
+	waitFor(t, func() bool {
+		_, err := os.Stat(wrapperPath)
+		return os.IsNotExist(err)
+	})
 }
 
 func TestBCCSessionModeAndBindingIsolation(t *testing.T) {
 	bot := newBCCTestChannel("bot-1")
-	socket, node, seed := startNode(t, &memory{}, WithPlugin(bot.plugin("telegram")))
+	h := newTestHarness()
+	socket, _, seed := startNode(t, &memory{}, WithPlugin(bot.plugin("telegram")), WithPlugin(h.plugin("codex")))
 	values := map[string]any{
 		"name":    "SessionAgent",
 		"mode":    "session",
@@ -607,7 +607,6 @@ func TestBCCSessionModeAndBindingIsolation(t *testing.T) {
 	if _, err := remote(socket, "agent-configuration", "add", values); err != nil {
 		t.Fatal(err)
 	}
-	id := agentIDFor(t, socket)
 	list, _ := remote(socket, "agent-configuration", "list")
 	workspace := list.([]any)[0].(map[string]any)["workspace"].(string)
 	waitFor(t, bot.ready)
@@ -638,19 +637,14 @@ func TestBCCSessionModeAndBindingIsolation(t *testing.T) {
 			}
 			_, ok2, _ = s.FindMessage("telegram", "dm:b", "sp2", nil, messages.Inbound)
 		})
-		return ok1 && ok2
+		return ok1 && ok2 && h.sessionEnv(threadA) != nil && h.turnsFinished() >= 2
 	})
-
-	if _, err := nodeCall(t, node, ".agent."+id, "bind_session", "thread:"+threadA, map[string]any{
-		"session_id": "ts-1", "capability": "tcap-1",
-	}); err != nil {
-		t.Fatal(err)
-	}
+	sessEnv := h.sessionEnv(threadA)
 	env := map[string]string{
 		"BCN_ENDPOINT":           socket,
 		"BCN_ACTOR_ID":           threadA,
-		"BCN_RUNTIME_SESSION_ID": "ts-1",
-		"BCN_COMMAND_CAPABILITY": "tcap-1",
+		"BCN_RUNTIME_SESSION_ID": sessEnv["BCN_RUNTIME_SESSION_ID"],
+		"BCN_COMMAND_CAPABILITY": sessEnv["BCN_COMMAND_CAPABILITY"],
 		"TZ":                     "UTC",
 	}
 
@@ -715,7 +709,8 @@ func TestBCCSessionModeAndBindingIsolation(t *testing.T) {
 
 func TestBCCUnicodeDMAndUnfollowReload(t *testing.T) {
 	bot := newBCCTestChannel("bot-1")
-	socket, node, seed := startNode(t, &memory{}, WithPlugin(bot.plugin("telegram")))
+	h := newTestHarness()
+	socket, _, seed := startNode(t, &memory{}, WithPlugin(bot.plugin("telegram")), WithPlugin(h.plugin("codex")))
 	values := map[string]any{
 		"name":    "UnicodeAgent",
 		"mode":    "dangerous_individual",
@@ -729,19 +724,6 @@ func TestBCCUnicodeDMAndUnfollowReload(t *testing.T) {
 	list, _ := remote(socket, "agent-configuration", "list")
 	workspace := list.([]any)[0].(map[string]any)["workspace"].(string)
 	waitFor(t, bot.ready)
-
-	if _, err := nodeCall(t, node, ".agent."+id, "bind_session", "agent:"+id, map[string]any{
-		"session_id": "sess-u", "capability": "cap-u",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	env := map[string]string{
-		"BCN_ENDPOINT":           socket,
-		"BCN_ACTOR_ID":           id,
-		"BCN_RUNTIME_SESSION_ID": "sess-u",
-		"BCN_COMMAND_CAPABILITY": "cap-u",
-		"TZ":                     "UTC",
-	}
 
 	// Bring in an approved group message from a Unicode handle ("Straße") whose
 	// casefold ("strasse") differs from lowercase ("straße").
@@ -762,8 +744,16 @@ func TestBCCUnicodeDMAndUnfollowReload(t *testing.T) {
 				grpThreadID, grpSessionID = m.ThreadID, m.ChannelSessionID
 			}
 		})
-		return grpThreadID != ""
+		return grpThreadID != "" && h.sessionEnv(id) != nil && h.turnsFinished() >= 1
 	})
+	sessEnv := h.sessionEnv(id)
+	env := map[string]string{
+		"BCN_ENDPOINT":           socket,
+		"BCN_ACTOR_ID":           id,
+		"BCN_RUNTIME_SESSION_ID": sessEnv["BCN_RUNTIME_SESSION_ID"],
+		"BCN_COMMAND_CAPABILITY": sessEnv["BCN_COMMAND_CAPABILITY"],
+		"TZ":                     "UTC",
+	}
 
 	// Open a first-contact DM to dm:@Straße and verify both dm:@Straße and dm:@STRASSE resolve on read.
 	out, errOut, code := runShim(t, workspace, env, "guten tag", "message", "send", "--target", "dm:@Straße")
@@ -830,7 +820,8 @@ func TestBCCSendRechecksApprovalInsideQueue(t *testing.T) {
 	bot.enteredBlock = make(chan struct{})
 	bot.releaseBlock = make(chan struct{})
 
-	socket, node, seed := startNode(t, &memory{}, WithPlugin(bot.plugin("telegram")))
+	h := newTestHarness()
+	socket, _, seed := startNode(t, &memory{}, WithPlugin(bot.plugin("telegram")), WithPlugin(h.plugin("codex")))
 	values := map[string]any{
 		"name":    "QueueAgent",
 		"mode":    "dangerous_individual",
@@ -844,19 +835,6 @@ func TestBCCSendRechecksApprovalInsideQueue(t *testing.T) {
 	list, _ := remote(socket, "agent-configuration", "list")
 	workspace := list.([]any)[0].(map[string]any)["workspace"].(string)
 	waitFor(t, bot.ready)
-
-	if _, err := nodeCall(t, node, ".agent."+id, "bind_session", "agent:"+id, map[string]any{
-		"session_id": "sess-q", "capability": "cap-q",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	env := map[string]string{
-		"BCN_ENDPOINT":           socket,
-		"BCN_ACTOR_ID":           id,
-		"BCN_RUNTIME_SESSION_ID": "sess-q",
-		"BCN_COMMAND_CAPABILITY": "cap-q",
-		"TZ":                     "UTC",
-	}
 
 	ts := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC).UnixMilli()
 	bot.bring(t, map[string]any{
@@ -875,8 +853,16 @@ func TestBCCSendRechecksApprovalInsideQueue(t *testing.T) {
 				threadID = m.ThreadID
 			}
 		})
-		return threadID != ""
+		return threadID != "" && h.sessionEnv(id) != nil && h.turnsFinished() >= 1
 	})
+	sessEnv := h.sessionEnv(id)
+	env := map[string]string{
+		"BCN_ENDPOINT":           socket,
+		"BCN_ACTOR_ID":           id,
+		"BCN_RUNTIME_SESSION_ID": sessEnv["BCN_RUNTIME_SESSION_ID"],
+		"BCN_COMMAND_CAPABILITY": sessEnv["BCN_COMMAND_CAPABILITY"],
+		"TZ":                     "UTC",
+	}
 	// Check messages first so freshness snapshot is current.
 	if _, errOut, code := runShim(t, workspace, env, "", "message", "check"); code != 0 || errOut != "" {
 		t.Fatalf("check: code=%d err=%q", code, errOut)

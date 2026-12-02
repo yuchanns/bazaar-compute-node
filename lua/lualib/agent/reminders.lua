@@ -587,7 +587,7 @@ function Reminders:handle_due_inner(snapshots, scope)
 		return (a.seq or 0) < (b.seq or 0)
 	end)
 	for _, message in ipairs(to_wake) do
-		local ok, err = pcall(self.channels.wake, message, nil)
+		local ok, err = pcall(self.channels.wake, message, nil, nil, scope)
 		if not ok then
 			bcn.log.error("reminder wake publish failed (agent=%s thread=%s): %s",
 				self.agent.id, tostring(message.thread_id), tostring(err))

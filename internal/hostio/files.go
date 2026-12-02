@@ -5,8 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
-	"fmt"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -37,7 +35,7 @@ func readable(c caller, path string) (string, error) {
 	}
 	if c.grant != nil {
 		if err := c.grant.Read(resolved); err != nil {
-			return "", err
+			return "", coded(CodeGrantDenied, err)
 		}
 	}
 	return resolved, nil
@@ -101,7 +99,7 @@ func (s *service) download(c caller, session int32, args []any) {
 	url := field[string](opts, "url")
 	id, err := uuid.Parse(field[string](opts, "attachment_id"))
 	if err != nil {
-		s.reply(c.source, session, nil, fmt.Errorf("io: attachment_id: %w", err))
+		s.reply(c.source, session, nil, codef(CodeInvalidArgument, "io: attachment_id: %w", err))
 		return
 	}
 	hc := s.client(c)
@@ -110,16 +108,16 @@ func (s *service) download(c caller, session int32, args []any) {
 		defer hc.release()
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
-			return nil, err
+			return nil, coded(CodeInvalidArgument, err)
 		}
 		req.Header = header(opts)
 		resp, err := hc.http.Do(req)
 		if err != nil {
-			return nil, err
+			return nil, transportError(err)
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode/100 != 2 {
-			return nil, fmt.Errorf("io: download answered %d", resp.StatusCode)
+			return nil, codefOpts(CodeHTTPStatus, map[string]any{"status": int64(resp.StatusCode)}, "io: download answered %d", resp.StatusCode)
 		}
 		size, err := stage(resp.Body, filepath.Join(c.Workspace, filepath.FromSlash(relative)))
 		if err != nil {
@@ -211,7 +209,7 @@ func (s *service) upload(c caller, session int32, args []any) {
 			}
 			was, valid := before.(inspectedFile)
 			if !ok || !valid || was.owner != c.source || !os.SameFile(was.info, now) || was.info.Size() != now.Size() || !was.info.ModTime().Equal(now.ModTime()) {
-				return nil, errors.New("io: the file changed after it was inspected")
+				return nil, codef(CodeChanged, "io: the file changed after it was inspected")
 			}
 		}
 		var (
@@ -234,7 +232,7 @@ func (s *service) upload(c caller, session int32, args []any) {
 				_ = pipeR.Close()
 				_ = pipeW.Close()
 			}
-			return nil, err
+			return nil, coded(CodeInvalidArgument, err)
 		}
 		req.Header = header(opts)
 		if contentType != "" {
@@ -253,12 +251,12 @@ func (s *service) upload(c caller, session int32, args []any) {
 		}
 		resp, err := hc.http.Do(req)
 		if err != nil {
-			return nil, err
+			return nil, transportError(err)
 		}
 		defer resp.Body.Close()
 		var out bytes.Buffer
 		if _, err := io.Copy(&out, resp.Body); err != nil {
-			return nil, err
+			return nil, transportError(err)
 		}
 		return []any{responseTable(resp, out.Bytes())}, nil
 	})

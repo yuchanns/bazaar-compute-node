@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/config"
 )
@@ -99,5 +102,58 @@ func TestLocalEditChecksSnapshotRevision(t *testing.T) {
 	}
 	if _, err := agentFromValues(badValues); err == nil {
 		t.Fatal("agentFromValues accepted non-numeric idle_timeout=30s")
+	}
+}
+
+func TestAgentListActivityFormatting(t *testing.T) {
+	if got := compactTokens(999); got != "999" {
+		t.Fatalf("compactTokens(999) = %q", got)
+	}
+	if got := compactTokens(1500); got != "2K" {
+		t.Fatalf("compactTokens(1500) = %q", got)
+	}
+	if got := compactTokens(2_400_000); got != "2.4M" {
+		t.Fatalf("compactTokens(2_400_000) = %q", got)
+	}
+	if got := formatTodayUsage(map[string]any{"input": int64(12000), "output": int64(340), "cached": int64(5000), "cost": 0.42}); got != "12K/340/5K/$0.42" {
+		t.Fatalf("formatTodayUsage = %q", got)
+	}
+	if got := formatTodayUsage(nil); got != "0/0/0" {
+		t.Fatalf("formatTodayUsage(nil) = %q", got)
+	}
+	now := time.Date(2026, 12, 1, 14, 30, 0, 0, time.UTC)
+	sameDay := time.Date(2026, 12, 1, 9, 5, 4, 0, time.UTC).UnixMilli()
+	prevDay := time.Date(2026, 11, 30, 23, 59, 59, 0, time.UTC).UnixMilli()
+	if got := formatEventClock(sameDay, now); got != "09:05:04" {
+		t.Fatalf("sameDay clock = %q", got)
+	}
+	if got := formatEventClock(prevDay, now); got != "2026-11-30 23:59:59" {
+		t.Fatalf("prevDay clock = %q", got)
+	}
+
+	// Offline agent list prints all 6 columns with state "offline".
+	n := node{home: t.TempDir()}
+	if _, err := n.local(context.Background(), nil, func(cfg config.Config) (config.Config, config.Agent, error) {
+		return cfg.Add(config.Agent{
+			Name:    "kana",
+			Mode:    "session",
+			Channel: []config.Provider{{"kind": "telegram"}},
+			Harness: []config.Provider{{"kind": "codex"}},
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cmd := agentCommand(&n)
+	var outBuf bytes.Buffer
+	cmd.SetOut(&outBuf)
+	cmd.SetArgs([]string{"list"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	out := outBuf.String()
+	for _, want := range []string{"Name", "Channels", "Harnesses", "State", "Today", "Last event", "kana", "telegram", "codex", "offline"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("agent list output missing %q:\n%s", want, out)
+		}
 	}
 }

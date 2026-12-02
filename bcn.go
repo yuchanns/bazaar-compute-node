@@ -13,11 +13,14 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/yuchanns/moelua"
 	"github.com/yuchanns/spacenet"
 	"github.com/yuchanns/spacenet/runtime/contrib"
 
+	"github.com/yuchanns/bazaar-compute-node/internal/agentprompt"
 	"github.com/yuchanns/bazaar-compute-node/internal/audit"
 	"github.com/yuchanns/bazaar-compute-node/internal/bcc"
 	nodeconfig "github.com/yuchanns/bazaar-compute-node/internal/config"
@@ -160,9 +163,16 @@ func WithPlugin(plugins ...Plugin) Option {
 	return func(c *config) { c.plugins = append(c.plugins, plugins...) }
 }
 
+const (
+	shutdownTimeout   = 15 * time.Second
+	auditFlushTimeout = 2 * time.Second
+)
+
 // Node is a running Bazaar Compute Node.
 type Node struct {
-	sn *spacenet.Node
+	sn        *spacenet.Node
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // New assembles a Node.
@@ -214,12 +224,28 @@ func New(opts ...Option) (*Node, error) {
 		spacenet.WithEnv("bcn_native", strings.Join(native, " ")),
 		spacenet.WithEnv("bcn_db", dbEnabled),
 		spacenet.WithEnv("bcn_supervisor", supervisor),
+		spacenet.WithEnv("bcn_log_level", logLevel(cfg.logger)),
 		spacenet.WithStart("bcn"),
 	)
 	if err != nil {
 		return nil, err
 	}
 	return &Node{sn: sn}, nil
+}
+
+// logLevel is the lowest level logger records, named as bcn.log names levels; Lua
+// services read it once at start and skip formatting messages below it.
+func logLevel(logger *slog.Logger) string {
+	ctx := context.Background()
+	for _, l := range []struct {
+		level slog.Level
+		name  string
+	}{{slog.LevelDebug, "debug"}, {slog.LevelInfo, "info"}, {slog.LevelWarn, "warning"}, {slog.LevelError, "error"}} {
+		if logger.Enabled(ctx, l.level) {
+			return l.name
+		}
+	}
+	return "off"
 }
 
 // services are the template every Lua service starts from with its scripts, and the
@@ -231,6 +257,7 @@ func services(logger *slog.Logger, background func(job string) []map[string]stri
 			lualib.CoreModule:       lualib.Core,
 			lualib.BackgroundModule: lualib.Background(background),
 			reminders.CoreModule:    reminders.Preload,
+			agentprompt.CoreModule:  agentprompt.Preload,
 		})),
 		timer.Contrib(),
 		audit.Contrib(logger),
@@ -291,7 +318,19 @@ func (n *Node) Apply(ctx context.Context, plugins ...Plugin) error {
 	return reg.Apply(ctx, plugins)
 }
 
-// Close stops the node.
+// Close stops the node gracefully, waiting for services and plugins to finish
+// cleanup and flushing pending audit events before tearing down the runtime.
 func (n *Node) Close() error {
-	return n.sn.Close()
+	n.closeOnce.Do(func() {
+		quitCtx, cancelQuit := context.WithTimeout(context.Background(), shutdownTimeout)
+		_, _ = n.sn.Call(quitCtx, ".bcn", "quit")
+		cancelQuit()
+
+		flushCtx, cancelFlush := context.WithTimeout(context.Background(), auditFlushTimeout)
+		_, _ = n.sn.Call(flushCtx, ".audit", "flush")
+		cancelFlush()
+
+		n.closeErr = n.sn.Close()
+	})
+	return n.closeErr
 }

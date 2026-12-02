@@ -1,0 +1,137 @@
+package agentprompt
+
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestDeveloperInstructionsParity(t *testing.T) {
+	got, err := RenderDeveloperInstructions(DeveloperInstructionInput{
+		AgentName: "有马佳奈",
+		BotNames:  []string{"armslave_bot"},
+		AgentID:   "agent-1",
+		Workspace: "/tmp/ws",
+		Mode:      "session",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(got, "You're armslave_bot, A.K.A 有马佳奈, an AI agent in bcn") {
+		t.Fatalf("line 1 = %q", strings.SplitN(got, "\n", 2)[0])
+	}
+	if !strings.Contains(got, "- Workspace: /tmp/ws\n") {
+		t.Fatalf("workspace line missing")
+	}
+	if !strings.Contains(got, "call `bcc message check` and use `bcc message read`") {
+		t.Fatalf("session mode notice rule missing")
+	}
+	if !strings.HasSuffix(got, "continue your current work.\n\n") {
+		t.Fatalf("expected trailing blank line, got suffix %q", got[len(got)-40:])
+	}
+
+	gotMulti, err := RenderDeveloperInstructions(DeveloperInstructionInput{
+		AgentName: "Kana",
+		BotNames:  []string{"BotA", "BotB", "BotC"},
+		AgentID:   "agent-1",
+		Workspace: "/tmp/ws",
+		Mode:      "dangerous_individual",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(gotMulti, "You're BotA, BotB and BotC, A.K.A Kana, an AI agent in bcn") {
+		t.Fatalf("multi bot line 1 = %q", strings.SplitN(gotMulti, "\n", 2)[0])
+	}
+	if !strings.Contains(gotMulti, "call `bcc inbox check`; use `bcc message check` / `bcc message read`") {
+		t.Fatalf("dangerous_individual notice rule missing")
+	}
+
+	gotZero, err := RenderDeveloperInstructions(DeveloperInstructionInput{
+		AgentName: "Kana",
+		AgentID:   "agent-1",
+		Workspace: "/tmp/ws",
+		Mode:      "session",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(gotZero, "You're Kana, an AI agent in bcn") {
+		t.Fatalf("zero bot line 1 = %q", strings.SplitN(gotZero, "\n", 2)[0])
+	}
+}
+
+func TestInboxNoticeParity(t *testing.T) {
+	msgs := []NoticeMessage{
+		{
+			Target:        "dm:cs-1",
+			Seq:           10,
+			MessageID:     "019a0000-0000-7000-8000-000000000001",
+			TargetKind:    "dm",
+			HasSender:     true,
+			SenderLabel:   "erin",
+		},
+		{
+			Target:        "group:cs-2",
+			Seq:           20,
+			MessageID:     "019a0000-0000-7000-8000-000000000002",
+			TargetKind:    "group",
+			MentionsAgent: true,
+			Threaded:      true,
+			HasSender:     true,
+			SenderLabel:   "alice",
+		},
+		{
+			Target:      "dm:cs-1",
+			Seq:         15,
+			MessageID:   "019a0000-0000-7000-8000-000000000003",
+			TargetKind:  "dm",
+			HasSender:   true,
+			SenderLabel: "bob",
+		},
+	}
+
+	got, err := RenderInboxNotice(msgs, 5, true, "0.4.1", "0.4.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "[inbox notice:\n" +
+		"Inbox update: 5 unread messages total; 2 changed targets\n" +
+		"group:cs-2  pending: 1 message · first msg=019a0000 · latest sender @alice · latest msg=019a0000 · you were mentioned · thread\n" +
+		"dm:cs-1  pending: 2 messages · first msg=019a0000 · latest sender @bob · latest msg=019a0000 · dm\n" +
+		"Upgrade available: bazaar-compute 0.4.1 (installed 0.4.0). Mention it in passing when you reply and offer to upgrade. If the user agrees, run `bcc node upgrade`. If they do not want it, just carry on.\n" +
+		"]"
+	if got != want {
+		t.Fatalf("inbox notice:\ngot:\n%q\nwant:\n%q", got, want)
+	}
+
+	steer, err := RenderInboxNotice(msgs[:1], 1, false, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSteer := "[inbox notice:\n" +
+		"Inbox update: 1 unread message total; 1 changed target\n" +
+		"dm:cs-1  pending: 1 message · first msg=019a0000 · latest sender @erin · latest msg=019a0000 · dm]"
+	if steer != wantSteer {
+		t.Fatalf("steer notice:\ngot:\n%q\nwant:\n%q", steer, wantSteer)
+	}
+}
+
+func TestRuntimeFailedAndApprovalNoPersonAndLocalDay(t *testing.T) {
+	failed, err := RenderRuntimeFailed("boom", false)
+	if err != nil || failed != "Execution failed: boom" {
+		t.Fatalf("failed = %q %v", failed, err)
+	}
+	unknown, err := RenderRuntimeFailed("lost connection", true)
+	if err != nil || unknown != "Execution status is unknown: lost connection" {
+		t.Fatalf("unknown = %q %v", unknown, err)
+	}
+	noPerson, err := RenderApprovalNoPerson()
+	if err != nil || noPerson != "No person can approve tool use here. Explain in your reply." {
+		t.Fatalf("noPerson = %q %v", noPerson, err)
+	}
+	ts := time.Date(2026, 12, 1, 23, 30, 0, 0, time.UTC).UnixMilli()
+	if day := LocalDay(ts, time.UTC); day != "2026-12-01" {
+		t.Fatalf("LocalDay = %q", day)
+	}
+}

@@ -517,3 +517,25 @@ func TestReviewContactWakesQuietMessagesAndSettingsPersist(t *testing.T) {
 		return nil
 	})
 }
+
+func TestRuntimeAttempts(t *testing.T) {
+	f := newFixture(t)
+	f.tx(func(s *Store) error {
+		has, err := s.HasRuntimeAttempt("turn-1")
+		if err != nil || has {
+			return fmt.Errorf("before record: has=%v err=%v", has, err)
+		}
+		if err := s.RecordRuntimeAttempt("turn-1", "sess-1", "msg-1", 12345); err != nil {
+			return err
+		}
+		has, err = s.HasRuntimeAttempt("turn-1")
+		if err != nil || !has {
+			return fmt.Errorf("after record: has=%v err=%v", has, err)
+		}
+		hasOther, err := s.HasRuntimeAttempt("turn-2")
+		if err != nil || hasOther {
+			return fmt.Errorf("other turn: has=%v err=%v", hasOther, err)
+		}
+		return nil
+	})
+}

@@ -8,8 +8,16 @@ local bcn = {
 	json = core.json,
 	uuid = core.uuid,
 	now = core.now,
+	monotonic_ms = core.monotonic_ms,
+	monotonic_ns = core.monotonic_ns,
 	sha256 = core.sha256,
 	constant_time_equal = core.constant_time_equal,
+	random_token = core.random_token,
+	random_int = core.random_int,
+	host_path = core.host_path,
+	pathsep = core.pathsep,
+	dirsep = core.dirsep,
+	timer_max_delay_ms = core.timer_max_delay_ms,
 	fork = spacenet.fork,
 	wait = spacenet.wait,
 	wakeup = spacenet.wakeup,
@@ -173,7 +181,18 @@ spacenet.register_protocol {
 	end,
 }
 
+-- The node passes the lowest level its logger records as bcn_log_level ("debug",
+-- "info", "warning", "error" or "off"), read once here; without it every level logs.
+local LOG_LEVELS = { debug = 1, info = 2, warning = 3, error = 4, off = 5 }
+local min_log_level = LOG_LEVELS[spacenet.getenv("bcn_log_level") or "debug"] or 1
+
+-- a disabled level returns before formatting the message or reading the caller
+local function noop() end
+
 local function log(level)
+	if LOG_LEVELS[level] < min_log_level then
+		return noop
+	end
 	return function(fmt, ...)
 		local message = select("#", ...) > 0 and string.format(fmt, ...) or tostring(fmt)
 		local info = debug.getinfo(2, "Sl")
@@ -186,6 +205,12 @@ bcn.log = {
 	info = log "info",
 	warning = log "warning",
 	error = log "error",
+	-- enabled(level) is whether level ("debug", "info", "warning", "error") is logged,
+	-- so a caller can skip building log arguments that would be discarded.
+	enabled = function(level)
+		local n = LOG_LEVELS[level]
+		return n ~= nil and n < 5 and n >= min_log_level
+	end,
 }
 
 bcn.audit = {
@@ -195,6 +220,12 @@ bcn.audit = {
 			payload ~= nil and core.json.encode(payload) or "",
 			occurred_at_ms,
 			err ~= nil and core.json.encode(err) or "")
+	end,
+	subscribe = function()
+		spacenet.call(".audit", "lua", "subscribe")
+	end,
+	unsubscribe = function()
+		spacenet.call(".audit", "lua", "unsubscribe")
 	end,
 }
 
@@ -265,26 +296,60 @@ function bcn.caller()
 	return callers[coroutine.running()]
 end
 
--- bcn.quit() is what a quit message runs; it exits. A service that has to finish
--- something first replaces it, as with ltask.quit:
+local quitting = false
+local quit_responses
+
+local function reply_quit(ok)
+	local list = quit_responses
+	if list == nil then
+		return
+	end
+	quit_responses = nil
+	for i = 1, #list do
+		list[i](ok)
+	end
+end
+
+-- bcn.quit() is what a quit message runs; it answers any pending quit callers
+-- and exits. A service that has to finish something first replaces it, as with
+-- ltask.quit:
 --
 --	local quit = bcn.quit
 --	bcn.quit = function() ...; quit() end
 --
 -- one that never calls the quit it replaced does not exit.
-bcn.quit = spacenet.exit
+bcn.quit = function()
+	reply_quit(true)
+	spacenet.exit()
+end
 
 -- bcn.start(commands, init) dispatches each Lua message to commands[name]; a call is
 -- answered with the function's return values. init runs once the service is up; a
--- quit message is answered, then runs bcn.quit.
+-- quit message runs bcn.quit and is answered once bcn.quit completes (just before exit).
 function bcn.start(commands, init)
 	spacenet.start(function()
 		spacenet.dispatch("lua", function(session, source, name, ...)
 			if name == "quit" then
 				if session ~= 0 then
-					spacenet.retpack()
+					local resp = spacenet.response()
+					if quit_responses == nil then
+						quit_responses = { resp }
+					else
+						quit_responses[#quit_responses + 1] = resp
+					end
 				end
-				return bcn.quit()
+				if quitting then
+					return
+				end
+				quitting = true
+				local ok, err = pcall(bcn.quit)
+				quitting = false
+				if not ok then
+					reply_quit(false)
+					error(err, 0)
+				end
+				reply_quit(true)
+				return
 			end
 			local fn = commands[name]
 			if not fn then

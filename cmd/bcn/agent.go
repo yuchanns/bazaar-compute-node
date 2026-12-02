@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/BurntSushi/toml"
 	"github.com/spf13/cobra"
@@ -220,6 +221,63 @@ func kinds(ps []config.Provider) string {
 	return strings.Join(out, ", ")
 }
 
+func compactTokens(tokens int64) string {
+	for _, unit := range []struct {
+		size   int64
+		letter string
+	}{
+		{1_000_000_000_000, "T"},
+		{1_000_000_000, "B"},
+		{1_000_000, "M"},
+	} {
+		if tokens >= unit.size {
+			return fmt.Sprintf("%.1f%s", float64(tokens)/float64(unit.size), unit.letter)
+		}
+	}
+	if tokens >= 1_000 {
+		return fmt.Sprintf("%.0fK", float64(tokens)/1_000.0)
+	}
+	return strconv.FormatInt(tokens, 10)
+}
+
+func numInt64(v any) int64 {
+	switch x := v.(type) {
+	case int64:
+		return x
+	case float64:
+		return int64(x)
+	case int:
+		return int64(x)
+	}
+	return 0
+}
+
+func formatTodayUsage(usage map[string]any) string {
+	if usage == nil {
+		return "0/0/0"
+	}
+	parts := []string{
+		compactTokens(numInt64(usage["input"])),
+		compactTokens(numInt64(usage["output"])),
+		compactTokens(numInt64(usage["cached"])),
+	}
+	if cost, ok := usage["cost"].(float64); ok {
+		parts = append(parts, fmt.Sprintf("$%.2f", cost))
+	} else if costInt, ok := usage["cost"].(int64); ok {
+		parts = append(parts, fmt.Sprintf("$%.2f", float64(costInt)))
+	}
+	return strings.Join(parts, "/")
+}
+
+func formatEventClock(atMs int64, now time.Time) string {
+	moment := time.UnixMilli(atMs).In(now.Location())
+	midnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	if !moment.Before(midnight) {
+		return moment.Format("15:04:05")
+	}
+	return moment.Format("2006-01-02 15:04:05")
+}
+
 func agentCommand(n *node) *cobra.Command {
 	cmd := &cobra.Command{Use: "agent", Short: "Manage agents"}
 	out := func(c *cobra.Command) ui { return newUI(c.OutOrStdout()) }
@@ -237,15 +295,49 @@ func agentCommand(n *node) *cobra.Command {
 				out(c).println("No agents")
 				return nil
 			}
-			state := "running"
-			if _, err := n.remote(c.Context(), "agent-configuration", "list"); errors.Is(err, ipc.ErrUnavailable) {
-				state = "offline"
+			var activity map[string]any
+			res, err := n.remote(c.Context(), "agent-activity", "agents")
+			if err == nil {
+				if m, ok := res.(map[string]any); ok {
+					activity = m
+				}
+			} else if !errors.Is(err, ipc.ErrUnavailable) {
+				return err
 			}
+			now := time.Now()
 			var rows [][]string
 			for _, a := range agents {
-				rows = append(rows, []string{a.Name, kinds(a.Channel), kinds(a.Harness), state})
+				var current map[string]any
+				if activity != nil {
+					current, _ = activity[a.ID].(map[string]any)
+				}
+				if current == nil {
+					state := "stopped"
+					if activity == nil {
+						state = "offline"
+					}
+					rows = append(rows, []string{a.Name, kinds(a.Channel), kinds(a.Harness), state, "", ""})
+					continue
+				}
+				state, _ := current["state"].(string)
+				if reason, ok := current["reason"].(string); ok && reason != "" {
+					state = state + "\n" + reason
+				}
+				usage, _ := current["usage"].(map[string]any)
+				lastEvent := ""
+				if ev, ok := current["event"].(string); ok && ev != "" {
+					lastEvent = ev + " " + formatEventClock(numInt64(current["event_at_ms"]), now)
+				}
+				rows = append(rows, []string{
+					a.Name,
+					kinds(a.Channel),
+					kinds(a.Harness),
+					state,
+					formatTodayUsage(usage),
+					lastEvent,
+				})
 			}
-			out(c).table([]string{"Name", "Channels", "Harnesses", "State"}, rows)
+			out(c).table([]string{"Name", "Channels", "Harnesses", "State", "Today", "Last event"}, rows)
 			return nil
 		},
 	})

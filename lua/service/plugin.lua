@@ -9,7 +9,14 @@ local spec = sandbox.spec(id)
 
 local template = {
 	audit = { publish = bcn.audit.publish },
-	instance = { plugin = spec.plugin, kind = spec.kind, id = spec.id, agent = spec.agent, workspace = spec.workspace },
+	instance = {
+		plugin = spec.plugin,
+		version = spec.version,
+		kind = spec.kind,
+		id = spec.id,
+		agent = spec.agent,
+		workspace = spec.workspace,
+	},
 }
 -- the plugin replaces template.quit; a quit message runs whichever is there now
 template.quit = bcn.quit
@@ -17,8 +24,9 @@ bcn.quit = function()
 	return template.quit()
 end
 for _, name in ipairs {
-	"start", "fork", "wait", "wakeup", "queue", "sleep", "timeout",
-	"json", "uuid", "now", "sha256", "log", "actor", "self", "exit", "caller",
+	"start", "fork", "wait", "wakeup", "queue", "newqueue", "sleep", "timeout",
+	"json", "uuid", "now", "monotonic_ms", "monotonic_ns", "timer_max_delay_ms",
+	"sha256", "log", "actor", "self", "exit", "caller", "error", "dirsep",
 } do
 	template[name] = bcn[name]
 end

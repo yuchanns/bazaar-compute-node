@@ -59,7 +59,7 @@ func (s *service) client(c caller) *ownerClient {
 			endpoint := plugin.Endpoint{Host: host, Addr: netip.AddrPortFrom(addr.Unmap(), parsePort(port))}
 			if c.grant != nil {
 				if err := c.grant.Dial(endpoint); err != nil {
-					refused = err
+					refused = coded(CodeGrantDenied, err)
 					continue
 				}
 			}
@@ -70,7 +70,7 @@ func (s *service) client(c caller) *ownerClient {
 			refused = err
 		}
 		if refused == nil {
-			refused = fmt.Errorf("io: %s resolved to nothing", host)
+			refused = codef(CodeTransport, "io: %s resolved to nothing", host)
 		}
 		return nil, refused
 	}
@@ -115,17 +115,17 @@ func (s *service) request(c caller, session int32, args []any) {
 		defer hc.release()
 		req, err := http.NewRequestWithContext(ctx, method, url, strings.NewReader(body))
 		if err != nil {
-			return nil, err
+			return nil, coded(CodeInvalidArgument, err)
 		}
 		req.Header = header(opts)
 		resp, err := hc.http.Do(req)
 		if err != nil {
-			return nil, err
+			return nil, transportError(err)
 		}
 		defer resp.Body.Close()
 		data, err := io.ReadAll(resp.Body)
 		if err != nil {
-			return nil, err
+			return nil, transportError(err)
 		}
 		return []any{responseTable(resp, data)}, nil
 	})
@@ -168,7 +168,9 @@ func (s *service) connect(c caller, session int32, args []any) {
 		conn, _, err := websocket.Dial(ctx, url, &websocket.DialOptions{HTTPClient: hc.http, HTTPHeader: header(opts)})
 		if err != nil {
 			if cause := context.Cause(ctx); cause != nil && errors.Is(cause, context.DeadlineExceeded) {
-				err = fmt.Errorf("io: timed out after %dms", timeout)
+				err = codef(CodeTimeout, "io: timed out after %dms", timeout)
+			} else {
+				err = transportError(err)
 			}
 			s.reply(c.source, session, nil, err)
 			return
@@ -223,7 +225,7 @@ func (s *service) wsSend(c caller, session int32, args []any) {
 	id := arg[int64](args, 0)
 	w, ok := s.sockets[id]
 	if _, mine := s.owners[c.source][id]; !ok || !mine {
-		s.reply(c.source, session, nil, fmt.Errorf("io: no websocket %d", id))
+		s.reply(c.source, session, nil, codef(CodeNotFound, "io: no websocket %d", id))
 		return
 	}
 	kind := websocket.MessageText
@@ -232,7 +234,11 @@ func (s *service) wsSend(c caller, session int32, args []any) {
 	}
 	data := arg[string](args, 1)
 	go func() {
-		s.reply(c.source, session, nil, w.conn.Write(w.life, kind, []byte(data)))
+		err := w.conn.Write(w.life, kind, []byte(data))
+		if err != nil && websocket.CloseStatus(err) != -1 {
+			err = coded(CodeClosed, err)
+		}
+		s.reply(c.source, session, nil, err)
 	}()
 }
 

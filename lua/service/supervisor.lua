@@ -4,6 +4,7 @@ local bcn = require "bcn"
 
 local agents = {}
 local reminder_addr
+local stopped = false
 
 local function apply(list, json_by_id)
 	local wanted = {}
@@ -12,8 +13,8 @@ local function apply(list, json_by_id)
 	end
 	for id, running in pairs(agents) do
 		if not wanted[id] then
-			bcn.call(running.address, "quit")
 			agents[id] = nil
+			pcall(bcn.call, running.address, "quit")
 		end
 	end
 	for id, agent in pairs(wanted) do
@@ -52,6 +53,9 @@ local changes = bcn.queue("configuration")
 local function update(...)
 	local args = table.pack(...)
 	return changes(function()
+		if stopped then
+			bcn.error("NODE_STOPPING", "node is stopping")
+		end
 		local agent, list, agent_json, list_json = bcn.native(".config", "update", table.unpack(args, 1, args.n))
 		local ok, err = pcall(apply, list, list_json)
 		if not ok then
@@ -223,18 +227,52 @@ local remotes = {
 			end,
 		},
 	},
+	["agent-activity"] = {
+		agents = {
+			params = {},
+			fn = function()
+				local result = {}
+				local req <close> = bcn.request()
+				local calls = {}
+				for id, running in pairs(agents) do
+					calls[req:add(running.address, "activity", true)] = id
+				end
+				if next(calls) == nil then
+					return result
+				end
+				for call, answer in req:select() do
+					local id = calls[call]
+					if answer ~= false and type(answer) == "table" and answer[1] ~= nil then
+						result[id] = answer[1]
+					end
+				end
+				return result
+			end,
+		},
+	},
 }
 
 local quit = bcn.quit
 bcn.quit = function()
-	if reminder_addr ~= nil then
-		pcall(bcn.call, reminder_addr, "quit")
-		reminder_addr = nil
-	end
-	for id, running in pairs(agents) do
-		pcall(bcn.call, running.address, "quit")
-		agents[id] = nil
-	end
+	changes(function()
+		stopped = true
+		if reminder_addr ~= nil then
+			local addr = reminder_addr
+			reminder_addr = nil
+			pcall(bcn.call, addr, "quit")
+		end
+		local req <close> = bcn.request()
+		local count = 0
+		for id, running in pairs(agents) do
+			agents[id] = nil
+			req:add(running.address, "quit")
+			count = count + 1
+		end
+		if count > 0 then
+			for _ in req:select() do
+			end
+		end
+	end)
 	quit()
 end
 
@@ -263,10 +301,13 @@ bcn.start({
 }, function()
 	bcn.register(".supervisor")
 	changes(function()
+		if stopped then
+			return
+		end
 		local list, list_json = bcn.native(".config", "agents")
 		apply(list, list_json)
+		if bcn.getenv("bcn_db") == "on" then
+			reminder_addr = bcn.newservice("reminder")
+		end
 	end)
-	if bcn.getenv("bcn_db") == "on" then
-		reminder_addr = bcn.newservice("reminder")
-	end
 end)

@@ -6,8 +6,10 @@ Process.__index = Process
 
 local process = {}
 
--- process.spawn{command, args, dir, env} starts command, a bare executable name, in
--- the workspace or dir relative to it; env holds extra environment variables.
+-- process.spawn{command, args, dir, env, trim_newline} starts command, a bare
+-- executable name, in the workspace or dir relative to it; env holds extra environment
+-- variables. With trim_newline, read_line and read_error_line return lines without
+-- their trailing "\n" or "\r\n", trimmed by the host.
 function process.spawn(opts)
 	return setmetatable({ id = io.open("process.spawn", opts) }, Process)
 end
@@ -19,7 +21,8 @@ local function maybe_forget(self)
 	end
 end
 
--- read_line() is the next stdout line, newline included, or nil once stdout ended.
+-- read_line() is the next stdout line, newline included unless the process was
+-- spawned with trim_newline, or nil once stdout ended.
 function Process:read_line()
 	if self.stdout_done then
 		return nil
@@ -32,7 +35,8 @@ function Process:read_line()
 	return line
 end
 
--- read_error_line() is the next stderr line, newline included, or nil once stderr ended.
+-- read_error_line() is the next stderr line, newline included unless the process was
+-- spawned with trim_newline, or nil once stderr ended.
 function Process:read_error_line()
 	if self.stderr_done then
 		return nil

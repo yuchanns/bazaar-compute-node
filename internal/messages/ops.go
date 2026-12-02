@@ -399,4 +399,25 @@ var Ops = []db.Op{
 	op("backfill_channel_identity", true, func(c call) ([]any, error) {
 		return nil, c.store.BackfillChannelIdentity(c.str(0), c.str(1), c.str(2))
 	}),
+	op("get_consumer_cursor", false, func(c call) ([]any, error) {
+		cursor, ok, err := c.store.GetConsumerCursor(c.thread(0))
+		if err != nil || !ok {
+			return []any{nil}, err
+		}
+		out := map[string]any{
+			"thread_id":             cursor.ThreadID,
+			"delivered_through_seq": cursor.DeliveredThroughSeq,
+			"updated_at_ms":         cursor.UpdatedAtMs,
+		}
+		set(out, "last_check_at_ms", cursor.LastCheckAtMs)
+		set(out, "last_read_at_ms", cursor.LastReadAtMs)
+		return []any{out}, nil
+	}),
+	op("has_runtime_attempt", false, func(c call) ([]any, error) {
+		ok, err := c.store.HasRuntimeAttempt(c.str(0))
+		return []any{ok}, err
+	}),
+	op("record_runtime_attempt", true, func(c call) ([]any, error) {
+		return nil, c.store.RecordRuntimeAttempt(c.str(0), c.str(1), c.str(2), c.int(3))
+	}),
 }

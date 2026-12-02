@@ -3,6 +3,7 @@ package bcc
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"time"
 
 	"github.com/yuchanns/spacenet/runtime"
@@ -49,12 +50,16 @@ func (s *service) Dispatch(_ *runtime.Actor, msg *runtime.Message) error {
 		agentID, _ := argAt(args, 2).(string)
 		mode, _ := argAt(args, 3).(string)
 		if s.endpoint == "" || workspace == "" {
-			s.reply(msg.Source, msg.Session, []any{nil}, nil)
+			s.reply(msg.Source, msg.Session, []any{nil, nil, s.endpoint}, nil)
 			return nil
 		}
 		go func(source uint32, session int32) {
 			path, err := InstallWrapper(workspace, agentID, mode, s.endpoint)
-			s.reply(source, session, []any{path}, err)
+			dir := ""
+			if path != "" {
+				dir = filepath.Dir(path)
+			}
+			s.reply(source, session, []any{path, dir, s.endpoint}, err)
 		}(msg.Source, msg.Session)
 	case "wrapper.remove":
 		workspace, _ := argAt(args, 1).(string)

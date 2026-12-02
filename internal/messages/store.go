@@ -460,6 +460,25 @@ func (s *Store) HasInbound(thread actor.Thread, target string) (bool, error) {
 	return len(msgs) > 0, err
 }
 
+// HasRuntimeAttempt reports whether turnID was already recorded in runtime_attempts.
+func (s *Store) HasRuntimeAttempt(turnID string) (bool, error) {
+	var found int
+	err := s.row(`SELECT 1 FROM runtime_attempts WHERE turn_id = ? LIMIT 1`, turnID).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// RecordRuntimeAttempt persists one turn attempt in runtime_attempts for this agent.
+func (s *Store) RecordRuntimeAttempt(turnID, sessionID, clientUserMessageID string, startedAtMs int64) error {
+	return s.exec(`INSERT INTO runtime_attempts (turn_id, session_id, client_user_message_id, started_at_ms, agent_id)
+		VALUES (?, ?, ?, ?, ?)`, turnID, sessionID, clientUserMessageID, startedAtMs, s.agent)
+}
+
 // localID is 0.3's _agent_local_id: an id scoped to this agent when another owns it.
 func (s *Store) localID(kind, id string) string {
 	return ids.V5(ids.URL, "bcn:"+s.agent.ID()+":"+kind+":"+id)
