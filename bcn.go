@@ -7,6 +7,8 @@ import (
 	"io/fs"
 
 	"github.com/yuchanns/spacenet"
+
+	"github.com/yuchanns/bazaar-compute-node/internal/timer"
 )
 
 //go:embed lua
@@ -36,6 +38,7 @@ func New(opts ...Option) (*Node, error) {
 	}
 	sn, err := spacenet.New(append([]spacenet.Option{
 		spacenet.WithFS(services),
+		spacenet.WithContrib(timer.Contrib()),
 		spacenet.WithStart("bcn"),
 	}, cfg.spacenet...)...)
 	if err != nil {
