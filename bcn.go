@@ -51,6 +51,7 @@ type config struct {
 	source     ConfigSource
 	home       string
 	language   string
+	modules    map[string]moelua.GoFunc
 	plugins    []Plugin
 	remotes    map[string]Remote
 }
@@ -170,6 +171,17 @@ func WithRemote(service string, handler Remote) Option {
 	}
 }
 
+// WithLuaModule exposes a Go-backed Lua module to plugins through require(name).
+// The application owns the loader; each plugin's Grant.Module still applies.
+func WithLuaModule(name string, loader moelua.GoFunc) Option {
+	return func(c *config) {
+		if c.modules == nil {
+			c.modules = make(map[string]moelua.GoFunc)
+		}
+		c.modules[name] = loader
+	}
+}
+
 // WithPlugin gives the node plugins to run; the agents name them in their
 // configuration.
 func WithPlugin(plugins ...Plugin) Option {
@@ -241,7 +253,7 @@ func New(opts ...Option) (*Node, error) {
 		contribs = append(contribs, nodeconfig.Contrib(cfg.source, initial, workspaces))
 		native, supervisor = append(native, nodeconfig.ServiceName), "on"
 	}
-	contribs = append(contribs, plugin.Contrib(cfg.plugins, cfg.language))
+	contribs = append(contribs, plugin.Contrib(cfg.plugins, cfg.language, cfg.modules))
 	ipcOpts := []ipc.ServerOption{
 		ipc.WithHTTP(func(invoke ipc.Invoke) http.Handler { return bcc.HTTPHandler(bcc.Invoker(invoke), Version) }),
 		ipc.WithInternalRemote("bcc", func(invoke ipc.Invoke) ipc.Handler {
@@ -305,7 +317,7 @@ func route(r ipc.Request) (string, []any) {
 // encodeAgentValues encodes agent-configuration add/edit payload objects as JSON so
 // empty arrays vs empty objects and exact integer values survive the Lua boundary.
 func encodeAgentValues(r ipc.Request) ipc.Request {
-	if r.Service != "agent-configuration" || (r.Method != "add" && r.Method != "edit") {
+	if r.Service != "agent-configuration" || !slices.Contains([]string{"add", "edit"}, r.Method) {
 		return r
 	}
 	valIdx := 0

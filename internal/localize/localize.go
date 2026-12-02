@@ -25,7 +25,7 @@ func Resolve(preferred string) (string, error) {
 	if strings.TrimSpace(preferred) == "" {
 		preferred, _ = locale.GetLocale()
 	}
-	if preferred == "" || preferred == "C" || preferred == "POSIX" {
+	if slices.Contains([]string{"", "C", "POSIX"}, preferred) {
 		return "en", nil
 	}
 	tag, err := language.Parse(preferred)

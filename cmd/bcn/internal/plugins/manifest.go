@@ -83,7 +83,7 @@ func ParseManifest(data []byte) (Manifest, error) {
 		return m, fmt.Errorf("plugin.toml: name %q must be lower case letters, digits and hyphens", m.Name)
 	case !semverPattern.MatchString(m.Version):
 		return m, fmt.Errorf("plugin.toml: version %q is not semantic", m.Version)
-	case m.Kind != bcn.KindChannel && m.Kind != bcn.KindHarness && m.Kind != bcn.KindStarlink && m.Kind != bcn.KindLocale:
+	case !slices.Contains([]bcn.Kind{bcn.KindChannel, bcn.KindHarness, bcn.KindStarlink, bcn.KindLocale}, m.Kind):
 		return m, fmt.Errorf("plugin.toml: kind %q is not channel, harness, starlink or locale", m.Kind)
 	case m.Kind == bcn.KindLocale && (m.Main != "" || len(m.Locales) == 0 || len(m.Options) != 0):
 		return m, fmt.Errorf("plugin.toml: locale packages require catalogs and cannot declare main or options")

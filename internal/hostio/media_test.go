@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
-	"database/sql"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -79,7 +78,7 @@ func TestResponseMetadataAndRedirectPolicy(t *testing.T) {
 	}
 }
 
-func TestFileTailAndSQLiteSelect(t *testing.T) {
+func TestFileTailAndHomePath(t *testing.T) {
 	dir := t.TempDir()
 	file := filepath.Join(dir, "transcript.jsonl")
 	if err := os.WriteFile(file, []byte("prefix\nlast\n"), 0600); err != nil {
@@ -97,22 +96,6 @@ func TestFileTailAndSQLiteSelect(t *testing.T) {
 		if _, err := readFile(file, link, dir, table{"no_follow": true}); err == nil {
 			t.Fatal("symlink accepted")
 		}
-	}
-	db, err := sql.Open("sqlite", filepath.Join(dir, "steps.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	if _, err := db.Exec(`CREATE TABLE steps (idx INTEGER, step_type INTEGER, step_payload TEXT); INSERT INTO steps VALUES (1, 17, 'old'), (2, 17, 'quota exceeded'), (3, 4, 'done')`); err != nil {
-		t.Fatal(err)
-	}
-	rows, err := selectSQLite(t.Context(), db, table{"table": "steps", "columns": table{int64(1): "step_type", int64(2): "step_payload"}, "where": table{int64(1): table{int64(1): "idx", int64(2): ">", int64(3): int64(1)}, int64(2): table{int64(1): "step_type", int64(2): "=", int64(3): int64(17)}}, "order_by": "idx", "descending": true, "limit": int64(1), "text_limits": table{"step_payload": int64(5)}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	result := rows[0].([]any)
-	if len(result) != 1 || result[0].(map[string]any)["step_payload"] != "quota" {
-		t.Fatalf("SQLite selection: %v", rows)
 	}
 	if runtime.GOOS != "windows" {
 		t.Setenv("HOME", dir)

@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -490,7 +491,7 @@ func TestChannelAttachmentServerFailures(t *testing.T) {
 	atts := attachmentsOf(t, seed, "m1")
 	for i, a := range atts {
 		ref := refs[i]["ref"].(string)
-		if ref == "fail" || ref == "drop" {
+		if slices.Contains([]string{"fail", "drop"}, ref) {
 			if a.State != "failed" {
 				t.Fatalf("%s = %+v", ref, a)
 			}

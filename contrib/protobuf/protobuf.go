@@ -1,4 +1,5 @@
-package lualib
+// Package protobuf provides an optional protobuf codec for BCN Lua plugins.
+package protobuf
 
 import (
 	"context"
@@ -8,16 +9,31 @@ import (
 
 	"github.com/bufbuild/protocompile"
 	"github.com/yuchanns/moelua"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/dynamicpb"
+
+	"github.com/yuchanns/bazaar-compute-node/internal/lualib"
 )
+
+// ModuleName is the Lua require name registered by the embedding application.
+const ModuleName = "bcn.protobuf"
+
+// Load installs the codec in the calling VM. Inject it with bcn.WithLuaModule.
+func Load(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+	module, err := lualib.Namespace(s, map[string]any{"compile": moelua.GoFunc1(protobufCompile)})
+	if err != nil {
+		return nil, err
+	}
+	return []moelua.Value{module}, nil
+}
 
 // protobufCompile compiles package-owned source strings once. The compiler never
 // accesses the filesystem; wire handling is entirely google.golang.org/protobuf.
 func protobufCompile(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
-	v, err := ToGo(s, Arg(args, 0))
+	v, err := lualib.ToGo(s, lualib.Arg(args, 0))
 	if err != nil {
 		return moelua.Nil(), err
 	}
@@ -33,7 +49,7 @@ func protobufCompile(s *moelua.State, args []moelua.Value) (moelua.Value, error)
 		}
 		sources[name] = text
 	}
-	entry, err := ArgString(s, args, 1)
+	entry, err := lualib.ArgString(s, args, 1)
 	if err != nil {
 		return moelua.Nil(), err
 	}
@@ -61,7 +77,7 @@ func protobufCompile(s *moelua.State, args []moelua.Value) (moelua.Value, error)
 		}
 	}
 	message := func(s *moelua.State, args []moelua.Value) (*dynamicpb.Message, error) {
-		name, err := ArgString(s, args, 0)
+		name, err := lualib.ArgString(s, args, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -75,13 +91,13 @@ func protobufCompile(s *moelua.State, args []moelua.Value) (moelua.Value, error)
 		}
 		return dynamicpb.NewMessage(md), nil
 	}
-	return Namespace(s, map[string]any{
+	return lualib.Namespace(s, map[string]any{
 		"encode": moelua.GoFunc1(func(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 			m, err := message(s, args)
 			if err != nil {
 				return moelua.Nil(), err
 			}
-			if err := fillProto(s, m, Arg(args, 1), 0); err != nil {
+			if err := fillProto(s, m, lualib.Arg(args, 1), 0); err != nil {
 				return moelua.Nil(), err
 			}
 			data, err := (proto.MarshalOptions{Deterministic: true}).Marshal(m)
@@ -95,11 +111,11 @@ func protobufCompile(s *moelua.State, args []moelua.Value) (moelua.Value, error)
 			if err != nil {
 				return moelua.Nil(), err
 			}
-			data, err := ArgString(s, args, 1)
+			data, err := lualib.ArgString(s, args, 1)
 			if err != nil {
 				return moelua.Nil(), err
 			}
-			if err := (proto.UnmarshalOptions{RecursionLimit: 64}).Unmarshal([]byte(data), m); err != nil {
+			if err := proto.Unmarshal([]byte(data), m); err != nil {
 				return moelua.Nil(), err
 			}
 			return readProto(s, m)
@@ -108,11 +124,14 @@ func protobufCompile(s *moelua.State, args []moelua.Value) (moelua.Value, error)
 }
 
 func fillProto(s *moelua.State, m protoreflect.Message, value moelua.Value, depth int) error {
-	if depth > 64 || !value.IsTable() {
-		return fmt.Errorf("protobuf: expected message table (maximum nesting 64)")
+	if !value.IsTable() {
+		return fmt.Errorf("protobuf: expected message table")
+	}
+	if depth > protowire.DefaultRecursionLimit {
+		return fmt.Errorf("protobuf: recursion limit exceeded")
 	}
 	return s.TableOf(value).ForEach(func(key, value moelua.Value) error {
-		name, err := ArgString(s, []moelua.Value{key}, 0)
+		name, err := lualib.ArgString(s, []moelua.Value{key}, 0)
 		if err != nil {
 			return err
 		}
@@ -172,7 +191,7 @@ func protoValue(s *moelua.State, f protoreflect.FieldDescriptor, v moelua.Value,
 		err := fillProto(s, m, v, depth)
 		return protoreflect.ValueOfMessage(m), err
 	case protoreflect.StringKind, protoreflect.BytesKind:
-		str, err := ArgString(s, []moelua.Value{v}, 0)
+		str, err := lualib.ArgString(s, []moelua.Value{v}, 0)
 		if err != nil {
 			return protoreflect.Value{}, err
 		}
@@ -248,7 +267,7 @@ func readProto(s *moelua.State, m protoreflect.Message) (moelua.Value, error) {
 			}
 			listPin := s.Pin(list.Value())
 			defer listPin.Release()
-			err = MarkArray(s, list)
+			err = lualib.MarkArray(s, list)
 			if err != nil {
 				return false
 			}

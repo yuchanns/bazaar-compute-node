@@ -192,7 +192,7 @@ func (s *Store) SaveReminderTransition(expectedRevision int64, r Reminder) (Remi
 		if r.State != StateScheduled {
 			return Reminder{}, errors.New("a fired reminder can only be snoozed to scheduled")
 		}
-	} else if r.State != StateScheduled && r.State != StateCanceled {
+	} else if !slices.Contains([]string{StateScheduled, StateCanceled}, r.State) {
 		return Reminder{}, errors.New("scheduled reminder transition is invalid")
 	}
 	if err := s.updateReminder(s.agent, r); err != nil {
@@ -203,7 +203,7 @@ func (s *Store) SaveReminderTransition(expectedRevision int64, r Reminder) (Remi
 
 // GetOwnedReminder loads one reminder for an explicit agent and thread.
 func (s *Store) GetOwnedReminder(owner actor.Agent, thread actor.Thread, reminderID string) (OwnedReminder, bool, error) {
-	if s.agent != "" && s.agent != owner {
+	if !slices.Contains([]actor.Agent{"", owner}, s.agent) {
 		return OwnedReminder{}, false, nil
 	}
 	rows, err := s.query(`SELECT `+reminderColumns+` FROM reminders

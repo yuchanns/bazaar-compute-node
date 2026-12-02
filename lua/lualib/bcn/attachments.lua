@@ -30,11 +30,7 @@ function attachments.upload(opts)
 end
 
 function attachments.read_chunk(opts)
- return io.call("attachments.read_chunk", opts)
-end
-
-function attachments.copy(opts)
- return io.call("attachments.copy", opts)
+	return io.call("attachments.read_chunk", opts)
 end
 
 return attachments

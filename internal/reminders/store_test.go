@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"uuid"
 
@@ -63,21 +64,21 @@ func (f *storeFixture) seedInbound(agentID, threadID, sessionID string, atMs int
 	senderName := "erin"
 	f.tx(actor.Agent(agentID), func(_ *Store, ms *messages.Store) error {
 		_, err := ms.RecordInbound(messages.Message{
-			Direction:        messages.Inbound,
-			MessageID:        msgID,
-			ThreadID:         threadID,
-			ChannelSessionID: sessionID,
-			Target:           "dm:" + sessionID,
-			Body:             "remind me",
-			Sender:           &messages.Sender{Name: &senderName},
-			MessageType:      "text",
-			TargetKind:       messages.KindDM,
-			Channel:          &ch,
-			ProviderThreadID: &pt,
+			Direction:         messages.Inbound,
+			MessageID:         msgID,
+			ThreadID:          threadID,
+			ChannelSessionID:  sessionID,
+			Target:            "dm:" + sessionID,
+			Body:              "remind me",
+			Sender:            &messages.Sender{Name: &senderName},
+			MessageType:       "text",
+			TargetKind:        messages.KindDM,
+			Channel:           &ch,
+			ProviderThreadID:  &pt,
 			ProviderMessageID: &pm,
-			ReceivedAtMs:     &atMs,
-			NotifiesRuntime:  true,
-			Metadata:         map[string]any{"sender_kind": messages.SenderHuman},
+			ReceivedAtMs:      &atMs,
+			NotifiesRuntime:   true,
+			Metadata:          map[string]any{"sender_kind": messages.SenderHuman},
 		}, atMs, messages.ReviewApproved)
 		return err
 	})
@@ -106,7 +107,7 @@ func TestStoreLifecycleAndMultiAgentFrontier(t *testing.T) {
 		})
 		return err
 	})
-	if remA.ReminderID == "" || remA.ReminderID == "pending" {
+	if slices.Contains([]string{"", "pending"}, remA.ReminderID) {
 		t.Fatalf("expected generated UUIDv7 reminder_id, got %q", remA.ReminderID)
 	}
 

@@ -100,7 +100,7 @@ func RenderDeveloperInstructions(in DeveloperInstructionInput) (string, error) {
 	if mode == "" {
 		mode = "session"
 	}
-	if mode != "session" && mode != "dangerous_individual" {
+	if !slices.Contains([]string{"session", "dangerous_individual"}, mode) {
 		return "", fmt.Errorf("invalid agent mode: %q", mode)
 	}
 	return render("developer_instructions.md", developerInstructionView{
@@ -114,14 +114,14 @@ func RenderDeveloperInstructions(in DeveloperInstructionInput) (string, error) {
 
 // NoticeMessage is the subset of a message needed to build an inbox notice.
 type NoticeMessage struct {
-	Target         string
-	Seq            int64
-	MessageID      string
-	TargetKind     string
-	MentionsAgent  bool
-	Threaded       bool
-	HasSender      bool
-	SenderLabel    string
+	Target        string
+	Seq           int64
+	MessageID     string
+	TargetKind    string
+	MentionsAgent bool
+	Threaded      bool
+	HasSender     bool
+	SenderLabel   string
 }
 
 type noticeRow struct {

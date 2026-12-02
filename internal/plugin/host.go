@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/yuchanns/moelua"
 	"github.com/yuchanns/spacenet/runtime"
 	"github.com/yuchanns/spacenet/runtime/contrib"
 
@@ -105,19 +106,18 @@ func (r *Registry) Apply(ctx context.Context, plugins []Plugin) error {
 
 // Contrib provides .plugins with the node's initial plugins, and the services that run
 // their instances.
-func Contrib(plugins []Plugin, language ...string) *contrib.Contrib {
+func Contrib(plugins []Plugin, language string, modules map[string]moelua.GoFunc) *contrib.Contrib {
 	return contrib.New("plugins",
 		contrib.WithService(ServiceName, func() runtime.ServiceHandler {
-			lang := ""
-			if len(language) > 0 {
-				lang = language[0]
-			}
-			return &service{initial: plugins, language: lang}
+			return &service{initial: plugins, language: language}
 		}),
 		contrib.WithService(goService, func() runtime.ServiceHandler {
 			return &native{}
 		}),
-		contrib.WithPreload(SandboxModule, sandbox),
+		contrib.WithPreloads(modules),
+		contrib.WithPreload(SandboxModule, func(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+			return sandbox(s, args, modules)
+		}),
 	)
 }
 

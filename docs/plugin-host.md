@@ -1,8 +1,8 @@
 # Plugin host APIs
 
 The SDK receives packages through `WithPlugin`; the `bcn` command owns discovery,
-installation and approval. All helpers below are available in the actual Lua
-plugin sandbox. Value codecs run in the calling VM, without an actor round trip.
+installation and approval. Core helpers below are available in the Lua plugin sandbox; optional modules
+are supplied by the embedding application. Value codecs run in the calling VM, without an actor round trip.
 
 ## Encoding and time
 
@@ -33,12 +33,29 @@ URL parsing returns `scheme`, `host`, `hostname`, `port`, decoded `path`,
 
 ## Protobuf
 
+Protobuf lives in the separate `contrib/protobuf` Go module. The `bcn` command
+injects it; SDK embedders opt in explicitly:
+
+```go
+import (
+    bcn "github.com/yuchanns/bazaar-compute-node"
+    "github.com/yuchanns/bazaar-compute-node/contrib/protobuf"
+)
+
+node, err := bcn.New(bcn.WithLuaModule(protobuf.ModuleName, protobuf.Load))
+```
+
+`WithLuaModule(name, loader)` also accepts an application's own MoeLua module
+loader. Plugins load it with `require(name)` under their existing module grant.
+The core SDK does not import or require either protobuf dependency.
+
 Compile a package-owned schema once, outside the message handler. Buf's
 `protocompile` compiles the source map; Google's protobuf library handles the wire
 format. Imports resolve only from that map and the standard protobuf definitions.
 
 ```lua
-local codec = bcn.protobuf.compile({["frame.proto"] = [[
+local protobuf = require "bcn.protobuf"
+local codec = protobuf.compile({["frame.proto"] = [[
 syntax = "proto2";
 package transport;
 message Header { required string key = 1; required string value = 2; }
@@ -61,7 +78,7 @@ Enum inputs accept a declared name or number; decode returns numbers. Signed
 64-bit values remain exact Lua integers. Unsigned values exceeding `int64` use
 decimal strings. Absent fields are omitted; unknown wire fields are accepted.
 Invalid wire data, missing required fields, unknown encode fields and out-of-range
-integers raise errors. Encoding is deterministic; message nesting is limited to 64.
+integers raise errors. Encoding is deterministic and uses the protobuf library’s default recursion limit.
 
 ## Attachments
 
@@ -100,20 +117,17 @@ local chunk = attachments.read_chunk{
   stamp=facts.stamp, offset=0, size=512*1024, encoding="base64",
 }
 -- chunk.data, chunk.size_bytes, chunk.eof (short read)
-local saved = attachments.copy{
-  stamp=facts.stamp, attachment_id=id, name=name, media_type=content_type,
-}
 attachments.release(facts.stamp)
 ```
 
 MD5 is a provider interoperability checksum, computed in the same pass as SHA256.
-Chunks may be 1..1048576 bytes, with a nonnegative offset; omit `encoding` for binary
+Chunks have a positive size and a nonnegative offset; omit `encoding` for binary
 data. Inspection stamps belong to their instance, expire after ten minutes, and
-reject replacement/size/modification-time changes before each read or copy.
-Release a stamp when done. Copy streams an inspected workspace file into the
-attachment directory, for sent-file echoes without another network download.
+reject replacement/size/modification-time changes before each read.
+Release a stamp when done. Sent-file echoes can reference the original workspace
+relative path directly.
 
-## Read-only files and SQLite
+## Read-only files
 
 `bcn.fs` expands `~` through the host's home-directory API, then applies the usual
 read grant to the resolved path. Relative paths still use the agent workspace.
@@ -123,24 +137,11 @@ local fs = require "bcn.fs"
 local tail = fs.read("~/.example/transcript.jsonl", {
   max_bytes=256*1024, tail=true, no_follow=true,
 })
-local rows = fs.sqlite_select{
-  path="~/.example/conversations/session.db", table="steps",
-  columns={"idx", "step_type", "step_payload"},
-  where={{"idx", ">", previous_index}, {"step_type", "=", 17}},
-  order_by="idx", descending=true, limit=1,
-  text_limits={step_payload=65536}, timeout_ms=5000,
-}
 ```
 
 `max_bytes` caps reads; `tail=true` requires a positive cap. `no_follow` refuses
 paths whose resolution traverses a symlink. Existing `fs.read(path)` remains an
-unbounded read. SQLite uses the existing host driver, a read-only connection and
-quoted identifiers with bound filter values. It exposes table selection rather
-than arbitrary SQL or database attachment. Comparisons are `=`, `!=`, `>`, `>=`,
-`<`, `<=`. The default row limit is 100, maximum 10000. `text_limits` uses SQLite
-`substr` semantics. A latest-index query is `columns={"idx"}, order_by="idx",
-descending=true, limit=1`. Missing files/tables produce errors a caller can handle
-with `pcall`.
+unbounded read. Missing files produce errors a caller can handle with `pcall`.
 
 ## Language and catalogs
 

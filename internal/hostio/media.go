@@ -12,9 +12,8 @@ import (
 	"net/http"
 	"os"
 	"path"
-	"path/filepath"
+	"slices"
 	"strings"
-	"uuid"
 
 	"github.com/andreburgaud/crypt2go/padding"
 )
@@ -49,7 +48,7 @@ func attachmentMetadata(opts table, headers http.Header) (string, string) {
 			name += ext
 		}
 	}
-	if mediaType == "" || mediaType == "application/octet-stream" {
+	if slices.Contains([]string{"", "application/octet-stream"}, mediaType) {
 		if guessed := mime.TypeByExtension(path.Ext(name)); guessed != "" {
 			mediaType = guessed
 		}
@@ -76,7 +75,7 @@ func downloadReader(body io.ReadCloser, opts table) (io.ReadCloser, error) {
 	if padSize == 0 {
 		padSize = int64(block.BlockSize())
 	}
-	if padSize != 16 && padSize != 32 {
+	if !slices.Contains([]int64{16, 32}, padSize) {
 		return nil, fmt.Errorf("download: invalid PKCS7 block size")
 	}
 	r, w := io.Pipe()
@@ -94,7 +93,7 @@ func decryptStream(dst io.Writer, src io.Reader, mode cipher.BlockMode, padSize 
 	held := 0
 	for {
 		n, err := io.ReadFull(src, buf[held:held+32*1024])
-		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		if !slices.Contains([]error{nil, io.EOF, io.ErrUnexpectedEOF}, err) {
 			return err
 		}
 		if n%mode.BlockSize() != 0 {
@@ -143,8 +142,8 @@ func (s *service) readChunk(c caller, session int32, args []any) {
 	opts := arg[table](args, 0)
 	s.async(c, session, 0, func(context.Context) ([]any, error) {
 		offset, size := field[int64](opts, "offset"), field[int64](opts, "size")
-		if offset < 0 || size <= 0 || size > 1024*1024 {
-			return nil, codef(CodeInvalidArgument, "io: chunk offset must be nonnegative and size 1..1048576")
+		if offset < 0 || size <= 0 {
+			return nil, codef(CodeInvalidArgument, "io: chunk offset must be nonnegative and size positive")
 		}
 		f, err := s.stamped(c, field[int64](opts, "stamp"))
 		if err != nil {
@@ -164,27 +163,5 @@ func (s *service) readChunk(c caller, session int32, args []any) {
 			return nil, codef(CodeInvalidArgument, "io: unsupported chunk encoding")
 		}
 		return []any{map[string]any{"data": out, "size_bytes": int64(n), "eof": n < int(size)}}, nil
-	})
-}
-
-func (s *service) copyAttachment(c caller, session int32, args []any) {
-	opts := arg[table](args, 0)
-	s.async(c, session, 0, func(context.Context) ([]any, error) {
-		id, err := uuid.Parse(field[string](opts, "attachment_id"))
-		if err != nil {
-			return nil, coded(CodeInvalidArgument, err)
-		}
-		f, err := s.stamped(c, field[int64](opts, "stamp"))
-		if err != nil {
-			return nil, err
-		}
-		defer f.Close()
-		name, mediaType := attachmentMetadata(opts, nil)
-		relative := path.Join("attachments", id.String()+suffix(name, mediaType))
-		size, err := stage(f, filepath.Join(c.Workspace, filepath.FromSlash(relative)))
-		if err != nil {
-			return nil, err
-		}
-		return []any{map[string]any{"relative_path": relative, "size_bytes": size, "name": name, "media_type": mediaType}}, nil
 	})
 }

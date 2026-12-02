@@ -26,6 +26,8 @@ func (g grant) refuse(format string, args ...any) error {
 func (g grant) Module(name string) error {
 	ok := false
 	switch name {
+	case "bcn.protobuf":
+		ok = true // pure value codec; no host I/O
 	case "bcn.process":
 		ok = len(g.approved.Exec) > 0
 	case "bcn.http", "bcn.websocket":
@@ -63,7 +65,7 @@ func (g grant) Dial(e bcn.Endpoint) error {
 	}
 	for _, pattern := range append(slices.Clone(g.approved.Network), g.approved.PrivateHosts...) {
 		pattern = strings.ToLower(pattern)
-		if pattern == "*" || pattern == host {
+		if slices.Contains([]string{"*", host}, pattern) {
 			return nil
 		}
 		if suffix, ok := strings.CutPrefix(pattern, "*."); ok {

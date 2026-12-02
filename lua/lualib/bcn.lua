@@ -14,7 +14,6 @@ local bcn = {
 	base64 = core.base64,
 	url = core.url,
 	mime = core.mime,
-	protobuf = core.protobuf,
 	time = core.time,
 	uuid = core.uuid,
 	now = core.now,

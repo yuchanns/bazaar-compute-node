@@ -20,6 +20,7 @@ require (
 	github.com/yuchanns/moelua v0.1.5 // indirect
 	github.com/yuchanns/spacenet v0.0.0-20261202005923-fdccfef4b0bf // indirect
 	golang.org/x/sys v0.50.0 // indirect
+	golang.org/x/text v0.44.0 // indirect
 	modernc.org/libc v1.80.1 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect

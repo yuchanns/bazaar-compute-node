@@ -71,7 +71,7 @@ func base64Decode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	out, err := enc.Strict().DecodeString(data)
+	out, err := enc.DecodeString(data)
 	if err != nil {
 		return moelua.Nil(), err
 	}
@@ -123,14 +123,10 @@ func queryDecode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 		return moelua.Nil(), err
 	}
 	out := make(map[string]any, len(values))
-	for k, vs := range values {
-		a := make([]any, len(vs))
-		for i, v := range vs {
-			a[i] = v
-		}
-		out[k] = a
+	for name, list := range values {
+		out[name] = list
 	}
-	return FromGo(s, out)
+	return Namespace(s, out)
 }
 
 func encodingFields() map[string]any {
@@ -146,7 +142,7 @@ func encodingFields() map[string]any {
 				if err != nil {
 					return moelua.Nil(), err
 				}
-				return FromGo(s, map[string]any{"scheme": u.Scheme, "host": u.Host, "hostname": u.Hostname(), "port": u.Port(), "path": u.Path, "raw_query": u.RawQuery, "fragment": u.Fragment})
+				return Namespace(s, map[string]any{"scheme": u.Scheme, "host": u.Host, "hostname": u.Hostname(), "port": u.Port(), "path": u.Path, "raw_query": u.RawQuery, "fragment": u.Fragment})
 			}),
 			// QueryEscape covers every reserved byte; percent encoding uses %20 rather than +.
 			"quote":        stringTransform(func(v string) (string, error) { return strings.ReplaceAll(url.QueryEscape(v), "+", "%20"), nil }),
@@ -167,7 +163,7 @@ func encodingFields() map[string]any {
 				for k, v := range params {
 					values[k] = v
 				}
-				return FromGo(s, map[string]any{"type": kind, "parameters": values})
+				return Namespace(s, map[string]any{"type": kind, "parameters": values})
 			}),
 			"type":      stringTransform(func(v string) (string, error) { return mime.TypeByExtension(path.Ext(v)), nil }),
 			"extension": stringTransform(func(v string) (string, error) { return MIMEExtension(v), nil }),

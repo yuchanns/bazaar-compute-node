@@ -3,6 +3,7 @@ package messages
 import (
 	"database/sql"
 	"errors"
+	"slices"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/actor"
 )
@@ -11,7 +12,7 @@ import (
 // conversation and, when a pending conversation is approved, wake its quiet messages.
 // It reports the conversation and the review it had before.
 func (s *Store) ReviewContact(thread actor.Thread, decision string, nowMs int64) (ChannelSession, string, error) {
-	if decision != ReviewPending && decision != ReviewApproved && decision != ReviewDenied {
+	if !slices.Contains([]string{ReviewPending, ReviewApproved, ReviewDenied}, decision) {
 		return ChannelSession{}, "", codedf("INVALID_COMMAND", "invalid review decision: %q", decision)
 	}
 	t, ok, err := s.GetThread(thread)

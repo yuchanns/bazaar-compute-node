@@ -6,7 +6,6 @@ require (
 	github.com/BurntSushi/toml v1.6.0
 	github.com/Microsoft/go-winio v0.6.4
 	github.com/andreburgaud/crypt2go v1.8.0
-	github.com/bufbuild/protocompile v0.14.1
 	github.com/coder/websocket v1.8.15
 	github.com/go-sql-driver/mysql v1.11.0
 	github.com/jackc/pgx/v5 v5.13.0
@@ -17,7 +16,6 @@ require (
 	github.com/yuchanns/spacenet v0.0.0-20261202005923-fdccfef4b0bf
 	golang.org/x/sys v0.50.0
 	golang.org/x/text v0.44.0
-	google.golang.org/protobuf v1.36.12
 	modernc.org/sqlite v1.63.0
 )
 

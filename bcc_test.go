@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -122,7 +123,7 @@ func (c *bccTestChannel) Call(_ context.Context, command string, args []any) ([]
 		if c.failOpening && req["delivery_handle"] != nil {
 			status, errMsg = "failed", "peer blocked DMs"
 		}
-		if status == "failed" || status == "unknown" {
+		if slices.Contains([]string{"failed", "unknown"}, status) {
 			delivery := "not_sent"
 			if status == "unknown" {
 				delivery = "unknown"
@@ -290,8 +291,8 @@ func TestBCCRealShimEndToEnd(t *testing.T) {
 		"target_presentation": map[string]any{"display_name": "dev"},
 		"sender":              map[string]any{"id": "u-alice", "name": "alice", "kind": "human"},
 		"body":                "group hello", "mentions_agent": true,
-		"occurred_at_ms":      t0 + 1000, "received_at_ms": t0 + 1000,
-		"attachments":         []any{}, "metadata": map[string]any{"review": "approved"},
+		"occurred_at_ms": t0 + 1000, "received_at_ms": t0 + 1000,
+		"attachments": []any{}, "metadata": map[string]any{"review": "approved"},
 	})
 	var grpTarget string
 	waitFor(t, func() bool {
@@ -370,7 +371,7 @@ func TestBCCRealShimEndToEnd(t *testing.T) {
 		"target_presentation": map[string]any{"handle": "erin"},
 		"sender":              map[string]any{"id": "u-erin", "name": "erin", "kind": "human"},
 		"body":                "follow-up", "occurred_at_ms": t0 + 2000, "received_at_ms": t0 + 2000,
-		"attachments":         []any{}, "metadata": map[string]any{"review": "approved"},
+		"attachments": []any{}, "metadata": map[string]any{"review": "approved"},
 	})
 	waitFor(t, func() bool {
 		found := false
@@ -497,7 +498,7 @@ func TestBCCRealShimEndToEnd(t *testing.T) {
 		"target_presentation": map[string]any{"handle": "erin"},
 		"sender":              map[string]any{"id": "u-erin", "name": "erin", "kind": "human"},
 		"body":                "hello from lark", "occurred_at_ms": t0 + 3000, "received_at_ms": t0 + 3000,
-		"attachments":         []any{}, "metadata": map[string]any{"review": "approved"},
+		"attachments": []any{}, "metadata": map[string]any{"review": "approved"},
 	})
 	waitFor(t, func() bool {
 		found := false
@@ -548,7 +549,7 @@ func TestBCCRealShimEndToEnd(t *testing.T) {
 		"target_presentation": map[string]any{"handle": "erin"},
 		"sender":              map[string]any{"id": "u-erin", "name": "erin", "kind": "human"},
 		"body":                "follow-up edited", "occurred_at_ms": t0 + 4000, "received_at_ms": t0 + 4000,
-		"attachments":         []any{}, "metadata": map[string]any{"review": "approved"},
+		"attachments": []any{}, "metadata": map[string]any{"review": "approved"},
 	})
 	waitFor(t, func() bool {
 		found := false
@@ -618,7 +619,7 @@ func TestBCCSessionModeAndBindingIsolation(t *testing.T) {
 		"target_presentation": map[string]any{"handle": "alice"},
 		"sender":              map[string]any{"id": "a", "name": "alice", "kind": "human"},
 		"body":                "from alice", "occurred_at_ms": t0, "received_at_ms": t0,
-		"attachments":         []any{}, "metadata": map[string]any{"review": "approved"},
+		"attachments": []any{}, "metadata": map[string]any{"review": "approved"},
 	})
 	bot.bring(t, map[string]any{
 		"id": "s-m2", "provider_message_id": "sp2", "channel_session_id": "dm-b", "thread_id": "dm-b",
@@ -626,7 +627,7 @@ func TestBCCSessionModeAndBindingIsolation(t *testing.T) {
 		"target_presentation": map[string]any{"handle": "bob"},
 		"sender":              map[string]any{"id": "b", "name": "bob", "kind": "human"},
 		"body":                "from bob", "occurred_at_ms": t0 + 1000, "received_at_ms": t0 + 1000,
-		"attachments":         []any{}, "metadata": map[string]any{"review": "approved"},
+		"attachments": []any{}, "metadata": map[string]any{"review": "approved"},
 	})
 	var threadA string
 	waitFor(t, func() bool {

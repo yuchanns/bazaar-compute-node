@@ -2,7 +2,6 @@ package bcn
 
 import (
 	"context"
-	"database/sql"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +11,8 @@ import (
 	"testing"
 	"testing/fstest"
 	"uuid"
+
+	"github.com/yuchanns/moelua"
 )
 
 // Exercise the public plugin sandbox, including its exports and actual .io path.
@@ -20,13 +21,7 @@ func TestPluginHostCodecsAndFiles(t *testing.T) {
 local bcn = require "bcn"
 local attachments = require "bcn.attachments"
 local fs = require "bcn.fs"
-local pb = bcn.protobuf.compile({["frame.proto"] = [[
- syntax = "proto2";
- package fixture;
- message Header { required string key = 1; required string value = 2; }
- message Frame { required uint64 seq = 1; repeated Header headers = 2; optional bytes payload = 3; oneof choice { string text = 4; bool flag = 5; } }
- message Values { enum Mode { NONE = 0; ACTIVE = 1; } optional Mode mode = 1; repeated sint32 nums = 2 [packed=true]; map<string,uint64> totals = 3; }
-]]}, "frame.proto")
+
 bcn.start({
  codecs = function()
   assert(#bcn.random_token(18) == 24 and bcn.random_int(1) == 0)
@@ -38,39 +33,23 @@ bcn.start({
   assert(bcn.url.query_encode({x={"a+b", "c d"}}) == "x=a%2Bb&x=c+d")
   local q = bcn.url.query_decode("x=a%2Bb&x=c+d")
   assert(q.x[1] == "a+b" and q.x[2] == "c d")
+  assert(bcn.url.query_decode("x=%FF%00").x[1] == string.char(255, 0))
   assert(bcn.mime.extension("image/jpeg; charset=binary") == ".jpg")
   assert(bcn.time.parse("1970-01-01T08:00:00.123+08:00") == 123)
-  local raw = pb.encode("fixture.Frame", {seq=150, headers={{key="type", value="event"}}, payload=binary})
-  assert(bcn.base64.encode(raw) == "CJYBEg0KBHR5cGUSBWV2ZW50GgMA/4A=")
-  local value = pb.decode("fixture.Frame", raw .. string.char(32,1))
-  assert(value.seq == 150 and value.headers[1].value == "event" and value.payload == binary)
-  assert(not pcall(pb.decode, "fixture.Frame", string.char(8)))
-  assert(not pcall(pb.encode, "fixture.Frame", {headers={}}))
-  assert(not pcall(pb.encode, "fixture.Frame", {seq=-1}))
-  local big = pb.decode("fixture.Frame", pb.encode("fixture.Frame", {seq="18446744073709551615"}))
-  assert(big.seq == "18446744073709551615")
-  assert(not pcall(pb.encode, "fixture.Frame", {seq=1, text="x", flag=false}))
-  local vals = pb.decode("fixture.Values", pb.encode("fixture.Values", {mode="ACTIVE", nums={-1000,0,1000}, totals={big="18446744073709551615"}}))
-  assert(vals.mode == 1 and vals.nums[1] == -1000 and vals.nums[3] == 1000 and vals.totals.big == "18446744073709551615")
+
   return true
  end,
- files = function(url, id, copy_id)
+ files = function(url, id)
   local result = attachments.download{url=url, attachment_id=id, name="image", kind="image"}
   assert(result.name == "照片.jpeg" and result.media_type == "image/jpeg")
   local facts = attachments.inspect{path=result.relative_path, max_bytes=100}
   assert(facts.size_bytes == 5 and facts.md5 == "5d41402abc4b2a76b9719d911017c592")
   local chunk = attachments.read_chunk{stamp=facts.stamp, offset=1, size=3, encoding="base64"}
   assert(chunk.data == "ZWxs")
-  local copy = attachments.copy{stamp=facts.stamp, attachment_id=copy_id, name=result.name, media_type=result.media_type}
-  assert(fs.read(copy.relative_path, {max_bytes=3, tail=true}) == "llo")
+  assert(fs.read(result.relative_path, {max_bytes=3, tail=true}) == "llo")
   attachments.release(facts.stamp)
   assert(not pcall(attachments.read_chunk, {stamp=facts.stamp, offset=0, size=1}))
-  return result.relative_path, copy.relative_path
- end,
- sqlite = function(path)
-  local rows = fs.sqlite_select{path=path, table="steps", columns={"idx", "step_payload"}, order_by="idx", descending=true, limit=1}
-  assert(rows[1].idx == 2)
-  return rows[1].step_payload
+  return result.relative_path
  end,
 })`
 	pkg := &LuaPlugin{Manifest: Manifest{Name: "support", Kind: KindChannel, Main: "main.lua"}, Files: fstest.MapFS{"main.lua": {Data: []byte(script)}}}
@@ -90,7 +69,7 @@ bcn.start({
 		io.WriteString(w, "hello")
 	}))
 	defer server.Close()
-	result, err := nodeCall(t, n, address, "files", server.URL, uuid.NewV7().String(), uuid.NewV7().String())
+	result, err := nodeCall(t, n, address, "files", server.URL, uuid.NewV7().String())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,20 +80,7 @@ bcn.start({
 			t.Fatalf("file %s: %q %v", file, data, err)
 		}
 	}
-	database := filepath.Join(workspace, "steps.db")
-	db, err := sql.Open("sqlite", database)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = db.Exec(`CREATE TABLE steps (idx INTEGER, step_payload TEXT); INSERT INTO steps VALUES (1, 'first'), (2, 'last')`)
-	db.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	rows, err := nodeCall(t, n, address, "sqlite", database)
-	if err != nil || len(rows) != 1 || rows[0] != "last" {
-		t.Fatalf("sandbox SQLite: %v %v", rows, err)
-	}
+
 }
 
 type languageSource struct{ lang string }
@@ -157,5 +123,42 @@ func TestPluginLanguageAndPackReload(t *testing.T) {
 	out, err = nodeCall(t, n, address, "text")
 	if err != nil || out[3] != "允许" {
 		t.Fatalf("after removal: %v %v", out, err)
+	}
+}
+
+func TestPluginInjectedLuaModule(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		inject, deny bool
+	}{{"absent", false, false}, {"injected", true, false}, {"denied", true, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			pkg := &LuaPlugin{Manifest: Manifest{Name: "module-user", Kind: KindChannel, Main: "main.lua"}, Files: fstest.MapFS{
+				"main.lua": {Data: []byte(`local bcn = require "bcn"; bcn.start({load=function() local ok, value = pcall(require, "fixture.codec"); return ok, ok and value or "unavailable" end})`)},
+			}}
+			var supplied Plugin = pkg
+			if tc.deny {
+				supplied = denied{pkg, []string{"fixture.codec"}}
+			}
+			opts := []Option{WithHome(testHome(t)), WithPlugin(supplied)}
+			if tc.inject {
+				opts = append(opts, WithLuaModule("fixture.codec", func(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+					return []moelua.Value{moelua.Int(42)}, nil
+				}))
+			}
+			n, err := New(opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			t.Cleanup(func() { cancel(); n.Close() })
+			go n.Run(ctx)
+			waitFor(t, func() bool { _, err := nodeCall(t, n, ".plugins", "stop", "none"); return err == nil })
+			address := startInstance(t, n, "module-1", "module-user")
+			out, err := nodeCall(t, n, address, "load")
+			want := tc.inject && !tc.deny
+			if err != nil || len(out) != 2 || out[0] != want || (want && out[1] != int64(42)) {
+				t.Fatalf("load = %v, %v", out, err)
+			}
+		})
 	}
 }

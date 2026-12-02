@@ -21,7 +21,7 @@ jobs:
       - uses: ./.github/actions/setup
       - uses: ./.github/actions/test
         with:
-          modules: . cmd/bcn cmd/bcn-migrate
+          modules: . contrib/protobuf cmd/bcn cmd/bcn-migrate
 
   postgres:
     runs-on: ubuntu-latest

@@ -107,9 +107,9 @@ func (c Config) Validate() error {
 			return errors.New("config: agents.id values must be unique")
 		case names[a.Name]:
 			return errors.New("config: agents.name values must be unique")
-		case a.Mode != "session" && a.Mode != "dangerous_individual":
+		case !slices.Contains([]string{"session", "dangerous_individual"}, a.Mode):
 			return fmt.Errorf("config: agent %s mode must be session or dangerous_individual", a.Name)
-		case a.Sandbox != "" && a.Sandbox != "workspace-write" && a.Sandbox != "danger-full-access":
+		case !slices.Contains([]string{"", "workspace-write", "danger-full-access"}, a.Sandbox):
 			return fmt.Errorf("config: agent %s sandbox must be workspace-write or danger-full-access", a.Name)
 		case math.IsNaN(a.IdleTimeout) || math.IsInf(a.IdleTimeout, 0) || a.IdleTimeout < 0:
 			return fmt.Errorf("config: agent %s idle_timeout must be a finite non-negative number", a.Name)

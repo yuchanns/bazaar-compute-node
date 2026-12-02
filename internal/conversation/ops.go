@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/db"
@@ -254,7 +255,7 @@ func readSegment(workspacesDir, agentID, relPath string, offset int64) ([]byte, 
 	if workspacesDir == "" {
 		return nil, 0, errors.New("conversation: workspaces directory is not configured")
 	}
-	if agentID == "" || agentID == "." || agentID == ".." || strings.ContainsAny(agentID, `/\`) {
+	if slices.Contains([]string{"", ".", ".."}, agentID) || strings.ContainsAny(agentID, `/\`) {
 		return nil, 0, fmt.Errorf("conversation: invalid agent_id %q", agentID)
 	}
 	if relPath == "" || filepath.IsAbs(relPath) {
@@ -405,7 +406,7 @@ func optPosition(args []any, i int) (*Position, error) {
 		return nil, errors.New("conversation: position[1] must be a string")
 	}
 	editVer := ""
-	if e2 != nil && e2 != lualib.NullToken {
+	if !slices.Contains([]any{nil, lualib.NullToken}, e2) {
 		s, ok := e2.(string)
 		if !ok {
 			return nil, errors.New("conversation: position[2] must be a string")

@@ -7,7 +7,7 @@ on:
         description: Module to release
         required: true
         type: choice
-        options: [sdk, cmd/bcn, cmd/bcn-migrate]
+        options: [sdk, contrib/protobuf, cmd/bcn, cmd/bcn-migrate]
       version:
         description: Version without the leading v, e.g. 0.4.0 or 0.4.0-rc.1
         required: true
@@ -82,7 +82,7 @@ jobs:
 
   build:
     needs: [prepare, test]
-    if: inputs.module != 'sdk'
+    if: startsWith(inputs.module, 'cmd/')
     strategy:
       matrix:
         include:
@@ -131,7 +131,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
-        if: inputs.module != 'sdk'
+        if: startsWith(inputs.module, 'cmd/')
         with:
           pattern: dist-*
           path: dist
@@ -151,7 +151,7 @@ jobs:
             -f query='mutation($repo: ID!, $ref: String!, $oid: GitObjectID!) { createRef(input: {repositoryId: $repo, name: $ref, oid: $oid}) { ref { name } } }'
           flags=(--title "$TAG" --notes "" --verify-tag)
           [ "$PRERELEASE" = true ] && flags+=(--prerelease)
-          if [ "$MODULE" = sdk ]; then
+          if [[ "$MODULE" != cmd/* ]]; then
             gh release create "$TAG" "${flags[@]}"
           else
             (cd dist && sha256sum * > SHA256SUMS)

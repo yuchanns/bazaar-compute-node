@@ -76,7 +76,7 @@ func pluginCommand(n *node) *cobra.Command {
 			return false, err
 		}
 		answer = strings.ToLower(strings.TrimSpace(answer))
-		return answer == "y" || answer == "yes", nil
+		return slices.Contains([]string{"y", "yes"}, answer), nil
 	}
 	// install shows what pkg asks for beyond what is approved and installs it
 	install := func(c *cobra.Command, pkg *plugins.Package, source string) error {

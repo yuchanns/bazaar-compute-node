@@ -287,7 +287,7 @@ func parseWindowsTaskActiveState(output string) *bool {
 			continue
 		}
 		k := strings.ToLower(strings.TrimSpace(key))
-		if k != "status" && k != "task state" {
+		if !slices.Contains([]string{"status", "task state"}, k) {
 			continue
 		}
 		if b := classifyWindowsState(strings.ToLower(strings.TrimSpace(val))); b != nil {

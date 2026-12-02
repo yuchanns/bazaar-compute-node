@@ -2,6 +2,7 @@ package messages
 
 import (
 	"database/sql"
+	"slices"
 	"strings"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/actor"
@@ -183,7 +184,7 @@ func (s *Store) ResolveTargets(raw string) ([]ResolvedTarget, error) {
 	case strings.HasPrefix(raw, "dm:@") && len(raw) > 4:
 		cond, args = "channel.target_kind = 'dm' AND channel.target_handle_key = ?", []any{casefold(raw[4:])}
 	default:
-		if kind, id, ok := strings.Cut(raw, ":"); ok && (kind == KindDM || kind == KindGroup) && id != "" {
+		if kind, id, ok := strings.Cut(raw, ":"); ok && slices.Contains([]string{KindDM, KindGroup}, kind) && id != "" {
 			cond, args = "channel.target_kind = ? AND channel.id = ?", []any{kind, id}
 		}
 	}

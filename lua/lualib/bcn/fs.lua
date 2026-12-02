@@ -17,8 +17,4 @@ function fs.stat(path)
 	return io.call("fs.stat", path)
 end
 
-function fs.sqlite_select(opts)
- return io.call("fs.sqlite_select", opts)
-end
-
 return fs
