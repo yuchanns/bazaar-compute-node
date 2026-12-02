@@ -11,7 +11,6 @@ import (
 	"mime"
 	"mime/multipart"
 	"net/http"
-	"net/http/httptrace"
 	"net/textproto"
 	"os"
 	"path"
@@ -105,7 +104,7 @@ func (s *service) download(c caller, session int32, args []any) {
 		s.reply(c.source, session, nil, codef(CodeInvalidArgument, "io: attachment_id: %w", err))
 		return
 	}
-	_, connectDur, err := optTimeout(opts, "connect_timeout_ms")
+	connectMs, connectDur, err := optTimeout(opts, "connect_timeout_ms")
 	if err != nil {
 		s.reply(c.source, session, nil, err)
 		return
@@ -118,15 +117,22 @@ func (s *service) download(c caller, session int32, args []any) {
 	hc := s.client(c)
 	s.async(c, session, field[int64](opts, "timeout_ms"), func(ctx context.Context) ([]any, error) {
 		defer hc.release()
-		reqCtx := withConnectTimeout(ctx, connectDur)
+		reqCtx := ctx
+		var connect *connectScope
+		if connectDur > 0 {
+			connect = newConnectScope(s.node.Timer(), connectMs, connectDur)
+			defer connect.finish()
+			reqCtx = withConnectScope(reqCtx, connect)
+		}
 		var cancelRead context.CancelCauseFunc
 		var guard *readTimeoutGuard
 		if readDur > 0 {
 			reqCtx, cancelRead = context.WithCancelCause(reqCtx)
 			defer cancelRead(nil)
 			guard = newReadTimeoutGuard(s.node.Timer(), readMs, readDur, cancelRead)
-			reqCtx = httptrace.WithClientTrace(reqCtx, guard.clientTrace())
+			defer guard.finishHeaders()
 		}
+		reqCtx = attachPhaseTrace(reqCtx, connect, guard)
 		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
 		if err != nil {
 			return nil, coded(CodeInvalidArgument, err)
@@ -136,7 +142,15 @@ func (s *service) download(c caller, session int32, args []any) {
 		if guard != nil {
 			guard.finishHeaders()
 		}
+		if connect != nil {
+			connect.finish()
+		}
 		if err != nil {
+			if connect != nil {
+				if timeoutErr := connect.timeoutErr(ctx); timeoutErr != nil {
+					return nil, timeoutErr
+				}
+			}
 			if guard != nil {
 				if timeoutErr := guard.timeoutErr(); timeoutErr != nil {
 					return nil, timeoutErr
@@ -219,7 +233,7 @@ func (s *service) upload(c caller, session int32, args []any) {
 	if method == "" {
 		method = http.MethodPost
 	}
-	_, connectDur, err := optTimeout(opts, "connect_timeout_ms")
+	connectMs, connectDur, err := optTimeout(opts, "connect_timeout_ms")
 	if err != nil {
 		s.reply(c.source, session, nil, err)
 		return
@@ -227,7 +241,14 @@ func (s *service) upload(c caller, session int32, args []any) {
 	hc := s.client(c)
 	s.async(c, session, field[int64](opts, "timeout_ms"), func(ctx context.Context) ([]any, error) {
 		defer hc.release()
-		ctx = withConnectTimeout(ctx, connectDur)
+		reqCtx := ctx
+		var connect *connectScope
+		if connectDur > 0 {
+			connect = newConnectScope(s.node.Timer(), connectMs, connectDur)
+			defer connect.finish()
+			reqCtx = withConnectScope(reqCtx, connect)
+			reqCtx = attachPhaseTrace(reqCtx, connect, nil)
+		}
 		resolved, err := readable(c, field[string](opts, "path"))
 		if err != nil {
 			return nil, err
@@ -262,7 +283,7 @@ func (s *service) upload(c caller, session int32, args []any) {
 			contentType = form.FormDataContentType()
 			body = pipeR
 		}
-		req, err := http.NewRequestWithContext(ctx, method, field[string](opts, "url"), body)
+		req, err := http.NewRequestWithContext(reqCtx, method, field[string](opts, "url"), body)
 		if err != nil {
 			if pipeR != nil {
 				_ = pipeR.Close()
@@ -286,7 +307,15 @@ func (s *service) upload(c caller, session int32, args []any) {
 			}()
 		}
 		resp, err := requestClient(hc, opts).Do(req)
+		if connect != nil {
+			connect.finish()
+		}
 		if err != nil {
+			if connect != nil {
+				if timeoutErr := connect.timeoutErr(ctx); timeoutErr != nil {
+					return nil, timeoutErr
+				}
+			}
 			return nil, transportError(err)
 		}
 		defer resp.Body.Close()

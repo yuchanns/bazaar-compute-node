@@ -7,7 +7,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/http/httptrace"
 	"net/netip"
 	"strings"
 	"sync/atomic"
@@ -49,24 +48,29 @@ func (s *service) client(c caller) *ownerClient {
 	transport.Proxy = nil
 	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
 		dialCtx := ctx
-		var connectDur time.Duration
-		if dur, ok := connectTimeoutFromContext(ctx); ok {
-			connectDur = dur
-			bounded, stop, err := s.node.Timer().WithTimeout(ctx, dur)
+		scope := connectScopeFromContext(ctx)
+		var attempt *connectAttempt
+		if scope != nil {
+			var err error
+			attempt, dialCtx, err = scope.startAttempt(ctx)
 			if err != nil {
 				return nil, err
 			}
-			defer stop()
-			dialCtx = bounded
 		}
 		host, port, err := net.SplitHostPort(address)
 		if err != nil {
+			if attempt != nil {
+				attempt.disarm()
+			}
 			return nil, err
 		}
 		addrs, err := net.DefaultResolver.LookupNetIP(dialCtx, "ip", host)
 		if err != nil {
-			if connectDur > 0 && ctx.Err() == nil && errors.Is(context.Cause(dialCtx), context.DeadlineExceeded) {
-				return nil, codef(CodeTimeout, "io: connect timed out after %dms", connectDur.Milliseconds())
+			if attempt != nil {
+				attempt.disarm()
+				if ctx.Err() == nil && errors.Is(context.Cause(dialCtx), errConnectTimeout) {
+					return nil, codef(CodeTimeout, "io: connect timed out after %dms", scope.ms)
+				}
 			}
 			return nil, err
 		}
@@ -81,12 +85,21 @@ func (s *service) client(c caller) *ownerClient {
 			}
 			conn, err := dialer.DialContext(dialCtx, network, endpoint.Addr.String())
 			if err == nil {
-				return conn, nil
+				pc := &phaseConn{Conn: conn}
+				if attempt != nil && !attempt.attachConn(conn) {
+					_ = conn.Close()
+					return nil, codef(CodeTimeout, "io: connect timed out after %dms", scope.ms)
+				}
+				return pc, nil
 			}
-			if connectDur > 0 && ctx.Err() == nil && errors.Is(context.Cause(dialCtx), context.DeadlineExceeded) {
-				return nil, codef(CodeTimeout, "io: connect timed out after %dms", connectDur.Milliseconds())
+			if attempt != nil && ctx.Err() == nil && errors.Is(context.Cause(dialCtx), errConnectTimeout) {
+				attempt.disarm()
+				return nil, codef(CodeTimeout, "io: connect timed out after %dms", scope.ms)
 			}
 			refused = err
+		}
+		if attempt != nil {
+			attempt.disarm()
 		}
 		if refused == nil {
 			refused = codef(CodeTransport, "io: %s resolved to nothing", host)
@@ -130,7 +143,7 @@ func (s *service) request(c caller, session int32, args []any) {
 		method = http.MethodGet
 	}
 	url, body := field[string](opts, "url"), field[string](opts, "body")
-	_, connectDur, err := optTimeout(opts, "connect_timeout_ms")
+	connectMs, connectDur, err := optTimeout(opts, "connect_timeout_ms")
 	if err != nil {
 		s.reply(c.source, session, nil, err)
 		return
@@ -143,15 +156,22 @@ func (s *service) request(c caller, session int32, args []any) {
 	hc := s.client(c)
 	s.async(c, session, field[int64](opts, "timeout_ms"), func(ctx context.Context) ([]any, error) {
 		defer hc.release()
-		reqCtx := withConnectTimeout(ctx, connectDur)
+		reqCtx := ctx
+		var connect *connectScope
+		if connectDur > 0 {
+			connect = newConnectScope(s.node.Timer(), connectMs, connectDur)
+			defer connect.finish()
+			reqCtx = withConnectScope(reqCtx, connect)
+		}
 		var cancelRead context.CancelCauseFunc
 		var guard *readTimeoutGuard
 		if readDur > 0 {
 			reqCtx, cancelRead = context.WithCancelCause(reqCtx)
 			defer cancelRead(nil)
 			guard = newReadTimeoutGuard(s.node.Timer(), readMs, readDur, cancelRead)
-			reqCtx = httptrace.WithClientTrace(reqCtx, guard.clientTrace())
+			defer guard.finishHeaders()
 		}
+		reqCtx = attachPhaseTrace(reqCtx, connect, guard)
 		req, err := http.NewRequestWithContext(reqCtx, method, url, strings.NewReader(body))
 		if err != nil {
 			return nil, coded(CodeInvalidArgument, err)
@@ -161,7 +181,15 @@ func (s *service) request(c caller, session int32, args []any) {
 		if guard != nil {
 			guard.finishHeaders()
 		}
+		if connect != nil {
+			connect.finish()
+		}
 		if err != nil {
+			if connect != nil {
+				if timeoutErr := connect.timeoutErr(ctx); timeoutErr != nil {
+					return nil, timeoutErr
+				}
+			}
 			if guard != nil {
 				if timeoutErr := guard.timeoutErr(); timeoutErr != nil {
 					return nil, timeoutErr
@@ -201,13 +229,29 @@ func (w *socket) close() {
 	w.conn.CloseNow()
 }
 
-// connect({url, headers, timeout_ms, connect_timeout_ms}) opens a WebSocket and
-// answers its id. timeout_ms bounds the entire handshake; connect_timeout_ms bounds
-// only DNS and TCP connection establishment.
+// connect({url, headers, timeout_ms, connect_timeout_ms, heartbeat_ms, pong_timeout_ms})
+// opens a WebSocket and answers its id. timeout_ms bounds the entire handshake;
+// connect_timeout_ms bounds DNS, TCP, and TLS establishment without capping the
+// HTTP 101 upgrade response; heartbeat_ms enables idle protocol PING/PONG.
 func (s *service) connect(c caller, session int32, args []any) {
 	opts := arg[table](args, 0)
-	url, timeout := field[string](opts, "url"), field[int64](opts, "timeout_ms")
-	_, connectDur, err := optTimeout(opts, "connect_timeout_ms")
+	url := field[string](opts, "url")
+	timeout, timeoutDur, err := optTimeout(opts, "timeout_ms")
+	if err != nil {
+		s.reply(c.source, session, nil, err)
+		return
+	}
+	connectMs, connectDur, err := optTimeout(opts, "connect_timeout_ms")
+	if err != nil {
+		s.reply(c.source, session, nil, err)
+		return
+	}
+	_, heartbeatDur, err := optTimeout(opts, "heartbeat_ms")
+	if err != nil {
+		s.reply(c.source, session, nil, err)
+		return
+	}
+	_, pongDur, err := optTimeout(opts, "pong_timeout_ms")
 	if err != nil {
 		s.reply(c.source, session, nil, err)
 		return
@@ -220,13 +264,8 @@ func (s *service) connect(c caller, session int32, args []any) {
 		defer cancelDial()
 		defer hc.release()
 		ctx := dialCtx
-		if timeout > 0 {
-			dur, err := timeoutDuration(timeout)
-			if err != nil {
-				s.reply(c.source, session, nil, err)
-				return
-			}
-			bounded, stop, err := s.node.Timer().WithTimeout(ctx, dur)
+		if timeoutDur > 0 {
+			bounded, stop, err := s.node.Timer().WithTimeout(ctx, timeoutDur)
 			if err != nil {
 				s.reply(c.source, session, nil, err)
 				return
@@ -234,11 +273,45 @@ func (s *service) connect(c caller, session int32, args []any) {
 			defer stop()
 			ctx = bounded
 		}
-		ctx = withConnectTimeout(ctx, connectDur)
-		conn, _, err := websocket.Dial(ctx, url, &websocket.DialOptions{HTTPClient: wsClient(hc), HTTPHeader: header(opts)})
+		reqCtx := ctx
+		var connect *connectScope
+		if connectDur > 0 {
+			connect = newConnectScope(s.node.Timer(), connectMs, connectDur)
+			defer connect.finish()
+			reqCtx = withConnectScope(reqCtx, connect)
+			reqCtx = attachPhaseTrace(reqCtx, connect, nil)
+		}
+		var activity chan struct{}
+		dialOpts := &websocket.DialOptions{HTTPClient: wsClient(hc), HTTPHeader: header(opts)}
+		if heartbeatDur > 0 {
+			activity = make(chan struct{}, 1)
+			signalActivity := func() {
+				select {
+				case activity <- struct{}{}:
+				default:
+				}
+			}
+			dialOpts.OnPingReceived = func(context.Context, []byte) bool {
+				signalActivity()
+				return true
+			}
+			dialOpts.OnPongReceived = func(context.Context, []byte) {
+				signalActivity()
+			}
+		}
+		conn, _, err := websocket.Dial(reqCtx, url, dialOpts)
+		if connect != nil {
+			connect.finish()
+		}
 		if err != nil {
 			if cause := context.Cause(ctx); cause != nil && errors.Is(cause, context.DeadlineExceeded) {
 				err = codef(CodeTimeout, "io: timed out after %dms", timeout)
+			} else if connect != nil {
+				if timeoutErr := connect.timeoutErr(ctx); timeoutErr != nil {
+					err = timeoutErr
+				} else {
+					err = transportError(err)
+				}
 			} else {
 				err = transportError(err)
 			}
@@ -247,16 +320,27 @@ func (s *service) connect(c caller, session int32, args []any) {
 		}
 		conn.SetReadLimit(-1)
 		life, cancel := context.WithCancel(context.Background())
-		s.push(opened{c: c, session: session, socket: &socket{conn: conn, life: life, cancel: cancel}, life: life})
+		s.push(opened{
+			c:            c,
+			session:      session,
+			socket:       &socket{conn: conn, life: life, cancel: cancel},
+			life:         life,
+			heartbeatDur: heartbeatDur,
+			pongDur:      pongDur,
+			activity:     activity,
+		})
 	}()
 }
 
 // opened registers a connected socket before it reads, so its id is known first.
 type opened struct {
-	c       caller
-	session int32
-	socket  *socket
-	life    context.Context
+	c            caller
+	session      int32
+	socket       *socket
+	life         context.Context
+	heartbeatDur time.Duration
+	pongDur      time.Duration
+	activity     chan struct{}
 }
 
 func (s *service) opened(o opened) {
@@ -267,6 +351,9 @@ func (s *service) opened(o opened) {
 	id := s.open(o.c, o.socket.close)
 	s.sockets[id] = o.socket
 	s.reply(o.c.source, o.session, []any{id}, nil)
+	if o.heartbeatDur > 0 {
+		go s.wsHeartbeat(o.socket, o.life, o.heartbeatDur, o.pongDur, o.activity)
+	}
 	go func() {
 		defer o.socket.close()
 		for {
@@ -285,9 +372,64 @@ func (s *service) opened(o opened) {
 				s.event(o.c.source, id, "message", nil, reason)
 				return
 			}
+			if o.activity != nil {
+				select {
+				case o.activity <- struct{}{}:
+				default:
+				}
+			}
 			s.event(o.c.source, id, "message", string(data), kind == websocket.MessageBinary)
 		}
 	}()
+}
+
+// wsHeartbeat implements aiohttp-compatible idle protocol PING/PONG: after
+// interval without incoming traffic, send a WebSocket PING and close the socket
+// if PONG does not arrive within pongTimeout (default interval/2).
+func (s *service) wsHeartbeat(w *socket, life context.Context, interval, pongTimeout time.Duration, activity <-chan struct{}) {
+	if pongTimeout <= 0 {
+		pongTimeout = max(time.Millisecond, interval/2)
+	}
+	for {
+		if life.Err() != nil {
+			return
+		}
+		fired := make(chan struct{}, 1)
+		handle, err := s.node.Timer().After(interval, func() {
+			select {
+			case fired <- struct{}{}:
+			default:
+			}
+		})
+		if err != nil {
+			return
+		}
+		select {
+		case <-life.Done():
+			handle.Cancel()
+			return
+		case <-activity:
+			handle.Cancel()
+			continue
+		case <-fired:
+		}
+		pingCtx, stop, err := s.node.Timer().WithTimeout(life, pongTimeout)
+		if err != nil {
+			return
+		}
+		pingErr := w.conn.Ping(pingCtx)
+		stop()
+		if pingErr != nil {
+			if life.Err() == nil {
+				w.close()
+			}
+			return
+		}
+		select {
+		case <-activity:
+		default:
+		}
+	}
 }
 
 // wsSend(id, data, binary[, timeout_ms]) sends one message.

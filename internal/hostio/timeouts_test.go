@@ -269,3 +269,303 @@ bcn.start({
 		t.Fatalf("connect_total = %v, want false %q", res, CodeTimeout)
 	}
 }
+
+func TestHTTPTrickledHeadersResetReadTimeoutAndStallTimesOut(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+				r := bufio.NewReader(c)
+				reqLine, err := r.ReadString('\n')
+				if err != nil {
+					return
+				}
+				for {
+					line, err := r.ReadString('\n')
+					if err != nil || strings.TrimRight(line, "\r\n") == "" {
+						break
+					}
+				}
+				if strings.Contains(reqLine, " /trickle ") {
+					// Send 6 header chunks spaced 25ms apart (~150ms > 70ms read_timeout_ms).
+					parts := []string{
+						"HTTP/1.1 200 OK\r\n",
+						"X-Part-1: one\r\n",
+						"X-Part-2: two\r\n",
+						"X-Part-3: three\r\n",
+						"X-Part-4: four\r\n",
+						"Content-Length: 2\r\n\r\nok",
+					}
+					for i, part := range parts {
+						if i > 0 {
+							time.Sleep(25 * time.Millisecond)
+						}
+						if _, err := c.Write([]byte(part)); err != nil {
+							return
+						}
+					}
+					return
+				}
+				// /stall-mid-header: send status line then stall past read_timeout_ms.
+				_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\n"))
+				time.Sleep(500 * time.Millisecond)
+			}(conn)
+		}
+	}()
+
+	const script = `
+local bcn = require "bcn"
+local http = require "bcn.http"
+
+bcn.start({
+	get = function(url, read_ms)
+		local ok, res = pcall(http.request, {
+			method = "GET",
+			url = url,
+			read_timeout_ms = read_ms,
+		})
+		if ok then
+			return true, res.body, ""
+		end
+		return false, type(res) == "table" and res.code or "", tostring(res)
+	end,
+})
+`
+	_, addr, call := startHostIOTestPlugin(t, script)
+	base := "http://" + ln.Addr().String()
+
+	res, err := call(addr, "get", base+"/trickle", int64(70))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res[0] != true || res[1] != "ok" {
+		t.Fatalf("trickled headers = %v, want true ok", res)
+	}
+
+	res, err = call(addr, "get", base+"/stall-mid-header", int64(70))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res[0] != false || res[1] != CodeTimeout {
+		t.Fatalf("stalled mid-header = %v, want false %q", res, CodeTimeout)
+	}
+}
+
+func TestConnectTimeoutCoversStalledTLSHandshakeForHTTPAndWebSocket(t *testing.T) {
+	// Raw TCP listener that accepts immediately and never responds to TLS ClientHello.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 512)
+				_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+				_, _ = c.Read(buf)
+				time.Sleep(1 * time.Second)
+			}(conn)
+		}
+	}()
+
+	const script = `
+local bcn = require "bcn"
+local http = require "bcn.http"
+local websocket = require "bcn.websocket"
+
+bcn.start({
+	https_get = function(url, connect_ms, total_ms)
+		local t0 = bcn.monotonic_ms()
+		local ok, res = pcall(http.request, {
+			method = "GET",
+			url = url,
+			connect_timeout_ms = connect_ms,
+			timeout_ms = total_ms,
+		})
+		local elapsed = bcn.monotonic_ms() - t0
+		if ok then
+			return true, "", "", elapsed
+		end
+		return false, type(res) == "table" and res.code or "", tostring(res), elapsed
+	end,
+	wss_dial = function(url, connect_ms, total_ms)
+		local t0 = bcn.monotonic_ms()
+		local ok, res = pcall(websocket.connect, url, {
+			connect_timeout_ms = connect_ms,
+			timeout_ms = total_ms,
+		})
+		local elapsed = bcn.monotonic_ms() - t0
+		if ok then
+			res:close()
+			return true, "", "", elapsed
+		end
+		return false, type(res) == "table" and res.code or "", tostring(res), elapsed
+	end,
+})
+`
+	_, addr, call := startHostIOTestPlugin(t, script)
+
+	res, err := call(addr, "https_get", "https://"+ln.Addr().String()+"/", int64(50), int64(400))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res[0] != false || res[1] != CodeTimeout || !strings.Contains(res[2].(string), "connect timed out after 50ms") {
+		t.Fatalf("https stalled TLS = %v, want connect timeout", res)
+	}
+	if elapsed := res[3].(int64); elapsed >= 300 {
+		t.Fatalf("https stalled TLS elapsed %dms, wanted < 300ms (connect budget 50ms)", elapsed)
+	}
+
+	res, err = call(addr, "wss_dial", "wss://"+ln.Addr().String()+"/", int64(50), int64(400))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res[0] != false || res[1] != CodeTimeout || !strings.Contains(res[2].(string), "connect timed out after 50ms") {
+		t.Fatalf("wss stalled TLS = %v, want connect timeout", res)
+	}
+	if elapsed := res[3].(int64); elapsed >= 300 {
+		t.Fatalf("wss stalled TLS elapsed %dms, wanted < 300ms (connect budget 50ms)", elapsed)
+	}
+}
+
+func TestWebSocketProtocolHeartbeatClosesSilentPeerAndResetsOnTraffic(t *testing.T) {
+	// Raw RFC 6455 server:
+	//   /silent: upgrades to WebSocket and never replies to PING frames.
+	//   /active: upgrades and pushes text frames every 30ms (never replies to PING),
+	//            verifying incoming traffic resets the 80ms heartbeat idle timer.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+				r := bufio.NewReader(c)
+				reqLine, err := r.ReadString('\n')
+				if err != nil {
+					return
+				}
+				var wsKey string
+				for {
+					line, err := r.ReadString('\n')
+					if err != nil {
+						return
+					}
+					trimmed := strings.TrimRight(line, "\r\n")
+					if trimmed == "" {
+						break
+					}
+					if strings.HasPrefix(trimmed, "Sec-WebSocket-Key:") {
+						wsKey = strings.TrimSpace(strings.TrimPrefix(trimmed, "Sec-WebSocket-Key:"))
+					}
+				}
+				h := sha1.Sum([]byte(wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+				accept := base64.StdEncoding.EncodeToString(h[:])
+				resp := fmt.Sprintf(
+					"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n",
+					accept,
+				)
+				if _, err := c.Write([]byte(resp)); err != nil {
+					return
+				}
+				if strings.Contains(reqLine, " /active ") {
+					// Send 6 unmasked server text frames ("hi") spaced 30ms apart (180ms > 80ms+40ms).
+					frame := []byte{0x81, 0x02, 'h', 'i'}
+					for i := 0; i < 6; i++ {
+						time.Sleep(30 * time.Millisecond)
+						if _, err := c.Write(frame); err != nil {
+							return
+						}
+					}
+					time.Sleep(200 * time.Millisecond)
+					return
+				}
+				// /silent: drain bytes without ever answering PING with PONG.
+				buf := make([]byte, 256)
+				for {
+					if _, err := c.Read(buf); err != nil {
+						return
+					}
+				}
+			}(conn)
+		}
+	}()
+
+	const script = `
+local bcn = require "bcn"
+local websocket = require "bcn.websocket"
+
+bcn.start({
+	wait_close = function(url, hb_ms, pong_ms)
+		local t0 = bcn.monotonic_ms()
+		local ws = websocket.connect(url, { heartbeat_ms = hb_ms, pong_timeout_ms = pong_ms })
+		local data, reason = ws:receive()
+		local elapsed = bcn.monotonic_ms() - t0
+		ws:close()
+		return data == nil, tostring(reason or ""), elapsed
+	end,
+	recv_active = function(url, hb_ms, pong_ms, count)
+		local ws = websocket.connect(url, { heartbeat_ms = hb_ms, pong_timeout_ms = pong_ms })
+		local got = 0
+		for i = 1, count do
+			local data = ws:receive()
+			if data == nil then
+				break
+			end
+			got = got + 1
+		end
+		ws:close()
+		return got
+	end,
+})
+`
+	_, addr, call := startHostIOTestPlugin(t, script)
+	wsBase := "ws://" + ln.Addr().String()
+
+	// Silent peer: must close after ~80ms idle + 40ms pong timeout (< 400ms).
+	res, err := call(addr, "wait_close", wsBase+"/silent", int64(80), int64(40))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res[0] != true {
+		t.Fatalf("silent peer wait_close = %v, want closed", res)
+	}
+	if elapsed := res[2].(int64); elapsed < 90 || elapsed > 500 {
+		t.Fatalf("silent peer closed after %dms, want ~120ms", elapsed)
+	}
+
+	// Active peer: traffic every 30ms keeps resetting the 80ms heartbeat timer so all 6 frames arrive.
+	res, err = call(addr, "recv_active", wsBase+"/active", int64(80), int64(40), int64(6))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res[0] != int64(6) {
+		t.Fatalf("active peer received %v frames, want 6", res[0])
+	}
+}

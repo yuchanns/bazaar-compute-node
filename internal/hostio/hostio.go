@@ -204,7 +204,7 @@ func (s *service) async(c caller, session int32, timeoutMs int64, fn func(ctx co
 		defer s.push(forget{c.source, id})
 		defer cancel()
 		run := ctx
-		if timeoutMs > 0 {
+		if timeoutMs != 0 {
 			dur, err := timeoutDuration(timeoutMs)
 			if err != nil {
 				s.reply(c.source, session, nil, err)
