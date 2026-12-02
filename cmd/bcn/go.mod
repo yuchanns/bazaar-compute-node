@@ -3,6 +3,7 @@ module github.com/yuchanns/bazaar-compute-node/cmd/bcn
 go 1.27.0
 
 require (
+	github.com/phuslu/log v1.0.138
 	github.com/spf13/cobra v1.10.2
 	github.com/yuchanns/bazaar-compute-node v0.0.0
 )

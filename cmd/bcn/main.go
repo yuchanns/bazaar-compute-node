@@ -10,6 +10,7 @@ import (
 	"github.com/spf13/cobra"
 
 	bcn "github.com/yuchanns/bazaar-compute-node"
+	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/logging"
 )
 
 var version = "dev"
@@ -26,7 +27,12 @@ func main() {
 		Use:   "run",
 		Short: "Run the node in the foreground",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			node, err := bcn.New()
+			logger, closeLog, err := logging.New(logging.Config{})
+			if err != nil {
+				return err
+			}
+			defer closeLog()
+			node, err := bcn.New(bcn.WithLogger(logger))
 			if err != nil {
 				return err
 			}
