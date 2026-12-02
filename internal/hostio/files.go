@@ -151,6 +151,9 @@ func (s *service) download(c caller, session int32, args []any) {
 		}
 		defer reader.Close()
 		size, err := stage(reader, filepath.Join(c.Workspace, filepath.FromSlash(relative)))
+		if guard != nil {
+			guard.finish()
+		}
 		if err != nil {
 			if guard != nil {
 				if timeoutErr := guard.timeoutErr(ctx); timeoutErr != nil {

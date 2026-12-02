@@ -96,6 +96,10 @@ type phaseGuard struct {
 	conn            *phaseConn
 	handle          *runtime.TimerHandle
 	connectDeadline int64 // monotonic ns while in connect phase (0 if none)
+	hop             uint64
+	connecting      bool
+	dialCancels     []context.CancelFunc
+	dialConns       []net.Conn
 	reading         bool
 	closed          bool
 	timeoutKind     string // "" | "connect" | "sock_connect" | "read"
@@ -140,6 +144,52 @@ func (g *phaseGuard) cancelTimerLocked() {
 	}
 }
 
+func (g *phaseGuard) takeDialsLocked() ([]context.CancelFunc, []net.Conn) {
+	cancels := g.dialCancels
+	conns := g.dialConns
+	g.dialCancels = nil
+	g.dialConns = nil
+	return cancels, conns
+}
+
+func abortDials(cancels []context.CancelFunc, conns []net.Conn) {
+	for _, cancel := range cancels {
+		cancel()
+	}
+	for _, conn := range conns {
+		_ = conn.Close()
+	}
+}
+
+func (g *phaseGuard) beginDial(parent context.Context) (context.Context, context.CancelFunc, uint64, bool) {
+	dialCtx, cancel := context.WithCancel(parent)
+	g.mu.Lock()
+	if g.closed || g.timeoutKind != "" {
+		g.mu.Unlock()
+		cancel()
+		return nil, nil, 0, false
+	}
+	hop := g.hop
+	if g.connecting {
+		g.dialCancels = append(g.dialCancels, cancel)
+	}
+	g.mu.Unlock()
+	return dialCtx, cancel, hop, true
+}
+
+func (g *phaseGuard) attachDialConn(hop uint64, conn net.Conn) bool {
+	g.mu.Lock()
+	if g.closed || g.timeoutKind != "" {
+		g.mu.Unlock()
+		return false
+	}
+	if g.connecting && hop == g.hop {
+		g.dialConns = append(g.dialConns, conn)
+	}
+	g.mu.Unlock()
+	return true
+}
+
 func (g *phaseGuard) armConnectLocked(dur time.Duration, kind string) {
 	g.cancelTimerLocked()
 	g.connectDeadline = monoNowNS() + int64(dur)
@@ -151,9 +201,12 @@ func (g *phaseGuard) armConnectLocked(dur time.Duration, kind string) {
 			return
 		}
 		g.handle = nil
+		g.connecting = false
 		g.connectDeadline = 0
 		g.timeoutKind = kind
+		cancels, conns := g.takeDialsLocked()
 		g.mu.Unlock()
+		abortDials(cancels, conns)
 		g.cancel(errConnectTimeout)
 	})
 	if err != nil {
@@ -203,29 +256,35 @@ func (g *phaseGuard) armReadLocked(dur time.Duration) {
 
 func (g *phaseGuard) onGetConn() {
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	if g.closed {
+		g.mu.Unlock()
 		return
 	}
+	g.hop++
 	g.conn = nil
 	g.reading = false
+	g.connecting = true
 	g.connectDeadline = 0
+	cancels, conns := g.takeDialsLocked()
 	if g.cfg.connectDur > 0 {
 		g.armConnectLocked(g.cfg.connectDur, "connect")
 	} else {
 		g.cancelTimerLocked()
 	}
+	g.mu.Unlock()
+	abortDials(cancels, conns)
 }
 
 // onSockConnectStart is called by DialContext after DNS resolution finishes so
 // sock_connect_timeout_ms bounds TCP dial + TLS handshake without capping DNS.
-func (g *phaseGuard) onSockConnectStart() {
+// Stale dials from an already-connected or superseded hop are ignored.
+func (g *phaseGuard) onSockConnectStart(hop uint64) {
 	if g.cfg.sockConnectDur <= 0 {
 		return
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.closed {
+	if g.closed || !g.connecting || hop != g.hop {
 		return
 	}
 	if g.connectDeadline > 0 {
@@ -248,7 +307,10 @@ func (g *phaseGuard) onGotConn(conn net.Conn) {
 		return
 	}
 	g.cancelTimerLocked()
+	g.connecting = false
 	g.connectDeadline = 0
+	g.dialCancels = nil
+	g.dialConns = nil
 	g.conn = pc
 }
 
@@ -274,10 +336,13 @@ func (g *phaseGuard) finish() {
 	g.mu.Lock()
 	g.conn = nil
 	g.reading = false
+	g.connecting = false
 	g.connectDeadline = 0
 	g.closed = true
 	g.cancelTimerLocked()
+	cancels, conns := g.takeDialsLocked()
 	g.mu.Unlock()
+	abortDials(cancels, conns)
 }
 
 func (g *phaseGuard) timeoutErr(outerCtx context.Context) error {

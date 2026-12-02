@@ -58,16 +58,28 @@ func (s *service) client(c caller) *ownerClient {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		dialCtx := ctx
+		guard := phaseGuardFromContext(ctx)
+		var dialHop uint64
+		if guard != nil {
+			var cancelDial context.CancelFunc
+			var ok bool
+			dialCtx, cancelDial, dialHop, ok = guard.beginDial(ctx)
+			if !ok {
+				return nil, errConnectTimeout
+			}
+			defer cancelDial()
+		}
 		host, port, err := net.SplitHostPort(address)
 		if err != nil {
 			return nil, err
 		}
-		addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		addrs, err := net.DefaultResolver.LookupNetIP(dialCtx, "ip", host)
 		if err != nil {
 			return nil, err
 		}
-		if g := phaseGuardFromContext(ctx); g != nil {
-			g.onSockConnectStart()
+		if guard != nil {
+			guard.onSockConnectStart(dialHop)
 		}
 		var refused error
 		for _, addr := range addrs {
@@ -78,8 +90,12 @@ func (s *service) client(c caller) *ownerClient {
 					continue
 				}
 			}
-			conn, err := dialer.DialContext(ctx, network, endpoint.Addr.String())
+			conn, err := dialer.DialContext(dialCtx, network, endpoint.Addr.String())
 			if err == nil {
+				if guard != nil && !guard.attachDialConn(dialHop, conn) {
+					_ = conn.Close()
+					return nil, errConnectTimeout
+				}
 				return &phaseConn{Conn: conn}, nil
 			}
 			refused = err
@@ -92,6 +108,16 @@ func (s *service) client(c caller) *ownerClient {
 	http1Transport := transport.Clone()
 	http1Transport.ForceAttemptHTTP2 = false
 	http1Transport.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+	var http1Only http.Protocols
+	http1Only.SetHTTP1(true)
+	http1Transport.Protocols = &http1Only
+	if http1Transport.TLSClientConfig != nil {
+		tlsCfg := http1Transport.TLSClientConfig.Clone()
+		tlsCfg.NextProtos = []string{"http/1.1"}
+		http1Transport.TLSClientConfig = tlsCfg
+	} else {
+		http1Transport.TLSClientConfig = &tls.Config{NextProtos: []string{"http/1.1"}}
+	}
 	oc := &ownerClient{
 		http:           &http.Client{Transport: transport},
 		transport:      transport,
@@ -171,6 +197,9 @@ func (s *service) request(c caller, session int32, args []any) {
 			}
 		}
 		data, err := io.ReadAll(respBody)
+		if guard != nil {
+			guard.finish()
+		}
 		if err != nil {
 			if guard != nil {
 				if timeoutErr := guard.timeoutErr(ctx); timeoutErr != nil {

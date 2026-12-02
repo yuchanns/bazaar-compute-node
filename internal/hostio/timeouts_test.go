@@ -6,6 +6,8 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha1"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -16,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -365,25 +368,35 @@ bcn.start({
 }
 
 func TestConnectTimeoutCoversStalledTLSHandshakeForHTTPAndWebSocket(t *testing.T) {
-	// Raw TCP listener that accepts immediately and never responds to TLS ClientHello.
+	// Raw TCP listener that accepts immediately, reads the TLS ClientHello, and
+	// never responds; tracks open peer connections to verify timeout closes them.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer ln.Close()
 
+	var accepted, closed atomic.Int32
 	go func() {
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
 				return
 			}
+			accepted.Add(1)
 			go func(c net.Conn) {
-				defer c.Close()
+				defer func() {
+					_ = c.Close()
+					closed.Add(1)
+				}()
 				buf := make([]byte, 512)
 				_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
-				_, _ = c.Read(buf)
-				time.Sleep(1 * time.Second)
+				// Drain ClientHello, then block reading until client closes the socket.
+				for {
+					if _, err := c.Read(buf); err != nil {
+						return
+					}
+				}
 			}(conn)
 		}
 	}()
@@ -391,6 +404,7 @@ func TestConnectTimeoutCoversStalledTLSHandshakeForHTTPAndWebSocket(t *testing.T
 	const script = `
 local bcn = require "bcn"
 local http = require "bcn.http"
+local attachments = require "bcn.attachments"
 local websocket = require "bcn.websocket"
 
 bcn.start({
@@ -421,30 +435,75 @@ bcn.start({
 		end
 		return false, type(res) == "table" and res.code or "", tostring(res), elapsed
 	end,
+	dl = function(url, id, connect_ms, total_ms)
+		local t0 = bcn.monotonic_ms()
+		local ok, res = pcall(attachments.download, {
+			url = url,
+			attachment_id = id,
+			name = "a.bin",
+			media_type = "application/octet-stream",
+			connect_timeout_ms = connect_ms,
+			timeout_ms = total_ms,
+		})
+		local elapsed = bcn.monotonic_ms() - t0
+		if ok then
+			return true, "", "", elapsed
+		end
+		return false, type(res) == "table" and res.code or "", tostring(res), elapsed
+	end,
+	up = function(url, path, connect_ms, total_ms)
+		local t0 = bcn.monotonic_ms()
+		local ok, res = pcall(attachments.upload, {
+			url = url,
+			path = path,
+			connect_timeout_ms = connect_ms,
+			timeout_ms = total_ms,
+		})
+		local elapsed = bcn.monotonic_ms() - t0
+		if ok then
+			return true, "", "", elapsed
+		end
+		return false, type(res) == "table" and res.code or "", tostring(res), elapsed
+	end,
 })
 `
-	_, addr, call := startHostIOTestPlugin(t, script)
-
-	res, err := call(addr, "https_get", "https://"+ln.Addr().String()+"/", int64(50), int64(400))
-	if err != nil {
+	workspace, addr, call := startHostIOTestPlugin(t, script)
+	if err := os.WriteFile(filepath.Join(workspace, "up.txt"), []byte("payload"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if res[0] != false || res[1] != CodeTimeout || !strings.Contains(res[2].(string), "connect timed out after 50ms") {
-		t.Fatalf("https stalled TLS = %v, want connect timeout", res)
+
+	checks := []struct {
+		name string
+		args []any
+	}{
+		{"https_get", []any{"https_get", "https://" + ln.Addr().String() + "/", int64(50), int64(400)}},
+		{"wss_dial", []any{"wss_dial", "wss://" + ln.Addr().String() + "/", int64(50), int64(400)}},
+		{"dl", []any{"dl", "https://" + ln.Addr().String() + "/", "01a23700-0000-7000-8000-000000000031", int64(50), int64(400)}},
+		{"up", []any{"up", "https://" + ln.Addr().String() + "/", "up.txt", int64(50), int64(400)}},
 	}
-	if elapsed := res[3].(int64); elapsed >= 300 {
-		t.Fatalf("https stalled TLS elapsed %dms, wanted < 300ms (connect budget 50ms)", elapsed)
+	for _, tc := range checks {
+		res, err := call(addr, tc.args...)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if res[0] != false || res[1] != CodeTimeout || !strings.Contains(res[2].(string), "connect timed out after 50ms") {
+			t.Fatalf("%s stalled TLS = %v, want connect timeout", tc.name, res)
+		}
+		if elapsed := res[3].(int64); elapsed >= 300 {
+			t.Fatalf("%s stalled TLS elapsed %dms, wanted < 300ms (connect budget 50ms)", tc.name, elapsed)
+		}
 	}
 
-	res, err = call(addr, "wss_dial", "wss://"+ln.Addr().String()+"/", int64(50), int64(400))
-	if err != nil {
-		t.Fatal(err)
+	// Verify all 4 underlying stalled TLS sockets closed promptly (not left open for 10s).
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if accepted.Load() == 4 && closed.Load() == 4 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	if res[0] != false || res[1] != CodeTimeout || !strings.Contains(res[2].(string), "connect timed out after 50ms") {
-		t.Fatalf("wss stalled TLS = %v, want connect timeout", res)
-	}
-	if elapsed := res[3].(int64); elapsed >= 300 {
-		t.Fatalf("wss stalled TLS elapsed %dms, wanted < 300ms (connect budget 50ms)", elapsed)
+	if accepted.Load() != 4 || closed.Load() != 4 {
+		t.Fatalf("stalled TLS sockets: accepted=%d closed=%d, want 4/4 closed", accepted.Load(), closed.Load())
 	}
 }
 
@@ -761,5 +820,118 @@ bcn.start({
 	}
 	if elapsed := res[3].(int64); elapsed >= 300 {
 		t.Fatalf("https sock_connect elapsed %dms, want < 300ms", elapsed)
+	}
+}
+
+func TestHTTP2CapableTLSServerNegotiatesHTTP1WhenReadTimeoutSet(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, _ := w.(http.Flusher)
+		w.Header().Set("X-Proto", r.Proto)
+		w.WriteHeader(http.StatusOK)
+		if r.URL.Path == "/stream" {
+			for i := 0; i < 5; i++ {
+				_, _ = io.WriteString(w, "ab")
+				if flusher != nil {
+					flusher.Flush()
+				}
+				if i < 4 {
+					time.Sleep(30 * time.Millisecond)
+				}
+			}
+			return
+		}
+		_, _ = io.WriteString(w, r.Proto)
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+
+	// Trust the test TLS certificate on DefaultTransport for this test only.
+	defaultTr := http.DefaultTransport.(*http.Transport)
+	origTLS := defaultTr.TLSClientConfig
+	pool := x509.NewCertPool()
+	pool.AddCert(server.Certificate())
+	defaultTr.TLSClientConfig = &tls.Config{RootCAs: pool}
+	t.Cleanup(func() { defaultTr.TLSClientConfig = origTLS })
+
+	const script = `
+local bcn = require "bcn"
+local http = require "bcn.http"
+
+bcn.start({
+	get = function(url, read_ms)
+		local opts = { method = "GET", url = url }
+		if read_ms and read_ms > 0 then
+			opts.read_timeout_ms = read_ms
+		end
+		local ok, res = pcall(http.request, opts)
+		if ok then
+			return true, res.headers["x-proto"] or "", res.body
+		end
+		return false, type(res) == "table" and res.code or "", tostring(res)
+	end,
+})
+`
+	_, addr, call := startHostIOTestPlugin(t, script)
+
+	// Ordinary request keeps full HTTP/2 negotiation.
+	res, err := call(addr, "get", server.URL+"/h2", int64(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res[0] != true || res[1] != "HTTP/2.0" {
+		t.Fatalf("ordinary https request = %v, want HTTP/2.0", res)
+	}
+
+	// Request with read_timeout_ms negotiates HTTP/1.1 cleanly via ALPN and
+	// completes a 120ms+ stream under an 80ms idle read budget.
+	res, err = call(addr, "get", server.URL+"/stream", int64(80))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res[0] != true || res[1] != "HTTP/1.1" || res[2] != "ababababab" {
+		t.Fatalf("read-bounded https request = %v, want HTTP/1.1 ababababab", res)
+	}
+}
+
+func TestLateDialAfterGotConnDoesNotRestartSockConnectTimer(t *testing.T) {
+	node, err := spacenet.New(spacenet.WithEnv("bcn_supervisor", "off"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close()
+	if err := node.Start(); err != nil {
+		t.Fatal(err)
+	}
+	s := &service{node: node.Runtime()}
+	reqCtx, g, cancel := s.withPhaseGuard(t.Context(), phaseTimeouts{
+		sockConnectMs:  25,
+		sockConnectDur: 25 * time.Millisecond,
+		readMs:         200,
+		readDur:        200 * time.Millisecond,
+	})
+	defer cancel(nil)
+	defer g.finish()
+
+	g.onGetConn()
+	_, dialCancel, hop, ok := g.beginDial(reqCtx)
+	if !ok {
+		t.Fatal("beginDial unexpectedly failed")
+	}
+	defer dialCancel()
+
+	// Request obtains a reused idle connection and starts reading response headers/body.
+	g.onGotConn(nil)
+	g.onWroteRequest()
+
+	// Late redundant dial finishes DNS after GotConn and attempts to start sock_connect.
+	g.onSockConnectStart(hop)
+
+	time.Sleep(60 * time.Millisecond)
+	if err := g.timeoutErr(t.Context()); err != nil {
+		t.Fatalf("stale dial triggered timeout during active read: %v", err)
+	}
+	if reqCtx.Err() != nil {
+		t.Fatalf("stale dial canceled active request context: %v", reqCtx.Err())
 	}
 }
