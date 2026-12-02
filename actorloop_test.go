@@ -1770,9 +1770,7 @@ func TestStartupUnreadRecoveryRetriesAfterTransientDBError(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cfgTOML := fmt.Sprintf(`version = "6"
-
-[[agents]]
+	cfgTOML := fmt.Sprintf(`[[agents]]
 id = %q
 name = "RecoverBot"
 mode = "session"
@@ -1859,9 +1857,7 @@ func TestStartupUnreadRecoveryWakeDBErrorDoesNotPoisonNotified(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cfgTOML := fmt.Sprintf(`version = "6"
-
-[[agents]]
+	cfgTOML := fmt.Sprintf(`[[agents]]
 id = %q
 name = "RecoverWakeBot"
 mode = "session"

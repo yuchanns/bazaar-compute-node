@@ -216,10 +216,21 @@
 
 ### Task 15：bcn-migrate
 
-- `bcn-migrate` 读取 0.3 `config.toml`（`version = "5"`），输出 0.4 配置（`version = "6"`），并把 0.3 的库文件
-  （sqlite 的 `name`，连同 `-wal`、`-shm`）改名为 `node.sqlite3`；0.4 读到 `"5"` 时报错并提示运行
-  `bcn-migrate`。
-- 验收：转换本机 0.3 配置的副本，0.4 以转换结果启动并打开原库文件。
+- `bcn-migrate --home <dir>` 将配置 v1–v5 转成 v6；无 `version` 按 v1 处理。字段映射以
+  `legacy/contrib/config-versions` 为准，v1 先读取旧 `node_state.workspace_id`，保持原工作区身份。
+- 命令层按顺序注册各版配置，通过 `1→2→3→4→5→6→finish` 的相邻转换推进。各版本保留自己的
+  结构体；未来追加 V7 及 V6→V7 转换即可，V6 类型继续留在原处。
+- 配置只迁移现有 codex、claudecode、antigravity 与 telegram、lark、wecom 的设置，以及 logging、
+  starlink、SQLite 文件名；V5→V6 读取 `enabled[].config`。字节大小使用 `go-humanize`。
+- SQL 复用 `v0.2.3` 已发布的 32 版 SQLite 语句，并接续 0.3 messages v2 的编辑索引变更；
+  读取历史账本决定起点，在事务中执行未执行的版本，保留原账本。v18 时间重排与 v27 多别名 DM 合并
+  按实际未读消息计算游标，避免迁移越过未读消息。
+- 停止旧节点后运行；先转换配置并保留身份，checkpoint 后把旧库改名为 `node.sqlite3`，保存 v6 配置，
+  再执行 SQL 事务。配置文件写入复用命令层公共写入函数；0.4 读取 v1–v5 时提示运行 `bcn-migrate`。
+- 配置版本只属于命令层：文件源读取时检查并剥离版本，保存时补上。核心库只使用当前配置类型，
+  不识别配置版本，也不负责升级。
+- 验收：配置 v1–v6、六个 provider 配置、历史数据库代表版本、已有 0.3 账本、WAL 数据、
+  消息搜索、工作区身份、两类未读游标、各中间版本接续与重复执行。使用临时目录，复用现有 CI 的共享 test action。
 
 ### Task 16：其余插件
 

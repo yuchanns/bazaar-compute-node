@@ -11,12 +11,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
-	"uuid"
 
 	"github.com/BurntSushi/toml"
 	"github.com/gofrs/flock"
 
+	"github.com/yuchanns/bazaar-compute-node/cmd/internal/configwrite"
 	"github.com/yuchanns/bazaar-compute-node/internal/config"
 )
 
@@ -47,8 +46,8 @@ func versioned(data []byte) ([]byte, error) {
 			return nil, fmt.Errorf("config: %w", err)
 		}
 		return buf.Bytes(), nil
-	case "5":
-		return nil, errors.New("config: this is a 0.3 configuration; run bcn-migrate to convert it")
+	case "1", "2", "3", "4", "5":
+		return nil, fmt.Errorf("config: this is a v%s configuration; run bcn-migrate to convert it", doc["version"])
 	}
 	return nil, fmt.Errorf("config: unsupported version %v", doc["version"])
 }
@@ -58,7 +57,8 @@ func revision(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// Load reads the file; a missing file is no configuration.
+// Load validates the file format and gives the core an unversioned document.
+// The revision still describes the original bytes on disk.
 func (f File) Load(context.Context) ([]byte, string, error) {
 	data, err := os.ReadFile(f.Path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -67,10 +67,22 @@ func (f File) Load(context.Context) ([]byte, string, error) {
 	if err != nil {
 		return nil, "", fmt.Errorf("cannot read %s: %w", f.Path, err)
 	}
+	var doc map[string]any
+	if _, err := toml.Decode(string(data), &doc); err != nil {
+		return nil, "", err
+	}
+	if doc["version"] == nil && len(bytes.TrimSpace(data)) > 0 {
+		return nil, "", errors.New("config: this is a v1 configuration; run bcn-migrate to convert it")
+	}
 	if _, err := versioned(data); err != nil {
 		return nil, "", err
 	}
-	return data, revision(data), nil
+	delete(doc, "version")
+	var buf bytes.Buffer
+	if err := toml.NewEncoder(&buf).Encode(doc); err != nil {
+		return nil, "", err
+	}
+	return buf.Bytes(), revision(data), nil
 }
 
 // Save replaces the file under its lock when it still has revision expected: the new
@@ -99,31 +111,8 @@ func (f File) Save(_ context.Context, data []byte, expected string) (string, err
 	case revision(current) != expected:
 		return "", config.ErrConflict
 	}
-	temporary := filepath.Join(filepath.Dir(f.Path), "."+filepath.Base(f.Path)+"."+uuid.NewV7().String()+".tmp")
-	defer os.Remove(temporary)
-	out, err := os.OpenFile(temporary, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
+	if err := configwrite.Write(f.Path, data); err != nil {
 		return "", fmt.Errorf("cannot write %s: %w", f.Path, err)
-	}
-	if _, err := out.Write(data); err != nil {
-		out.Close()
-		return "", fmt.Errorf("cannot write %s: %w", f.Path, err)
-	}
-	if err := out.Sync(); err != nil {
-		out.Close()
-		return "", fmt.Errorf("cannot write %s: %w", f.Path, err)
-	}
-	if err := out.Close(); err != nil {
-		return "", fmt.Errorf("cannot write %s: %w", f.Path, err)
-	}
-	if err := os.Rename(temporary, f.Path); err != nil {
-		return "", fmt.Errorf("cannot write %s: %w", f.Path, err)
-	}
-	if runtime.GOOS != "windows" {
-		if dir, err := os.Open(filepath.Dir(f.Path)); err == nil {
-			dir.Sync()
-			dir.Close()
-		}
 	}
 	return revision(data), nil
 }
