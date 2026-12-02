@@ -17,18 +17,18 @@ func TestSaveChecksTheRevision(t *testing.T) {
 	if err != nil || data != nil || revision != "" {
 		t.Fatalf("missing file = %q %q %v", data, revision, err)
 	}
-	first, err := f.Save(t.Context(), []byte("version = \"6\"\n"), "")
+	first, err := f.Save(t.Context(), []byte("[logging]\nlevel = \"info\"\n"), "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.Save(t.Context(), []byte("version = \"6\"\n# stale\n"), ""); !errors.Is(err, config.ErrConflict) {
+	if _, err := f.Save(t.Context(), []byte("[logging]\nlevel = \"warning\"\n"), ""); !errors.Is(err, config.ErrConflict) {
 		t.Fatalf("stale save: %v", err)
 	}
-	if _, err := f.Save(t.Context(), []byte("version = \"6\"\n# edited\n"), first); err != nil {
+	if _, err := f.Save(t.Context(), []byte("[logging]\nlevel = \"debug\"\n"), first); err != nil {
 		t.Fatal(err)
 	}
 	data, revision, _ = f.Load(t.Context())
-	if string(data) != "version = \"6\"\n# edited\n" || revision == first {
+	if !bytes.Contains(data, []byte(`level = "debug"`)) || bytes.Contains(data, []byte("version")) || revision == first {
 		t.Fatalf("after save %q %q", data, revision)
 	}
 	if info, _ := os.Stat(f.Path); info.Mode().Perm() != 0o600 && os.PathSeparator == '/' {
@@ -41,12 +41,22 @@ func TestVersions(t *testing.T) {
 	if _, err := f.Save(t.Context(), []byte("[logging]\nlevel = \"info\"\n"), ""); err != nil {
 		t.Fatal(err)
 	}
-	data, _, err := f.Load(t.Context())
+	data, err := os.ReadFile(f.Path)
 	if err != nil || !bytes.Contains(data, []byte(`version = "6"`)) {
 		t.Fatalf("stamped %q %v", data, err)
 	}
-	os.WriteFile(f.Path, []byte("version = \"5\"\n"), 0o600)
-	if _, _, err := f.Load(t.Context()); err == nil || !strings.Contains(err.Error(), "bcn-migrate") {
-		t.Fatalf("0.3 config: %v", err)
+	data, _, err = f.Load(t.Context())
+	if err != nil || bytes.Contains(data, []byte("version")) {
+		t.Fatalf("core received file version: %q %v", data, err)
+	}
+	for _, data := range []string{
+		"[node]\n", "version = \"1\"\n", "version = \"2\"\n", "version = \"3\"\n", "version = \"4\"\n", "version = \"5\"\n",
+	} {
+		if err := os.WriteFile(f.Path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := f.Load(t.Context()); err == nil || !strings.Contains(err.Error(), "bcn-migrate") {
+			t.Fatalf("legacy config %q: %v", data, err)
+		}
 	}
 }

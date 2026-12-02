@@ -294,9 +294,7 @@ bcn.start({
 		}
 	}
 
-	cfg := fmt.Sprintf(`version = "6"
-
-[starlink]
+	cfg := fmt.Sprintf(`[starlink]
 kind = "starlink"
 server = %q
 token_env = "BCN_TEST_STARLINK_TOKEN"
@@ -482,9 +480,7 @@ func TestConversationRemoteWorksWhileAgentRunsAndAfterAgentRemoved(t *testing.T)
 	store, dialect := dbtest.Open(t, dbtest.Schemas{SQLite: v03SQLite, Postgres: v03Postgres, MySQL: v03MySQL})
 
 	agentID := "agent-conv-1"
-	cfg := fmt.Sprintf(`version = "6"
-
-[[agents]]
+	cfg := fmt.Sprintf(`[[agents]]
 id = %q
 name = "Kana"
 mode = "session"
@@ -703,9 +699,7 @@ bcn.start({
 }
 
 func TestStarlinkStartFailureDoesNotCrashNode(t *testing.T) {
-	cfg := `version = "6"
-
-[starlink]
+	cfg := `[starlink]
 kind = "missing-starlink"
 server = "http://127.0.0.1:1"
 token = "unused"

@@ -963,9 +963,7 @@ func TestStartupAttachmentReconciliationMultiScope(t *testing.T) {
 	seedReady(dbAlpha, alphaAtt, alphaFile, "alpha")
 	seedReady(dbBeta, betaAtt, betaFile, "beta")
 
-	cfgTOML := fmt.Sprintf(`version = "6"
-
-[[agents]]
+	cfgTOML := fmt.Sprintf(`[[agents]]
 id = %q
 name = "ReconcileBot"
 mode = "session"

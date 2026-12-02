@@ -5,9 +5,7 @@ import (
 	"testing"
 )
 
-const sample = `version = "6"
-
-[logging]
+const sample = `[logging]
 level = "debug"
 
 [[agents]]
@@ -35,7 +33,7 @@ func TestParseKeepsOtherSectionsAndRoundTrips(t *testing.T) {
 		t.Fatal(err)
 	}
 	again, err := Parse(encoded)
-	if err != nil || again.Agents[0].Name != "kana" || again.Section("logging").(map[string]any)["level"] != "debug" || again.Section("version") != "6" {
+	if err != nil || again.Agents[0].Name != "kana" || again.Section("logging").(map[string]any)["level"] != "debug" {
 		t.Fatalf("round trip %+v %v\n%s", again, err, encoded)
 	}
 }

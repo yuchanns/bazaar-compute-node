@@ -310,9 +310,7 @@ func TestDefaultHomeUsesUserHomeDirAndInjectsBCC(t *testing.T) {
 	storeDB, dialect := dbtest.Open(t, dbtest.Schemas{SQLite: v03SQLite, Postgres: v03Postgres, MySQL: v03MySQL})
 	agentID := uuid.NewV7().String()
 	wantWS := filepath.Join(wantHome, "workspaces", agentID)
-	cfgTOML := fmt.Sprintf(`version = "6"
-
-[[agents]]
+	cfgTOML := fmt.Sprintf(`[[agents]]
 id = %q
 name = "DefaultHomeBot"
 mode = "session"
