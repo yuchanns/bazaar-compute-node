@@ -28,8 +28,33 @@ type File struct {
 	Path string
 }
 
-// versioned refuses a document of another version and stamps one without a version.
-func versioned(data []byte) ([]byte, error) {
+// checkLoadedVersion validates a document read from disk; a non-empty file without
+// a version is treated as v1 (matching 0.3) and requires bcn-migrate.
+func checkLoadedVersion(data []byte) error {
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil
+	}
+	doc := map[string]any{}
+	if _, err := toml.Decode(string(data), &doc); err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
+	if len(doc) == 0 {
+		return nil
+	}
+	switch doc["version"] {
+	case Version:
+		return nil
+	case nil:
+		return errors.New("config: this is a v1 configuration; run bcn-migrate to convert it")
+	case "1", "2", "3", "4", "5":
+		return fmt.Errorf("config: this is a v%s configuration; run bcn-migrate to convert it", doc["version"])
+	}
+	return fmt.Errorf("config: unsupported version %v", doc["version"])
+}
+
+// stampVersion refuses a document of another version and stamps a newly encoded
+// unversioned document with the current version before saving.
+func stampVersion(data []byte) ([]byte, error) {
 	if len(bytes.TrimSpace(data)) == 0 {
 		return data, nil
 	}
@@ -41,11 +66,6 @@ func versioned(data []byte) ([]byte, error) {
 	case Version:
 		return data, nil
 	case nil:
-		for _, legacy := range []string{"node", "runtime", "channel", "agent", "contribs", "contrib_indexes"} {
-			if _, ok := doc[legacy]; ok {
-				return nil, fmt.Errorf("config: this is a legacy configuration; run bcn-migrate to convert it")
-			}
-		}
 		doc["version"] = Version
 		var buf bytes.Buffer
 		if err := toml.NewEncoder(&buf).Encode(doc); err != nil {
@@ -72,7 +92,7 @@ func (f File) Load(context.Context) ([]byte, string, error) {
 	if err != nil {
 		return nil, "", fmt.Errorf("cannot read %s: %w", f.Path, err)
 	}
-	if _, err := versioned(data); err != nil {
+	if err := checkLoadedVersion(data); err != nil {
 		return nil, "", err
 	}
 	return data, revision(data), nil
@@ -81,7 +101,7 @@ func (f File) Load(context.Context) ([]byte, string, error) {
 // Save replaces the file under its lock when it still has revision expected: the new
 // content goes to a temporary file that is synced and renamed over it.
 func (f File) Save(_ context.Context, data []byte, expected string) (string, error) {
-	data, err := versioned(data)
+	data, err := stampVersion(data)
 	if err != nil {
 		return "", err
 	}

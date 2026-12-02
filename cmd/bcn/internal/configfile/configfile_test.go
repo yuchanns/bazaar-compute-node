@@ -51,9 +51,19 @@ func TestVersions(t *testing.T) {
 			t.Fatalf("v%s config: %v", oldVer, err)
 		}
 	}
-	os.WriteFile(f.Path, []byte("[node]\nchannel = \"telegram\"\nruntime = \"codex\"\n"), 0o600)
-	if _, _, err := f.Load(t.Context()); err == nil || !strings.Contains(err.Error(), "bcn-migrate") {
-		t.Fatalf("versionless legacy v1 config: %v", err)
+	for _, versionless := range []string{
+		"[node]\nchannel = \"telegram\"\nruntime = \"codex\"\n",
+		"[logging]\nlevel = \"info\"\n",
+		"[[agents]]\nid = \"a1\"\n",
+	} {
+		os.WriteFile(f.Path, []byte(versionless), 0o600)
+		if _, _, err := f.Load(t.Context()); err == nil || !strings.Contains(err.Error(), "v1") || !strings.Contains(err.Error(), "bcn-migrate") {
+			t.Fatalf("versionless config %q: %v", versionless, err)
+		}
+	}
+	os.WriteFile(f.Path, []byte("# comment only\n"), 0o600)
+	if _, _, err := f.Load(t.Context()); err != nil {
+		t.Fatalf("comment-only config: %v", err)
 	}
 	os.WriteFile(f.Path, []byte("version = \"99\"\n"), 0o600)
 	if _, _, err := f.Load(t.Context()); err == nil || !strings.Contains(err.Error(), "unsupported version") {

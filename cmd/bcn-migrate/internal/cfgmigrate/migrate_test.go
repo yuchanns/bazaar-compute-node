@@ -282,51 +282,34 @@ kind = "antigravity"
 	}
 }
 
-func TestVersionlessCurrentV6PreservedAndAmbiguousRejected(t *testing.T) {
-	versionlessV6 := `
-[logging]
-level = "info"
-
-[[agents]]
-id = "ag-1"
-name = "alpha"
-mode = "session"
-sandbox = "workspace-write"
-idle_timeout = 30.0
-
-[[agents.channel]]
-kind = "telegram"
-token_env = "BCN_TELEGRAM_BOT_TOKEN"
-
-[[agents.harness]]
-kind = "codex"
-`
-	res, err := Migrate(context.Background(), []byte(versionlessV6), Options{})
-	if err != nil {
-		t.Fatalf("Migrate(versionless v6) err = %v", err)
-	}
-	if res.Changed || res.FromVersion != "6" || res.ToVersion != "6" {
-		t.Fatalf("versionless v6 should be preserved unchanged, got %+v", res)
-	}
-	cfg, err := config.Parse(res.Data)
-	if err != nil || len(cfg.Agents) != 1 || cfg.Agents[0].ID != "ag-1" {
-		t.Fatalf("versionless v6 agents lost: cfg=%+v err=%v", cfg, err)
-	}
-
+func TestVersionlessTreatedAsV1AndRejectsNewerSections(t *testing.T) {
+	// Empty / comment-only files remain a no-op.
 	commentOnly := "# nothing configured yet\n"
-	res, err = Migrate(context.Background(), []byte(commentOnly), Options{})
+	res, err := Migrate(context.Background(), []byte(commentOnly), Options{})
 	if err != nil || res.Changed || string(res.Data) != commentOnly {
 		t.Fatalf("comment-only config = %+v err=%v", res, err)
 	}
 
+	// Non-empty versionless file is treated as v1 (matching 0.3 payload.get("version", "1")).
+	v1Versionless := `
+[node]
+channel = "telegram"
+runtime = "codex"
+`
+	res, err = Migrate(context.Background(), []byte(v1Versionless), Options{})
+	if err != nil || !res.Changed || res.FromVersion != "1" || res.ToVersion != "6" {
+		t.Fatalf("versionless v1 = %+v err=%v", res, err)
+	}
+
+	// Newer-format sections without version are not silently wiped by v1->v2.
 	for name, bad := range map[string]string{
-		"mixed v1 and v6":     "[node]\nstorage = \"sqlite\"\n[[agents]]\nid = \"a1\"\n",
-		"versionless v2":      "[[agent]]\nid = \"a1\"\n",
-		"versionless v5":      "[[contribs]]\npackage = \"bazaar-contrib-sqlite\"\n",
-		"versionless unknown": "[custom]\nfoo = \"bar\"\n",
+		"versionless v6 agents": "[[agents]]\nid = \"a1\"\n",
+		"versionless starlink":  "[starlink]\nkind = \"starlink\"\n",
+		"versionless v2":        "[[agent]]\nid = \"a1\"\n",
+		"versionless v5":        "[[contribs]]\npackage = \"bazaar-contrib-sqlite\"\n",
 	} {
 		if _, err := Migrate(context.Background(), []byte(bad), Options{}); err == nil {
-			t.Errorf("%s: expected error for ambiguous versionless config, got nil", name)
+			t.Errorf("%s: expected error when newer section appears without version, got nil", name)
 		}
 	}
 }

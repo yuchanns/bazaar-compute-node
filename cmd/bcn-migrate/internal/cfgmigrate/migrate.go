@@ -163,29 +163,9 @@ func detectVersion(doc map[string]any) (string, error) {
 		if len(doc) == 0 {
 			return TargetVersion, nil
 		}
-		var hasV1, hasV6, hasOtherLegacy, hasUnknown bool
-		for k := range doc {
-			switch k {
-			case "node", "runtime", "channel":
-				hasV1 = true
-			case "agents", "starlink", "logging":
-				hasV6 = true
-			case "agent", "contribs", "contrib_indexes":
-				hasOtherLegacy = true
-			default:
-				hasUnknown = true
-			}
-		}
-		switch {
-		case hasV1 && !hasV6 && !hasOtherLegacy && !hasUnknown:
-			// Unambiguous 0.1/v1 document (which omitted version and only allowed node/runtime/channel).
-			return "1", nil
-		case !hasV1 && !hasOtherLegacy && hasV6:
-			// Versionless 0.4/v6 document (explicitly accepted by cmd/bcn/internal/configfile).
-			return TargetVersion, nil
-		default:
-			return "", errors.New("config: missing version; cannot determine whether this is a legacy or v6 configuration (specify version explicitly)")
-		}
+		// Match 0.3 converters.py (payload.get("version", "1")): any non-empty
+		// document without a version is treated as v1.
+		return "1", nil
 	}
 	v, ok := raw.(string)
 	if !ok {
@@ -200,6 +180,11 @@ func detectVersion(doc map[string]any) (string, error) {
 }
 
 func v1ToV2(ctx context.Context, payload map[string]any, opts Options) (map[string]any, error) {
+	for _, newer := range []string{"agents", "starlink", "agent", "contribs"} {
+		if _, exists := payload[newer]; exists {
+			return nil, fmt.Errorf("unexpected top-level section %q in v1 configuration; specify the document version explicitly", newer)
+		}
+	}
 	nodeTbl, err := optionalTable(payload, "node", "[node]")
 	if err != nil {
 		return nil, err
