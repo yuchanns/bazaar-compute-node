@@ -55,7 +55,9 @@ func newBenchLuaState(b *testing.B) (*moelua.State, moelua.Value, moelua.Value) 
 //  3. LegacyLuaEncodePackDecode (pre-#226): Lua json.encode -> PackGoValues -> UnpackGoValues -> UnmarshalJSONAny -> json.Marshal
 func BenchmarkAuditPublish(b *testing.B) {
 	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
-	svc := &service{logger: discard, runID: "bench-run"}
+	tm := runtime.NewTimerManager(nil)
+	b.Cleanup(tm.Close)
+	svc := &service{logger: discard, runID: "bench-run", timer: tm}
 
 	b.Run("DirectToGo", func(b *testing.B) {
 		s, ctxVal, payloadVal := newBenchLuaState(b)

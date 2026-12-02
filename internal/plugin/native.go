@@ -168,9 +168,5 @@ func (n *native) Close(*runtime.Actor) {
 // map[any]any, which SpaceNet packs once their keys are strings, while preserving
 // lualib.NullToken across the Go↔Lua transport boundary.
 func packable(values []any) []any {
-	out := make([]any, len(values))
-	for i, v := range values {
-		out[i] = lualib.PackableValue(v)
-	}
-	return out
+	return lualib.PackableValues(values)
 }

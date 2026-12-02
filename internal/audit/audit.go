@@ -67,6 +67,7 @@ type service struct {
 	logger      *slog.Logger
 	runID       string
 	sequence    int64
+	timer       *runtime.TimerManager
 	subscribers map[uint32]subMode
 }
 
@@ -82,6 +83,7 @@ func Contrib(logger *slog.Logger) *contrib.Contrib {
 
 func (s *service) Init(actor *runtime.Actor, _ string) error {
 	s.runID = uuid.NewV7().String()
+	s.timer = actor.Node().Timer()
 	s.subscribers = map[uint32]subMode{}
 	actor.Node().SetExt(extKey, &Audit{node: actor.Node(), handle: actor.Handle()})
 	actor.Node().Command(actor, "REG", ".audit")
@@ -162,7 +164,7 @@ func (s *service) publish(actor *runtime.Actor, ev Event) {
 		"event_name":     ev.Name,
 		"occurred_at_ms": occurred,
 		"observed_at_ms": observed,
-		"monotonic_ns":   actor.Node().Timer().HPC(),
+		"monotonic_ns":   s.timer.HPC(),
 		"context":        ctx,
 		"payload":        ev.Payload,
 		"level":          "info",
