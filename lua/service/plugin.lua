@@ -1,0 +1,134 @@
+-- One plugin instance. The package's code runs in an environment of its own that holds
+-- the safe part of Lua, the plugin template and the host modules its grant allows;
+-- the node's own services and libraries stay out of reach.
+local bcn = require "bcn"
+local sandbox = require "bcn.sandbox"
+
+local id = ...
+local spec = sandbox.spec(id)
+
+local template = {
+	audit = { publish = bcn.audit.publish },
+	instance = { plugin = spec.plugin, kind = spec.kind, id = spec.id, agent = spec.agent, workspace = spec.workspace },
+}
+-- the plugin replaces template.quit; a quit message runs whichever is there now
+template.quit = bcn.quit
+bcn.quit = function()
+	return template.quit()
+end
+for _, name in ipairs {
+	"start", "fork", "wait", "wakeup", "queue", "sleep", "timeout",
+	"json", "uuid", "now", "sha256", "log", "actor", "self", "exit", "caller",
+} do
+	template[name] = bcn[name]
+end
+
+local function check_message(address, ...)
+	local denied = sandbox.call(id, address, ...)
+	if denied then
+		error(denied, 3)
+	end
+end
+
+function template.call(address, ...)
+	check_message(address, ...)
+	return bcn.call(address, ...)
+end
+
+function template.send(address, ...)
+	check_message(address, ...)
+	return bcn.send(address, ...)
+end
+
+local hosts = {
+	["bcn.process"] = true,
+	["bcn.http"] = true,
+	["bcn.websocket"] = true,
+	["bcn.fs"] = true,
+	["bcn.attachments"] = true,
+}
+
+local function copy(t, names)
+	local out = {}
+	for _, name in ipairs(names) do
+		out[name] = t[name]
+	end
+	return out
+end
+
+local function all(t)
+	local out = {}
+	for k, v in pairs(t) do
+		out[k] = v
+	end
+	return out
+end
+
+local env = {
+	string = all(string),
+	table = all(table),
+	math = all(math),
+	utf8 = all(utf8),
+	coroutine = all(coroutine),
+	os = copy(os, { "time", "clock", "date", "difftime" }),
+}
+for _, name in ipairs {
+	"assert", "error", "ipairs", "next", "pairs", "pcall", "xpcall", "select", "tonumber",
+	"tostring", "type", "rawequal", "rawlen", "rawget", "rawset", "setmetatable", "getmetatable",
+} do
+	env[name] = _G[name]
+end
+env._G = env
+env._VERSION = _VERSION
+function env.print(...)
+	local parts = table.pack(...)
+	for i = 1, parts.n do
+		parts[i] = tostring(parts[i])
+	end
+	bcn.log.info(table.concat(parts, "\t", 1, parts.n))
+end
+
+local function run(path, ...)
+	local src = sandbox.source(id, path)
+	if not src then
+		return nil
+	end
+	local chunk = assert(load(src, "@" .. spec.plugin .. "/" .. path, "t", env))
+	return true, chunk(...)
+end
+
+local loaded = { bcn = template }
+
+function env.require(name)
+	local module = loaded[name]
+	if module ~= nil then
+		return module
+	end
+	if hosts[name] then
+		local denied = sandbox.module(id, name)
+		if denied then
+			error(denied, 2)
+		end
+		module = require(name)
+	else
+		local base = name:gsub("%.", "/")
+		local found
+		found, module = run(base .. ".lua", name)
+		if not found then
+			found, module = run(base .. "/init.lua", name)
+		end
+		if not found then
+			error("module '" .. name .. "' not found in " .. spec.plugin, 2)
+		end
+		if module == nil then
+			module = true
+		end
+	end
+	loaded[name] = module
+	return module
+end
+
+-- strings share one metatable with the node's code; the plugin may use it, not change it
+getmetatable("").__metatable = false
+
+assert(run(spec.main), "main file " .. spec.main .. " not found in " .. spec.plugin)

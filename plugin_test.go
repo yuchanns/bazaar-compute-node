@@ -1,0 +1,529 @@
+package bcn
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"testing/fstest"
+	"time"
+)
+
+const sandboxed = `
+local bcn = require "bcn"
+local helper = require "lib.helper"
+
+bcn.start({
+	echo = function(...)
+		return ...
+	end,
+	reach = function()
+		local found = {}
+		for _, name in ipairs { "os.execute", "io", "debug", "load", "dofile", "loadfile", "package", "collectgarbage" } do
+			local v = _G
+			for part in name:gmatch "[^.]+" do
+				v = v and v[part]
+			end
+			if v ~= nil then
+				found[#found + 1] = name
+			end
+		end
+		for _, name in ipairs { "db", "native", "launch", "newservice", "kill", "register", "getenv", "background" } do
+			if bcn[name] ~= nil then
+				found[#found + 1] = "bcn." .. name
+			end
+		end
+		for _, name in ipairs { "spacenet", "bcn.sandbox", "bcn.core", "missing" } do
+			if pcall(require, name) then
+				found[#found + 1] = "require " .. name
+			end
+		end
+		if getmetatable("") ~= false then
+			found[#found + 1] = "string metatable"
+		end
+		return table.concat(found, ",")
+	end,
+	helper = function()
+		return helper.greet(bcn.instance.agent), bcn.instance.workspace
+	end,
+	host = function(name)
+		local ok, err = pcall(require, name)
+		return ok, tostring(err)
+	end,
+})
+`
+
+func luaPackage(name, revision string) *LuaPlugin {
+	return &LuaPlugin{
+		Manifest: Manifest{Name: name, Version: "1.0.0", Kind: KindChannel, Main: "main.lua"},
+		Files: fstest.MapFS{
+			"main.lua":       {Data: []byte(sandboxed)},
+			"lib/helper.lua": {Data: []byte(`return { greet = function(who) return "hello " .. who end }`)},
+		},
+		Revision: revision,
+	}
+}
+
+type denied struct {
+	*LuaPlugin
+	modules []string
+}
+
+type denyModules []string
+
+func (d denied) Grant(Instance) (Grant, error) { return denyModules(d.modules), nil }
+
+func (d denyModules) Module(name string) error {
+	for _, m := range d {
+		if m == name {
+			return errors.New("not granted: " + name)
+		}
+	}
+	return nil
+}
+func (denyModules) Dial(Endpoint) error       { return nil }
+func (denyModules) Exec(Command) error        { return nil }
+func (denyModules) Read(string) error         { return nil }
+func (denyModules) Call(string, string) error { return nil }
+
+type handlerFunc func(ctx context.Context, command string, args []any) ([]any, error)
+
+func (f handlerFunc) Call(ctx context.Context, command string, args []any) ([]any, error) {
+	return f(ctx, command, args)
+}
+func (handlerFunc) Close() error { return nil }
+
+func pluginNode(t *testing.T, plugins ...Plugin) *Node {
+	t.Helper()
+	node, err := New(WithPlugin(plugins...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(func() { cancel(); _ = node.Close() })
+	go func() { _ = node.Run(ctx) }()
+	waitFor(t, func() bool { _, err := nodeCall(t, node, ".plugins", "stop", "none"); return err == nil })
+	return node
+}
+
+func nodeCall(t *testing.T, node *Node, address string, args ...any) ([]any, error) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	return node.sn.Call(ctx, address, args...)
+}
+
+func startInstance(t *testing.T, node *Node, id, name string) string {
+	t.Helper()
+	res, err := nodeCall(t, node, ".plugins", "start", id, name, "agent-1", "/work/agent-1")
+	if err != nil || res[0] != "ok" {
+		t.Fatalf("start %s = %v %v", name, res, err)
+	}
+	return res[1].(string)
+}
+
+func TestLuaPluginRunsInSandbox(t *testing.T) {
+	node := pluginNode(t, luaPackage("echo", "1"))
+	address := startInstance(t, node, "agent-1/channel:0", "echo")
+	var res []any
+	waitFor(t, func() bool {
+		var err error
+		res, err = nodeCall(t, node, address, "echo", "a", int64(2))
+		return err == nil
+	})
+	if res[0] != "a" || res[1] != int64(2) {
+		t.Fatalf("echo = %v", res)
+	}
+	if res, err := nodeCall(t, node, address, "reach"); err != nil || res[0] != "" {
+		t.Fatalf("sandbox reaches %v %v", res, err)
+	}
+	if res, err := nodeCall(t, node, address, "helper"); err != nil || res[0] != "hello agent-1" || res[1] != "/work/agent-1" {
+		t.Fatalf("helper = %v %v", res, err)
+	}
+}
+
+func TestGrantRefusesHostModule(t *testing.T) {
+	node := pluginNode(t, denied{luaPackage("echo", "1"), []string{"bcn.process"}})
+	address := startInstance(t, node, "agent-1/channel:0", "echo")
+	var res []any
+	waitFor(t, func() bool {
+		var err error
+		res, err = nodeCall(t, node, address, "host", "bcn.process")
+		return err == nil
+	})
+	if res[0] != false || !strings.Contains(res[1].(string), "not granted: bcn.process") {
+		t.Fatalf("require bcn.process = %v", res)
+	}
+}
+
+func TestGoPluginAnswersAndReachesNode(t *testing.T) {
+	native := &GoPlugin{Name: "native", Kind: KindChannel, Revision: "1",
+		New: func(ctx context.Context, instance Instance, peer Peer) (Handler, error) {
+			return handlerFunc(func(ctx context.Context, command string, args []any) ([]any, error) {
+				switch command {
+				case "who":
+					return []any{instance.ID, instance.Agent}, nil
+				case "ping":
+					return peer.Call(ctx, ".bcn", "ping")
+				}
+				return nil, errors.New("unknown " + command)
+			}), nil
+		}}
+	node := pluginNode(t, native)
+	address := startInstance(t, node, "agent-1/channel:0", "native")
+	if res, err := nodeCall(t, node, address, "who"); err != nil || res[0] != "agent-1/channel:0" || res[1] != "agent-1" {
+		t.Fatalf("who = %v %v", res, err)
+	}
+	if res, err := nodeCall(t, node, address, "ping"); err != nil || res[0] != "pong" {
+		t.Fatalf("ping = %v %v", res, err)
+	}
+	if _, err := nodeCall(t, node, address, "nothing"); err == nil {
+		t.Fatal("a failed command answered")
+	}
+}
+
+func TestApplyRestartsChangedPlugins(t *testing.T) {
+	notices := make(chan []any, 4)
+	starter := &GoPlugin{Name: "starter", Kind: KindStarlink, Revision: "1",
+		New: func(ctx context.Context, instance Instance, peer Peer) (Handler, error) {
+			return handlerFunc(func(ctx context.Context, command string, args []any) ([]any, error) {
+				switch command {
+				case "start":
+					return peer.Call(ctx, ".plugins", append([]any{"start"}, args...)...)
+				case "plugin":
+					notices <- args
+				}
+				return nil, nil
+			}), nil
+		}}
+	node := pluginNode(t, starter, luaPackage("echo", "1"), luaPackage("kept", "1"))
+	front := startInstance(t, node, "starlink", "starter")
+	started := func(id, name string) string {
+		res, err := nodeCall(t, node, front, "start", id, name, "agent-1", "/work")
+		if err != nil || res[0] != "ok" {
+			t.Fatalf("start %s = %v %v", name, res, err)
+		}
+		return res[1].(string)
+	}
+	echo, kept := started("a/echo", "echo"), started("a/kept", "kept")
+
+	if err := node.Apply(t.Context(), starter, luaPackage("echo", "2"), luaPackage("kept", "1")); err != nil {
+		t.Fatal(err)
+	}
+	notice := <-notices
+	if notice[0] != "a/echo" || notice[1] == echo {
+		t.Fatalf("notice = %v, old address %s", notice, echo)
+	}
+	waitFor(t, func() bool { _, err := nodeCall(t, node, notice[1].(string), "echo"); return err == nil })
+	if _, err := nodeCall(t, node, kept, "echo"); err != nil {
+		t.Fatalf("an unchanged plugin restarted: %v", err)
+	}
+
+	if err := node.Apply(t.Context(), starter); err != nil {
+		t.Fatal(err)
+	}
+	gone := map[any]any{}
+	for range 2 {
+		n := <-notices
+		gone[n[0]] = len(n) > 1 && n[1] != nil
+	}
+	if gone["a/echo"] != false || gone["a/kept"] != false {
+		t.Fatalf("removed plugins = %v", gone)
+	}
+}
+
+const graceful = `
+local bcn = require "bcn"
+
+local busy, idle = 0, nil
+
+bcn.start({
+	ping = function()
+		return "pong"
+	end,
+	work = function(ms)
+		busy = busy + 1
+		bcn.sleep(ms)
+		busy = busy - 1
+		if busy == 0 and idle then
+			bcn.wakeup(idle)
+		end
+		return "done"
+	end,
+})
+
+-- quit lets the work in hand finish before the service exits
+local quit = bcn.quit
+bcn.quit = function()
+	if busy > 0 then
+		idle = {}
+		bcn.wait(idle)
+	end
+	quit()
+end
+`
+
+func TestApplyLetsQuitFinishBeforeTheSuccessorStarts(t *testing.T) {
+	notices := make(chan []any, 4)
+	closed := make(chan struct{})
+	starter := &GoPlugin{Name: "starter", Kind: KindStarlink, Revision: "1",
+		New: func(ctx context.Context, instance Instance, peer Peer) (Handler, error) {
+			return closer{handlerFunc(func(ctx context.Context, command string, args []any) ([]any, error) {
+				switch command {
+				case "start":
+					return peer.Call(ctx, ".plugins", append([]any{"start"}, args...)...)
+				case "plugin":
+					notices <- args
+				}
+				return nil, nil
+			}), closed}, nil
+		}}
+	slow := func(revision string) *LuaPlugin {
+		return &LuaPlugin{Manifest: Manifest{Name: "slow", Version: "1.0.0", Kind: KindChannel, Main: "main.lua"},
+			Files: fstest.MapFS{"main.lua": {Data: []byte(graceful)}}, Revision: revision}
+	}
+	node := pluginNode(t, starter, slow("1"))
+	front := startInstance(t, node, "starlink", "starter")
+	res, err := nodeCall(t, node, front, "start", "a/slow", "slow", "agent-1", "/work")
+	if err != nil || res[0] != "ok" {
+		t.Fatalf("start = %v %v", res, err)
+	}
+	old := res[1].(string)
+	waitFor(t, func() bool { _, err := nodeCall(t, node, old, "ping"); return err == nil })
+
+	worked := make(chan []any, 1)
+	go func() {
+		res, err := nodeCall(t, node, old, "work", int64(300))
+		if err != nil {
+			res = []any{err.Error()}
+		}
+		worked <- res
+	}()
+	time.Sleep(50 * time.Millisecond)
+	if err := node.Apply(t.Context(), starter, slow("2")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case n := <-notices:
+		t.Fatalf("the successor started while work was in hand: %v", n)
+	case res := <-worked:
+		if res[0] != "done" {
+			t.Fatalf("work = %v", res)
+		}
+	}
+	notice := <-notices
+	if notice[0] != "a/slow" || notice[1] == nil || notice[1] == old {
+		t.Fatalf("notice = %v", notice)
+	}
+
+	if err := node.Apply(t.Context(), slow("2")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a removed Go plugin was not closed")
+	}
+}
+
+type closer struct {
+	handlerFunc
+	closed chan struct{}
+}
+
+func (c closer) Close() error {
+	close(c.closed)
+	return nil
+}
+
+func TestStartFailsWhenThePluginCannotComeUp(t *testing.T) {
+	broken := &LuaPlugin{Manifest: Manifest{Name: "broken", Version: "1.0.0", Kind: KindChannel, Main: "main.lua"},
+		Files: fstest.MapFS{"main.lua": {Data: []byte(`error("no token")`)}}, Revision: "1"}
+	node := pluginNode(t, broken)
+	res, err := nodeCall(t, node, ".plugins", "start", "a/broken", "broken", "agent-1", "/work")
+	if err != nil || res[0] != "error" || !strings.Contains(res[1].(string), "exited while starting") {
+		t.Fatalf("start = %v %v", res, err)
+	}
+}
+
+type allowCalls struct {
+	*LuaPlugin
+	allowed map[string]bool
+}
+
+type callGrant map[string]bool
+
+func (a allowCalls) Grant(Instance) (Grant, error) { return callGrant(a.allowed), nil }
+
+func (callGrant) Module(string) error { return nil }
+func (callGrant) Dial(Endpoint) error { return nil }
+func (callGrant) Exec(Command) error  { return nil }
+func (callGrant) Read(string) error   { return nil }
+func (g callGrant) Call(service, method string) error {
+	if g[service+"."+method] || g[service+".*"] {
+		return nil
+	}
+	return errors.New("not granted: " + service + "." + method)
+}
+
+func TestGrantEnforcesCallAndSend(t *testing.T) {
+	const script = `
+local bcn = require "bcn"
+
+bcn.start({
+	call_ping = function()
+		return bcn.call(".bcn", "ping")
+	end,
+	call_denied = function()
+		local ok, err = pcall(bcn.call, ".config", "agents")
+		return ok, tostring(err)
+	end,
+	send_denied = function()
+		local ok, err = pcall(bcn.send, ".config", "update", "remove", "a")
+		return ok, tostring(err)
+	end,
+	raw_handle_denied = function()
+		local ok, err = pcall(bcn.call, 1, "agents")
+		return ok, tostring(err)
+	end,
+	remote_denied = function()
+		local ok, err = pcall(bcn.call, ".supervisor", "remote", "agent-configuration", "list")
+		return ok, tostring(err)
+	end,
+	own_agent_other_cmd = function()
+		local ok, err = pcall(bcn.call, ".agent." .. bcn.instance.agent, "configure", {})
+		return ok, tostring(err)
+	end,
+	other_agent_inbound = function()
+		local ok, err = pcall(bcn.send, ".agent.agent-2", "inbound", {})
+		return ok, tostring(err)
+	end,
+	own_agent_inbound = function()
+		local ok, err = pcall(bcn.send, ".agent." .. bcn.instance.agent, "inbound", {})
+		return ok, tostring(err)
+	end,
+})
+`
+	pkg := allowCalls{
+		LuaPlugin: &LuaPlugin{
+			Manifest: Manifest{Name: "restricted", Version: "1.0.0", Kind: KindChannel, Main: "main.lua"},
+			Files:    fstest.MapFS{"main.lua": {Data: []byte(script)}},
+			Revision: "1",
+		},
+		allowed: map[string]bool{"bcn.ping": true},
+	}
+	node := pluginNode(t, pkg)
+	address := startInstance(t, node, "agent-1/channel:0", "restricted")
+
+	if res, err := nodeCall(t, node, address, "call_ping"); err != nil || res[0] != "pong" {
+		t.Fatalf("call_ping = %v %v", res, err)
+	}
+	for _, tc := range []struct {
+		cmd  string
+		want string
+	}{
+		{"call_denied", "not granted: config.agents"},
+		{"send_denied", "not granted: config.update"},
+		{"raw_handle_denied", "not granted: :00000001.agents"},
+		{"remote_denied", "not granted: agent-configuration.list"},
+		{"own_agent_other_cmd", "not granted: agent.agent-1.configure"},
+		{"other_agent_inbound", "not granted: agent.agent-2.inbound"},
+	} {
+		res, err := nodeCall(t, node, address, tc.cmd)
+		if err != nil || res[0] != false || !strings.Contains(res[1].(string), tc.want) {
+			t.Fatalf("%s = %v %v, want %q", tc.cmd, res, err, tc.want)
+		}
+	}
+	// Channel callback to its own agent passes sandbox grant check (even if no .agent.agent-1 service is registered).
+	res, err := nodeCall(t, node, address, "own_agent_inbound")
+	if err != nil {
+		t.Fatalf("own_agent_inbound call failed: %v", err)
+	}
+	if res[0] == false && strings.Contains(res[1].(string), "not granted") {
+		t.Fatalf("own_agent_inbound was refused by grant: %v", res)
+	}
+}
+
+func TestRepeatedApplyWhileRemovedInstanceIsQuitting(t *testing.T) {
+	notices := make(chan []any, 8)
+	starter := &GoPlugin{Name: "starter", Kind: KindStarlink, Revision: "1",
+		New: func(ctx context.Context, instance Instance, peer Peer) (Handler, error) {
+			return handlerFunc(func(ctx context.Context, command string, args []any) ([]any, error) {
+				switch command {
+				case "start":
+					return peer.Call(ctx, ".plugins", append([]any{"start"}, args...)...)
+				case "plugin":
+					notices <- args
+				}
+				return nil, nil
+			}), nil
+		}}
+	slow := func(revision string) *LuaPlugin {
+		return &LuaPlugin{Manifest: Manifest{Name: "slow", Version: "1.0.0", Kind: KindChannel, Main: "main.lua"},
+			Files: fstest.MapFS{"main.lua": {Data: []byte(graceful)}}, Revision: revision}
+	}
+	node := pluginNode(t, starter, slow("1"))
+	front := startInstance(t, node, "starlink", "starter")
+	startSlow := func(id string) string {
+		res, err := nodeCall(t, node, front, "start", id, "slow", "agent-1", "/work")
+		if err != nil || res[0] != "ok" {
+			t.Fatalf("start %s = %v %v", id, res, err)
+		}
+		addr := res[1].(string)
+		waitFor(t, func() bool { _, err := nodeCall(t, node, addr, "ping"); return err == nil })
+		return addr
+	}
+
+	// Case 1: two consecutive Apply calls removing slow while it is still quitting.
+	old1 := startSlow("a/slow")
+	worked1 := make(chan []any, 1)
+	go func() {
+		res, err := nodeCall(t, node, old1, "work", int64(250))
+		if err != nil {
+			res = []any{err.Error()}
+		}
+		worked1 <- res
+	}()
+	time.Sleep(50 * time.Millisecond)
+	if err := node.Apply(t.Context(), starter); err != nil {
+		t.Fatal(err)
+	}
+	if err := node.Apply(t.Context(), starter); err != nil {
+		t.Fatal(err)
+	}
+	if res := <-worked1; res[0] != "done" {
+		t.Fatalf("work1 = %v", res)
+	}
+	notice1 := <-notices
+	if notice1[0] != "a/slow" || (len(notice1) > 1 && notice1[1] != nil) {
+		t.Fatalf("notice1 = %v, want stop", notice1)
+	}
+
+	// Case 2: remove slow then re-add rev 2 while it is still quitting -> restarts rev 2 after exit.
+	if err := node.Apply(t.Context(), starter, slow("1")); err != nil {
+		t.Fatal(err)
+	}
+	old2 := startSlow("b/slow")
+	worked2 := make(chan []any, 1)
+	go func() {
+		res, err := nodeCall(t, node, old2, "work", int64(250))
+		if err != nil {
+			res = []any{err.Error()}
+		}
+		worked2 <- res
+	}()
+	time.Sleep(50 * time.Millisecond)
+	if err := node.Apply(t.Context(), starter); err != nil {
+		t.Fatal(err)
+	}
+	if err := node.Apply(t.Context(), starter, slow("2")); err != nil {
+		t.Fatal(err)
+	}
+	if res := <-worked2; res[0] != "done" {
+		t.Fatalf("work2 = %v", res)
+	}
+	notice2 := <-notices
+	if notice2[0] != "b/slow" || len(notice2) < 2 || notice2[1] == nil || notice2[1] == old2 {
+		t.Fatalf("notice2 = %v, want restart from %s", notice2, old2)
+	}
+	waitFor(t, func() bool { _, err := nodeCall(t, node, notice2[1].(string), "ping"); return err == nil })
+}

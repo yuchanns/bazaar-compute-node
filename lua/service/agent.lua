@@ -28,9 +28,6 @@ bcn.start({
 	configure = function(agent)
 		config = agent
 	end,
-	stop = function()
-		bcn.exit()
-	end,
 	owns = function(thread)
 		return db("get_thread", thread) ~= nil
 	end,

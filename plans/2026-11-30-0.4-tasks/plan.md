@@ -107,10 +107,34 @@
 
 ### Task 7：插件宿主与 `.io`
 
-- 插件包格式（清单、权限、入口）、安装与批准命令、沙箱虚拟机按权限装配模板模块。
-- `.io`：子进程（按行读写、进程树终止，Windows 用 Job Object）、HTTP、WebSocket、工作区文件、附件流，
-  时限由 `.timer` 取消 `context`。
-- 验收：测试插件在沙箱中使用各类 I/O，未授权模块不可用，插件服务退出后句柄全部关闭。
+- 核心只接收调用方给出的插件，不负责发现、下载与批准：`bcn.WithPlugin` 接收 `*LuaPlugin`（清单与
+  `fs.FS`）或 `*GoPlugin`（Go 实现，核心包装成原生服务），agent 服务与两者之间的消息相同；
+  `Node.Apply` 替换整个插件集合，已移除插件的实例停止，Revision 或 kind 变化的插件的实例重新启动，
+  并通知启动它的服务新地址。
+- 停止照 ltask 的 quit：`.plugins` call 实例的 `quit`，模板回复后调用 `bcn.quit()`，默认实现即退出；
+  插件以 `local quit = bcn.quit; bcn.quit = function() ...; quit() end` 覆盖它来等待手头的调用、断开
+  连接，不调用原来的 `quit` 就不退出；Go 插件对应 `Handler.Close()`。agent 服务也由 `.supervisor` 以
+  `quit` 停止。`.timer` 的到期与 `.io` 的事件各走注册的独立协议，不占用命令名。旧实例退出
+  之后才启动新实例；Lua 实例照 `skynet.newservice` 经 `.launcher` 启动，`bcn.start` 跑完后才拿到地址。
+- `.plugins` 原生服务按插件名与实例 id 启停实例；Lua 实例运行在独立环境中，只有 Lua 的安全子集、插件
+  模板（`require "bcn"` 去掉 `db`、`native`、`launch` 等节点能力）与宿主模块，包内文件可以 `require`。
+- 执行时鉴权：插件值可选实现 `Granter`，实例启动时调用 `Grant(Instance)` 得到 `Grant`，之后
+  require 宿主模块、建立连接（DNS 解析后的地址，含重定向）、启动进程、读文件、调用节点接口都先问
+  `Grant`；未实现时全部放行，Go 插件不经过 `Grant`。
+- `.io`：子进程（按行读写，Unix 进程组、Windows 挂起启动后加入 Job Object，结束时终止整棵进程树）、
+  HTTP、WebSocket、工作区内读文件、附件下载到工作区与上传，时限由 `.timer` 取消 `context`；句柄归属
+  发起它的实例，实例服务退出时全部关闭。
+- `bcn.WithRemote(service, handler)`：`.ipc` 上的某个服务由嵌入方在 Go 中应答。
+- `cmd/bcn` 负责安装时鉴权与发现，照 MikuTV：GitHub topic `bazaar-compute-plugin`（排除已归档）、
+  按 `owner/repo` 或本地 `plugin.zip` 安装、Release 附件 `plugin.zip`、tag 与清单 version 一致、
+  按 GitHub 记录的 digest 校验；包流式写入磁盘并按 sha256 命名，运行时按需从 zip 读取条目，不整包读入
+  内存；插件名绑定来源，升级不能改变 kind。`plugin.toml` 的 `[permissions]`
+  （network、private_hosts、exec、fs_read、attachments、host_api）按 kind 限定，批准结果以权限
+  hash 记入安装记录，升级新增权限时等待 `bcn plugin approve`；`cmd/bcn` 按已批准权限实现 `Grant`，
+  启动时把已安装插件交给核心，命令改动后经 `.ipc` 的 `plugins.apply` 让运行中的节点 apply。
+- 命令：`bcn plugin search / install / update / remove / list / show / approve`。
+- 验收：测试插件在沙箱中使用各类 I/O，未授权模块与动作被拒绝，插件服务退出后句柄全部关闭；`bcn plugin`
+  对运行中的节点完成安装、待批准升级、批准与移除。
 
 ### Task 8：渠道契约与 telegram 插件
 

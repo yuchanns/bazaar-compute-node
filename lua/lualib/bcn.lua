@@ -233,11 +233,27 @@ function bcn.caller()
 	return callers[coroutine.running()]
 end
 
+-- bcn.quit() is what a quit message runs; it exits. A service that has to finish
+-- something first replaces it, as with ltask.quit:
+--
+--	local quit = bcn.quit
+--	bcn.quit = function() ...; quit() end
+--
+-- one that never calls the quit it replaced does not exit.
+bcn.quit = spacenet.exit
+
 -- bcn.start(commands, init) dispatches each Lua message to commands[name]; a call is
--- answered with the function's return values. init runs once the service is up.
+-- answered with the function's return values. init runs once the service is up; a
+-- quit message is answered, then runs bcn.quit.
 function bcn.start(commands, init)
 	spacenet.start(function()
 		spacenet.dispatch("lua", function(session, source, name, ...)
+			if name == "quit" then
+				if session ~= 0 then
+					spacenet.retpack()
+				end
+				return bcn.quit()
+			end
 			local fn = commands[name]
 			if not fn then
 				error("unknown command " .. tostring(name))

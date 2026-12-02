@@ -5,6 +5,7 @@ import (
 	"context"
 	"embed"
 	"encoding/json/v2"
+	"errors"
 	"io/fs"
 	"log/slog"
 	"maps"
@@ -18,9 +19,11 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/audit"
 	nodeconfig "github.com/yuchanns/bazaar-compute-node/internal/config"
 	"github.com/yuchanns/bazaar-compute-node/internal/db"
+	"github.com/yuchanns/bazaar-compute-node/internal/hostio"
 	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
 	"github.com/yuchanns/bazaar-compute-node/internal/lualib"
 	"github.com/yuchanns/bazaar-compute-node/internal/messages"
+	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
 	"github.com/yuchanns/bazaar-compute-node/internal/timer"
 )
 
@@ -37,6 +40,8 @@ type config struct {
 	background func(job string) []map[string]string
 	source     ConfigSource
 	home       string
+	plugins    []Plugin
+	remotes    map[string]Remote
 }
 
 // ConfigSource is where the node's configuration lives; the embedder decides.
@@ -81,6 +86,76 @@ func WithBackgroundMetadata(sets func(job string) []map[string]string) Option {
 	return func(c *config) { c.background = sets }
 }
 
+// Plugin is a *LuaPlugin or a *GoPlugin, or a value of the embedder's that embeds one;
+// such a value may implement Granter to restrict what the plugin does.
+type Plugin = plugin.Plugin
+
+// LuaPlugin is a plugin written in Lua: its manifest and its files.
+type LuaPlugin = plugin.Lua
+
+// Manifest is what the node needs to run a LuaPlugin.
+type Manifest = plugin.Manifest
+
+// GoPlugin is a plugin implemented in Go; the node talks to it with the messages a
+// LuaPlugin's commands receive.
+type GoPlugin = plugin.Go
+
+// Kind is what a plugin is to an agent: a channel, a harness, or starlink.
+type Kind = plugin.Kind
+
+const (
+	KindChannel  = plugin.Channel
+	KindHarness  = plugin.Harness
+	KindStarlink = plugin.Starlink
+)
+
+// Handler serves one instance of a GoPlugin.
+type Handler = plugin.Handler
+
+// Peer reaches the node's services as one GoPlugin instance.
+type Peer = plugin.Peer
+
+// Instance is one running copy of a plugin.
+type Instance = plugin.Instance
+
+// Granter is implemented by a plugin value that restricts its Lua instances: Grant is
+// asked when an instance starts, and its answer for everything the instance does.
+// Without it a plugin may do anything.
+type Granter = plugin.Granter
+
+// Grant decides, for one instance, each host module, connection, process, file read
+// and node call it asks for.
+type Grant = plugin.Grant
+
+// Endpoint is a connection an instance makes, with the address its host resolved to.
+type Endpoint = plugin.Endpoint
+
+// Command is a process an instance starts.
+type Command = plugin.Command
+
+// Request is one call bcn or bcc makes to the node.
+type Request = ipc.Request
+
+// Remote answers the calls to one service in Go.
+type Remote = ipc.Handler
+
+// WithRemote answers the calls bcn and bcc make to service with handler instead of
+// the node's own services.
+func WithRemote(service string, handler Remote) Option {
+	return func(c *config) {
+		if c.remotes == nil {
+			c.remotes = map[string]Remote{}
+		}
+		c.remotes[service] = handler
+	}
+}
+
+// WithPlugin gives the node plugins to run; the agents name them in their
+// configuration.
+func WithPlugin(plugins ...Plugin) Option {
+	return func(c *config) { c.plugins = append(c.plugins, plugins...) }
+}
+
 // Node is a running Bazaar Compute Node.
 type Node struct {
 	sn *spacenet.Node
@@ -93,6 +168,8 @@ func New(opts ...Option) (*Node, error) {
 		opt(&cfg)
 	}
 	contribs, native := services(cfg.logger, cfg.background)
+	contribs = append(contribs, plugin.Contrib(cfg.plugins), hostio.Contrib())
+	native = append(native, plugin.ServiceName, hostio.ServiceName)
 	if cfg.resolver != nil {
 		contribs = append(contribs, db.Contrib(cfg.resolver, cfg.dialect, messages.Ops))
 		native = append(native, db.ServiceName)
@@ -111,7 +188,7 @@ func New(opts ...Option) (*Node, error) {
 		native, supervisor = append(native, nodeconfig.ServiceName), "on"
 	}
 	if cfg.home != "" {
-		contribs = append(contribs, ipc.Contrib(ipc.Endpoint(cfg.home), route))
+		contribs = append(contribs, ipc.Contrib(ipc.Endpoint(cfg.home), route, cfg.remotes))
 		native = append(native, ipc.ServiceName)
 	}
 	sn, err := spacenet.New(
@@ -182,6 +259,16 @@ func (n *Node) Run(ctx context.Context) error {
 	}
 	<-ctx.Done()
 	return nil
+}
+
+// Apply replaces the node's plugins with plugins: instances of a plugin that is gone
+// stop, and those of a plugin whose Revision or kind changed start again from it.
+func (n *Node) Apply(ctx context.Context, plugins ...Plugin) error {
+	reg, ok := plugin.From(n.sn.Runtime())
+	if !ok {
+		return errors.New("bcn: the node is not running")
+	}
+	return reg.Apply(ctx, plugins)
 }
 
 // Close stops the node.

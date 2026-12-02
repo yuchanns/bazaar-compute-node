@@ -1,0 +1,235 @@
+package plugins
+
+import (
+	"archive/zip"
+	"bytes"
+	"errors"
+	"io/fs"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	bcn "github.com/yuchanns/bazaar-compute-node"
+)
+
+func zipped(t *testing.T, files map[string]string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	w := zip.NewWriter(&buf)
+	for name, body := range files {
+		f, err := w.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.Write([]byte(body))
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// open stages files as a package in store.
+func open(t *testing.T, store Store, files map[string]string) (*Package, error) {
+	t.Helper()
+	return store.Stage(bytes.NewReader(zipped(t, files)))
+}
+
+func manifest(version, permissions string) string {
+	return "name = \"echo\"\nversion = \"" + version + "\"\nkind = \"harness\"\nmain = \"main.lua\"\n" + permissions
+}
+
+func TestOpenChecksTheManifestAndLayout(t *testing.T) {
+	scratch := Store{Dir: t.TempDir()}
+	pkg, err := open(t, scratch, map[string]string{
+		"plugin.toml": manifest("1.0.0", "[permissions]\nexec = [\"codex\"]\nnetwork = [\"api.openai.com\"]\n[options.model]\ntype = \"string\"\nrequired = true\n"),
+		"main.lua":    "return",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pkg.Manifest.Permissions.Exec[0] != "codex" || !pkg.Manifest.Options["model"].Required {
+		t.Fatalf("manifest = %+v", pkg.Manifest)
+	}
+	for name, files := range map[string]map[string]string{
+		"unknown key":      {"plugin.toml": manifest("1.0.0", "colour = \"red\"\n"), "main.lua": ""},
+		"channel exec":     {"plugin.toml": strings.Replace(manifest("1.0.0", "[permissions]\nexec = [\"sh\"]\n"), "harness", "channel", 1), "main.lua": ""},
+		"exec path":        {"plugin.toml": manifest("1.0.0", "[permissions]\nexec = [\"/bin/sh\"]\n"), "main.lua": ""},
+		"harness attaches": {"plugin.toml": manifest("1.0.0", "[permissions]\nattachments = true\n"), "main.lua": ""},
+		"no main":          {"plugin.toml": manifest("1.0.0", "")},
+		"bad version":      {"plugin.toml": manifest("1.0", ""), "main.lua": ""},
+		"outside":          {"plugin.toml": manifest("1.0.0", ""), "main.lua": "", "../x.lua": ""},
+		"twice":            {"plugin.toml": manifest("1.0.0", ""), "main.lua": "", "Main.lua": ""},
+		"nested manifest":  {"echo/plugin.toml": manifest("1.0.0", ""), "echo/main.lua": ""},
+	} {
+		if _, err := open(t, scratch, files); err == nil {
+			t.Errorf("%s: opened", name)
+		}
+	}
+}
+
+func TestStoreApprovesWideningUpgrades(t *testing.T) {
+	store := Store{Dir: t.TempDir()}
+	v1 := map[string]string{"plugin.toml": manifest("1.0.0", "[permissions]\nexec = [\"codex\"]\n"), "main.lua": ""}
+	staged, _ := open(t, store, v1)
+	if _, err := store.Install(staged, "github.com/o/echo", false); err == nil {
+		t.Fatal("installed without approval")
+	}
+	// Install takes what it is given, installed or not
+	if entries, _ := os.ReadDir(filepath.Join(store.Dir, ".staging")); len(entries) != 0 {
+		t.Fatalf("staging kept %v", entries)
+	}
+	staged, _ = open(t, store, v1)
+	if _, err := store.Install(staged, "github.com/o/echo", true); err != nil {
+		t.Fatal(err)
+	}
+	same, _ := open(t, store, map[string]string{"plugin.toml": manifest("1.1.0", "[permissions]\nexec = [\"codex\"]\n"), "main.lua": "-- 1.1"})
+	if r, err := store.Install(same, "github.com/o/echo", false); err != nil || r.Pending != nil || r.Version != "1.1.0" {
+		t.Fatalf("upgrade asking for nothing new = %+v %v", r, err)
+	}
+	wider, _ := open(t, store, map[string]string{"plugin.toml": manifest("2.0.0", "[permissions]\nexec = [\"codex\", \"git\"]\n"), "main.lua": "-- 2"})
+	r, err := store.Install(wider, "github.com/o/echo", false)
+	if err != nil || r.Pending == nil || r.Version != "1.1.0" {
+		t.Fatalf("widening upgrade = %+v %v", r, err)
+	}
+	if added := r.Approved.Added(r.Pending.Permissions); len(added.Exec) != 1 || added.Exec[0] != "git" {
+		t.Fatalf("added = %+v", added)
+	}
+	if _, err := store.Install(wider, "github.com/someone/echo", true); err == nil {
+		t.Fatal("another source took the name")
+	}
+	if r, err := store.Approve("echo"); err != nil || r.Version != "2.0.0" || r.Pending != nil {
+		t.Fatalf("approve = %+v %v", r, err)
+	}
+	if err := store.Prune(); err != nil {
+		t.Fatal(err)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(store.Dir, "echo")); len(entries) != 2 {
+		t.Fatalf("after prune: %v", entries)
+	}
+	plugins, err := store.Plugins()
+	if err != nil || len(plugins) != 1 {
+		t.Fatalf("plugins = %v %v", plugins, err)
+	}
+	if _, ok := plugins[0].(bcn.Granter); !ok {
+		t.Fatal("an installed plugin runs unchecked")
+	}
+
+	current, _ := store.Get("echo")
+	os.WriteFile(store.file("echo", current.SHA256), zipped(t, map[string]string{"plugin.toml": manifest("2.0.0", ""), "main.lua": ""}), 0o600)
+	if _, err := store.Get("echo"); err == nil {
+		t.Fatal("a replaced plugin.zip was trusted")
+	}
+}
+
+func TestGrantFollowsApprovedPermissions(t *testing.T) {
+	// the node asks with links resolved
+	workspace, _ := filepath.EvalSymlinks(t.TempDir())
+	extra, _ := filepath.EvalSymlinks(t.TempDir())
+	g := grant{name: "echo", kind: bcn.KindHarness, workspace: workspace, approved: Permissions{
+		Network: []string{"api.example.com", "*.feishu.cn"}, PrivateHosts: []string{"bazaar.lan"},
+		Exec: []string{"codex"}, FSRead: []string{extra},
+	}}
+	addr := func(s string) netip.AddrPort { return netip.MustParseAddrPort(s) }
+	allowed := map[string]error{
+		"dial api":       g.Dial(bcn.Endpoint{Host: "api.example.com", Addr: addr("93.184.216.34:443")}),
+		"dial wildcard":  g.Dial(bcn.Endpoint{Host: "open.feishu.cn", Addr: addr("1.2.3.4:443")}),
+		"dial private":   g.Dial(bcn.Endpoint{Host: "bazaar.lan", Addr: addr("10.9.60.4:443")}),
+		"exec":           g.Exec(bcn.Command{Name: "codex"}),
+		"read workspace": g.Read(filepath.Join(workspace, "a.txt")),
+		"read extra":     g.Read(filepath.Join(extra, "sessions", "x")),
+		"module":         g.Module("bcn.process"),
+	}
+	for name, err := range allowed {
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	refused := map[string]error{
+		"dial other":     g.Dial(bcn.Endpoint{Host: "evil.com", Addr: addr("1.2.3.4:443")}),
+		"dial deep":      g.Dial(bcn.Endpoint{Host: "a.b.feishu.cn", Addr: addr("1.2.3.4:443")}),
+		"dial inward":    g.Dial(bcn.Endpoint{Host: "api.example.com", Addr: addr("127.0.0.1:443")}),
+		"exec other":     g.Exec(bcn.Command{Name: "sh"}),
+		"read elsewhere": g.Read(filepath.Join(filepath.Dir(workspace), "other")),
+		"module":         g.Module("bcn.attachments"),
+		"call":           g.Call("node", "upgrade"),
+	}
+	for name, err := range refused {
+		if err == nil {
+			t.Errorf("%s: allowed", name)
+		}
+	}
+}
+
+func TestSearchFindsTaggedRepositories(t *testing.T) {
+	if os.Getenv("GITHUB_TOKEN") == "" {
+		t.Fatal("GITHUB_TOKEN is required to search GitHub")
+	}
+	if _, err := (GitHub{}).Search(t.Context(), ""); err != nil {
+		t.Fatal(err)
+	}
+	if repo, ok := ParseRepository("https://GitHub.com/open-bazaar/contrib-telegram.git"); !ok || repo != "open-bazaar/contrib-telegram" {
+		t.Fatalf("repository = %q %v", repo, ok)
+	}
+}
+
+func TestRemoveRetainsArchiveUntilPrune(t *testing.T) {
+	store := Store{Dir: t.TempDir()}
+	files := map[string]string{
+		"plugin.toml":     manifest("1.0.0", ""),
+		"main.lua":        "return",
+		"lib/cleanup.lua": "return 'clean'",
+	}
+	staged, err := open(t, store, files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Install(staged, "local", true); err != nil {
+		t.Fatal(err)
+	}
+	running, err := store.Get("echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.Remove("echo"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Get("echo"); !errors.Is(err, ErrNotInstalled) {
+		t.Fatalf("Get after Remove = %v, want ErrNotInstalled", err)
+	}
+	if list, err := store.List(); err != nil || len(list) != 0 {
+		t.Fatalf("List after Remove = %v %v", list, err)
+	}
+	if err := store.Remove("echo"); !errors.Is(err, ErrNotInstalled) {
+		t.Fatalf("second Remove = %v, want ErrNotInstalled", err)
+	}
+
+	// A running instance must still be able to lazy-require files while shutting down.
+	data, err := fs.ReadFile(running.Package.Files, "lib/cleanup.lua")
+	if err != nil || string(data) != "return 'clean'" {
+		t.Fatalf("ReadFile after Remove = %q %v", data, err)
+	}
+
+	// Reinstalling the same package before Prune succeeds cleanly.
+	reinstall, err := open(t, store, files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Install(reinstall, "local", true); err != nil {
+		t.Fatalf("reinstall before Prune = %v", err)
+	}
+	if err := store.Remove("echo"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Prune removes the uninstalled plugin directory and retained archive.
+	if err := store.Prune(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(store.dir("echo")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("dir after Prune = %v, want ErrNotExist", err)
+	}
+}

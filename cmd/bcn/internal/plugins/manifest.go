@@ -1,0 +1,179 @@
+// Package plugins is how bcn finds, installs and approves plugins: packages published
+// as plugin.zip on the GitHub releases of repositories tagged bazaar-compute-plugin.
+package plugins
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json/v2"
+	"fmt"
+	"path"
+	"regexp"
+	"slices"
+
+	"github.com/BurntSushi/toml"
+
+	bcn "github.com/yuchanns/bazaar-compute-node"
+)
+
+// Manifest is a package's plugin.toml.
+type Manifest struct {
+	Name        string            `toml:"name" json:"name"`
+	Version     string            `toml:"version" json:"version"`
+	Kind        bcn.Kind          `toml:"kind" json:"kind"`
+	Main        string            `toml:"main" json:"main"`
+	Description string            `toml:"description" json:"description,omitempty"`
+	Permissions Permissions       `toml:"permissions" json:"permissions"`
+	Options     map[string]Option `toml:"options" json:"options,omitempty"`
+}
+
+// Option is one option an agent's configuration gives the plugin.
+type Option struct {
+	Type        string `toml:"type" json:"type"`
+	Description string `toml:"description" json:"description,omitempty"`
+	Default     any    `toml:"default" json:"default,omitempty"`
+	Enum        []any  `toml:"enum" json:"enum,omitempty"`
+	Required    bool   `toml:"required" json:"required,omitempty"`
+	// WriteOnly marks a secret, such as a token.
+	WriteOnly bool `toml:"write_only" json:"write_only,omitempty"`
+}
+
+// Permissions are what a package asks to do; approving them lets its instances do it.
+type Permissions struct {
+	// Network hosts it may connect to: exact names, or *.example.com for one level of
+	// subdomains.
+	Network []string `toml:"network" json:"network,omitempty"`
+	// PrivateHosts are loopback and private addresses or names it may reach as well.
+	PrivateHosts []string `toml:"private_hosts" json:"private_hosts,omitempty"`
+	// Exec are bare executable names a harness may start.
+	Exec []string `toml:"exec" json:"exec,omitempty"`
+	// FSRead are paths outside the workspace a harness may read.
+	FSRead []string `toml:"fs_read" json:"fs_read,omitempty"`
+	// Attachments lets a channel download and upload attachments.
+	Attachments bool `toml:"attachments" json:"attachments,omitempty"`
+	// HostAPI are the node services starlink may call, as service.method or service.*.
+	HostAPI []string `toml:"host_api" json:"host_api,omitempty"`
+}
+
+var (
+	namePattern   = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+	semverPattern = regexp.MustCompile(`^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$`)
+	execPattern   = regexp.MustCompile(`^[A-Za-z0-9._+-]+$`)
+)
+
+// ParseManifest reads plugin.toml, refusing keys it does not know and permissions the
+// kind may not ask for.
+func ParseManifest(data []byte) (Manifest, error) {
+	var m Manifest
+	meta, err := toml.Decode(string(data), &m)
+	if err != nil {
+		return m, fmt.Errorf("plugin.toml: %w", err)
+	}
+	if undecoded := meta.Undecoded(); len(undecoded) > 0 {
+		return m, fmt.Errorf("plugin.toml: unknown key %s", undecoded[0])
+	}
+	switch {
+	case !namePattern.MatchString(m.Name):
+		return m, fmt.Errorf("plugin.toml: name %q must be lower case letters, digits and hyphens", m.Name)
+	case !semverPattern.MatchString(m.Version):
+		return m, fmt.Errorf("plugin.toml: version %q is not semantic", m.Version)
+	case m.Kind != bcn.KindChannel && m.Kind != bcn.KindHarness && m.Kind != bcn.KindStarlink:
+		return m, fmt.Errorf("plugin.toml: kind %q is not channel, harness or starlink", m.Kind)
+	case m.Main == "" || path.Clean(m.Main) != m.Main || path.IsAbs(m.Main) || m.Main == ".." || path.Ext(m.Main) != ".lua":
+		return m, fmt.Errorf("plugin.toml: main %q must be a .lua file in the package", m.Main)
+	}
+	return m, m.Permissions.allowedFor(m.Kind)
+}
+
+// allowedFor refuses what kind has no use for: only a harness starts processes and
+// reads outside its workspace, only a channel moves attachments, only starlink calls
+// node services.
+func (p Permissions) allowedFor(kind bcn.Kind) error {
+	refuse := func(name string) error {
+		return fmt.Errorf("plugin.toml: a %s plugin cannot ask for %s", kind, name)
+	}
+	if kind != bcn.KindHarness {
+		switch {
+		case len(p.Exec) > 0:
+			return refuse("exec")
+		case len(p.FSRead) > 0:
+			return refuse("fs_read")
+		}
+	}
+	if kind != bcn.KindChannel && p.Attachments {
+		return refuse("attachments")
+	}
+	if kind != bcn.KindStarlink && len(p.HostAPI) > 0 {
+		return refuse("host_api")
+	}
+	for _, name := range p.Exec {
+		if !execPattern.MatchString(name) {
+			return fmt.Errorf("plugin.toml: exec %q must be a bare executable name", name)
+		}
+	}
+	return nil
+}
+
+func (p Permissions) normalized() Permissions {
+	sorted := func(list []string) []string {
+		out := slices.Clone(list)
+		slices.Sort(out)
+		return slices.Compact(out)
+	}
+	return Permissions{
+		Network: sorted(p.Network), PrivateHosts: sorted(p.PrivateHosts), Exec: sorted(p.Exec),
+		FSRead: sorted(p.FSRead), Attachments: p.Attachments, HostAPI: sorted(p.HostAPI),
+	}
+}
+
+// Hash identifies a set of permissions regardless of order; approving records it.
+func (p Permissions) Hash() string {
+	data, _ := json.Marshal(p.normalized())
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// Added is what next asks for that p does not grant; empty when next asks for no more.
+func (p Permissions) Added(next Permissions) Permissions {
+	missing := func(have, want []string) []string {
+		var out []string
+		for _, w := range want {
+			if !slices.Contains(have, w) {
+				out = append(out, w)
+			}
+		}
+		return out
+	}
+	return Permissions{
+		Network: missing(p.Network, next.Network), PrivateHosts: missing(p.PrivateHosts, next.PrivateHosts),
+		Exec: missing(p.Exec, next.Exec), FSRead: missing(p.FSRead, next.FSRead),
+		Attachments: next.Attachments && !p.Attachments,
+		HostAPI:     missing(p.HostAPI, next.HostAPI),
+	}.normalized()
+}
+
+// Empty reports whether p asks for nothing.
+func (p Permissions) Empty() bool {
+	return len(p.Network) == 0 && len(p.PrivateHosts) == 0 && len(p.Exec) == 0 && len(p.FSRead) == 0 &&
+		!p.Attachments && len(p.HostAPI) == 0
+}
+
+// Lines describes p for a person deciding whether to approve it.
+func (p Permissions) Lines() []string {
+	var out []string
+	for _, item := range []struct {
+		label string
+		list  []string
+	}{
+		{"connect to", p.Network}, {"reach private addresses", p.PrivateHosts}, {"run", p.Exec},
+		{"read outside the workspace", p.FSRead}, {"call node services", p.HostAPI},
+	} {
+		for _, v := range item.list {
+			out = append(out, item.label+" "+v)
+		}
+	}
+	if p.Attachments {
+		out = append(out, "download and upload attachments")
+	}
+	return out
+}

@@ -15,16 +15,18 @@ import (
 // ServiceName is the native service that serves the socket.
 const ServiceName = "bcn_ipc"
 
-// Contrib serves endpoint, sending each call to the Lua service route names.
-func Contrib(endpoint string, route Route) *contrib.Contrib {
+// Contrib serves endpoint: a call to one of remotes is answered by it in Go, any
+// other is sent to the Lua service route names.
+func Contrib(endpoint string, route Route, remotes map[string]Handler) *contrib.Contrib {
 	return contrib.New("ipc", contrib.WithService(ServiceName, func() runtime.ServiceHandler {
-		return &server{endpoint: endpoint, route: route}
+		return &server{endpoint: endpoint, route: route, remotes: remotes}
 	}))
 }
 
 type server struct {
 	endpoint string
 	route    Route
+	remotes  map[string]Handler
 	listener net.Listener
 	node     *runtime.Node
 
@@ -161,6 +163,13 @@ func (s *server) serve(conn net.Conn) {
 }
 
 func (s *server) handle(ctx context.Context, r Request) Response {
+	if remote, ok := s.remotes[r.Service]; ok {
+		value, err := remote(ctx, r)
+		if err != nil {
+			return Response{Kind: "error", Type: "ValueError", Message: err.Error()}
+		}
+		return Response{Kind: "result", Value: value}
+	}
 	target, args := s.route(r)
 	if target == "" {
 		return Response{Kind: "error", Type: "LookupError", Message: "unknown remote service: " + r.Service}
