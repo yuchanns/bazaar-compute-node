@@ -115,19 +115,27 @@ func run(ctx context.Context, n *node) error {
 			t.Stop()
 		}
 	}()
-	// system-service.restart ends the node gracefully as Ctrl+C does so the host
-	// supervisor starts a fresh copy of the installed executable 1 second later.
+	// system-service.status reports that this node is supervised; system-service.restart
+	// ends the node gracefully as Ctrl+C does so the host supervisor starts a fresh copy
+	// of the installed executable 1 second later.
 	systemService := func(_ context.Context, r bcn.Request) (any, error) {
-		if r.Method != "restart" {
+		switch r.Method {
+		case "status":
+			if len(r.Args) > 0 || len(r.Kwargs) > 0 {
+				return nil, &bcn.RemoteError{Type: "TypeError", Message: "system-service.status takes no arguments"}
+			}
+			return true, nil
+		case "restart":
+			if len(r.Args) > 0 || len(r.Kwargs) > 0 {
+				return nil, &bcn.RemoteError{Type: "TypeError", Message: "system-service.restart takes no arguments"}
+			}
+			restartOnce.Do(func() {
+				restartTimer.Store(time.AfterFunc(50*time.Millisecond, cancelRun))
+			})
+			return nil, nil
+		default:
 			return nil, &bcn.RemoteError{Type: "LookupError", Message: fmt.Sprintf("unknown system-service.%s", r.Method)}
 		}
-		if len(r.Args) > 0 || len(r.Kwargs) > 0 {
-			return nil, &bcn.RemoteError{Type: "TypeError", Message: "system-service.restart takes no arguments"}
-		}
-		restartOnce.Do(func() {
-			restartTimer.Store(time.AfterFunc(50*time.Millisecond, cancelRun))
-		})
-		return nil, nil
 	}
 
 	opts := []bcn.Option{
