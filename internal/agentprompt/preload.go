@@ -19,7 +19,7 @@ func Preload(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 		"render_inbox_notice":           moelua.GoFunc1(luaRenderInboxNotice),
 		"render_runtime_failed":         moelua.GoFunc1(luaRenderRuntimeFailed),
 		"render_approval_no_person":     moelua.GoFunc1(luaRenderApprovalNoPerson),
-		"local_day":                     moelua.GoFunc1(luaLocalDay),
+		"local_day":                     moelua.GoFunc(luaLocalDay),
 	})
 	if err != nil {
 		return nil, err
@@ -195,14 +195,19 @@ func luaRenderApprovalNoPerson(s *moelua.State, _ []moelua.Value) (moelua.Value,
 	return s.TryString(out)
 }
 
-func luaLocalDay(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
+func luaLocalDay(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 	ms := time.Now().UnixMilli()
 	if v := lualib.Arg(args, 0); !v.IsNil() {
 		var err error
 		ms, err = lualib.ArgInt(args, 0)
 		if err != nil {
-			return moelua.Nil(), err
+			return nil, err
 		}
 	}
-	return s.TryString(LocalDay(ms, time.Local))
+	day, startMs, endMs := LocalDayBounds(ms, time.Local)
+	dv, err := s.TryString(day)
+	if err != nil {
+		return nil, err
+	}
+	return []moelua.Value{dv, moelua.Int(startMs), moelua.Int(endMs)}, nil
 }

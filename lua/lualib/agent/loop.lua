@@ -297,6 +297,7 @@ function loop_mod.new(agent, db, rem_db, channels, runtimes, msg_service, candid
 		loop_waiters = {},
 		teardowns = 0,
 		teardown_waiters = {},
+		retiring_runtimes = {},
 		host_notices = nil,
 		host_notice_keys = nil,
 		host_notice_seqs = {},
@@ -676,27 +677,82 @@ function AgentLoop:background(loop)
 	return busy == true
 end
 
+local function wake_retire(runtime)
+	if runtime == nil then
+		return
+	end
+	runtime.retire_gen = (runtime.retire_gen or 0) + 1
+	local waiters = runtime.retire_waiters
+	if waiters ~= nil then
+		runtime.retire_waiters = nil
+		for co in pairs(waiters) do
+			bcn.wakeup(co)
+		end
+	end
+end
+
 function AgentLoop:retire_runtime(runtime)
-	while true do
-		local has_binding = false
-		for _, loop in pairs(self.actor_loops) do
-			local binding = loop.state.kind ~= "dormant" and loop.state.binding or nil
-			if binding ~= nil and binding.runtime == runtime then
-				has_binding = true
-				if not loop.busy_turn and loop.queue:empty() then
-					if self.stopping or not self:background(loop) then
-						local current = loop.state.kind ~= "dormant" and loop.state.binding or nil
-						if current == binding and (self.stopping or (not loop.busy_turn and loop.queue:empty())) then
-							self:close_session(loop, self.stopping and SHUTDOWN_STOP_TIMEOUT_MS or DEFAULT_TIMEOUT_MS)
+	local co = coroutine.running()
+	self.retiring_runtimes[runtime] = (self.retiring_runtimes[runtime] or 0) + 1
+	local ok, err = pcall(function()
+		while true do
+			local gen = runtime.retire_gen or 0
+			local has_binding = false
+			local has_bg_busy = false
+			for _, loop in pairs(self.actor_loops) do
+				local binding = loop.state.kind ~= "dormant" and loop.state.binding or nil
+				if binding ~= nil and binding.runtime == runtime then
+					has_binding = true
+					if not loop.busy_turn and loop.queue:empty() then
+						if self.stopping or not self:background(loop) then
+							local current = loop.state.kind ~= "dormant" and loop.state.binding or nil
+							if current == binding and (self.stopping or (not loop.busy_turn and loop.queue:empty())) then
+								self:close_session(loop, self.stopping and SHUTDOWN_STOP_TIMEOUT_MS or DEFAULT_TIMEOUT_MS)
+							end
+						else
+							has_bg_busy = true
 						end
 					end
 				end
 			end
+			if runtime.pending <= 0 and not has_binding then
+				return
+			end
+			if (runtime.retire_gen or 0) == gen then
+				local waiters = runtime.retire_waiters
+				if waiters == nil then
+					waiters = {}
+					runtime.retire_waiters = waiters
+				end
+				waiters[co] = true
+				if has_bg_busy and not self.stopping then
+					bcn.sleep(100, co)
+				else
+					bcn.wait(co)
+				end
+				if runtime.retire_waiters ~= nil then
+					runtime.retire_waiters[co] = nil
+					if next(runtime.retire_waiters) == nil then
+						runtime.retire_waiters = nil
+					end
+				end
+			end
 		end
-		if runtime.pending <= 0 and not has_binding then
-			return
+	end)
+	local count = (self.retiring_runtimes[runtime] or 1) - 1
+	if count <= 0 then
+		self.retiring_runtimes[runtime] = nil
+	else
+		self.retiring_runtimes[runtime] = count
+	end
+	if runtime.retire_waiters ~= nil then
+		runtime.retire_waiters[co] = nil
+		if next(runtime.retire_waiters) == nil then
+			runtime.retire_waiters = nil
 		end
-		bcn.sleep(100)
+	end
+	if not ok then
+		error(err, 0)
 	end
 end
 
@@ -832,6 +888,7 @@ function AgentLoop:close_session(loop, timeout_ms)
 	bcn.audit.publish("harness.session.stopping", context, session)
 	runtime.pending = runtime.pending + 1
 	self.teardowns = self.teardowns + 1
+	wake_retire(runtime)
 	local stop_timeout = timeout_ms or DEFAULT_TIMEOUT_MS
 	bcn.fork(function()
 		local ok, err = pcall(self.close_runtime, self, runtime, session, context, stop_timeout, binding.scope, binding.capability)
@@ -840,6 +897,7 @@ function AgentLoop:close_session(loop, timeout_ms)
 				self.agent.id, session.id, redact_literal(tostring(err), binding.capability))
 		end
 		runtime.pending = runtime.pending - 1
+		wake_retire(runtime)
 		self.teardowns = self.teardowns - 1
 		if self.teardowns == 0 and #self.teardown_waiters > 0 then
 			local waiters = self.teardown_waiters
@@ -1729,6 +1787,7 @@ function AgentLoop:turn(loop, batch, turn_state)
 			return turn_res
 		end)
 		attempt.pending = attempt.pending - 1
+		wake_retire(attempt)
 		if not done then
 			error(err, 0)
 		end
@@ -1930,9 +1989,11 @@ function AgentLoop:run(loop)
 				active_joined = nil
 				for _, item in ipairs(batch) do
 					item.runtime.pending = item.runtime.pending - 1
+					wake_retire(item.runtime)
 				end
 				for _, item in ipairs(joined) do
 					item.runtime.pending = item.runtime.pending - 1
+					wake_retire(item.runtime)
 				end
 				loop.busy_turn = false
 				loop.working_since_ms = nil
@@ -1940,6 +2001,9 @@ function AgentLoop:run(loop)
 				loop.idle_remaining_ms = self.idle_timeout_ms
 
 				local binding = loop.state.kind ~= "dormant" and loop.state.binding or nil
+				if binding ~= nil then
+					wake_retire(binding.runtime)
+				end
 				if binding ~= nil
 					and binding.runtime.state ~= "running"
 					and #pending == 0
@@ -1967,18 +2031,21 @@ function AgentLoop:run(loop)
 	if active_batch ~= nil then
 		for _, item in ipairs(active_batch) do
 			item.runtime.pending = item.runtime.pending - 1
+			wake_retire(item.runtime)
 		end
 		active_batch = nil
 	end
 	if active_joined ~= nil then
 		for _, item in ipairs(active_joined) do
 			item.runtime.pending = item.runtime.pending - 1
+			wake_retire(item.runtime)
 		end
 		active_joined = nil
 	end
 	loop.queue:drain_into(pending)
 	for _, item in ipairs(pending) do
 		item.runtime.pending = item.runtime.pending - 1
+		wake_retire(item.runtime)
 	end
 	self:close_session(loop, self.stopping and SHUTDOWN_STOP_TIMEOUT_MS or DEFAULT_TIMEOUT_MS)
 	if not ok then
@@ -1988,6 +2055,9 @@ end
 
 function AgentLoop:stop()
 	self.stopping = true
+	for runtime in pairs(self.retiring_runtimes) do
+		wake_retire(runtime)
+	end
 	if self.recover_timer ~= nil then
 		self.recover_timer.cancel()
 		self.recover_timer = nil

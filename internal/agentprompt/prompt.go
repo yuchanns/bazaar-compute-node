@@ -243,12 +243,24 @@ func RenderApprovalNoPerson() (string, error) {
 	return render("approval_no_person.tpl", nil)
 }
 
-// LocalDay formats ms (Unix epoch milliseconds) as YYYY-MM-DD in loc (or time.Local).
-func LocalDay(ms int64, loc *time.Location) string {
+// LocalDayBounds returns YYYY-MM-DD and the local midnight [startMs, endMs)
+// bounds containing ms in loc (or time.Local). Using time.Date(y, m, d+1, ...)
+// stays exact across 23h/25h DST transitions.
+func LocalDayBounds(ms int64, loc *time.Location) (day string, startMs, endMs int64) {
 	if loc == nil {
 		loc = time.Local
 	}
-	return time.UnixMilli(ms).In(loc).Format("2006-01-02")
+	t := time.UnixMilli(ms).In(loc)
+	y, m, d := t.Date()
+	start := time.Date(y, m, d, 0, 0, 0, 0, loc)
+	end := time.Date(y, m, d+1, 0, 0, 0, 0, loc)
+	return start.Format("2006-01-02"), start.UnixMilli(), end.UnixMilli()
+}
+
+// LocalDay formats ms (Unix epoch milliseconds) as YYYY-MM-DD in loc (or time.Local).
+func LocalDay(ms int64, loc *time.Location) string {
+	day, _, _ := LocalDayBounds(ms, loc)
+	return day
 }
 
 func render(name string, data any) (string, error) {

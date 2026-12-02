@@ -135,7 +135,21 @@ func TestRuntimeFailedAndApprovalNoPersonAndLocalDay(t *testing.T) {
 		t.Fatalf("noPerson = %q %v", noPerson, err)
 	}
 	ts := time.Date(2026, 12, 1, 23, 30, 0, 0, time.UTC).UnixMilli()
-	if day := LocalDay(ts, time.UTC); day != "2026-12-01" {
-		t.Fatalf("LocalDay = %q", day)
+	day, startMs, endMs := LocalDayBounds(ts, time.UTC)
+	if day != "2026-12-01" ||
+		startMs != time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC).UnixMilli() ||
+		endMs != time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC).UnixMilli() {
+		t.Fatalf("LocalDayBounds = (%q, %d, %d)", day, startMs, endMs)
+	}
+	if LocalDay(ts, time.UTC) != "2026-12-01" {
+		t.Fatalf("LocalDay = %q", LocalDay(ts, time.UTC))
+	}
+	if la, err := time.LoadLocation("America/Los_Angeles"); err == nil {
+		// 2026-03-08 is a 23-hour spring-forward DST day in Los Angeles.
+		dstTs := time.Date(2026, 3, 8, 12, 0, 0, 0, la).UnixMilli()
+		d, s, e := LocalDayBounds(dstTs, la)
+		if d != "2026-03-08" || e-s != 23*int64(time.Hour/time.Millisecond) {
+			t.Fatalf("DST LocalDayBounds = (%q, %d, %d), diff=%d", d, s, e, e-s)
+		}
 	}
 }
