@@ -85,7 +85,7 @@ func main() {
 	}
 
 	// Verify the rendered $arguments literal contains properly quoted run --home <dataDir>.
-	re := regexp.MustCompile(`(?m)^\$arguments = '((?:[^']|'')*)'$`)
+	re := regexp.MustCompile(`(?m)^\$arguments = '((?:[^']|'')*)'\r?$`)
 	if !re.Match(wrapperBytes) {
 		t.Fatalf("missing $arguments assignment in wrapper:\n%s", string(wrapperBytes))
 	}

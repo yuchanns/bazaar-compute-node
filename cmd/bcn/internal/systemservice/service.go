@@ -420,10 +420,17 @@ func WaitUntilReady(ctx context.Context, dataDir string) string {
 }
 
 func checkEndpointConflict(ctx context.Context, status NativeStatus, dataDir string) string {
-	if !status.IsActive() && Health(ctx, dataDir) == "ready" {
-		return "endpoint is healthy while the native service is inactive"
+	if status.IsActive() {
+		return ""
 	}
-	return ""
+	switch health := Health(ctx, dataDir); health {
+	case "ready":
+		return "endpoint is healthy while the native service is inactive"
+	case "not-ready", "unhealthy":
+		return fmt.Sprintf("endpoint is already serving (%s) while the native service is inactive", health)
+	default:
+		return ""
+	}
 }
 
 func waitForManagedHealth(ctx context.Context, dataDir string) (string, error) {

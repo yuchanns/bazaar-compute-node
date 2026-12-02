@@ -2,6 +2,7 @@ package systemservice
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/xml"
 	"io"
@@ -9,22 +10,27 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	bcn "github.com/yuchanns/bazaar-compute-node"
 )
 
-func sampleContext(root string) Context {
-	dataDir := filepath.Join(root, "installed ${TEAM} %Q '夜班'", ".bcn")
+func samplePOSIXContext() Context {
+	root := "/tmp/bcn-test"
+	dataDir := root + "/installed ${TEAM} %Q '夜班'/.bcn"
 	return Context{
-		Executable: filepath.Join(root, "tools bin", "bcn"),
+		Executable: root + "/tools bin/bcn",
 		DataDir:    dataDir,
-		EnvFile:    filepath.Join(root, ".config", "bcn", "runtime.env"),
-		LogPath:    filepath.Join(dataDir, "system-service.log"),
+		EnvFile:    root + "/.config/bcn/runtime.env",
+		LogPath:    dataDir + "/system-service.log",
 		User:       "editor",
 	}
 }
 
 func TestRenderSystemdUnit(t *testing.T) {
-	ctx := sampleContext(t.TempDir())
+	ctx := samplePOSIXContext()
 	unit, err := RenderSystemdUnit(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -34,6 +40,7 @@ func TestRenderSystemdUnit(t *testing.T) {
 	}
 	values := map[string]string{}
 	for _, line := range strings.Split(unit, "\n") {
+		line = strings.TrimRight(line, "\r")
 		if k, v, ok := strings.Cut(line, "="); ok {
 			values[k] = v
 		}
@@ -45,7 +52,7 @@ func TestRenderSystemdUnit(t *testing.T) {
 	unescapedExec := strings.ReplaceAll(execStart, "%%", "%")
 	for _, want := range []string{
 		"BCN_HOME=" + ctx.DataDir,
-		filepath.Join(ctx.DataDir, supervisorScriptName),
+		posixJoin(ctx.DataDir, supervisorScriptName),
 		"--executable",
 		ctx.Executable,
 		"--home",
@@ -66,9 +73,8 @@ func TestRenderSystemdUnit(t *testing.T) {
 }
 
 func TestRenderLaunchdAgent(t *testing.T) {
-	root := t.TempDir()
-	ctx := sampleContext(root)
-	wrapper := filepath.Join(root, "LaunchAgents", "bcn-run.sh")
+	ctx := samplePOSIXContext()
+	wrapper := "/tmp/bcn-test/LaunchAgents/bcn-run.sh"
 
 	wrapperBody, err := RenderLaunchdWrapper()
 	if err != nil {
@@ -166,7 +172,7 @@ func TestRenderLaunchdAgent(t *testing.T) {
 	if envVars["BCN_EXECUTABLE"] != ctx.Executable {
 		t.Fatalf("BCN_EXECUTABLE = %q, want %q", envVars["BCN_EXECUTABLE"], ctx.Executable)
 	}
-	if envVars["BCN_SUPERVISOR"] != filepath.Join(ctx.DataDir, supervisorScriptName) {
+	if envVars["BCN_SUPERVISOR"] != posixJoin(ctx.DataDir, supervisorScriptName) {
 		t.Fatalf("BCN_SUPERVISOR = %q", envVars["BCN_SUPERVISOR"])
 	}
 }
@@ -332,5 +338,63 @@ func TestManagedFileGuards(t *testing.T) {
 	}
 	if err := RemoveManagedFile(dirPath); err == nil {
 		t.Fatal("expected error removing directory path")
+	}
+}
+
+func TestCheckEndpointConflictRejectsOccupiedEndpoint(t *testing.T) {
+	base := ""
+	if runtime.GOOS != "windows" {
+		base = "/tmp"
+	}
+	home, err := os.MkdirTemp(base, "bcn-conf-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(home) })
+
+	var ready atomic.Bool
+	node, err := bcn.New(
+		bcn.WithHome(home),
+		bcn.WithRemote("system-service-readiness", func(_ context.Context, _ bcn.Request) (any, error) {
+			return ready.Load(), nil
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- node.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		_ = node.Close()
+		<-runDone
+	})
+
+	// Wait until the IPC endpoint responds with not-ready.
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if Health(ctx, home) == "not-ready" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := Health(ctx, home); got != "not-ready" {
+		t.Fatalf("health = %q, want not-ready", got)
+	}
+
+	inactive := NativeStatus{Installed: true, Enabled: boolPtr(true), Active: boolPtr(false)}
+	if msg := checkEndpointConflict(ctx, inactive, home); !strings.Contains(msg, "already serving (not-ready)") {
+		t.Fatalf("conflict while not-ready = %q, want occupied endpoint error", msg)
+	}
+
+	ready.Store(true)
+	if msg := checkEndpointConflict(ctx, inactive, home); !strings.Contains(msg, "endpoint is healthy while the native service is inactive") {
+		t.Fatalf("conflict while ready = %q, want healthy endpoint error", msg)
+	}
+
+	active := NativeStatus{Installed: true, Enabled: boolPtr(true), Active: boolPtr(true)}
+	if msg := checkEndpointConflict(ctx, active, home); msg != "" {
+		t.Fatalf("unexpected conflict when native service is active: %q", msg)
 	}
 }

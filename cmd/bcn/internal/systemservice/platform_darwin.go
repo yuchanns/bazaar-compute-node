@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 func launchdPaths() (string, string, error) {
@@ -116,7 +117,7 @@ func platformInstall(_ context.Context, sctx Context, force bool) ([]string, err
 	}, nil
 }
 
-func platformRestart(ctx context.Context, _ Context) error {
+func platformRestart(ctx context.Context, sctx Context) error {
 	plistPath, _, err := launchdPaths()
 	if err != nil {
 		return err
@@ -130,11 +131,54 @@ func platformRestart(ctx context.Context, _ Context) error {
 		return err
 	}
 	if loaded.ExitCode == 0 {
-		_, err = runNativeCommand(ctx, true, "launchctl", "kickstart", "-k", target)
-		return err
+		// Always boot out and re-bootstrap so reinstalled plist changes
+		// (--env-file, --home, executable) take effect instead of reusing
+		// the previously loaded launchd definition.
+		if _, err := runNativeCommand(ctx, false, "launchctl", "bootout", target); err != nil {
+			return err
+		}
+		waitForLaunchdUnload(ctx, target, sctx.DataDir)
 	}
-	_, err = runNativeCommand(ctx, true, "launchctl", "bootstrap", launchdDomain(), plistPath)
-	return err
+	var lastErr error
+	for attempt := range 5 {
+		if _, err := runNativeCommand(ctx, true, "launchctl", "bootstrap", launchdDomain(), plistPath); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+		// If bootstrap raced with teardown finishing, wait briefly and retry while unloaded.
+		check, checkErr := runNativeCommand(ctx, false, "launchctl", "print", target)
+		if checkErr == nil && check.ExitCode == 0 {
+			return nil
+		}
+		if attempt < 4 {
+			timer := time.NewTimer(200 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+	return lastErr
+}
+
+func waitForLaunchdUnload(ctx context.Context, target, dataDir string) {
+	deadline := time.Now().Add(stopWaitTimeout)
+	for time.Now().Before(deadline) {
+		res, err := runNativeCommand(ctx, false, "launchctl", "print", target)
+		if err == nil && res.ExitCode != 0 && Health(ctx, dataDir) == "unreachable" {
+			return
+		}
+		timer := time.NewTimer(readyPollInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
 }
 
 func platformStop(ctx context.Context, _ Context) error {

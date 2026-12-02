@@ -174,6 +174,10 @@ func RenderSupervisorScript() (string, error) {
 	})
 }
 
+func posixJoin(dir, name string) string {
+	return strings.TrimRight(dir, "/") + "/" + name
+}
+
 // RenderSystemdUnit renders the Linux systemd user unit for ctx.
 func RenderSystemdUnit(ctx Context) (string, error) {
 	exe, err := requireExecutable(ctx)
@@ -191,7 +195,7 @@ func RenderSystemdUnit(ctx Context) (string, error) {
 	}{
 		ManagedMarker:   ManagedMarker,
 		Executable:      systemdQuote(exe, true),
-		SupervisorPath:  systemdQuote(filepath.Join(ctx.DataDir, supervisorScriptName), true),
+		SupervisorPath:  systemdQuote(posixJoin(ctx.DataDir, supervisorScriptName), true),
 		HomeArg:         systemdQuote(ctx.DataDir, true),
 		DataDir:         systemdQuote(ctx.DataDir, false),
 		HomeEnvironment: systemdQuote("BCN_HOME="+ctx.DataDir, true),
@@ -232,7 +236,7 @@ func RenderLaunchdPlist(ctx Context, wrapperPath string) ([]byte, error) {
 		HomeDir:         ctx.DataDir,
 		EnvironmentFile: ctx.EnvFile,
 		Executable:      exe,
-		SupervisorPath:  filepath.Join(ctx.DataDir, supervisorScriptName),
+		SupervisorPath:  posixJoin(ctx.DataDir, supervisorScriptName),
 		LogPath:         ctx.LogPath,
 	})
 	if err != nil {
