@@ -702,7 +702,32 @@ func applyUnifyMessages(ctx context.Context, tx *sql.Tx) error {
 				if err != nil {
 					return err
 				}
-				vals[i] = sql.NullInt64{Int64: mapped, Valid: true}
+				reconciled := mapped
+				if target.table == "consumer_cursors" {
+					// Timestamp-based re-ordering can invert arrival seqs; keep the watermark
+					// at or below the earliest newly ordered unread message so no unread inbound
+					// message is silently marked delivered.
+					var maxRead, minUnread sql.NullInt64
+					if err := tx.QueryRowContext(ctx, `
+						SELECT
+							MAX(CASE WHEN inbound."seq" <= ? THEN mo."seq" END),
+							MIN(CASE WHEN inbound."seq" > ? THEN mo."seq" END)
+						FROM "inbound_messages" AS inbound
+						JOIN "_message_order_v18" AS mo
+						  ON mo."direction" = 'inbound' AND mo."message_id" = inbound."message_id"
+						WHERE inbound."session_id" = ?`,
+						v.Int64, v.Int64, r.id,
+					).Scan(&maxRead, &minUnread); err != nil {
+						return err
+					}
+					if maxRead.Valid {
+						reconciled = maxRead.Int64
+					}
+					if minUnread.Valid && minUnread.Int64-1 < reconciled {
+						reconciled = minUnread.Int64 - 1
+					}
+				}
+				vals[i] = sql.NullInt64{Int64: reconciled, Valid: true}
 				changed = true
 			}
 			if changed {

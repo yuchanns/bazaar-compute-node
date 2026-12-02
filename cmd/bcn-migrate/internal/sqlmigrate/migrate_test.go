@@ -403,3 +403,91 @@ func TestSQLMigrateRejectsLedgerGapAndUnknownFutureVersion(t *testing.T) {
 		t.Fatalf("future err = %v, want unknown applied migration version", err)
 	}
 }
+
+func TestSQLMigrateV18OutOfOrderTimestampsPreserveUnreadMessages(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "v18-ooo.sqlite3")
+	db, err := openSQLite(dbPath, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	_, _ = tx.Exec(ddlLedgerMigrations)
+	_, _ = tx.Exec(ddlLedgerTables)
+	_, _ = tx.Exec(`CREATE TABLE "schema_migrations" ("version" INTEGER PRIMARY KEY, "migration_name" TEXT)`)
+	for i := 0; i < 17; i++ {
+		m := legacyNodeMigrations[i]
+		if m.version == 13 {
+			_, _ = tx.Exec(`INSERT INTO "node_state" ("singleton_key", "workspace_id") VALUES (1, 'ag-ooo')`)
+		}
+		if err := m.apply(context.Background(), tx); err != nil {
+			t.Fatalf("prepare v%d: %v", m.version, err)
+		}
+		_ = recordLedgerTx(context.Background(), tx, pkgLegacyNodeMigrations, m.version, m.name, 0)
+	}
+	for _, stmt := range []string{
+		`INSERT INTO "channel_sessions" ("id", "channel", "provider_thread_id", "target_kind", "following", "agent_id")
+		 VALUES ('cs-a', 'telegram', 'telegram:bot1:chat-a', 'dm', 1, 'ag-ooo'),
+		        ('cs-b', 'telegram', 'telegram:bot1:chat-b', 'dm', 1, 'ag-ooo')`,
+		`INSERT INTO "bcn_sessions" ("id", "channel_session_id", "workspace_id", "agent_id")
+		 VALUES ('th-a', 'cs-a', 'ag-ooo', 'ag-ooo'),
+		        ('th-b', 'cs-b', 'ag-ooo', 'ag-ooo')`,
+		// Session A: old seq 1 (read, t=2000 -> new seq 2), old seq 2 (unread, t=1000 -> new seq 1).
+		// Session B: old seq 3 (read, t=4000 -> new seq 4), old seq 4 (read, t=3000 -> new seq 3).
+		`INSERT INTO "inbound_messages" (
+			"message_id", "seq", "session_id", "channel_session_id", "channel", "provider_thread_id",
+			"provider_message_id", "provider_time_ms", "received_at_ms", "sender", "message_type",
+			"canonical_target", "target_kind", "body", "mentions_agent", "notifies_runtime", "agent_id"
+		) VALUES
+		('a-read', 1, 'th-a', 'cs-a', 'telegram', 'telegram:bot1:chat-a', 'pa1', 2000, 2001, 'erin', 'text', 'dm:cs-a', 'dm', 'read later ts', 1, 1, 'ag-ooo'),
+		('a-unread', 2, 'th-a', 'cs-a', 'telegram', 'telegram:bot1:chat-a', 'pa2', 1000, 2002, 'erin', 'text', 'dm:cs-a', 'dm', 'unread earlier ts', 1, 1, 'ag-ooo'),
+		('b-read-1', 3, 'th-b', 'cs-b', 'telegram', 'telegram:bot1:chat-b', 'pb1', 4000, 4001, 'erin', 'text', 'dm:cs-b', 'dm', 'read later ts', 1, 1, 'ag-ooo'),
+		('b-read-2', 4, 'th-b', 'cs-b', 'telegram', 'telegram:bot1:chat-b', 'pb2', 3000, 4002, 'erin', 'text', 'dm:cs-b', 'dm', 'read earlier ts', 1, 1, 'ag-ooo')`,
+		`INSERT INTO "consumer_cursors" ("session_id", "delivered_through_seq", "updated_at_ms")
+		 VALUES ('th-a', 1, 2001), ('th-b', 4, 4002)`,
+	} {
+		if _, err := tx.Exec(stmt); err != nil {
+			t.Fatalf("seed v17: %v", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	db.Close()
+
+	if _, err := Migrate(context.Background(), dbPath, Options{}); err != nil {
+		t.Fatalf("Migrate(v17->latest) err = %v", err)
+	}
+
+	checkDB, err := openSQLite(dbPath, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer checkDB.Close()
+
+	var unreadSeq, cursorA int64
+	if err := checkDB.QueryRow(`SELECT seq FROM messages WHERE message_id='a-unread'`).Scan(&unreadSeq); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkDB.QueryRow(`SELECT delivered_through_seq FROM consumer_cursors WHERE thread_id='th-a'`).Scan(&cursorA); err != nil {
+		t.Fatal(err)
+	}
+	if unreadSeq != 1 || cursorA != 0 || !(unreadSeq > cursorA) {
+		t.Fatalf("session A: unreadSeq=%d cursor=%d, want unreadSeq=1 > cursor=0", unreadSeq, cursorA)
+	}
+
+	var maxReadB, cursorB int64
+	if err := checkDB.QueryRow(`SELECT MAX(seq) FROM messages WHERE thread_id='th-b'`).Scan(&maxReadB); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkDB.QueryRow(`SELECT delivered_through_seq FROM consumer_cursors WHERE thread_id='th-b'`).Scan(&cursorB); err != nil {
+		t.Fatal(err)
+	}
+	if cursorB != maxReadB {
+		t.Fatalf("session B: cursor=%d maxRead=%d, want equal (no unread re-delivery)", cursorB, maxReadB)
+	}
+}
