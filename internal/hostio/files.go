@@ -139,6 +139,7 @@ func (s *service) download(c caller, session int32, args []any) {
 		relative := path.Join("attachments", id.String()+suffix(name, mediaType))
 		var respBody io.ReadCloser = resp.Body
 		if guard != nil && cfg.readDur > 0 {
+			guard.beginBody()
 			respBody = &progressReadCloser{
 				base:     resp.Body,
 				guard:    guard,

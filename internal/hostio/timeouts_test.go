@@ -836,3 +836,85 @@ bcn.start({
 		t.Fatalf("read-bounded https request = %v, want HTTP/1.1 ababababab", res)
 	}
 }
+
+func TestSlowLocalPauseBetweenBodyReadsDoesNotTriggerReadTimeout(t *testing.T) {
+	node, err := spacenet.New(spacenet.WithEnv("bcn_supervisor", "off"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close()
+	if err := node.Start(); err != nil {
+		t.Fatal(err)
+	}
+	s := &service{node: node.Runtime()}
+
+	// Case 1: 120ms local pause between Read calls under a 60ms read_timeout_ms must NOT time out.
+	reqCtx, g, cancel := s.withPhaseGuard(t.Context(), phaseTimeouts{
+		readMs:  60,
+		readDur: 60 * time.Millisecond,
+	})
+	defer cancel(nil)
+	defer g.finish()
+	g.onGetConn()
+	g.onGotConn(nil)
+	g.onWroteRequest()
+	g.beginBody()
+
+	pr, pw := io.Pipe()
+	go func() {
+		_, _ = pw.Write([]byte("chunk1"))
+		_, _ = pw.Write([]byte("chunk2"))
+		_ = pw.Close()
+	}()
+	rc := &progressReadCloser{base: pr, guard: g, outerCtx: t.Context()}
+	buf := make([]byte, 16)
+	n, err := rc.Read(buf)
+	if err != nil || string(buf[:n]) != "chunk1" {
+		t.Fatalf("first read = %q err=%v", string(buf[:n]), err)
+	}
+	// Simulate 120ms slow disk write while NOT inside Read (2x read_timeout_ms).
+	time.Sleep(120 * time.Millisecond)
+	if reqCtx.Err() != nil {
+		t.Fatalf("request canceled during local pause between reads: %v", reqCtx.Err())
+	}
+	n, err = rc.Read(buf)
+	if err != nil || string(buf[:n]) != "chunk2" {
+		t.Fatalf("second read after local pause = %q err=%v", string(buf[:n]), err)
+	}
+
+	// Case 2: after resuming from a local pause, a genuine network stall inside Read MUST time out.
+	reqCtx2, g2, cancel2 := s.withPhaseGuard(t.Context(), phaseTimeouts{
+		readMs:  60,
+		readDur: 60 * time.Millisecond,
+	})
+	defer cancel2(nil)
+	defer g2.finish()
+	g2.onGetConn()
+	g2.onGotConn(nil)
+	g2.onWroteRequest()
+	g2.beginBody()
+
+	pr2, pw2 := io.Pipe()
+	defer pw2.Close()
+	go func() {
+		_, _ = pw2.Write([]byte("head"))
+		<-reqCtx2.Done()
+		_ = pw2.CloseWithError(reqCtx2.Err())
+	}()
+	rc2 := &progressReadCloser{base: pr2, guard: g2, outerCtx: t.Context()}
+	n, err = rc2.Read(buf)
+	if err != nil || string(buf[:n]) != "head" {
+		t.Fatalf("stall setup read = %q err=%v", string(buf[:n]), err)
+	}
+	// Local pause past read_timeout_ms suspends timer; next Read must re-arm and catch stall.
+	time.Sleep(100 * time.Millisecond)
+	t0 := time.Now()
+	_, err = rc2.Read(buf)
+	elapsed := time.Since(t0)
+	if err == nil || errorCode(err) != CodeTimeout {
+		t.Fatalf("stalled read after local pause = %v, want %q", err, CodeTimeout)
+	}
+	if elapsed < 40*time.Millisecond || elapsed > 300*time.Millisecond {
+		t.Fatalf("stalled read after local pause took %v, want ~60ms", elapsed)
+	}
+}

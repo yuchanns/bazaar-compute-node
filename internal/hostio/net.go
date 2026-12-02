@@ -187,6 +187,7 @@ func (s *service) request(c caller, session int32, args []any) {
 		defer resp.Body.Close()
 		var respBody io.Reader = resp.Body
 		if guard != nil && cfg.readDur > 0 {
+			guard.beginBody()
 			respBody = &progressReadCloser{
 				base:     resp.Body,
 				guard:    guard,

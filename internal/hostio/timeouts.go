@@ -89,7 +89,10 @@ type phaseGuard struct {
 	cfg    phaseTimeouts
 	cancel context.CancelCauseFunc
 
-	lastReadNS atomic.Int64
+	lastReadNS  atomic.Int64
+	bodyActive  atomic.Bool
+	inBodyRead  atomic.Bool
+	timerPaused atomic.Bool
 
 	mu          sync.Mutex
 	conn        *phaseConn
@@ -221,6 +224,15 @@ func (g *phaseGuard) armReadLocked(dur time.Duration) {
 			g.mu.Unlock()
 			return
 		}
+		if g.bodyActive.Load() && !g.inBodyRead.Load() {
+			g.timerPaused.Store(true)
+			if !g.inBodyRead.Load() {
+				g.handle = nil
+				g.mu.Unlock()
+				return
+			}
+			g.timerPaused.Store(false)
+		}
 		last := g.lastReadNS.Load()
 		if g.conn != nil {
 			if wire := g.conn.lastReadNS.Load(); wire > last {
@@ -301,8 +313,26 @@ func (g *phaseGuard) onWroteRequest() {
 	g.armReadLocked(g.cfg.readDur)
 }
 
-func (g *phaseGuard) touchRead() {
+func (g *phaseGuard) beginBody() {
 	g.lastReadNS.Store(monoNowNS())
+	g.bodyActive.Store(true)
+}
+
+func (g *phaseGuard) enterBodyRead() {
+	g.lastReadNS.Store(monoNowNS())
+	g.inBodyRead.Store(true)
+	if g.timerPaused.Load() {
+		g.mu.Lock()
+		if g.timerPaused.CompareAndSwap(true, false) && !g.closed && g.reading {
+			g.armReadLocked(g.cfg.readDur)
+		}
+		g.mu.Unlock()
+	}
+}
+
+func (g *phaseGuard) leaveBodyRead() {
+	g.lastReadNS.Store(monoNowNS())
+	g.inBodyRead.Store(false)
 }
 
 func (g *phaseGuard) finish() {
@@ -311,6 +341,7 @@ func (g *phaseGuard) finish() {
 	g.reading = false
 	g.connecting = false
 	g.closed = true
+	g.timerPaused.Store(false)
 	g.cancelTimerLocked()
 	cancels, conns := g.takeDialsLocked()
 	g.mu.Unlock()
@@ -334,8 +365,10 @@ func (g *phaseGuard) timeoutErr(outerCtx context.Context) error {
 	}
 }
 
-// progressReadCloser reports decoded body read progress back to phaseGuard and
-// maps idle-read cancellations to CodeTimeout without allocating per-Read timers.
+// progressReadCloser reports decoded body read progress back to phaseGuard,
+// suspends idle counting while the caller is not inside Read (e.g. local disk
+// writes or decryption backpressure), and maps idle-read cancellations to
+// CodeTimeout without allocating per-Read timers.
 type progressReadCloser struct {
 	base     io.ReadCloser
 	guard    *phaseGuard
@@ -343,10 +376,9 @@ type progressReadCloser struct {
 }
 
 func (r *progressReadCloser) Read(p []byte) (int, error) {
+	r.guard.enterBodyRead()
 	n, err := r.base.Read(p)
-	if n > 0 {
-		r.guard.touchRead()
-	}
+	r.guard.leaveBodyRead()
 	if err != nil {
 		if timeoutErr := r.guard.timeoutErr(r.outerCtx); timeoutErr != nil {
 			return n, timeoutErr
