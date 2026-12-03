@@ -8,10 +8,14 @@ github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZb
 github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
 github.com/stretchr/testify v1.9.0 h1:HtqpIVDClZ4nwg75+f6Lvsy/wHu+3BoSGCbBAcpTsTg=
 github.com/stretchr/testify v1.9.0/go.mod h1:r2ic/lqez/lEtzL7wO/rwa5dbSLXVDPFyf8C91i36aY=
+github.com/yuchanns/bazaar-compute-node v0.5.0-alpha.1 h1:trFSJwMQqh7+7JCfGUMWLng0zou9RPr8/prueT5AyMo=
+github.com/yuchanns/bazaar-compute-node v0.5.0-alpha.1/go.mod h1:K6AzP9GSncnwY3sIrbVUITovVely11HGpJtMUU0Rvgw=
 github.com/yuchanns/moelua v0.1.5 h1:RmsZMn7XKloXebZLhDWmTJfi8qh+M/GQjda6m9DgUeg=
 github.com/yuchanns/moelua v0.1.5/go.mod h1:ezhZR6E+sTXsytPbRMafK4S26Hj3vEYmrehPIf8eFmU=
 github.com/yuchanns/spacenet v0.0.0-20261202005923-fdccfef4b0bf h1:SPqRUNZAXgg7e8lOnR+QsDUb+VfoXdGdL6f1wciNr6A=
 github.com/yuchanns/spacenet v0.0.0-20261202005923-fdccfef4b0bf/go.mod h1:C53dkGQBb24riEVVEPkm514wLANR8lwZcbYzsKG6SqY=
+go.yaml.in/yaml/v3 v3.0.5 h1:N6y/pJk8buWs9NY5ERU2HSMfm+IuD/OtfdAnq6kESPw=
+go.yaml.in/yaml/v3 v3.0.5/go.mod h1:HVTZu1O7/Vkt2N+BFy8Zza+lnLsABggaTM2ZpNIGuKg=
 golang.org/x/sync v0.25.0 h1:dJnifr0nMV8/SBnBvdo4eSGGnrc3O4FFx6IqvtLcmRs=
 golang.org/x/sync v0.25.0/go.mod h1:sUUOizhqBxiL6pEWpqNLUiaJn1ShEbZ6BBqskPbjZm0=
 golang.org/x/sys v0.50.0 h1:dkKZEFTEKaLr1sjhs0WiKqoi8Jj5nHbS3Njmx1UoMJs=
