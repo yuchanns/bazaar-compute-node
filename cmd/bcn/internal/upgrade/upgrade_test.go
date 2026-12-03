@@ -293,3 +293,157 @@ func TestUpgradeDiscoveryChecksumAndBinarySwap(t *testing.T) {
 		t.Fatal("timed out waiting for updated Watch callback")
 	}
 }
+
+func TestPrereleaseFormatsAndOrdering(t *testing.T) {
+	for _, valid := range []string{
+		"0.5.0",
+		"0.5.0-alpha.0",
+		"0.5.0-alpha.1",
+		"0.5.0-alpha.10",
+		"0.5.0-beta.1",
+		"0.5.0-rc.1",
+	} {
+		if !strictVersionPattern.MatchString(valid) {
+			t.Errorf("strictVersionPattern rejected valid version %q", valid)
+		}
+	}
+	for _, invalid := range []string{
+		"0.5.0-alpha.01",
+		"0.5.0-beta.00",
+		"0.5.0-dev.1",
+		"0.5.0-alpha",
+		"0.5.0-alpha1",
+		"0.5.0+build.1",
+		"05.0.0",
+		"dev",
+	} {
+		if strictVersionPattern.MatchString(invalid) {
+			t.Errorf("strictVersionPattern accepted invalid version %q", invalid)
+		}
+	}
+
+	type apiAsset struct {
+		ID   int64  `json:"id"`
+		Name string `json:"name"`
+	}
+	type apiRelease struct {
+		Tag        string     `json:"tag_name"`
+		Prerelease bool       `json:"prerelease"`
+		Assets     []apiAsset `json:"assets"`
+	}
+
+	assetName := AssetName(runtime.GOOS, runtime.GOARCH)
+	makeRelease := func(ver string, pre bool) apiRelease {
+		return apiRelease{
+			Tag:        TagPrefix + ver,
+			Prerelease: pre,
+			Assets:     []apiAsset{{ID: 1, Name: assetName}, {ID: 2, Name: checksumAssetName}},
+		}
+	}
+
+	var currentReleases atomic.Pointer[[]apiRelease]
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/yuchanns/bazaar-compute-node/releases" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.MarshalWrite(w, *currentReleases.Load())
+	}))
+	defer srv.Close()
+
+	// Invalid prerelease formats are ignored while alpha -> beta -> rc -> stable order holds.
+	steps := []struct {
+		running    string
+		includePre bool
+		releases   []apiRelease
+		wantUp     bool
+		wantLatest string
+	}{
+		{
+			running: "0.5.0-alpha.1",
+			releases: []apiRelease{
+				makeRelease("0.5.0-alpha.1", true),
+				makeRelease("0.5.0-alpha.2", true),
+				makeRelease("0.5.0-alpha.010", true), // leading zero ignored
+				makeRelease("0.5.0-dev.9", true),     // unsupported label ignored
+			},
+			wantUp:     false,
+			wantLatest: "0.5.0-alpha.2",
+		},
+		{
+			running: "0.5.0-alpha.2",
+			releases: []apiRelease{
+				makeRelease("0.5.0-alpha.10", true),
+				makeRelease("0.5.0-beta.1", true),
+			},
+			wantUp:     false,
+			wantLatest: "0.5.0-beta.1",
+		},
+		{
+			running: "0.5.0-beta.1",
+			releases: []apiRelease{
+				makeRelease("0.5.0-beta.2", true),
+				makeRelease("0.5.0-rc.1", true),
+			},
+			wantUp:     false,
+			wantLatest: "0.5.0-rc.1",
+		},
+		{
+			running: "0.5.0-rc.1",
+			releases: []apiRelease{
+				makeRelease("0.5.0-rc.2", true),
+				makeRelease("0.5.0", false),
+			},
+			wantUp:     false,
+			wantLatest: "0.5.0",
+		},
+		{
+			running:    "0.4.9",
+			includePre: false,
+			releases: []apiRelease{
+				makeRelease("0.5.0-alpha.1", true),
+				makeRelease("0.5.0-beta.1", true),
+				makeRelease("0.5.0-rc.1", true),
+			},
+			wantUp:     true,
+			wantLatest: "",
+		},
+		{
+			running:    "0.4.9",
+			includePre: true,
+			releases: []apiRelease{
+				makeRelease("0.5.0-alpha.1", true),
+				makeRelease("0.5.0-beta.1", true),
+			},
+			wantUp:     false,
+			wantLatest: "0.5.0-beta.1",
+		},
+	}
+
+	for _, tc := range steps {
+		rels := tc.releases
+		currentReleases.Store(&rels)
+		mgr := &Manager{
+			Running:           tc.running,
+			IncludePrerelease: tc.includePre,
+			API:               srv.URL,
+			Client:            srv.Client(),
+		}
+		got, err := mgr.Check(context.Background())
+		if err != nil {
+			t.Fatalf("Check(%s, pre=%v) err = %v", tc.running, tc.includePre, err)
+		}
+		if got.UpToDate != tc.wantUp || got.Latest != tc.wantLatest {
+			t.Fatalf("Check(%s, pre=%v) = %+v, want UpToDate=%v Latest=%q",
+				tc.running, tc.includePre, got, tc.wantUp, tc.wantLatest)
+		}
+	}
+
+	mgr := &Manager{Running: "0.5.0-alpha.1", API: srv.URL, Client: srv.Client()}
+	for _, bad := range []string{"0.5.0-dev.1", "0.5.0-alpha.01"} {
+		if _, err := mgr.Install(context.Background(), bad); err == nil || !strings.Contains(err.Error(), "invalid release version") {
+			t.Fatalf("Install(%q) err = %v, want invalid release version", bad, err)
+		}
+	}
+}

@@ -56,7 +56,7 @@ bcn.start({
 		bcn.sleep(0)
 		local t0 = bcn.monotonic_ms()
 		local ns0 = bcn.monotonic_ns()
-		bcn.sleep(20)
+		bcn.sleep(25)
 		local elapsed = bcn.monotonic_ms() - t0
 		local ns_delta = bcn.monotonic_ns() - ns0
 		async_dropped.cancel()

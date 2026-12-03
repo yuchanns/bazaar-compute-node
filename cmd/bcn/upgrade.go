@@ -53,7 +53,7 @@ func upgradeCommand(n *node) *cobra.Command {
 	cmd.Flags().BoolVar(&opts.checkOnly, "check", false, "Check for a newer release without downloading or replacing the binary")
 	cmd.Flags().BoolVar(&includePrerelease, "prerelease", false, "Include pre-releases during version discovery")
 	cmd.Flags().BoolVar(&opts.noRestart, "no-restart", false, "Do not restart a running system-service node after upgrading")
-	cmd.Flags().StringVar(&opts.targetVersion, "version", "", "Target release version or tag (e.g. 0.4.0-rc.2 or cmd/bcn/v0.4.0-rc.2)")
+	cmd.Flags().StringVar(&opts.targetVersion, "version", "", "Target release version or tag (e.g. 0.5.0-alpha.1 or cmd/bcn/v0.5.0-alpha.1)")
 	cmd.Flags().StringVar(&opts.messageID, "message-id", "", "Inbound message UUID to anchor a 60s post-upgrade follow-up reminder")
 	cmd.Flags().StringVar(&repo, "repo", upgrade.DefaultRepo, "GitHub owner/repo hosting bcn releases")
 	return cmd
@@ -124,7 +124,7 @@ func executeUpgrade(ctx context.Context, out io.Writer, endpoint string, mgr *up
 	}
 
 	// Binary replacement succeeded: schedule a best-effort 60s follow-up reminder
-	// before requesting restart, matching 0.3's post-install ordering.
+	// before requesting restart.
 	reminderID := ""
 	if messageID != "" {
 		reminderID = scheduleUpgradeReminder(ctx, endpoint, res.Installed, messageID)

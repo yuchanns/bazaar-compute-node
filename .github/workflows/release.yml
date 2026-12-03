@@ -9,7 +9,7 @@ on:
         type: choice
         options: [sdk, contrib/protobuf, cmd/bcn, cmd/bcn-migrate]
       version:
-        description: Version without the leading v, e.g. 0.4.0 or 0.4.0-rc.1
+        description: Version without the leading v, e.g. 0.5.0 or 0.5.0-alpha.1
         required: true
         type: string
 
@@ -34,8 +34,8 @@ jobs:
           MODULE: ${{ inputs.module }}
           VERSION: ${{ inputs.version }}
         run: |
-          if ! [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]]; then
-            echo "::error::version must be X.Y.Z or X.Y.Z-rc.N without leading zeros"
+          if ! [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.(0|[1-9][0-9]*))?$ ]]; then
+            echo "::error::version must be X.Y.Z or X.Y.Z-(alpha|beta|rc).N without leading zeros"
             exit 1
           fi
           if [ "$MODULE" = sdk ]; then
@@ -50,7 +50,7 @@ jobs:
             exit 1
           fi
           prerelease=false
-          [[ "$VERSION" == *-rc.* ]] && prerelease=true
+          [[ "$VERSION" == *-* ]] && prerelease=true
           {
             echo "tag=$tag"
             echo "name=$name"
