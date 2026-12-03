@@ -357,6 +357,169 @@ func jsonDecode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	return out.v, nil
 }
 
+var errNotSequence = errors.New("not a sequence")
+
+func isSequenceTable(tbl *moelua.Table) (int64, bool) {
+	n := tbl.Len()
+	if n == 0 {
+		return 0, false
+	}
+	var count int64
+	err := tbl.ForEach(func(k, _ moelua.Value) error {
+		if !k.IsInt() || k.Int() < 1 || k.Int() > n {
+			return errNotSequence
+		}
+		count++
+		return nil
+	})
+	return n, err == nil && count == n
+}
+
+func jsonIsArray(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
+	v := Arg(args, 0)
+	if !v.IsTable() {
+		return moelua.Bool(false), nil
+	}
+	tbl := s.TableOf(v)
+	if isArray(s, tbl) {
+		return moelua.Bool(true), nil
+	}
+	_, seq := isSequenceTable(tbl)
+	return moelua.Bool(seq), nil
+}
+
+func jsonStripNulls(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
+	return stripNulls(s, Arg(args, 0), 0)
+}
+
+func stripNulls(s *moelua.State, v moelua.Value, depth int) (moelua.Value, error) {
+	if depth > maxJSONDepth {
+		return moelua.Nil(), errors.New("bcn.json.strip_nulls: nesting too deep")
+	}
+	if v.IsNil() || IsNull(s, v) {
+		return moelua.Nil(), nil
+	}
+	if !v.IsTable() {
+		return v, nil
+	}
+	tbl := s.TableOf(v)
+	if n, ok := tbl.Len(), isArray(s, tbl); ok {
+		return stripNullsList(s, v, tbl, n, depth)
+	}
+	if n, seq := isSequenceTable(tbl); seq {
+		return stripNullsList(s, v, tbl, n, depth)
+	}
+	var out *moelua.Table
+	var outPin *moelua.Handle
+	defer func() {
+		if outPin != nil {
+			outPin.Release()
+		}
+	}()
+	var seenBuf [8]moelua.Value
+	seen := seenBuf[:0]
+	err := tbl.ForEach(func(k, orig moelua.Value) error {
+		cleaned, err := stripNulls(s, orig, depth+1)
+		if err != nil {
+			return err
+		}
+		if out == nil {
+			if cleaned == orig {
+				seen = append(seen, k)
+				return nil
+			}
+			var cPin *moelua.Handle
+			if !cleaned.IsNil() {
+				cPin = s.Pin(cleaned)
+				defer cPin.Release()
+			}
+			if out, err = s.TryNewTable(0, len(seen)+1); err != nil {
+				return err
+			}
+			outPin = s.Pin(out.Value())
+			for _, pk := range seen {
+				if err := out.Set(pk, tbl.Get(pk)); err != nil {
+					return err
+				}
+			}
+		} else if !cleaned.IsNil() && cleaned != orig {
+			cPin := s.Pin(cleaned)
+			defer cPin.Release()
+		}
+		if !cleaned.IsNil() {
+			return out.Set(k, cleaned)
+		}
+		return nil
+	})
+	if err != nil || out == nil {
+		return v, err
+	}
+	return out.Value(), nil
+}
+
+func stripNullsList(s *moelua.State, v moelua.Value, tbl *moelua.Table, n int64, depth int) (moelua.Value, error) {
+	var arr *moelua.Table
+	var arrPin *moelua.Handle
+	defer func() {
+		if arrPin != nil {
+			arrPin.Release()
+		}
+	}()
+	var next int64 = 1
+	for i := int64(1); i <= n; i++ {
+		orig := tbl.GetInt(i)
+		cleaned, err := stripNulls(s, orig, depth+1)
+		if err != nil {
+			return moelua.Nil(), err
+		}
+		if arr == nil && !orig.IsNil() && cleaned == orig {
+			continue
+		}
+		var cPin *moelua.Handle
+		if !cleaned.IsNil() && cleaned != orig {
+			cPin = s.Pin(cleaned)
+		}
+		if arr == nil {
+			if arr, err = s.TryNewTable(int(n), 0); err != nil {
+				if cPin != nil {
+					cPin.Release()
+				}
+				return moelua.Nil(), err
+			}
+			arrPin = s.Pin(arr.Value())
+			if err = MarkArray(s, arr); err != nil {
+				if cPin != nil {
+					cPin.Release()
+				}
+				return moelua.Nil(), err
+			}
+			for j := int64(1); j < i; j++ {
+				if err = arr.SetInt(next, tbl.GetInt(j)); err != nil {
+					if cPin != nil {
+						cPin.Release()
+					}
+					return moelua.Nil(), err
+				}
+				next++
+			}
+		}
+		if !cleaned.IsNil() {
+			err = arr.SetInt(next, cleaned)
+			next++
+		}
+		if cPin != nil {
+			cPin.Release()
+		}
+		if err != nil {
+			return moelua.Nil(), err
+		}
+	}
+	if arr == nil {
+		return v, nil
+	}
+	return arr.Value(), nil
+}
+
 // jsonArray marks its table argument, or a new empty table, to encode as a JSON array.
 func jsonArray(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	v := Arg(args, 0)

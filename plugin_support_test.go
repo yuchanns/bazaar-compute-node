@@ -40,6 +40,11 @@ bcn.start({
   assert(doc.name == "demo" and doc.description == "first\n\nsecond\n" and bcn.json.encode(doc.tags) == "[]")
   local rt = bcn.yaml.decode(bcn.yaml.encode(doc))
   assert(rt.name == "demo" and rt.description == "first\n\nsecond\n" and bcn.json.encode(rt.tags) == "[]")
+  assert(bcn.json.is_array(doc.tags) and not bcn.json.is_array({}))
+  assert(bcn.json.encode(bcn.json.strip_nulls({a=bcn.json.null, b={1, bcn.json.null, 2}})) == '{"b":[1,2]}')
+  assert(bcn.text.trim(" \u{3000}hi\t") == "hi" and bcn.text.is_blank("\u{00a0}\x1f\n"))
+  assert(bcn.text.replace("a%1b", "%1", "$") == "a$b" and #bcn.text.splitlines("a\r\nb\n") == 2)
+  assert(bcn.path.ext("foo/bar.md") == ".md" and bcn.path.to_file_uri("/tmp/a b") == "file:///tmp/a%20b")
 
   return true
  end,
@@ -47,7 +52,10 @@ bcn.start({
   local result = attachments.download{url=url, attachment_id=id, name="image", kind="image"}
   assert(result.name == "照片.jpeg" and result.media_type == "image/jpeg")
   local facts = attachments.inspect{path=result.relative_path, max_bytes=100}
+  assert(facts.inside and facts.relative_path == result.relative_path)
   assert(facts.size_bytes == 5 and facts.md5 == "5d41402abc4b2a76b9719d911017c592")
+  local outside = attachments.inspect{path="../outside.txt", max_bytes=100}
+  assert(not outside.inside and outside.relative_path == nil and outside.stamp == nil)
   local chunk = attachments.read_chunk{stamp=facts.stamp, offset=1, size=3, encoding="base64"}
   assert(chunk.data == "ZWxs")
   assert(fs.read(result.relative_path, {max_bytes=3, tail=true}) == "llo")

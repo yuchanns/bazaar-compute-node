@@ -154,7 +154,9 @@ var ops map[string]func(s *service, c caller, session int32, args []any)
 func init() {
 	ops = map[string]func(*service, caller, int32, []any){
 		"process.spawn":          (*service).spawn,
+		"process.run":            (*service).runProcess,
 		"process.write":          (*service).write,
+		"process.write_line":     (*service).writeLine,
 		"process.close_stdin":    (*service).closeStdin,
 		"process.kill":           (*service).kill,
 		"http.request":           (*service).request,
@@ -165,6 +167,7 @@ func init() {
 		"fs.list":                (*service).list,
 		"attachments.read_chunk": (*service).readChunk,
 		"fs.stat":                (*service).stat,
+		"fs.watch":               (*service).watch,
 		"attachments.download":   (*service).download,
 		"attachments.upload":     (*service).upload,
 		"attachments.inspect":    (*service).inspect,

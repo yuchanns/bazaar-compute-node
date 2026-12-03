@@ -24,6 +24,14 @@ local header = bcn.mime.parse("attachment; filename*=UTF-8''photo.jpeg")
 -- header.type, header.parameters.filename
 local doc = bcn.yaml.decode("name: demo # comment\ntags: []\n")
 local text = bcn.yaml.encode(doc)
+local is_arr = bcn.json.is_array(doc.tags)
+local clean = bcn.json.strip_nulls({a=1, b=bcn.json.null, c={1, bcn.json.null, 2}})
+local trimmed = bcn.text.trim(" \u{3000}hello\t")
+local blank = bcn.text.is_blank("\t\u{00a0}\r\n")
+local replaced = bcn.text.replace("a%1b", "%1", "$")
+local lines = bcn.text.splitlines("a\r\nb\n")
+local full = bcn.path.join(workspace, ".agents", "AGENTS.md")
+local uri = bcn.path.to_file_uri(bcn.path.clean(full))
 ```
 
 Base64 variants: `standard`, `raw` (unpadded standard alphabet), `url` (padded URL
@@ -32,6 +40,15 @@ raise Lua errors. `bcn.yaml.decode` parses a single YAML document into Lua table
 (array-marked for sequences, `bcn.yaml.null` / `bcn.json.null` for null scalars, `nil` for an empty document);
 `bcn.yaml.encode` serializes Lua values using the same table, `bcn.yaml.array()` and
 `bcn.yaml.null` rules as `bcn.json.encode` (`bcn.yaml.null == bcn.json.null`).
+`bcn.json.is_array(v)` matches `bcn.json.encode`'s array rule (array-marked table or
+non-empty `1..n` sequence); `bcn.json.strip_nulls(v)` removes `nil`/`bcn.json.null` object
+fields and compacts arrays copy-on-write (depth limit 64).
+`bcn.text.{trim, is_blank}` match all 29 Unicode/Python whitespace codepoints without
+altering invalid UTF-8 bytes; `bcn.text.replace` performs literal replacement (returning
+input unchanged when `old == ""`); `bcn.text.splitlines` splits Unicode line breaks
+(excluding `U+001F`) into an array-marked list.
+`bcn.path.{join, clean, base, dir, ext}` wrap host-platform `filepath`;
+`bcn.path.to_file_uri` converts absolute POSIX, Windows drive, or UNC paths to RFC 8089 URIs.
 MIME lookup returns an empty string for unknown types/extensions.
 URL parsing returns `scheme`, `host`, `hostname`, `port`, decoded `path`,
 `raw_query` and decoded `fragment`. Query encoding accepts strings or string lists.
@@ -118,7 +135,7 @@ truncated ciphertext before publishing the file. The provider chooses the IV
 
 ```lua
 local facts = attachments.inspect{path=path, max_bytes=limit}
--- inside, symlink, regular, too_large, size_bytes, sha256, md5, stamp
+-- inside, relative_path (when inside), symlink, regular, too_large, size_bytes, sha256, md5, stamp
 local chunk = attachments.read_chunk{
   stamp=facts.stamp, offset=0, size=512*1024, encoding="base64",
 }
@@ -127,13 +144,20 @@ attachments.release(facts.stamp)
 ```
 
 MD5 is a provider interoperability checksum, computed in the same pass as SHA256.
+When `inside` is true, `relative_path` reports the slash-normalized workspace-relative path.
 Chunks have a positive size and a nonnegative offset; omit `encoding` for binary
 data. Inspection stamps belong to their instance, expire after ten minutes, and
 reject replacement/size/modification-time changes before each read.
 Release a stamp when done. Sent-file echoes can reference the original workspace
 relative path directly.
 
-## Read-only files
+## Processes and read-only files
+
+`bcn.process.run{command, args, dir, env, timeout_ms, max_output_bytes}` runs a bare
+approved executable with closed stdin, draining `stdout` and `stderr` concurrently up to
+`max_output_bytes` per stream (default 10 MiB; sets `truncated=true` past the cap), and
+terminates the process tree on timeout or owner exit; `Process:write_line(data)` appends
+`\n` on the host serialized with `Process:write`.
 
 `bcn.fs` expands `~` through the host's home-directory API, then applies the usual
 read grant to the resolved path. Relative paths still use the agent workspace.
@@ -143,11 +167,16 @@ local fs = require "bcn.fs"
 local tail = fs.read("~/.example/transcript.jsonl", {
   max_bytes=256*1024, tail=true, no_follow=true,
 })
+local watcher <close> = fs.watch({"AGENTS.md", ".agents/AGENTS.md", "~/.claude/CLAUDE.md"})
+local path, kind, detail = watcher:next() -- path, "change" | "", "overflow"|"error", detail | nil
 ```
 
 `max_bytes` caps reads; `tail=true` requires a positive cap. `no_follow` refuses
 paths whose resolution traverses a symlink. Existing `fs.read(path)` remains an
 unbounded read. Missing files produce errors a caller can handle with `pcall`.
+`fs.watch(paths)` watches parent or deepest existing ancestor directories via `fsnotify`
+for fixed config paths (supporting atomic rename-replace and initially missing files or
+parent directories), enforces read grants, and closes automatically with its owner.
 
 ## Language and catalogs
 
@@ -210,4 +239,5 @@ Library references: [Go standard library](https://pkg.go.dev/std),
 [go-i18n](https://pkg.go.dev/github.com/nicksnyder/go-i18n/v2/i18n),
 [go-locale](https://pkg.go.dev/github.com/jeandeaual/go-locale),
 [crypt2go padding](https://pkg.go.dev/github.com/andreburgaud/crypt2go/padding),
-[yaml/v3](https://pkg.go.dev/go.yaml.in/yaml/v3).
+[yaml/v3](https://pkg.go.dev/go.yaml.in/yaml/v3),
+[fsnotify](https://pkg.go.dev/github.com/fsnotify/fsnotify).

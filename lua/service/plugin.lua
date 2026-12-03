@@ -36,6 +36,7 @@ for _, name in ipairs {
 	"json", "yaml", "uuid", "now", "monotonic_ms", "monotonic_ns", "timer_max_delay_ms",
 	"sha256", "log", "actor", "self", "exit", "caller", "error", "dirsep",
 	"random_token", "random_int", "constant_time_equal", "base64", "url", "mime", "time",
+	"path", "text",
 } do
 	template[name] = bcn[name]
 end

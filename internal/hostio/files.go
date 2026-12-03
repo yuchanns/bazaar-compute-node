@@ -410,6 +410,7 @@ func (s *service) inspect(c caller, session int32, args []any) {
 			return
 		}
 		out["inside"] = true
+		out["relative_path"] = filepath.ToSlash(rel)
 		current := root
 		var lstatInfo os.FileInfo
 		if rel == "." {
