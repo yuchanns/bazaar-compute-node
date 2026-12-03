@@ -72,7 +72,7 @@ local function normalize_query(query)
 	local first_word
 	local parts
 	local count = 0
-	while pos ~= nil and count < MAX_QUERY_WORDS do
+	while pos ~= nil do
 		local stop = bcn.text.first_space(query, pos)
 		local word = (pos == 1 and stop == nil) and query or string.sub(query, pos, stop and (stop - 1) or nil)
 		count = count + 1
@@ -85,7 +85,7 @@ local function normalize_query(query)
 			end
 			parts[count] = word
 		end
-		if stop == nil then
+		if stop == nil or count == MAX_QUERY_WORDS then
 			break
 		end
 		pos = bcn.text.first_non_space(query, stop)
