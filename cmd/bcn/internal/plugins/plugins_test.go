@@ -37,10 +37,14 @@ func zipped(t *testing.T, files map[string]string) []byte {
 	return buf.Bytes()
 }
 
-// open stages files as a package in store.
+// open stages files as a package in store and ensures its stage lock is released before TempDir cleanup.
 func open(t *testing.T, store Store, files map[string]string) (*Package, error) {
 	t.Helper()
-	return store.Stage(bytes.NewReader(zipped(t, files)))
+	pkg, err := store.Stage(bytes.NewReader(zipped(t, files)))
+	if err == nil {
+		t.Cleanup(func() { store.Discard(pkg) })
+	}
+	return pkg, err
 }
 
 func manifest(version, permissions string) string {
