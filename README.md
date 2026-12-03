@@ -104,9 +104,9 @@ bcn plugin approve <NAME>
 bcn plugin remove <NAME>
 ```
 
-Browse available plugins on GitHub under the [`bazaar-compute-plugin`](https://github.com/topics/bazaar-compute-plugin) topic.
+Browse available plugins on GitHub via the [`bazaar-compute-plugin` search results](https://github.com/search?q=topic%3Abazaar-compute-plugin+archived%3Afalse&type=repositories&s=stars&o=desc).
 
-可在 GitHub 的 [`bazaar-compute-plugin`](https://github.com/topics/bazaar-compute-plugin) topic 下浏览可用插件。
+可在 GitHub 的 [`bazaar-compute-plugin` 搜索结果](https://github.com/search?q=topic%3Abazaar-compute-plugin+archived%3Afalse&type=repositories&s=stars&o=desc) 浏览可用插件。
 
 ## Modules & Documentation / 模块与文档
 
