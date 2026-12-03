@@ -18,8 +18,8 @@ type KnownSender struct {
 	SenderKind      string
 }
 
-// FindKnownSender is 0.3's find_known_sender: a handle first, then a provider id; a
-// display name is never an address.
+// FindKnownSender resolves a sender by handle first, then by provider id; a display
+// name is never treated as an address.
 func (s *Store) FindKnownSender(token string) (KnownSender, bool, error) {
 	for _, cond := range []string{"LOWER(sender) = LOWER(?)", "sender_id = ?"} {
 		var channelSession string
@@ -91,8 +91,8 @@ type UnreadOwner struct {
 	Trigger Message
 }
 
-// ListUnreadOwners is 0.3's list_unread_message_owners, for agent when it is set and
-// for every agent otherwise.
+// ListUnreadOwners lists threads with unread notifying messages for agent when set,
+// or across all agents otherwise.
 func ListUnreadOwners(s *Store, agent *actor.Agent) ([]UnreadOwner, error) {
 	where, args := unreadWhere(agent)
 	rows, err := s.query(`WITH unread_ranked AS (
@@ -149,7 +149,7 @@ func (s *Store) nextSeq() (int64, error) {
 	return seq, err
 }
 
-// SaveMessage is 0.3's save_message.
+// SaveMessage persists an inbound, system, or outbound message.
 func (s *Store) SaveMessage(m Message) (Message, error) {
 	switch m.Direction {
 	case Inbound:
@@ -485,7 +485,7 @@ func sameOutboundAttachments(a, b []Attachment) bool {
 	return true
 }
 
-// updateOutbound is 0.3's _update_outbound with validate_outbound_update.
+// updateOutbound validates immutable identity fields and applies state updates to an outbound message.
 func (s *Store) updateOutbound(existing, m Message) (Message, error) {
 	if existing.ThreadID != m.ThreadID || existing.ChannelSessionID != m.ChannelSessionID || existing.Target != m.Target ||
 		!samePtr(existing.ReplyToMessageID, m.ReplyToMessageID) || existing.Body != m.Body ||

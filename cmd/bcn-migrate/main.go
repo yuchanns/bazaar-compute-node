@@ -31,7 +31,7 @@ func command() *cobra.Command {
 		}
 	}
 	cmd := &cobra.Command{
-		Use: "bcn-migrate", Short: "Upgrade BCN configuration and SQLite data to 0.4 (stop the node first)",
+		Use: "bcn-migrate", Short: "Upgrade legacy BCN configuration and SQLite data (stop the node first)",
 		Version: version, Args: cobra.NoArgs, SilenceUsage: true, SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, _ []string) error { return migrate(cmd.Context(), home, cmd.OutOrStdout()) },
 	}
@@ -52,7 +52,7 @@ func migrate(ctx context.Context, home string, out io.Writer) error {
 	source := filepath.Join(home, name)
 	dest := filepath.Join(home, "node.sqlite3")
 	if _, err := os.Stat(source); errors.Is(err, os.ErrNotExist) {
-		// Resume after the database was renamed, or locate a pre-0.4 default file.
+		// Resume after the database was renamed, or locate the legacy default file.
 		source = dest
 		if name == "node.sqlite3" {
 			source = filepath.Join(home, "bcn.sqlite3")

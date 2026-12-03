@@ -11,8 +11,8 @@ import (
 	"testing"
 )
 
-// v03_schema.sql is the schema of a live 0.3 database, as sqlite3 .schema prints it,
-// without the FTS5 shadow tables that creating message_search adds back.
+// schema.sql is the reference SQLite schema dump without FTS5 shadow tables
+// that creating message_search adds back.
 //
 //go:embed testdata/v03_schema.sql
 var v03Schema string

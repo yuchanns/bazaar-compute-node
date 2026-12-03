@@ -1,12 +1,12 @@
-// Package messages is the node's message store: 0.3's messages module, its
-// conversations (channel sessions and threads), messages, attachments and read cursors.
+// Package messages is the node's message store: conversations (channel sessions and
+// threads), messages, attachments, and read cursors.
 package messages
 
 import (
 	"fmt"
 )
 
-// The values 0.3 stores in its enum columns.
+// Enum values stored in message and conversation columns.
 const (
 	KindDM    = "dm"
 	KindGroup = "group"

@@ -1,4 +1,4 @@
-// Package ids derives the name-based UUIDs 0.3 uses for its local ids.
+// Package ids derives deterministic name-based UUIDs for local identifiers.
 package ids
 
 import (
@@ -6,11 +6,11 @@ import (
 	"uuid"
 )
 
-// URL is RFC 9562's URL namespace, NAMESPACE_URL in Python.
+// URL is RFC 9562's URL namespace UUID.
 var URL = uuid.MustParse("6ba7b811-9dad-11d1-80b4-00c04fd430c8")
 
-// V5 is Python's uuid5(namespace, name): SHA-1, version 5, RFC 9562 variant. The
-// standard library's uuid package has no name-based constructor.
+// V5 computes an RFC 9562 version 5 (SHA-1) name-based UUID. The standard
+// library's uuid package has no name-based constructor.
 func V5(namespace uuid.UUID, name string) string {
 	h := sha1.New()
 	h.Write(namespace[:])

@@ -10,7 +10,7 @@ import (
 )
 
 // Call sends one request to the node on endpoint and waits for its answer; canceling
-// ctx sends 0.3's cancel frame.
+// ctx sends a cancel frame.
 func Call(ctx context.Context, endpoint string, r Request) (any, error) {
 	conn, err := dial(ctx, endpoint)
 	if err != nil {

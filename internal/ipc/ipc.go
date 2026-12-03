@@ -1,5 +1,5 @@
-// Package ipc is the node's local endpoint: 0.3's sidecar protocol, newline-delimited
-// JSON calls multiplexed on a Unix socket, served by the .ipc service.
+// Package ipc is the node's local endpoint: newline-delimited JSON calls
+// multiplexed on a Unix socket or Windows named pipe, served by the .ipc service.
 package ipc
 
 import (
@@ -10,7 +10,7 @@ import (
 	"io"
 )
 
-// Request is 0.3's call request: a method of a named service.
+// Request is a local RPC call request naming a service and method.
 type Request struct {
 	Service string         `json:"service"`
 	Method  string         `json:"method"`

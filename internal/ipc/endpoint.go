@@ -9,8 +9,8 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/ids"
 )
 
-// pipeName is 0.3's Windows endpoint name for home: the uuid5 of its resolved,
-// case-folded path, so one home always has one pipe.
+// pipeName derives the Windows named pipe endpoint for home from the UUIDv5 of its
+// resolved, case-folded path, so one home always maps to one pipe.
 func pipeName(home string) string {
 	if abs, err := filepath.Abs(home); err == nil {
 		home = abs

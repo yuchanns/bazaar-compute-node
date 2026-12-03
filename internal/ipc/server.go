@@ -90,7 +90,7 @@ type server struct {
 }
 
 // Init registers .ipc and, when endpoint is non-empty, listens on the socket/pipe,
-// refusing one another node still serves, as 0.3's sidecars do.
+// refusing to bind an endpoint another running node already owns.
 func (s *server) Init(actor *runtime.Actor, _ string) error {
 	s.node, s.handle = actor.Node(), actor.Handle()
 	s.ctx, s.cancel = context.WithCancel(context.Background())

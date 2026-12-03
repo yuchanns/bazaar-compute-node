@@ -19,8 +19,8 @@ const defaultRunOutputLimit int64 = 10 * 1024 * 1024
 
 var newlineBytes = []byte{'\n'}
 
-// proc is a running child process; its whole tree ends with it, as 0.3's harnesses
-// end their process group or Windows job.
+// proc is a running child process; closing it terminates its entire process group
+// or Windows job object.
 type proc struct {
 	cmd     *exec.Cmd
 	stdin   io.WriteCloser

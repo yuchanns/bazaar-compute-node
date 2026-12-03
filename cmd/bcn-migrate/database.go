@@ -25,8 +25,8 @@ func sqliteURI(path, mode string) string {
 	return u.String()
 }
 
-// migrateDatabase continues the published SQLite chain in one transaction.
-// Existing 0.2 and 0.3 ledger rows remain untouched.
+// migrateDatabase continues the legacy SQLite migration chain in one transaction.
+// Existing migration ledger rows remain untouched.
 func migrateDatabase(ctx context.Context, path string) error {
 	db, err := sql.Open("sqlite", sqliteURI(path, "rw"))
 	if err != nil {
@@ -38,7 +38,7 @@ func migrateDatabase(ctx context.Context, path string) error {
 		return err
 	}
 	defer tx.Rollback()
-	// Native 0.4 databases are already current and have no historical ledger.
+	// Databases created directly by the current schema have no legacy migration ledger.
 	var hasHistory bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master
   WHERE name IN ('schema_migrations', 'contrib_schema_migrations'))`).Scan(&hasHistory); err != nil {
@@ -68,7 +68,7 @@ func migrateDatabase(ctx context.Context, path string) error {
 				return err
 			}
 		}
-		// A fresh 0.3 installation starts directly at the business-module baselines.
+		// Installations initialized directly at the business-module baselines inherit v32.
 		if current == 0 {
 			current = 32
 		}
@@ -99,7 +99,7 @@ func migrateDatabase(ctx context.Context, path string) error {
 			return err
 		}
 	}
-	// The 0.3 business modules inherit v32. Their only later change is messages v2.
+	// The legacy business modules inherit v32; their only later change is messages v2.
 	for _, mod := range []struct{ pkg, name string }{
 		{"messages", "messages_node_schema"}, {"agent", "agent_schema"},
 		{"collaboration", "collaboration_schema"}, {"reminder", "reminder_schema"},

@@ -11,7 +11,7 @@ import (
 )
 
 // ServiceName is the native service registered as .bcc for core services to install
-// workspace launchers, resolve outbound attachments off-worker, and render 0.3 texts.
+// workspace launchers, resolve outbound attachments off-worker, and render CLI texts.
 const ServiceName = "bcn_bcc"
 
 // Contrib provides the .bcc native service. When endpoint is non-empty, agent

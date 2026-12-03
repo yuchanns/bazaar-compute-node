@@ -59,7 +59,7 @@ func defaultRepoFromPkgPath(pkgPath string) string {
 	return parts[0] + "/" + parts[1]
 }
 
-var strictVersionPattern = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$`)
+var strictVersionPattern = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.(0|[1-9][0-9]*))?$`)
 
 // CheckResult describes the outcome of checking published cmd/bcn releases.
 type CheckResult struct {

@@ -8,9 +8,9 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/actor"
 )
 
-// ReviewContact is 0.3's review_contact storage step: record decision on the thread's
-// conversation and, when a pending conversation is approved, wake its quiet messages.
-// It reports the conversation and the review it had before.
+// ReviewContact records a review decision on the thread's conversation and, when a
+// pending conversation is approved, wakes its quiet messages. It returns the
+// conversation and its previous review state.
 func (s *Store) ReviewContact(thread actor.Thread, decision string, nowMs int64) (ChannelSession, string, error) {
 	if !slices.Contains([]string{ReviewPending, ReviewApproved, ReviewDenied}, decision) {
 		return ChannelSession{}, "", codedf("INVALID_COMMAND", "invalid review decision: %q", decision)
@@ -62,7 +62,7 @@ func (s *Store) SetSetting(key, value string, nowMs int64) error {
 		return s.exec(`UPDATE settings SET value = ?, updated_at_ms = ?
 			WHERE agent_id = ? AND settings.key = ?`, value, nowMs, s.agent, key)
 	}
-	// the column list is left out: key is reserved in MySQL, and 0.3's settings columns
-	// are agent_id, key, value, updated_at_ms in that order
+	// the column list is omitted because "key" is reserved in MySQL; the settings
+	// columns are agent_id, key, value, updated_at_ms in that order
 	return s.exec(`INSERT INTO settings VALUES (?, ?, ?, ?)`, s.agent, key, value, nowMs)
 }

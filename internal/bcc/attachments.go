@@ -1,4 +1,4 @@
-// Package bcc implements the node-side bcc CLI parser, 0.3 output formatters,
+// Package bcc implements the node-side bcc CLI parser, output formatters,
 // pure-script workspace launcher shims, and outbound attachment resolver.
 package bcc
 
@@ -20,8 +20,7 @@ func invalidAttachment(format string, args ...any) error {
 	return &CommandError{Code: "INVALID_COMMAND", Message: fmt.Sprintf(format, args...)}
 }
 
-// ResolveAttachments validates and fingerprints outbound attachment paths against
-// workspace, mirroring 0.3's OutboundAttachmentResolver.
+// ResolveAttachments validates and fingerprints outbound attachment paths against workspace.
 func ResolveAttachments(workspace string, paths []string) ([]map[string]any, error) {
 	if len(paths) == 0 {
 		return []map[string]any{}, nil
@@ -129,8 +128,7 @@ func ResolveAttachments(workspace string, paths []string) ([]map[string]any, err
 
 // ReconcileAttachments removes unreferenced managed files (UUID-stemmed files and
 // abandoned .bcn-*.part staging files) from <workspace>/attachments while preserving
-// referenced ready attachments, user-created files, directories, and symlinks,
-// matching 0.3's AttachmentMaterializer.reconcile.
+// referenced ready attachments, user-created files, directories, and symlinks.
 func ReconcileAttachments(workspace string, referenced []string) error {
 	if workspace == "" {
 		return nil

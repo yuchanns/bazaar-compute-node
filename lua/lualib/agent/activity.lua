@@ -1,6 +1,6 @@
 -- One agent's activity summary: today's token usage (rolling at local midnight),
 -- latest audit event, active working turns, channel connection health, and runtime
--- status / quota snapshots. Translated from 0.3's agent activity.py.
+-- status / quota snapshots.
 local bcn = require "bcn"
 local core = require "bcn.agent.core"
 

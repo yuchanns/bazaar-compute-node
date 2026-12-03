@@ -18,7 +18,7 @@ const reminderColumns = `agent_id, reminder_id, owner_thread_id, anchor_message_
 	next_fire_at_ms, repeat_rule, timezone, revision, last_occurrence_no, created_at_ms, updated_at_ms,
 	last_fired_at_ms, canceled_at_ms`
 
-// Store is 0.3's reminder Repository inside one caller-owned database transaction.
+// Store accesses reminder rows inside one caller-owned database transaction.
 // When agent is empty, queries span all agents (used by the node-wide .reminder frontier).
 type Store struct {
 	ctx   context.Context
@@ -327,7 +327,7 @@ func (s *Store) MaterializeOwnedReminderMessage(expectedRevision int64, owned Ow
 }
 
 // ResolveReminderAnchor resolves the inbound human anchor message behind a fired reminder
-// system message, matching 0.3's resolve_reminder_anchor. Non-reminder messages return themselves.
+// system message. Non-reminder messages return themselves.
 func (s *Store) ResolveReminderAnchor(owner actor.Agent, msg messages.Message) (messages.Message, bool, error) {
 	if msg.Metadata["system_message_kind"] != "reminder" {
 		return msg, true, nil

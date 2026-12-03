@@ -1,4 +1,4 @@
--- 0.3's ChannelSender: one delivery and retry policy for every channel. The channel
+-- Shared channel delivery and retry policy for every channel. The channel
 -- prepares the operations of a send; each one is attempted here under its own
 -- timeout, retried with backoff while it is safe to, and the receipts are merged.
 local bcn = require "bcn"
@@ -12,7 +12,7 @@ local DEFAULT_MAX_ATTEMPTS <const> = 3
 local DEFAULT_INITIAL_BACKOFF_MS <const> = 250
 local DEFAULT_MAXIMUM_BACKOFF_MS <const> = 4000
 
--- 0.3's ChannelRetryPolicy, in milliseconds.
+-- Default channel retry policy, in milliseconds.
 sender.policy = {
 	timeout = DEFAULT_TIMEOUT_MS,
 	max_attempts = DEFAULT_MAX_ATTEMPTS,
@@ -54,7 +54,7 @@ local function within_call(ms, on_late, late_ctx, fn, a1, a2, a3, a4)
 	return ok, v1, v2
 end
 
--- failure is 0.3's _error: what went wrong at phase, as an error detail.
+-- failure normalizes a send error at phase into a structured error detail.
 local function failure(cause, phase, delivery)
 	if cause == TIMEOUT then
 		return detail("channel_timeout", "channel operation timed out", phase, delivery, true)
@@ -98,8 +98,7 @@ end
 
 -- send(channel, request, policy, on_message) delivers request through channel, a table
 -- with prepare(request), part(send_id, index, attempt) and release(send_id) that each
--- return their values or nil and an error detail. It is 0.3's ChannelSender.send and
--- returns the merged receipt.
+-- return their values or nil and an error detail, returning the merged receipt.
 function sender.send(channel, request, policy, on_message)
 	policy = policy or sender.policy
 	local records, accepted = {}, {}

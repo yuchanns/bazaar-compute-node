@@ -15,7 +15,7 @@ import (
 	phuslog "github.com/phuslu/log"
 )
 
-// Config holds the 0.3 logging options.
+// Config holds the logging options from config.toml.
 type Config struct {
 	Level         string            `toml:"level"`
 	Format        string            `toml:"format"`

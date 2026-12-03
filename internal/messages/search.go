@@ -10,7 +10,7 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/actor"
 )
 
-// SearchRequest is 0.3's MessageSearchRequest.
+// SearchRequest holds parameters for SearchMessages.
 type SearchRequest struct {
 	Query     string
 	RawTarget *string
@@ -50,8 +50,8 @@ type SearchResult struct {
 
 const searchTime = "COALESCE(message.provider_time_ms, message.received_at_ms, message.created_at_ms)"
 
-// SearchMessages is 0.3's search_messages: terms of three or more characters go through
-// the full-text index, shorter ones through a substring test; relevance is 0.3's BM25
+// SearchMessages searches stored messages: terms of three or more characters use the
+// full-text index while shorter terms use a substring test; relevance uses a BM25
 // approximation (k1 1.2, b 0.75).
 func (s *Store) SearchMessages(r SearchRequest, thread *actor.Thread, review string) (SearchResult, error) {
 	if r.Limit < 0 {
@@ -210,8 +210,8 @@ func (s *Store) SearchMessages(r SearchRequest, thread *actor.Thread, review str
 	return result, nil
 }
 
-// snippet is 0.3's: up to 240 characters of the whitespace-collapsed body starting 80
-// before the earliest match, with … marking what was cut.
+// snippet returns up to 240 characters of the whitespace-collapsed body starting 80
+// characters before the earliest match, with … marking elided text.
 func snippet(body string, fragments []string) string {
 	text := []rune(strings.Join(strings.Fields(body), " "))
 	lower := []rune(strings.ToLower(string(text)))
@@ -263,8 +263,7 @@ type SearchPart struct {
 	Matched bool
 }
 
-// HighlightParts splits snippet into alternating unmatched and matched spans for query,
-// mirroring 0.3's serialize_search.
+// HighlightParts splits snippet into alternating unmatched and matched spans for query.
 func HighlightParts(snippet, query string) []SearchPart {
 	raw := queryTokenRE.FindAllString(query, -1)
 	seen := map[string]bool{}
@@ -305,7 +304,7 @@ func HighlightParts(snippet, query string) []SearchPart {
 	return parts
 }
 
-// ResolveTarget is 0.3's resolve_inbox_target: exactly one conversation.
+// ResolveTarget resolves raw to exactly one owned conversation.
 func (s *Store) ResolveTarget(raw string) (ResolvedTarget, error) {
 	targets, err := s.ResolveTargets(raw)
 	if err != nil {

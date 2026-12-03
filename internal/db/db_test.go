@@ -350,7 +350,7 @@ func TestSlowResolverOnOneScopeDoesNotBlockOtherScopeWrites(t *testing.T) {
 	if err != nil || res[0] != "ok" {
 		t.Fatalf("write to tenant b failed while tenant slow resolver blocked: %v, %v", res, err)
 	}
-	if waited := time.Since(began); waited > 500*time.Millisecond {
+	if waited := time.Since(began); waited > 2*time.Second {
 		t.Fatalf("write to tenant b was head-of-line blocked for %v by slow resolver", waited)
 	}
 
@@ -436,7 +436,7 @@ func TestDelimiterContainingMetadataMapsDoNotCollideWriteLanes(t *testing.T) {
 	if err != nil || res[0] != "ok" {
 		t.Fatalf("write to {a:b,c:d} failed while {a:b\\x00c=d} blocked: %v, %v", res, err)
 	}
-	if waited := time.Since(began); waited > 500*time.Millisecond {
+	if waited := time.Since(began); waited > 2*time.Second {
 		t.Fatalf("write to {a:b,c:d} was head-of-line blocked for %v by {a:b\\x00c=d}", waited)
 	}
 

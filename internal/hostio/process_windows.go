@@ -9,7 +9,7 @@ import (
 )
 
 // tree is a job object that kills every process in it once closed; the child starts
-// suspended and joins the job before it runs, as 0.3's harnesses do.
+// suspended and joins the job before it runs.
 type tree struct {
 	job  windows.Handle
 	once sync.Once

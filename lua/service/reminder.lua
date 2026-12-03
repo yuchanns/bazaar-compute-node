@@ -1,6 +1,6 @@
 -- .reminder holds the node-wide reminder frontier across all background metadata sets,
 -- sleeping on SpaceNet's timing wheel until the nearest expiry and dispatching due batches
--- to each owning .agent.<agent_id> service. Translated from 0.3's reminder/scheduler.py.
+-- to each owning .agent.<agent_id> service.
 local bcn = require "bcn"
 local scope_mod = require "agent.scope"
 

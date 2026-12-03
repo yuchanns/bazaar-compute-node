@@ -18,8 +18,8 @@ import (
 	"github.com/andreburgaud/crypt2go/padding"
 )
 
-// Metadata precedence matches 0.3: explicit extension, response filename, then a
-// MIME extension. A media kind is a fallback basename, never a guessed MIME type.
+// Metadata precedence: explicit extension, response filename, then a MIME extension.
+// A media kind is a fallback basename, never a guessed MIME type.
 func attachmentMetadata(opts table, headers http.Header) (string, string) {
 	name, mediaType := field[string](opts, "name"), field[string](opts, "media_type")
 	if responseType, _, err := mime.ParseMediaType(headers.Get("Content-Type")); err == nil && responseType != "application/octet-stream" {

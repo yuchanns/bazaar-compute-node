@@ -1,6 +1,5 @@
 -- One agent's reminder commands (schedule, list, snooze, update, cancel) and due-batch
--- materialization. Translated from 0.3's reminder commands.py, dispatch.py, scheduler.py,
--- and serialize.py.
+-- materialization.
 local bcn = require "bcn"
 local core = require "bcn.reminder.core"
 local scope_mod = require "agent.scope"
@@ -317,7 +316,7 @@ function Reminders:handle_snooze(scope, actor, req, now_ms, sk)
 		next_state.revision = current.revision + 1
 		next_state.updated_at_ms = now_ms
 		next_state.canceled_at_ms = nil
-		-- gather audit context before committing transition (0.3 commands.py:143)
+		-- gather audit context before committing transition
 		local anc = self:anchor_of(scope, current)
 		local saved = self.rem_db(scope, "save_transition", self.actor, current.revision, next_state)
 		return saved, anc

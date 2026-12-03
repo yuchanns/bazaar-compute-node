@@ -8,7 +8,7 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/actor"
 )
 
-// InboxTarget is one conversation in an inbox listing (0.3 InboxTargetSummary).
+// InboxTarget is one conversation summary in an inbox listing.
 type InboxTarget struct {
 	Target               string
 	ThreadID             string
@@ -32,8 +32,8 @@ type InboxPage struct {
 	PendingReview int64
 }
 
-// unreadWhere is 0.3's unread_query: notifying inbound messages past their thread's
-// delivered cursor, for agent when it is set.
+// unreadWhere matches notifying inbound messages past their thread's delivered cursor,
+// scoped to agent when set.
 func unreadWhere(agent *actor.Agent) (string, []any) {
 	where := `message.direction = 'inbound' AND message.notifies_runtime = 1
 		AND message.seq > COALESCE(consumer.delivered_through_seq, 0)`
@@ -45,7 +45,7 @@ func unreadWhere(agent *actor.Agent) (string, []any) {
 
 const unreadFrom = `FROM messages AS message LEFT JOIN consumer_cursors AS consumer ON consumer.thread_id = message.thread_id`
 
-// ListInboxTargets is 0.3's list_inbox_targets. A nil limit lists every target.
+// ListInboxTargets lists inbox targets ordered by latest activity. A nil limit lists every target.
 func (s *Store) ListInboxTargets(limit *int64, offset int64, review string, thread *actor.Thread, pendingOnly bool) (InboxPage, error) {
 	if limit != nil && *limit < 0 {
 		return InboxPage{}, codedf("INVALID_COMMAND", "inbox limit must be non-negative")
@@ -165,15 +165,14 @@ type ResolvedTarget struct {
 func (r ResolvedTarget) CanonicalTarget() string { return r.Session.CanonicalTarget() }
 func (r ResolvedTarget) DisplayTarget() string   { return r.Session.DisplayTarget(r.HandleIsUnique) }
 
-// ErrTargetNotFound and ErrAmbiguousTarget are 0.3's InboxTargetResolutionError and
-// AmbiguousInboxTargetError.
+// ErrTargetNotFound and ErrAmbiguousTarget report target resolution failures.
 var (
 	ErrTargetNotFound  = codedf("INVALID_COMMAND", "inbox target does not resolve to an owned session")
 	ErrAmbiguousTarget = codedf("INVALID_COMMAND", "inbox target resolves to more than one owned session")
 )
 
-// ResolveTargets is 0.3's resolve_inbox_targets: #label:id and group:id name a group,
-// dm:@handle a DM by case-folded handle, dm:id a DM.
+// ResolveTargets resolves a target string to owned sessions: #label:id and group:id
+// name a group, dm:@handle a DM by case-folded handle, and dm:id a DM by session id.
 func (s *Store) ResolveTargets(raw string) ([]ResolvedTarget, error) {
 	cond, args := "1 = 0", []any(nil)
 	switch {

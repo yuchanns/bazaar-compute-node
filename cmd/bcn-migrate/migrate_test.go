@@ -314,7 +314,7 @@ func TestCurrentDatabase(t *testing.T) {
 	if err := migrateDatabase(t.Context(), path); err != nil {
 		t.Fatal(err)
 	}
-	// A fresh 0.3 installation has module ledgers without the old node chain.
+	// A legacy module-baselined installation has module ledgers without the old node chain.
 	if _, err := db.Exec(`DROP TABLE schema_migrations;
   DELETE FROM contrib_schema_migrations WHERE package='bazaar-contrib-legacy-node-migrations'`); err != nil {
 		t.Fatal(err)
@@ -326,7 +326,7 @@ func TestCurrentDatabase(t *testing.T) {
 	if err := db.QueryRow(`SELECT COUNT(*) FROM messages`).Scan(&count); err != nil || count != 2 {
 		t.Fatalf("messages=%d err=%v", count, err)
 	}
-	// A newly created 0.4 database has the same final tables but no migration ledger.
+	// A newly created database has the same final tables without a legacy migration ledger.
 	if _, err := db.Exec(`DROP TABLE contrib_schema_migrations`); err != nil {
 		t.Fatal(err)
 	}
