@@ -173,7 +173,11 @@ func (w *fileWatcher) loop(s *service, owner uint32, id int64) {
 				if sameWatchPath(ev.Name, t.path) {
 					t.exists = fileExists(t.path)
 					s.event(owner, id, "event", t.orig, "change")
-				} else if (t.nextPart != "" && sameWatchPath(ev.Name, t.nextPart)) || sameWatchPath(ev.Name, t.watchDir) {
+				} else if t.nextPart != "" && sameWatchPath(ev.Name, t.nextPart) {
+					resync = true
+				} else if sameWatchPath(ev.Name, t.watchDir) {
+					_ = w.fsw.Remove(t.watchDir)
+					delete(w.dirCounts, t.watchDir)
 					resync = true
 				}
 			}

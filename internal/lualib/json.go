@@ -472,7 +472,7 @@ func stripNullsList(s *moelua.State, v moelua.Value, tbl *moelua.Table, n int64,
 		if err != nil {
 			return moelua.Nil(), err
 		}
-		if arr == nil && cleaned == orig {
+		if arr == nil && !orig.IsNil() && cleaned == orig {
 			continue
 		}
 		var cPin *moelua.Handle

@@ -46,6 +46,10 @@ assert(bcn.json.is_array(clean) == true and bcn.json.is_array(clean[1]) == false
 
 local empty_arr = bcn.json.strip_nulls({ N, N })
 assert(bcn.json.is_array(empty_arr) == true and bcn.json.encode(empty_arr) == '[]')
+local holed = bcn.json.array({ 1, 2, 3, 4, N })
+holed[2] = nil
+assert(bcn.json.encode(holed) == '[1,null,3,4,null]')
+assert(bcn.json.encode(bcn.json.strip_nulls(holed)) == '[1,3,4]')
 
 local clean_arr = bcn.json.array({ 1, 2 })
 local clean_obj = { a = 1, b = { c = "ok" } }
