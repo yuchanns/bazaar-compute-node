@@ -9,14 +9,103 @@ local host_notices = {}
 local host_notice_seqs = {}
 local reminder_addr
 local starlink
+local starlink_retry
 local stopped = false
 local ready = false
 local db_enabled = bcn.getenv("bcn_db") == "on"
 
+local function apply_agent(id, agent, agent_json)
+	local running = agents[id]
+	local is_new = not running
+	if is_new then
+		running = {
+			address = bcn.newservice("agent", id),
+			config = agent,
+			json = agent_json,
+		}
+		for k, text in pairs(host_notices) do
+			pcall(bcn.send, running.address, "set_notice", k, text, host_notice_seqs[k] or 0)
+		end
+	end
+	-- an agent applies provider priority changes in place without restarting
+	local ok, providers = pcall(bcn.call, running.address, "configure", agent)
+	if not ok then
+		if is_new then
+			pcall(bcn.call, running.address, "quit")
+		end
+		error(providers, 0)
+	end
+	running.config = agent
+	running.json = agent_json
+	if is_new then
+		agents[id] = running
+		if reminder_addr ~= nil then
+			pcall(bcn.send, reminder_addr, "agent_ready", id)
+		end
+	end
+	return providers
+end
+
+local changes = bcn.queue("configuration")
+
+-- agent_retries holds the agents that could not start or take their configuration,
+-- each waiting for its next attempt.
+local agent_retries = {}
+
+local function cancel_agent_retry(id)
+	local retry = agent_retries[id]
+	if retry ~= nil then
+		agent_retries[id] = nil
+		if retry.timer ~= nil then
+			retry.timer()
+		end
+	end
+end
+
+-- retry_agent schedules another attempt at an agent whose last one failed with err;
+-- it fails alone and is retried for as long as it stays configured.
+local function retry_agent(id, name, config, err)
+	local retry = agent_retries[id] or {}
+	if retry.timer ~= nil then
+		retry.timer()
+	end
+	retry.delay = provider.retry_delay(retry.delay)
+	retry.config = config
+	agent_retries[id] = retry
+	bcn.log.error("supervisor could not apply agent %s, retrying in %dms: %s", name, retry.delay, tostring(err))
+	retry.timer = bcn.timeout(retry.delay, function()
+		changes(function()
+			if stopped or agent_retries[id] ~= retry then
+				return
+			end
+			local list, list_json = bcn.native(".config", "agents")
+			for _, agent in ipairs(list) do
+				if agent.id == id then
+					local ok, failure = pcall(apply_agent, id, agent, list_json and list_json[id] or nil)
+					if ok then
+						agent_retries[id] = nil
+					else
+						retry_agent(id, agent.name or id, agent, failure)
+					end
+					return
+				end
+			end
+			agent_retries[id] = nil
+		end)
+	end)
+end
+
+-- apply runs the configured agents; one that fails is retried on its own while the
+-- others start. It returns what could not start now, agents and providers alike.
 local function apply(list, json_by_id)
 	local wanted = {}
 	for _, agent in ipairs(list) do
 		wanted[agent.id] = agent
+	end
+	for id in pairs(agent_retries) do
+		if not wanted[id] then
+			cancel_agent_retry(id)
+		end
 	end
 	for id, running in pairs(agents) do
 		if not wanted[id] then
@@ -24,49 +113,43 @@ local function apply(list, json_by_id)
 			pcall(bcn.call, running.address, "quit")
 		end
 	end
+	local failures = {}
 	for id, agent in pairs(wanted) do
-		local running = agents[id]
-		local is_new = not running
-		local agent_json = json_by_id and json_by_id[id] or nil
-		if is_new then
-			running = {
-				address = bcn.newservice("agent", id),
-				config = agent,
-				json = agent_json,
-			}
-			for k, text in pairs(host_notices) do
-				pcall(bcn.send, running.address, "set_notice", k, text, host_notice_seqs[k] or 0)
+		local pending = agent_retries[id]
+		if pending == nil or not provider.same(pending.config, agent) then
+			if pending ~= nil then
+				cancel_agent_retry(id)
 			end
-		end
-		-- an agent applies provider priority changes in place without restarting
-		local ok, err = pcall(bcn.call, running.address, "configure", agent)
-		if not ok then
-			if is_new then
-				pcall(bcn.call, running.address, "quit")
-			end
-			error(err, 0)
-		end
-		running.config = agent
-		running.json = agent_json
-		if is_new then
-			agents[id] = running
-			if reminder_addr ~= nil then
-				pcall(bcn.send, reminder_addr, "agent_ready", id)
+			local name = agent.name or id
+			local ok, result = pcall(apply_agent, id, agent, json_by_id and json_by_id[id] or nil)
+			if ok then
+				cancel_agent_retry(id)
+				-- its channels and harnesses that could not start are retried by the agent
+				if type(result) == "table" then
+					for _, failure in ipairs(result) do
+						failures[#failures + 1] = name .. ": " .. tostring(failure)
+					end
+				end
+			else
+				failures[#failures + 1] = name .. ": " .. tostring(result)
+				retry_agent(id, name, agent, result)
 			end
 		end
 	end
+	return failures
 end
-
-local changes = bcn.queue("configuration")
 
 local function queued_update(...)
 	if stopped then
 		bcn.error("NODE_STOPPING", "node is stopping")
 	end
 	local agent, list, agent_json, list_json = bcn.native(".config", "update", ...)
-	local ok, err = pcall(apply, list, list_json)
+	local ok, failures = pcall(apply, list, list_json)
 	if not ok then
-		bcn.error("CONFIG_APPLY_FAILED", "configuration saved but not applied: " .. tostring(err))
+		bcn.error("CONFIG_APPLY_FAILED", "configuration saved but not applied: " .. tostring(failures))
+	end
+	if #failures > 0 then
+		bcn.error("CONFIG_APPLY_FAILED", "configuration saved but not applied: " .. table.concat(failures, "; "))
 	end
 	return agent_json or bcn.json.encode(agent)
 end
@@ -205,42 +288,84 @@ local function format_error(err)
 	return "error", tostring(err)
 end
 
-local function open_starlink(entry)
+local function cancel_starlink_retry()
+	local retry = starlink_retry
+	if retry ~= nil then
+		starlink_retry = nil
+		if retry.timer ~= nil then
+			retry.timer()
+		end
+	end
+end
+
+local function open_starlink(entry, deadline)
 	local resolved = bcn.native(".plugins", "options", entry.id, entry.options)
-	bcn.call(entry.address, "start", resolved)
+	local timeout_ms = deadline and provider.remaining_ms(deadline) or provider.ATTEMPT_TIMEOUT_MS
+	bcn.call_within(timeout_ms, entry.address, "start", resolved)
 end
 
 local function stop_starlink()
+	cancel_starlink_retry()
 	local current = starlink
 	if current == nil then
 		return
 	end
 	starlink = nil
-	pcall(bcn.native, ".plugins", "stop", current.id)
+	provider.stop_instance(current.id)
 end
 
-local function start_starlink(cfg)
-	if type(cfg) ~= "table" or type(cfg.kind) ~= "string" or cfg.kind == "" then
+local start_starlink
+local function retry_starlink(cfg, err)
+	if stopped then
+		cancel_starlink_retry()
+		return
+	end
+	local retry = starlink_retry or {}
+	if retry.timer ~= nil then
+		retry.timer()
+	end
+	retry.delay = provider.retry_delay(retry.delay)
+	retry.cfg = cfg
+	starlink_retry = retry
+	bcn.log.error("supervisor could not start starlink %s, retrying in %dms: %s", cfg.kind, retry.delay, tostring(err))
+	retry.timer = bcn.timeout(retry.delay, function()
+		changes(function()
+			if stopped or starlink_retry ~= retry then
+				return
+			end
+			start_starlink(retry.cfg)
+		end)
+	end)
+end
+
+start_starlink = function(cfg)
+	if stopped or type(cfg) ~= "table" or type(cfg.kind) ~= "string" or cfg.kind == "" then
 		return
 	end
 	local id = "node/starlink:" .. cfg.kind
 	local entry = {
 		id = id,
 		kind = cfg.kind,
+		cfg = cfg,
 		options = provider.options(cfg),
 	}
-	local ok_start, addr = pcall(bcn.native, ".plugins", "start", id, cfg.kind, "", "")
+	local deadline = bcn.monotonic_ms() + provider.ATTEMPT_TIMEOUT_MS
+	local ok_start, addr = pcall(bcn.native_within, provider.ATTEMPT_TIMEOUT_MS, ".plugins", "start", id, cfg.kind, "", "")
 	if not ok_start then
-		bcn.log.error("supervisor could not start starlink %s: %s", cfg.kind, tostring(addr))
+		if type(addr) == "table" and addr.code == "TIMEOUT" then
+			pcall(bcn.native, ".plugins", "kill", id)
+		end
+		retry_starlink(cfg, addr)
 		return
 	end
 	entry.address = addr
-	local ok_open, err = pcall(open_starlink, entry)
+	local ok_open, err = pcall(open_starlink, entry, deadline)
 	if not ok_open then
-		pcall(bcn.native, ".plugins", "stop", id)
-		bcn.log.error("supervisor could not initialize starlink %s: %s", cfg.kind, tostring(err))
+		provider.stop_instance(id)
+		retry_starlink(cfg, err)
 		return
 	end
+	starlink_retry = nil
 	starlink = entry
 end
 
@@ -443,6 +568,9 @@ bcn.quit = function()
 	changes(function()
 		stopped = true
 		ready = false
+		for id in pairs(agent_retries) do
+			cancel_agent_retry(id)
+		end
 		stop_starlink()
 		if reminder_addr ~= nil then
 			local addr = reminder_addr
@@ -533,23 +661,25 @@ bcn.start({
 		changes(function()
 			if stopped then
 				if address ~= nil then
-					pcall(bcn.native, ".plugins", "stop", id)
+					provider.stop_instance(id)
 				end
 				return
 			end
 			if starlink == nil or starlink.id ~= id then
 				return
 			end
+			local current = starlink
 			if address == nil then
 				starlink = nil
+				retry_starlink(current.cfg, "starlink instance stopped")
 				return
 			end
-			starlink.address = address
-			local ok, err = pcall(open_starlink, starlink)
+			current.address = address
+			local ok, err = pcall(open_starlink, current)
 			if not ok then
 				starlink = nil
-				pcall(bcn.native, ".plugins", "stop", id)
-				bcn.log.error("supervisor could not reopen starlink %s: %s", id, tostring(err))
+				provider.stop_instance(id)
+				retry_starlink(current.cfg, err)
 			end
 		end)
 	end,

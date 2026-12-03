@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"runtime/debug"
 	"sync"
 
 	"github.com/yuchanns/spacenet/runtime"
 
+	"github.com/yuchanns/bazaar-compute-node/internal/audit"
 	"github.com/yuchanns/bazaar-compute-node/internal/lualib"
 )
 
@@ -17,6 +20,7 @@ type native struct {
 	node    *runtime.Node
 	actor   *runtime.Actor
 	handle  uint32
+	id      string
 	ctx     context.Context
 	cancel  context.CancelFunc
 	ready   chan struct{}
@@ -30,10 +34,15 @@ type native struct {
 func (n *native) close() {
 	n.closing.Do(func() {
 		<-n.ready
+		defer n.cancel()
 		if n.handler != nil {
+			defer func() {
+				if r := recover(); r != nil {
+					n.recovered("Close", r)
+				}
+			}()
 			n.handler.Close()
 		}
-		n.cancel()
 	})
 }
 
@@ -47,13 +56,13 @@ func (n *native) Init(actor *runtime.Actor, id string) error {
 		return fmt.Errorf("plugins: unknown instance %s", id)
 	}
 	i := v.(*instance)
-	n.node, n.actor, n.handle = actor.Node(), actor, actor.Handle()
-	i.handle.Store(n.handle)
+	n.node, n.actor, n.handle, n.id = actor.Node(), actor, actor.Handle(), id
 	reg.handles.Store(n.handle, i)
+	i.handle.Store(n.handle)
 	n.ctx, n.cancel = context.WithCancel(actor.Context())
 	n.ready = make(chan struct{})
 	go func() {
-		n.handler, n.err = i.plugin.base().native.New(n.ctx, i.Instance, n)
+		n.handler, n.err = n.newHandler(i)
 		close(n.ready)
 		if n.err != nil {
 			n.node.Kill(n.actor, n.handle)
@@ -87,13 +96,54 @@ func (n *native) Dispatch(_ *runtime.Actor, msg *runtime.Message) error {
 				return
 			}
 			var out []any
+			panicked := false
 			if err == nil {
-				out, err = n.handler.Call(n.ctx, command, args[min(1, len(args)):])
+				out, err, panicked = n.call(command, args[min(1, len(args)):])
 			}
 			n.answer(source, session, out, err)
+			if panicked {
+				// the instance stops as if it had exited; its agent starts it again
+				n.close()
+				n.node.Kill(n.actor, n.handle)
+			}
 		}()
 	}
 	return nil
+}
+
+// newHandler runs the plugin's New, turning a panic into the instance failing to start.
+func (n *native) newHandler(i *instance) (h Handler, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = n.recovered("New", r)
+		}
+	}()
+	return i.plugin.base().native.New(n.ctx, i.Instance, n)
+}
+
+// call runs one Handler call; a panic fails the call and is reported as panicked
+// so the instance can be stopped instead of taking the node down.
+func (n *native) call(command string, args []any) (out []any, err error, panicked bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			out, err, panicked = nil, n.recovered(command, r), true
+		}
+	}()
+	out, err = n.handler.Call(n.ctx, command, args)
+	return out, err, false
+}
+
+// recovered logs a panic in a Go plugin with its stack through the node's logger
+// and returns it as an error.
+func (n *native) recovered(where string, r any) error {
+	err := fmt.Errorf("plugins: %s panicked in %s: %v", n.id, where, r)
+	stack := string(debug.Stack())
+	if a, ok := audit.From(n.node); ok {
+		a.Log(slog.LevelError, "plugins", err.Error()+"\n"+stack, "")
+	} else {
+		slog.Error(err.Error(), "stack", stack)
+	}
+	return err
 }
 
 func (n *native) answer(dest uint32, session int32, out []any, err error) {
@@ -161,7 +211,8 @@ func (n *native) Call(ctx context.Context, address string, args ...any) ([]any, 
 func (n *native) Signal(*runtime.Actor, int) {}
 
 func (n *native) Close(*runtime.Actor) {
-	n.close()
+	n.cancel()
+	go n.close()
 }
 
 // packable lets a Go plugin hand back the tables it was given: they arrive as

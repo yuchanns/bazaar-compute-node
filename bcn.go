@@ -207,6 +207,7 @@ type Node struct {
 	noticeSeq     int64
 	notices       map[string]noticeEntry
 	started       atomic.Bool
+	aborted       atomic.Bool
 	closeOnce     sync.Once
 	closeErr      error
 }
@@ -368,9 +369,18 @@ func (n *Node) Run(ctx context.Context) error {
 			n.pushNotice(p.key, p.text, p.seq)
 		}
 	}
-	<-ctx.Done()
+	if err := n.sn.Wait(ctx); err == nil && ctx.Err() == nil {
+		// every service is gone without ctx ending: the node stopped itself because a
+		// service it cannot run without did not start
+		n.aborted.Store(true)
+		return ErrNodeStopped
+	}
 	return nil
 }
+
+// ErrNodeStopped is returned by Run when the node stops on its own because a service
+// it cannot run without, such as the supervisor, could not start.
+var ErrNodeStopped = errors.New("bcn: node stopped because a core service could not start")
 
 // SetNotice pushes an in-memory host notice to the node's running agents. Each
 // distinct non-empty text for key overwrites any prior value for key and is
@@ -439,7 +449,7 @@ func (n *Node) Close() error {
 		n.noticeReady = false
 		n.noticeMu.Unlock()
 		var errs []error
-		if n.started.Load() {
+		if n.started.Load() && !n.aborted.Load() {
 			quitCtx, cancelQuit := context.WithTimeout(context.Background(), shutdownTimeout)
 			if _, err := n.sn.Call(quitCtx, ".bcn", "quit"); err != nil {
 				if errors.Is(err, context.DeadlineExceeded) {

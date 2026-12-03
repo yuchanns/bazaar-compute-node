@@ -37,6 +37,7 @@ local bcn = {
 	wakeup = spacenet.wakeup,
 	self = spacenet.self,
 	exit = spacenet.exit,
+	abort = spacenet.abort,
 	launch = spacenet.launch,
 	newservice = spacenet.newservice,
 	kill = spacenet.kill,
@@ -185,6 +186,23 @@ function bcn.timeout(ms, fn)
 	return handle
 end
 
+-- bcn.call_within(ms, address, ...) is bcn.call that stops waiting after ms: it raises
+-- a TIMEOUT error when address has not answered by then.
+function bcn.call_within(ms, address, ...)
+	local ti = ms_to_cs(ms)
+	local req <close> = spacenet.request(table.pack(address, "lua", ...))
+	for _, answer in req:select(ti) do
+		if answer == nil then
+			error("call to invalid address " .. tostring(address), 0)
+		end
+		if answer == false then
+			error("call failed", 0)
+		end
+		return table.unpack(answer, 1, answer.n)
+	end
+	bcn.error("TIMEOUT", string.format("%s did not answer within %dms", tostring(address), ms))
+end
+
 -- The node passes the lowest level its logger records as bcn_log_level ("debug",
 -- "info", "warning", "error" or "off"), read once here; without it every level logs.
 local LOG_LEVELS = { debug = 1, info = 2, warning = 3, error = 4, off = 5 }
@@ -248,6 +266,11 @@ end
 -- ("error", message[, code]), raising the message or structured error table.
 function bcn.native(address, ...)
 	return unwrap_reply(spacenet.call(address, "lua", ...))
+end
+
+-- bcn.native_within(ms, address, ...) is bcn.native bounded by ms milliseconds.
+function bcn.native_within(ms, address, ...)
+	return unwrap_reply(bcn.call_within(ms, address, ...))
 end
 
 -- bcn.actor names whoever a runtime answers for: one conversation, or the agent

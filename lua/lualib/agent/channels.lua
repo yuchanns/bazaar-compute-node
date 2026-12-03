@@ -33,6 +33,11 @@ local function push_buffer(buf, msg)
 	buf[tail] = msg
 end
 
+-- connection_entry is the configured entry a connection was opened from.
+local function connection_entry(connection)
+	return { key = connection.key, kind = connection.kind, options = connection.options, priority = connection.priority }
+end
+
 local Channels = {}
 Channels.__index = Channels
 
@@ -44,6 +49,7 @@ function channels.new(agent, db)
 		db = db,
 		configured = {}, -- ordered list of { key, kind, priority }
 		connections = {}, -- key → connection
+		retries = {}, -- key → retry of a channel that could not connect
 		addresses = {}, -- instance address → connection
 		turns = {}, -- session_id → { turn_id → { thread_id → { key, target } } }
 		ingress = setmetatable({}, { __mode = "v" }), -- scoped thread_id → ingress queue
@@ -111,7 +117,9 @@ end
 
 -- apply reconciles configured channel providers: each provider is keyed as
 -- <kind>:<position among its kind>; changed providers are replaced and order
--- changes apply in place.
+-- changes apply in place. A provider that cannot connect fails alone and is
+-- retried until it connects or leaves the configuration; apply returns why each one
+-- that could not connect now failed.
 function Channels:apply(providers)
 	local wanted, positions, ordered = {}, {}, table.create(#providers)
 	for priority, provider in ipairs(providers) do
@@ -131,12 +139,101 @@ function Channels:apply(providers)
 			connection.priority = entry.priority
 		end
 	end
-	for i = 1, #ordered do
-		local entry = ordered[i]
-		if self.connections[entry.key] == nil then
-			self:connect(entry)
+	for key, retry in pairs(self.retries) do
+		local entry = wanted[key]
+		if entry ~= nil and same(entry.options, retry.entry.options) then
+			retry.entry.priority = entry.priority
+			retry.want = nil
+		elseif retry.connecting then
+			retry.want = entry or false
+		else
+			if retry.timer ~= nil then
+				retry.timer()
+			end
+			self.retries[key] = nil
 		end
 	end
+	local failures = {}
+	for i = 1, #ordered do
+		if self.stopped then
+			break
+		end
+		local entry = ordered[i]
+		if self.connections[entry.key] == nil and self.retries[entry.key] == nil then
+			local err = self:attempt({ entry = entry })
+			if err ~= nil then
+				failures[#failures + 1] = entry.key .. ": " .. tostring(err)
+			end
+		end
+	end
+	return failures
+end
+
+-- attempt connects retry.entry; on failure it waits retry_delay and tries again,
+-- for as long as the entry stays configured. A configuration change that arrives
+-- while connecting (retry.want) is applied once the attempt returns. It returns the
+-- error of a failed attempt.
+function Channels:attempt(retry)
+	local entry = retry.entry
+	if self.stopped then
+		retry.connecting = false
+		self.retries[entry.key] = nil
+		return
+	end
+	self.retries[entry.key] = retry
+	retry.connecting = true
+	local ok, err = pcall(self.connect, self, entry)
+	local want = retry.want
+	if want ~= nil then
+		retry.want = nil
+		local connection = ok and self.connections[entry.key] or nil
+		if connection ~= nil then
+			self:retire(connection)
+		end
+		if retry.want ~= nil then
+			want = retry.want
+		end
+		retry.want = nil
+		if want == false or self.stopped then
+			retry.connecting = false
+			self.retries[entry.key] = nil
+			return
+		end
+		retry.entry, retry.delay = want, nil
+		return self:attempt(retry)
+	end
+	retry.connecting = false
+	if ok then
+		self.retries[entry.key] = nil
+		return
+	end
+	self:retry_later(retry, err)
+	return err
+end
+
+-- retry_later schedules the next attempt of retry after an attempt failed with err.
+function Channels:retry_later(retry, err)
+	local entry = retry.entry
+	if self.stopped then
+		self.retries[entry.key] = nil
+		return
+	end
+	local prev = self.retries[entry.key]
+	if prev ~= nil and prev ~= retry and prev.timer ~= nil then
+		prev.timer()
+	end
+	if retry.timer ~= nil then
+		retry.timer()
+	end
+	retry.delay = provider_util.retry_delay(retry.delay)
+	self.retries[entry.key] = retry
+	bcn.log.error("agent %s channel %s could not connect, retrying in %dms: %s",
+		self.agent.id, entry.key, retry.delay, tostring(err))
+	retry.timer = bcn.timeout(retry.delay, function()
+		if self.retries[entry.key] == retry then
+			self:attempt(retry)
+		end
+	end)
 end
 
 function Channels:instance(key)
@@ -152,14 +249,23 @@ function Channels:connect(entry)
 		state = "starting",
 		buffered = new_buffer(),
 	}
-	connection.address = bcn.native(".plugins", "start", self:instance(entry.key), entry.kind, self.agent.id, self.agent.workspace)
+	local id = self:instance(entry.key)
+	local deadline = bcn.monotonic_ms() + provider_util.ATTEMPT_TIMEOUT_MS
+	local ok_start, addr = pcall(bcn.native_within, provider_util.ATTEMPT_TIMEOUT_MS, ".plugins", "start", id, entry.kind, self.agent.id, self.agent.workspace)
+	if not ok_start then
+		if type(addr) == "table" and addr.code == "TIMEOUT" then
+			pcall(bcn.native, ".plugins", "kill", id)
+		end
+		error(addr, 0)
+	end
+	connection.address = addr
 	self.addresses[handle(connection.address)] = connection
-	local ok, err = pcall(self.open, self, connection)
+	local ok, err = pcall(self.open, self, connection, deadline)
 	if not ok then
 		connection.state = "stopped"
 		connection.buffered = nil
 		self.addresses[handle(connection.address)] = nil
-		pcall(bcn.native, ".plugins", "stop", self:instance(entry.key))
+		provider_util.stop_instance(id)
 		error(err, 0)
 	end
 	self.connections[entry.key] = connection
@@ -167,10 +273,11 @@ function Channels:connect(entry)
 end
 
 -- open connects the instance and checks its bot is not configured twice.
-function Channels:open(connection)
+function Channels:open(connection, deadline)
 	-- field_env options are filled in by the node; the instance never reads the environment
 	local options = bcn.native(".plugins", "options", self:instance(connection.key), connection.options)
-	connection.identity = bcn.call(connection.address, "connect",
+	local timeout_ms = deadline and provider_util.remaining_ms(deadline) or provider_util.ATTEMPT_TIMEOUT_MS
+	connection.identity = bcn.call_within(timeout_ms, connection.address, "connect",
 		{ agent_id = self.agent.id, agent_name = self.agent.name, workspace = self.agent.workspace }, options)
 	if type(connection.identity) ~= "table" or connection.identity.id == nil then
 		bcn.error("CHANNEL_ERROR", "channel " .. tostring(connection.kind) .. " returned no identity")
@@ -195,7 +302,7 @@ function Channels:retire(connection)
 	connection.buffered = nil
 	self.connections[connection.key] = nil
 	self.addresses[handle(connection.address)] = nil
-	pcall(bcn.native, ".plugins", "stop", self:instance(connection.key))
+	provider_util.stop_instance(self:instance(connection.key))
 end
 
 -- plugin is .plugins telling that an instance was replaced, or stopped when address
@@ -208,6 +315,7 @@ function Channels:plugin(id, address)
 				connection.state = "stopped"
 				connection.buffered = nil
 				self.connections[connection.key] = nil
+				self:retry_later({ entry = connection_entry(connection) }, "channel instance stopped")
 				return
 			end
 			connection.address = address
@@ -216,13 +324,16 @@ function Channels:plugin(id, address)
 			connection.buffered = new_buffer()
 			self.addresses[handle(address)] = connection
 			local ok, err = pcall(self.open, self, connection)
+			if self.connections[connection.key] ~= connection then
+				return
+			end
 			if not ok then
 				connection.state = "stopped"
 				connection.buffered = nil
 				self.connections[connection.key] = nil
 				self.addresses[handle(address)] = nil
-				pcall(bcn.native, ".plugins", "stop", id)
-				bcn.log.error("agent could not reopen channel %s: %s", id, tostring(err))
+				provider_util.stop_instance(id)
+				self:retry_later({ entry = connection_entry(connection) }, err)
 				return
 			end
 			self:flush_buffered(connection)
@@ -232,6 +343,17 @@ function Channels:plugin(id, address)
 end
 
 function Channels:stop()
+	self.stopped = true
+	for key, retry in pairs(self.retries) do
+		if retry.connecting then
+			retry.want = false
+		else
+			if retry.timer ~= nil then
+				retry.timer()
+			end
+			self.retries[key] = nil
+		end
+	end
 	for _, connection in pairs(self.connections) do
 		self:retire(connection)
 	end

@@ -210,6 +210,13 @@ func (s *service) Dispatch(actor *runtime.Actor, msg *runtime.Message) error {
 		if !s.quit(argAt[string](args, 1), answer) {
 			answer()
 		}
+	case "kill":
+		// forcibly retires a hung instance and answers once it is forgotten
+		source, session := msg.Source, msg.Session
+		answer := func() { s.reply(&runtime.Message{Source: source, Session: session}, nil, nil) }
+		if !s.kill(argAt[string](args, 1), answer) {
+			answer()
+		}
 	default:
 		s.reply(msg, nil, fmt.Errorf("plugins: unknown command %v", args[0]))
 	}
@@ -251,8 +258,8 @@ func (s *service) start(id, name, agent, workspace string, starter uint32, start
 			s.failed(i, err)
 			return
 		}
-		i.handle.Store(h)
 		s.reg.handles.Store(h, i)
+		i.handle.Store(h)
 		return
 	}
 	// as skynet.newservice: .launcher answers once the service's bcn.start has run, so
@@ -272,14 +279,17 @@ func (s *service) start(id, name, agent, workspace string, starter uint32, start
 
 func (s *service) launched(l launched) {
 	if s.running[l.i.ID] != l.i {
+		if l.err == nil && l.address != 0 {
+			s.node.Kill(s.actor, l.address)
+		}
 		return
 	}
 	if l.err != nil {
 		s.failed(l.i, fmt.Errorf("plugins: %s exited while starting: %w", l.i.ID, l.err))
 		return
 	}
-	l.i.handle.Store(l.address)
 	s.reg.handles.Store(l.address, l.i)
+	l.i.handle.Store(l.address)
 	s.up(l.address)
 }
 
@@ -342,6 +352,27 @@ func (s *service) quit(id string, after func()) bool {
 func (s *service) ask(i *instance) {
 	data, _ := runtime.PackGoValues("quit")
 	s.node.Send(nil, s.handle, i.handle.Load(), runtime.PTypeLua, s.actor.NewSession(), data)
+}
+
+// kill forcibly terminates instance id without waiting for its quit handler.
+// after runs once the instance is cleaned up; kill is false when no such instance runs.
+func (s *service) kill(id string, after func()) bool {
+	i, ok := s.running[id]
+	if !ok {
+		return false
+	}
+	i.quitting = true
+	i.reconcile = false
+	if after != nil {
+		i.after = append(i.after, after)
+	}
+	h := i.handle.Load()
+	if h == 0 {
+		s.failed(i, fmt.Errorf("plugins: %s killed while starting", i.ID))
+		return true
+	}
+	s.node.Kill(s.actor, h)
+	return true
 }
 
 // exited forgets the instance at address, if it was one, and runs what waited for it.

@@ -69,8 +69,8 @@ func spec(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 		return moelua.Nil(), err
 	}
 	h := actor.Handle()
-	i.handle.Store(h)
 	reg.handles.Store(h, i)
+	i.handle.Store(h)
 	return lualib.Namespace(s, map[string]any{
 		"plugin":    i.Plugin,
 		"version":   i.plugin.base().lua.Manifest.Version,
