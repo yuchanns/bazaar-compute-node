@@ -207,6 +207,7 @@ type Node struct {
 	noticeSeq     int64
 	notices       map[string]noticeEntry
 	started       atomic.Bool
+	closing       atomic.Bool
 	aborted       atomic.Bool
 	closeOnce     sync.Once
 	closeErr      error
@@ -369,9 +370,9 @@ func (n *Node) Run(ctx context.Context) error {
 			n.pushNotice(p.key, p.text, p.seq)
 		}
 	}
-	if err := n.sn.Wait(ctx); err == nil && ctx.Err() == nil {
-		// every service is gone without ctx ending: the node stopped itself because a
-		// service it cannot run without did not start
+	if err := n.sn.Wait(ctx); err == nil && ctx.Err() == nil && !n.closing.Load() {
+		// every service is gone without ctx ending or Close being called: the node
+		// stopped itself because a service it cannot run without did not start
 		n.aborted.Store(true)
 		return ErrNodeStopped
 	}
@@ -445,6 +446,7 @@ func (n *Node) Apply(ctx context.Context, plugins ...Plugin) error {
 // Any graceful-quit, audit-flush, or runtime-close error is returned.
 func (n *Node) Close() error {
 	n.closeOnce.Do(func() {
+		n.closing.Store(true)
 		n.noticeMu.Lock()
 		n.noticeReady = false
 		n.noticeMu.Unlock()

@@ -328,12 +328,26 @@ function Channels:plugin(id, address)
 				return
 			end
 			if not ok then
+				local retry = { entry = connection_entry(connection), connecting = true }
 				connection.state = "stopped"
 				connection.buffered = nil
 				self.connections[connection.key] = nil
 				self.addresses[handle(address)] = nil
+				self.retries[connection.key] = retry
 				provider_util.stop_instance(id)
-				self:retry_later({ entry = connection_entry(connection) }, err)
+				local want = retry.want
+				retry.want = nil
+				retry.connecting = false
+				if want ~= nil then
+					if want == false or self.stopped then
+						self.retries[connection.key] = nil
+						return
+					end
+					retry.entry, retry.delay = want, nil
+					self:attempt(retry)
+					return
+				end
+				self:retry_later(retry, err)
 				return
 			end
 			self:flush_buffered(connection)

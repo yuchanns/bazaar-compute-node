@@ -223,6 +223,84 @@ func TestRunReturnsWhenCoreServiceFails(t *testing.T) {
 	}
 }
 
+// Explicitly calling Close while Run uses an uncanceled context must return nil,
+// not ErrNodeStopped.
+func TestRunReturnsNilOnExplicitClose(t *testing.T) {
+	home := testHome(t)
+	healthy := newTestHarness()
+	_, data := isolationAgent(t, home, "ExplicitClose", "[[agents.channel]]\nkind=\"ok-ch\"\n[[agents.harness]]\nkind=\"healthy\"\n")
+	n, err := New(WithHome(home), WithConfigSource(&memory{data: []byte(data)}),
+		WithPlugin(healthy.plugin("healthy"), newBCCTestChannel("bot-close").plugin("ok-ch")),
+		WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- n.Run(context.Background()) }()
+	waitForTimeout(t, 10*time.Second, func() bool {
+		healthy.mu.Lock()
+		defer healthy.mu.Unlock()
+		return healthy.startCount > 0
+	})
+	if err := n.Close(); err != nil {
+		t.Fatalf("Close = %v", err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run after explicit Close = %v, want nil", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not return after explicit Close")
+	}
+}
+
+// An agent added dynamically after startup whose configure fails must still be
+// retried using its saved configuration rather than .config's startup snapshot.
+func TestAddedAgentFailureRetriedWithSavedConfig(t *testing.T) {
+	home := testHome(t)
+	addedHarness := newTestHarness()
+	// Make home/workspaces a file so wrapper.install fails for any dynamically added agent.
+	blocker := filepath.Join(home, "workspaces")
+	if err := os.WriteFile(blocker, []byte("not a directory"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	n, done := runIsolationNode(t, home, "",
+		addedHarness.plugin("added-harness"),
+		newBCCTestChannel("bot-added").plugin("added-channel"))
+	socket := ipc.Endpoint(home)
+	waitForTimeout(t, 5*time.Second, func() bool {
+		_, err := remote(socket, "agent-configuration", "list")
+		return err == nil
+	})
+	_, err := remote(socket, "agent-configuration", "add", map[string]any{
+		"name":    "AddedAgent",
+		"mode":    "session",
+		"channel": []any{map[string]any{"kind": "added-channel"}},
+		"harness": []any{map[string]any{"kind": "added-harness"}},
+	})
+	var remErr *ipc.RemoteError
+	if !errors.As(err, &remErr) || remErr.Type != "CONFIG_APPLY_FAILED" {
+		t.Fatalf("add err = %v, want CONFIG_APPLY_FAILED", err)
+	}
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	waitForTimeout(t, 10*time.Second, func() bool {
+		addedHarness.mu.Lock()
+		defer addedHarness.mu.Unlock()
+		return addedHarness.startCount > 0
+	})
+	if !supervising(n) {
+		t.Fatal("supervisor stopped")
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("Run returned: %v", err)
+	default:
+	}
+}
+
 type closePanicHandler struct {
 	Handler
 	panicClose func()
@@ -244,9 +322,11 @@ func TestPanickingGoPluginIsRetried(t *testing.T) {
 			home := testHome(t)
 			var logs syncBuffer
 			var news, starts, calls, closes atomic.Int64
+			unblockClose := make(chan struct{})
 			healthy := newTestHarness()
 			panicky := &GoPlugin{Name: "panicky", Kind: KindHarness, Revision: "1", New: func(ctx context.Context, inst Instance, peer Peer) (Handler, error) {
-				if mode == "new" && news.Add(1) == 1 {
+				attempt := news.Add(1)
+				if mode == "new" && attempt == 1 {
 					panic("injected New panic")
 				}
 				inner, err := healthy.plugin("panicky").(*GoPlugin).New(ctx, inst, peer)
@@ -269,6 +349,11 @@ func TestPanickingGoPluginIsRetried(t *testing.T) {
 					if mode == "close" && closes.Add(1) == 1 {
 						panic("injected Close panic")
 					}
+					// Block Close on the panicking instance in "call" mode to verify
+					// Kill does not wait indefinitely on Handler.Close before retrying.
+					if mode == "call" && attempt == 1 {
+						<-unblockClose
+					}
 				}}, nil
 			}}
 			_, data := isolationAgent(t, home, "Panicky", "[[agents.channel]]\nkind=\"ok-channel\"\n[[agents.harness]]\nkind=\"panicky\"\n")
@@ -282,6 +367,7 @@ func TestPanickingGoPluginIsRetried(t *testing.T) {
 			done := make(chan error, 1)
 			go func() { done <- n.Run(ctx) }()
 			t.Cleanup(func() { cancel(); _ = n.Close() })
+			t.Cleanup(func() { close(unblockClose) })
 
 			waitForTimeout(t, 10*time.Second, func() bool {
 				healthy.mu.Lock()
@@ -447,8 +533,32 @@ bcn.start({
 		assert(slow2.connections["slow-ch:0"] == nil and slow2.retries["slow-ch:0"] == nil,
 			"removed channel was resurrected")
 
+		-- 5. Failed hot-reload reopen removed while stop_instance yields must not resurrect.
+		local rt2 = runtimes_mod.new({ id = "probe-reopen", name = "Reopen", mode = "session", workspace = "/tmp/reopen" })
+		assert(#rt2:apply({ { kind = "healthy-rt" } }) == 0, "initial healthy-rt start failed")
+		local orig_stop = provider.stop_instance
+		local reopen_done = false
+		provider.stop_instance = function(id)
+			bcn.sleep(60)
+			orig_stop(id)
+		end
+		bcn.fork(function()
+			-- Pass an invalid address so self.open fails immediately, then yields in stop_instance.
+			rt2:plugin(rt2:instance("healthy-rt:0"), ":deadbeef")
+			reopen_done = true
+		end)
+		bcn.sleep(20)
+		rt2:apply({})
+		deadline = bcn.monotonic_ms() + 2000
+		while not reopen_done and bcn.monotonic_ms() < deadline do bcn.sleep(20) end
+		provider.stop_instance = orig_stop
+		assert(reopen_done, "reopen failure did not finish")
+		assert(rt2.runtimes["healthy-rt:0"] == nil and rt2.retries["healthy-rt:0"] == nil,
+			"removed harness was resurrected after failed reopen cleanup")
+
 		ch:stop()
 		rt:stop()
+		rt2:stop()
 		slow:stop()
 		slow2:stop()
 		provider.retry_delay = orig_delay

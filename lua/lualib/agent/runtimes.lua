@@ -265,12 +265,26 @@ function Runtimes:plugin(id, address, on_replaced)
 				return true
 			end
 			if not ok then
+				local retry = { entry = runtime_entry(runtime), connecting = true }
 				runtime.state = "stopped"
 				runtime.address = nil
 				self.runtimes[runtime.key] = nil
 				self.addresses[handle(address)] = nil
+				self.retries[runtime.key] = retry
 				provider_util.stop_instance(id)
-				self:retry_later({ entry = runtime_entry(runtime) }, err)
+				local want = retry.want
+				retry.want = nil
+				retry.connecting = false
+				if want ~= nil then
+					if want == false or self.stopped then
+						self.retries[runtime.key] = nil
+						return true
+					end
+					retry.entry, retry.delay = want, nil
+					self:attempt(retry)
+					return true
+				end
+				self:retry_later(retry, err)
 				return true
 			end
 			if self.on_started ~= nil then

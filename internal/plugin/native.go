@@ -102,8 +102,8 @@ func (n *native) Dispatch(_ *runtime.Actor, msg *runtime.Message) error {
 			}
 			n.answer(source, session, out, err)
 			if panicked {
-				// the instance stops as if it had exited; its agent starts it again
-				n.close()
+				// the instance stops as if it had exited; Kill notifies .plugins and runs
+				// Close asynchronously so a hung Handler.Close cannot block restart
 				n.node.Kill(n.actor, n.handle)
 			}
 		}()

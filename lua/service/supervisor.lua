@@ -64,13 +64,14 @@ end
 
 -- retry_agent schedules another attempt at an agent whose last one failed with err;
 -- it fails alone and is retried for as long as it stays configured.
-local function retry_agent(id, name, config, err)
+local function retry_agent(id, name, config, agent_json, err)
 	local retry = agent_retries[id] or {}
 	if retry.timer ~= nil then
 		retry.timer()
 	end
 	retry.delay = provider.retry_delay(retry.delay)
 	retry.config = config
+	retry.json = agent_json
 	agent_retries[id] = retry
 	bcn.log.error("supervisor could not apply agent %s, retrying in %dms: %s", name, retry.delay, tostring(err))
 	retry.timer = bcn.timeout(retry.delay, function()
@@ -78,19 +79,12 @@ local function retry_agent(id, name, config, err)
 			if stopped or agent_retries[id] ~= retry then
 				return
 			end
-			local list, list_json = bcn.native(".config", "agents")
-			for _, agent in ipairs(list) do
-				if agent.id == id then
-					local ok, failure = pcall(apply_agent, id, agent, list_json and list_json[id] or nil)
-					if ok then
-						agent_retries[id] = nil
-					else
-						retry_agent(id, agent.name or id, agent, failure)
-					end
-					return
-				end
+			local ok, failure = pcall(apply_agent, id, retry.config, retry.json)
+			if ok then
+				agent_retries[id] = nil
+			else
+				retry_agent(id, retry.config.name or id, retry.config, retry.json, failure)
 			end
-			agent_retries[id] = nil
 		end)
 	end)
 end
@@ -121,7 +115,8 @@ local function apply(list, json_by_id)
 				cancel_agent_retry(id)
 			end
 			local name = agent.name or id
-			local ok, result = pcall(apply_agent, id, agent, json_by_id and json_by_id[id] or nil)
+			local agent_json = json_by_id and json_by_id[id] or nil
+			local ok, result = pcall(apply_agent, id, agent, agent_json)
 			if ok then
 				cancel_agent_retry(id)
 				-- its channels and harnesses that could not start are retried by the agent
@@ -132,7 +127,7 @@ local function apply(list, json_by_id)
 				end
 			else
 				failures[#failures + 1] = name .. ": " .. tostring(result)
-				retry_agent(id, name, agent, result)
+				retry_agent(id, name, agent, agent_json, result)
 			end
 		end
 	end
