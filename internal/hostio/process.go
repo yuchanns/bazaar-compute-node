@@ -81,6 +81,13 @@ func prepareCommand(c caller, opts table) (plugin.Command, string, error) {
 			return plugin.Command{}, "", coded(CodeGrantDenied, err)
 		}
 	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return plugin.Command{}, "", err
+	}
+	if !info.IsDir() {
+		return plugin.Command{}, "", codef(CodeInvalidArgument, "io: dir is not a directory: %q", command.Dir)
+	}
 	path, err := exec.LookPath(command.Name)
 	if err != nil {
 		return plugin.Command{}, "", err

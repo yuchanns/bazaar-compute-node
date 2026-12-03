@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/fsnotify/fsnotify"
 
@@ -31,10 +32,10 @@ type watchFingerprint struct {
 
 type watchTarget struct {
 	orig      string
-	rawAbs    string
-	logical   string
-	resolved  string
-	baseRoot  string
+	logical   string // target path with only baseRoot symlinks resolved (lexical beneath baseRoot)
+	resolved  string // full canonical target when it differs from logical and is permitted
+	baseRoot  string // canonical base root for logical
+	denied    bool   // true while resolved path currently fails grant or symlink validation
 	lastState watchFingerprint
 }
 
@@ -44,14 +45,16 @@ type watchErr struct {
 }
 
 type fileWatcher struct {
-	fsw           *fsnotify.Watcher
-	grant         plugin.Grant
-	workspace     string
-	home          string
-	targets       []*watchTarget
-	watchedDirs   map[string]os.FileInfo
-	targetIndex   map[string][]*watchTarget
-	ancestorIndex map[string]struct{}
+	fsw            *fsnotify.Watcher
+	grant          plugin.Grant
+	workspace      string
+	home           string
+	targets        []*watchTarget
+	watchedDirs    map[string]os.FileInfo
+	targetIndex    map[string][]*watchTarget
+	ancestorIndex  map[string]struct{}
+	symlinkState   map[string]string // real symlink path -> Readlink target
+	symlinkParents map[string]struct{}
 
 	stop      chan struct{}
 	done      chan struct{}
@@ -122,19 +125,6 @@ func evalExistingSymlinksDepth(path string, depth int) (string, error) {
 	return filepath.Clean(rejoinTail(resolved, tail)), nil
 }
 
-func evalParentSymlinks(path string) (string, error) {
-	clean := filepath.Clean(path)
-	parent := filepath.Dir(clean)
-	if parent == clean {
-		return evalExistingSymlinks(clean)
-	}
-	resolvedParent, err := evalExistingSymlinks(parent)
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(resolvedParent, filepath.Base(clean)), nil
-}
-
 func rejoinTail(base string, reversedTail []string) string {
 	out := base
 	for i := len(reversedTail) - 1; i >= 0; i-- {
@@ -158,8 +148,39 @@ func watchBaseRoot(p, workspace, home string) string {
 	return parent
 }
 
-func statWatchTarget(logical string, grant plugin.Grant) watchFingerprint {
-	linfo, err := os.Lstat(logical)
+// canonicalizeWatchTarget resolves symlinks only on the watch base root (for
+// example macOS /var -> /private/var) while keeping all components beneath that
+// base root lexical so symlink parents remain indexed in ancestorIndex.
+func canonicalizeWatchTarget(rawAbs, rawWS, resolvedWS, rawHome, resolvedHome string) (logical, baseRoot string, err error) {
+	rawBase := watchBaseRoot(rawAbs, rawWS, rawHome)
+	var resolvedBase string
+	switch {
+	case rawWS != "" && normWatchKey(rawBase) == normWatchKey(rawWS) && resolvedWS != "":
+		resolvedBase = resolvedWS
+	case rawHome != "" && normWatchKey(rawBase) == normWatchKey(rawHome) && resolvedHome != "":
+		resolvedBase = resolvedHome
+	default:
+		resolvedBase, err = evalExistingSymlinks(rawBase)
+		if err != nil {
+			return "", "", err
+		}
+	}
+	rel, err := filepath.Rel(rawBase, rawAbs)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return filepath.Clean(rawAbs), resolvedBase, nil
+	}
+	return filepath.Clean(filepath.Join(resolvedBase, rel)), resolvedBase, nil
+}
+
+func statWatchTarget(t *watchTarget) watchFingerprint {
+	if t.denied {
+		return watchFingerprint{}
+	}
+	path := t.logical
+	if t.resolved != "" {
+		path = t.resolved
+	}
+	linfo, err := os.Lstat(path)
 	if err != nil {
 		return watchFingerprint{}
 	}
@@ -172,19 +193,10 @@ func statWatchTarget(logical string, grant plugin.Grant) watchFingerprint {
 		info:    linfo,
 	}
 	if linfo.Mode()&os.ModeSymlink != 0 {
-		link, _ := os.Readlink(logical)
-		fp.link = link
-		if eval, err := filepath.EvalSymlinks(logical); err == nil {
-			if grant == nil || grant.Read(eval) == nil {
-				if tinfo, err := os.Stat(eval); err == nil {
-					fp.isDir = tinfo.IsDir()
-					fp.size = tinfo.Size()
-					fp.modUnix = tinfo.ModTime().UnixNano()
-					fp.mode = tinfo.Mode()
-					fp.info = tinfo
-				}
-			}
-		}
+		fp.link, _ = os.Readlink(path)
+	}
+	if t.resolved != "" {
+		fp.link = t.resolved
 	}
 	return fp
 }
@@ -204,10 +216,8 @@ func watchFingerprintChanged(prev, now watchFingerprint) bool {
 	return false
 }
 
-// buildChain returns directories from the watch root down to filepath.Dir(p),
-// plus whether the first entry is an optional upper parent (for parent-rename
-// observation when filepath.Dir(p) == baseRoot).
-func buildWatchChain(p, baseRoot string) (dirs []string, firstOptional bool) {
+// buildWatchChain returns directories from the watch root down to filepath.Dir(p).
+func buildWatchChain(p, baseRoot string) []string {
 	parent := filepath.Dir(p)
 	var rev []string
 	cur := parent
@@ -232,19 +242,195 @@ func buildWatchChain(p, baseRoot string) (dirs []string, firstOptional bool) {
 		upper := filepath.Dir(rev[0])
 		if upper != rev[0] && upper != filepath.Dir(upper) {
 			rev = append(rev, upper)
-			firstOptional = true
 		}
 	}
-	dirs = make([]string, len(rev))
+	dirs := make([]string, len(rev))
 	for i := range rev {
 		dirs[i] = rev[len(rev)-1-i]
 	}
-	return dirs, firstOptional
+	return dirs
 }
 
 type desiredDir struct {
 	info     os.FileInfo
 	required bool
+}
+
+func addDesiredDir(wantDirs map[string]desiredDir, dir string, info os.FileInfo, required bool) {
+	prev := wantDirs[dir]
+	wantDirs[dir] = desiredDir{
+		info:     info,
+		required: prev.required || required,
+	}
+}
+
+func addFallbackAncestor(wantDirs map[string]desiredDir, wantAncestors map[string]struct{}, start string) {
+	cur := start
+	for {
+		wantAncestors[normWatchKey(cur)] = struct{}{}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		info, err := os.Stat(parent)
+		if err == nil && info.IsDir() {
+			addDesiredDir(wantDirs, parent, info, true)
+			break
+		}
+		cur = parent
+	}
+}
+
+// followOneSymlink resolves a symlink component inside cur and returns the next
+// hop path with any trailing components preserved.
+func followOneSymlink(symPath, fullPath string) (string, error) {
+	link, err := os.Readlink(symPath)
+	if err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(link) {
+		link = filepath.Join(filepath.Dir(symPath), link)
+	}
+	rel, err := filepath.Rel(symPath, fullPath)
+	if err != nil || rel == "." {
+		return filepath.Clean(link), nil
+	}
+	return filepath.Clean(filepath.Join(link, rel)), nil
+}
+
+// collectTargetWatches adds the safe watch directories, ancestor triggers, and
+// target triggers for t across every symlink hop. If followAllowed is false
+// (target currently fails grant), it registers only the symlink-free lexical
+// prefix so recovery can be detected once the bad symlink is removed or fixed.
+func (w *fileWatcher) collectTargetWatches(
+	t *watchTarget,
+	followAllowed bool,
+	wantDirs map[string]desiredDir,
+	wantAncestors map[string]struct{},
+	wantTargets map[string][]*watchTarget,
+	wantSymlinks map[string]string,
+	wantSymParents map[string]struct{},
+) {
+	recordSymlink := func(sym string) {
+		if link, err := os.Readlink(sym); err == nil {
+			wantSymlinks[sym] = link
+			wantSymParents[normWatchKey(filepath.Dir(sym))] = struct{}{}
+		}
+	}
+	cur := t.logical
+	seen := map[string]struct{}{}
+	for hop := 0; hop <= maxWatchSymlinkHops; hop++ {
+		ckey := normWatchKey(cur)
+		if _, dup := seen[ckey]; dup {
+			break
+		}
+		seen[ckey] = struct{}{}
+
+		baseRoot := t.baseRoot
+		if hop > 0 {
+			baseRoot = watchBaseRoot(cur, w.workspace, w.home)
+		}
+		chain := buildWatchChain(cur, baseRoot)
+		for _, d := range chain {
+			wantAncestors[normWatchKey(d)] = struct{}{}
+		}
+
+		deepestIdx := -1
+		infos := make([]os.FileInfo, len(chain))
+		var symDir string
+		for i, d := range chain {
+			linfo, lerr := os.Lstat(d)
+			if lerr != nil {
+				break
+			}
+			// Stop before following any symlink beneath baseRoot so the symlink
+			// itself stays indexed in wantAncestors and its destination is watched
+			// explicitly on the next hop (only when grant-approved).
+			if linfo.Mode()&os.ModeSymlink != 0 &&
+				(hop > 0 || (withinWatchRoot(baseRoot, d) && normWatchKey(d) != normWatchKey(baseRoot))) {
+				symDir = d
+				recordSymlink(d)
+				break
+			}
+			info, err := os.Stat(d)
+			if err != nil || !info.IsDir() {
+				break
+			}
+			infos[i] = info
+			deepestIdx = i
+		}
+		if deepestIdx >= 0 {
+			for i := 0; i <= deepestIdx; i++ {
+				if infos[i] == nil {
+					continue
+				}
+				addDesiredDir(wantDirs, chain[i], infos[i], i == deepestIdx)
+			}
+		} else {
+			addFallbackAncestor(wantDirs, wantAncestors, chain[0])
+		}
+
+		if !followAllowed {
+			// Keep t.logical in ancestorIndex so removing/fixing a denied leaf
+			// symlink also triggers syncWatches.
+			wantAncestors[normWatchKey(t.logical)] = struct{}{}
+			if symDir == "" {
+				if linfo, err := os.Lstat(t.logical); err == nil && linfo.Mode()&os.ModeSymlink != 0 {
+					recordSymlink(t.logical)
+				}
+			}
+			return
+		}
+
+		if symDir != "" {
+			next, err := followOneSymlink(symDir, cur)
+			if err != nil {
+				return
+			}
+			// Canonicalize any OS-level prefix symlinks (e.g. /var -> /private/var)
+			// on the hop destination's base root so fsnotify events match.
+			nextBase := watchBaseRoot(next, w.workspace, w.home)
+			if evalBase, err := evalExistingSymlinks(nextBase); err == nil {
+				if rel, rerr := filepath.Rel(nextBase, next); rerr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+					next = filepath.Clean(filepath.Join(evalBase, rel))
+				}
+			}
+			cur = next
+			continue
+		}
+
+		wantTargets[ckey] = append(wantTargets[ckey], t)
+		if linfo, err := os.Lstat(cur); err == nil && linfo.Mode()&os.ModeSymlink != 0 {
+			recordSymlink(cur)
+			next, err := followOneSymlink(cur, cur)
+			if err != nil {
+				return
+			}
+			nextBase := watchBaseRoot(next, w.workspace, w.home)
+			if evalBase, err := evalExistingSymlinks(nextBase); err == nil {
+				if rel, rerr := filepath.Rel(nextBase, next); rerr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+					next = filepath.Clean(filepath.Join(evalBase, rel))
+				}
+			}
+			cur = next
+			continue
+		}
+		return
+	}
+}
+
+func (w *fileWatcher) symlinksChanged() bool {
+	for sym, prevTarget := range w.symlinkState {
+		linfo, err := os.Lstat(sym)
+		if err != nil || linfo.Mode()&os.ModeSymlink == 0 {
+			return true
+		}
+		curTarget, err := os.Readlink(sym)
+		if err != nil || curTarget != prevTarget {
+			return true
+		}
+	}
+	return false
 }
 
 func (w *fileWatcher) syncWatches(emitDiff bool) ([]string, []watchErr) {
@@ -253,109 +439,39 @@ func (w *fileWatcher) syncWatches(emitDiff bool) ([]string, []watchErr) {
 		wantDirs := map[string]desiredDir{}
 		wantAncestors := map[string]struct{}{}
 		wantTargets := map[string][]*watchTarget{}
+		wantSymlinks := map[string]string{}
+		wantSymParents := map[string]struct{}{}
 		errs = nil
 
 		for _, t := range w.targets {
-			if logical, err := evalParentSymlinks(t.rawAbs); err == nil {
-				t.logical = logical
-			}
-			t.resolved = ""
-			if linfo, err := os.Lstat(t.logical); err == nil && linfo.Mode()&os.ModeSymlink != 0 {
-				if eval, err := evalExistingSymlinks(t.logical); err == nil {
-					if w.grant != nil {
-						if gerr := w.grant.Read(eval); gerr != nil {
-							errs = append(errs, watchErr{orig: t.orig, err: coded(CodeGrantDenied, gerr)})
-						} else if normWatchKey(eval) != normWatchKey(t.logical) {
-							t.resolved = eval
-						}
-					} else if normWatchKey(eval) != normWatchKey(t.logical) {
-						t.resolved = eval
-					}
+			eval, evalErr := evalExistingSymlinks(t.logical)
+			var denyErr error
+			if evalErr != nil {
+				denyErr = evalErr
+			} else if w.grant != nil {
+				if gerr := w.grant.Read(eval); gerr != nil {
+					denyErr = coded(CodeGrantDenied, gerr)
 				}
+			}
+			if denyErr != nil {
+				wasDenied := t.denied
+				t.denied = true
+				t.resolved = ""
+				t.lastState = watchFingerprint{}
+				if !wasDenied || !emitDiff {
+					errs = append(errs, watchErr{orig: t.orig, err: denyErr})
+				}
+				w.collectTargetWatches(t, false, wantDirs, wantAncestors, wantTargets, wantSymlinks, wantSymParents)
+				continue
 			}
 
-			watchPaths := []string{t.logical}
-			if t.resolved != "" {
-				watchPaths = append(watchPaths, t.resolved)
+			t.denied = false
+			if normWatchKey(eval) != normWatchKey(t.logical) {
+				t.resolved = eval
+			} else {
+				t.resolved = ""
 			}
-			for _, p := range watchPaths {
-				tkey := normWatchKey(p)
-				wantTargets[tkey] = append(wantTargets[tkey], t)
-
-				baseRoot := t.baseRoot
-				if p != t.logical {
-					baseRoot = watchBaseRoot(p, w.workspace, w.home)
-				}
-				chain, _ := buildWatchChain(p, baseRoot)
-				for _, d := range chain {
-					wantAncestors[normWatchKey(d)] = struct{}{}
-				}
-
-				deepestIdx := -1
-				infos := make([]os.FileInfo, len(chain))
-				grantBlocked := false
-				for i, d := range chain {
-					linfo, lerr := os.Lstat(d)
-					if lerr != nil {
-						if errors.Is(lerr, fs.ErrNotExist) {
-							break
-						}
-						break
-					}
-					if linfo.Mode()&os.ModeSymlink != 0 && withinWatchRoot(baseRoot, d) && normWatchKey(d) != normWatchKey(baseRoot) {
-						eval, eerr := filepath.EvalSymlinks(d)
-						if eerr != nil {
-							break
-						}
-						if w.grant != nil {
-							if gerr := w.grant.Read(eval); gerr != nil {
-								errs = append(errs, watchErr{orig: t.orig, err: coded(CodeGrantDenied, gerr)})
-								grantBlocked = true
-								break
-							}
-						}
-					}
-					info, err := os.Stat(d)
-					if err != nil || !info.IsDir() {
-						break
-					}
-					infos[i] = info
-					deepestIdx = i
-				}
-				if grantBlocked {
-					continue
-				}
-				if deepestIdx >= 0 {
-					for i := 0; i <= deepestIdx; i++ {
-						if infos[i] == nil {
-							continue
-						}
-						req := i == deepestIdx
-						prev := wantDirs[chain[i]]
-						wantDirs[chain[i]] = desiredDir{
-							info:     infos[i],
-							required: prev.required || req,
-						}
-					}
-				} else {
-					// Even the root of chain does not exist yet: walk upward until
-					// finding the deepest existing ancestor directory.
-					cur := chain[0]
-					for {
-						wantAncestors[normWatchKey(cur)] = struct{}{}
-						parent := filepath.Dir(cur)
-						if parent == cur {
-							break
-						}
-						info, err := os.Stat(parent)
-						if err == nil && info.IsDir() {
-							wantDirs[parent] = desiredDir{info: info, required: true}
-							break
-						}
-						cur = parent
-					}
-				}
-			}
+			w.collectTargetWatches(t, true, wantDirs, wantAncestors, wantTargets, wantSymlinks, wantSymParents)
 		}
 
 		// Remove watches that are no longer needed.
@@ -392,6 +508,8 @@ func (w *fileWatcher) syncWatches(emitDiff bool) ([]string, []watchErr) {
 
 		w.targetIndex = wantTargets
 		w.ancestorIndex = wantAncestors
+		w.symlinkState = wantSymlinks
+		w.symlinkParents = wantSymParents
 		if !vanished {
 			break
 		}
@@ -400,7 +518,10 @@ func (w *fileWatcher) syncWatches(emitDiff bool) ([]string, []watchErr) {
 	var changed []string
 	if emitDiff {
 		for _, t := range w.targets {
-			now := statWatchTarget(t.logical, w.grant)
+			if t.denied {
+				continue
+			}
+			now := statWatchTarget(t)
 			if watchFingerprintChanged(t.lastState, now) {
 				t.lastState = now
 				changed = append(changed, t.orig)
@@ -408,7 +529,7 @@ func (w *fileWatcher) syncWatches(emitDiff bool) ([]string, []watchErr) {
 		}
 	} else {
 		for _, t := range w.targets {
-			t.lastState = statWatchTarget(t.logical, w.grant)
+			t.lastState = statWatchTarget(t)
 		}
 	}
 	return changed, errs
@@ -440,10 +561,44 @@ func (w *fileWatcher) loop(s *service, owner uint32, id int64) {
 			}
 		}
 	}
+	// On macOS kqueue, fsnotify opens watched directory entries without O_SYMLINK,
+	// so unlinking or atomically overwriting a symlink inside a watched directory
+	// may not emit an event for the symlink's name. Keep a lightweight check active
+	// ONLY on darwin while at least one watched target traverses a symlink.
+	var darwinTicker *time.Ticker
+	var darwinTick <-chan time.Time
+	updateDarwinTicker := func() {
+		if runtime.GOOS != "darwin" {
+			return
+		}
+		if len(w.symlinkState) > 0 {
+			if darwinTicker == nil {
+				darwinTicker = time.NewTicker(50 * time.Millisecond)
+				darwinTick = darwinTicker.C
+			}
+		} else if darwinTicker != nil {
+			darwinTicker.Stop()
+			darwinTicker = nil
+			darwinTick = nil
+		}
+	}
+	updateDarwinTicker()
+	defer func() {
+		if darwinTicker != nil {
+			darwinTicker.Stop()
+		}
+	}()
+
 	for {
 		select {
 		case <-w.stop:
 			return
+		case <-darwinTick:
+			if w.symlinksChanged() {
+				changed, errs := w.syncWatches(true)
+				emitSync(changed, errs, map[string]struct{}{})
+				updateDarwinTicker()
+			}
 		case ev, ok := <-w.fsw.Events:
 			if !ok {
 				select {
@@ -456,27 +611,51 @@ func (w *fileWatcher) loop(s *service, owner uint32, id int64) {
 			}
 			key := normWatchKey(ev.Name)
 			emitted := map[string]struct{}{}
+			resynced := false
 			if targets := w.targetIndex[key]; len(targets) > 0 {
 				needResync := false
 				for _, t := range targets {
-					now := statWatchTarget(t.logical, w.grant)
-					if now.link != t.lastState.link || now.isDir != t.lastState.isDir {
+					if t.resolved != "" && key == normWatchKey(t.logical) {
 						needResync = true
+						break
 					}
-					t.lastState = now
-					if _, dup := emitted[t.orig]; !dup {
-						emitted[t.orig] = struct{}{}
-						s.event(owner, id, "event", t.orig, "change")
+					if linfo, err := os.Lstat(t.logical); err == nil && linfo.Mode()&os.ModeSymlink != 0 {
+						needResync = true
+						break
+					}
+					if t.resolved != "" {
+						if linfo, err := os.Lstat(t.resolved); err == nil && linfo.Mode()&os.ModeSymlink != 0 {
+							needResync = true
+							break
+						}
 					}
 				}
 				if needResync {
 					changed, errs := w.syncWatches(true)
 					emitSync(changed, errs, emitted)
+					updateDarwinTicker()
+					resynced = true
+				} else {
+					for _, t := range targets {
+						if t.denied {
+							continue
+						}
+						t.lastState = statWatchTarget(t)
+						if _, dup := emitted[t.orig]; !dup {
+							emitted[t.orig] = struct{}{}
+							s.event(owner, id, "event", t.orig, "change")
+						}
+					}
 				}
 			}
-			if _, isAnc := w.ancestorIndex[key]; isAnc {
-				changed, errs := w.syncWatches(true)
-				emitSync(changed, errs, emitted)
+			if !resynced {
+				_, isAnc := w.ancestorIndex[key]
+				_, inSymParent := w.symlinkParents[normWatchKey(filepath.Dir(ev.Name))]
+				if isAnc || (inSymParent && w.symlinksChanged()) {
+					changed, errs := w.syncWatches(true)
+					emitSync(changed, errs, emitted)
+					updateDarwinTicker()
+				}
 			}
 		case err, ok := <-w.fsw.Errors:
 			if !ok {
@@ -499,6 +678,7 @@ func (w *fileWatcher) loop(s *service, owner uint32, id int64) {
 			if kind == "overflow" {
 				changed, errs := w.syncWatches(true)
 				emitSync(changed, errs, map[string]struct{}{})
+				updateDarwinTicker()
 			}
 		}
 	}
@@ -533,22 +713,26 @@ func (s *service) watch(c caller, session int32, args []any) {
 		return
 	}
 
+	rawWorkspace := ""
 	resolvedWorkspace := ""
 	if c.Workspace != "" {
 		if absWS, err := filepath.Abs(c.Workspace); err == nil {
-			if evalWS, err := evalExistingSymlinks(absWS); err == nil {
+			rawWorkspace = filepath.Clean(absWS)
+			if evalWS, err := evalExistingSymlinks(rawWorkspace); err == nil {
 				resolvedWorkspace = evalWS
 			} else {
-				resolvedWorkspace = absWS
+				resolvedWorkspace = rawWorkspace
 			}
 		}
 	}
+	rawHome := ""
 	resolvedHome := ""
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		if evalHome, err := evalExistingSymlinks(home); err == nil {
+		rawHome = filepath.Clean(home)
+		if evalHome, err := evalExistingSymlinks(rawHome); err == nil {
 			resolvedHome = evalHome
 		} else {
-			resolvedHome = home
+			resolvedHome = rawHome
 		}
 	}
 
@@ -564,12 +748,12 @@ func (s *service) watch(c caller, session int32, args []any) {
 			s.reply(c.source, session, nil, err)
 			return
 		}
-		logical, err := evalParentSymlinks(absPath)
+		logical, baseRoot, err := canonicalizeWatchTarget(absPath, rawWorkspace, resolvedWorkspace, rawHome, resolvedHome)
 		if err != nil {
 			s.reply(c.source, session, nil, err)
 			return
 		}
-		resolved, err := evalExistingSymlinks(absPath)
+		resolved, err := evalExistingSymlinks(logical)
 		if err != nil {
 			s.reply(c.source, session, nil, err)
 			return
@@ -588,9 +772,8 @@ func (s *service) watch(c caller, session int32, args []any) {
 		}
 		target := &watchTarget{
 			orig:     orig,
-			rawAbs:   absPath,
 			logical:  logical,
-			baseRoot: watchBaseRoot(logical, resolvedWorkspace, resolvedHome),
+			baseRoot: baseRoot,
 		}
 		if normWatchKey(resolved) != normWatchKey(logical) {
 			target.resolved = resolved

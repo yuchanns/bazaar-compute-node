@@ -371,6 +371,18 @@ bcn.start({
 		if res[0] != false || res[1] != "not_found" {
 			t.Fatalf("invalid dir = %v", res)
 		}
+		notADir := filepath.Join(workspace, "not-a-dir.txt")
+		if err := os.WriteFile(notADir, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		res = ioCall(t, node, addr, "run", map[string]any{
+			"command": "bcnhelper",
+			"dir":     notADir,
+			"env":     map[string]any{"BCN_IO_HELPER": "read_stdin"},
+		})
+		if res[0] != false || res[1] != "invalid_argument" {
+			t.Fatalf("file as dir = %v", res)
+		}
 		res = ioCall(t, node, addr, "run", map[string]any{"command": "./bcnhelper"})
 		if res[0] != false || res[1] != "invalid_argument" {
 			t.Fatalf("non-bare cmd = %v", res)
@@ -770,5 +782,159 @@ bcn.start({
 			t.Fatal(err)
 		}
 		time.Sleep(50 * time.Millisecond)
+	})
+
+	t.Run("parent_symlink_retarget", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink test requires Unix")
+		}
+		realA := filepath.Join(workspace, "real-a")
+		realB := filepath.Join(workspace, "real-b")
+		for _, d := range []string{realA, realB} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(d, "config.md"), []byte(d), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		alias := filepath.Join(workspace, "alias")
+		if err := os.Symlink(realA, alias); err != nil {
+			t.Fatal(err)
+		}
+		id := openWatch([]any{"alias/config.md"})
+		defer ioCall(t, node, addr, "close", id)
+
+		// Initial target write is observed.
+		if err := os.WriteFile(filepath.Join(realA, "config.md"), []byte("a-v2"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		waitEvent(t, id, `"path":"alias/config.md"`)
+		time.Sleep(50 * time.Millisecond)
+		_ = drain(id)
+
+		// Atomically retarget alias -> real-b.
+		nextLink := filepath.Join(workspace, "alias-next")
+		if err := os.Symlink(realB, nextLink); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(nextLink, alias); err != nil {
+			t.Fatal(err)
+		}
+		waitEvent(t, id, `"path":"alias/config.md"`)
+		time.Sleep(50 * time.Millisecond)
+		_ = drain(id)
+
+		// Writing new destination real-b/config.md is observed; old real-a is ignored.
+		if err := os.WriteFile(filepath.Join(realA, "config.md"), []byte("a-stale"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		assertNoEvent(t, id, 150*time.Millisecond)
+
+		if err := os.WriteFile(filepath.Join(realB, "config.md"), []byte("b-v2"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		waitEvent(t, id, `"path":"alias/config.md"`)
+	})
+
+	t.Run("parent_and_leaf_become_denied_symlink_and_recover", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink test requires Unix")
+		}
+		ws := t.TempDir()
+		secretDir := filepath.Join(ws, "secret")
+		if err := os.MkdirAll(secretDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		secretFile := filepath.Join(secretDir, "config.md")
+		if err := os.WriteFile(secretFile, []byte("secret-v1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dn, da := startPrimitivesNode(t, script, ws, map[string]string{"read": "secret"})
+		openD := func(paths []any) int64 {
+			t.Helper()
+			r := ioCall(t, dn, da, "open", paths)
+			if r[0] != true {
+				t.Fatalf("open(%v) = %v", paths, r)
+			}
+			return r[1].(int64)
+		}
+		drainD := func(id int64) string {
+			return ioCall(t, dn, da, "drain", id)[0].(string)
+		}
+		waitD := func(id int64, want string) string {
+			t.Helper()
+			deadline := time.Now().Add(4 * time.Second)
+			var seen strings.Builder
+			for time.Now().Before(deadline) {
+				if chunk := drainD(id); chunk != "[]" {
+					seen.WriteString(chunk)
+					if strings.Contains(seen.String(), want) {
+						return seen.String()
+					}
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			t.Fatalf("timed out waiting for %q; saw %s", want, seen.String())
+			return ""
+		}
+
+		// Case A: missing parent becomes symlink to denied secret dir.
+		id := openD([]any{"later/config.md"})
+		defer ioCall(t, dn, da, "close", id)
+
+		laterLink := filepath.Join(ws, "later")
+		if err := os.Symlink(secretDir, laterLink); err != nil {
+			t.Fatal(err)
+		}
+		got := waitD(id, `"kind":"error"`)
+		if strings.Contains(got, `"kind":"change"`) {
+			t.Fatalf("denied parent symlink must not emit change: %s", got)
+		}
+		time.Sleep(50 * time.Millisecond)
+		_ = drainD(id)
+
+		// Direct write to denied secret dir must produce zero events.
+		if err := os.WriteFile(secretFile, []byte("secret-v2"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(200 * time.Millisecond)
+		if extra := drainD(id); extra != "[]" {
+			t.Fatalf("denied target write leaked events: %s", extra)
+		}
+
+		// Removing bad symlink and creating real directory recovers watching.
+		if err := os.Remove(laterLink); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(laterLink, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(laterLink, "config.md"), []byte("ok-v1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		waitD(id, `"kind":"change"`)
+
+		// Case B: missing leaf becomes symlink to denied secret file.
+		leafID := openD([]any{"leaf.md"})
+		defer ioCall(t, dn, da, "close", leafID)
+
+		leafLink := filepath.Join(ws, "leaf.md")
+		if err := os.Symlink(secretFile, leafLink); err != nil {
+			t.Fatal(err)
+		}
+		gotLeaf := waitD(leafID, `"kind":"error"`)
+		if strings.Contains(gotLeaf, `"kind":"change"`) {
+			t.Fatalf("denied leaf symlink must not emit change: %s", gotLeaf)
+		}
+		time.Sleep(50 * time.Millisecond)
+		_ = drainD(leafID)
+		if err := os.WriteFile(secretFile, []byte("secret-v3"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(200 * time.Millisecond)
+		if extra := drainD(leafID); extra != "[]" {
+			t.Fatalf("denied leaf target write leaked events: %s", extra)
+		}
 	})
 }
