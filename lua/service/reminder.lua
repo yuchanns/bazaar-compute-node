@@ -4,10 +4,10 @@
 local bcn = require "bcn"
 local scope_mod = require "agent.scope"
 
-local WALL_CLOCK_RECHECK_MS = 60000
-local CYCLE_RETRY_MS = 5000
-local DUE_BATCH_SIZE = 100
-local MAX_DELAY_MS = bcn.timer_max_delay_ms
+local WALL_CLOCK_RECHECK_MS <const> = 60000
+local CYCLE_RETRY_MS <const> = 5000
+local DUE_BATCH_SIZE <const> = 100
+local MAX_DELAY_MS <const> = bcn.timer_max_delay_ms
 
 local stopping = false
 local poked = false
@@ -21,6 +21,7 @@ local recovery_pending = true
 local recovery_gen = 0 -- generation bumped whenever agent_ready requests a fresh recovery pass
 local EMPTY_EXCLUDES = {}
 local DEFAULT_ONLY = { false }
+local DEFAULT_KEYS = { "" }
 
 local function remember_scope(scope)
 	local copy, key = scope_mod.copy_and_key(scope)
@@ -29,22 +30,26 @@ local function remember_scope(scope)
 	end
 end
 
--- scopes_for returns a list of scope tables (with false representing the default nil scope).
+-- scopes_for returns parallel (scopes, keys) arrays (false represents the default nil scope).
 local function scopes_for(job)
-	local sets = bcn.background and bcn.background(job) or nil
+	local sets = bcn.background(job)
 	if sets == nil and (job ~= "reminder.frontier" or next(observed_scopes) == nil) then
-		return DEFAULT_ONLY
+		return DEFAULT_ONLY, DEFAULT_KEYS
 	end
-	local list, seen = {}, {}
+	local list, keys, seen = {}, {}, {}
 	if sets == nil then
 		seen[""] = true
 		list[1] = false
+		keys[1] = ""
 	elseif type(sets) == "table" then
 		for i = 1, #sets do
-			local copy, key = scope_mod.copy_and_key(sets[i])
+			local s = sets[i]
+			local key = scope_mod.key(s)
 			if not seen[key] then
 				seen[key] = true
-				list[#list + 1] = copy or false
+				local idx = #list + 1
+				list[idx] = key ~= "" and s or false
+				keys[idx] = key
 			end
 		end
 	end
@@ -52,11 +57,13 @@ local function scopes_for(job)
 		for key, copy in pairs(observed_scopes) do
 			if not seen[key] then
 				seen[key] = true
-				list[#list + 1] = copy
+				local idx = #list + 1
+				list[idx] = copy
+				keys[idx] = key
 			end
 		end
 	end
-	return list
+	return list, keys
 end
 
 local function active_excludes(now_ms)
@@ -118,12 +125,12 @@ local function publish_pending_recovery()
 	local start_gen = recovery_gen
 	local had_error = false
 	local pending_any = false
-	local scopes = scopes_for("unread.recover")
+	local scopes, keys = scopes_for("unread.recover")
 	for i = 1, #scopes do
 		if stopping then
 			return false
 		end
-		local scope, sk = scope_mod.copy_and_key(scopes[i] or nil)
+		local scope, sk = scopes[i] or nil, keys[i]
 		if not recovered_scopes[sk] then
 			local start_epoch = scope_epochs[sk] or 0
 			local ok, owners = pcall(bcn.db.messages.unread_owners, scope, nil, "")
@@ -236,10 +243,9 @@ local function dispatch_due_batch(due, scope)
 	return made_no_progress
 end
 
-local function materialize_due_batches()
+local function materialize_due_batches(scopes)
 	local had_error = false
 	local made_no_progress = false
-	local scopes = scopes_for("reminder.frontier")
 	for i = 1, #scopes do
 		local scope = scopes[i] or nil
 		while not stopping do
@@ -267,11 +273,10 @@ local function materialize_due_batches()
 	return had_error, made_no_progress
 end
 
-local function next_frontier_delay_ms(had_error, made_no_progress)
+local function next_frontier_delay_ms(scopes, had_error, made_no_progress)
 	local now_ms = bcn.now()
 	local excludes = active_excludes(now_ms)
 	local earliest_fire_at_ms = nil
-	local scopes = scopes_for("reminder.frontier")
 	for i = 1, #scopes do
 		if stopping then
 			return nil
@@ -333,7 +338,8 @@ local function run_cycle()
 			return
 		end
 	end
-	local had_error, made_no_progress = materialize_due_batches()
+	local scopes = scopes_for("reminder.frontier")
+	local had_error, made_no_progress = materialize_due_batches(scopes)
 	if stopping then
 		return
 	end
@@ -341,7 +347,7 @@ local function run_cycle()
 		poked = false
 		return
 	end
-	local delay_ms = next_frontier_delay_ms(had_error or recovery_err, made_no_progress)
+	local delay_ms = next_frontier_delay_ms(scopes, had_error or recovery_err, made_no_progress)
 	if stopping then
 		return
 	end
@@ -370,7 +376,7 @@ bcn.quit = function()
 end
 
 bcn.start({
-	report = function(agent_id, scope, _next_fire_at_ms)
+	report = function(agent_id, scope)
 		if type(agent_id) == "string" and agent_id ~= "" then
 			unavailable_agents[agent_id] = nil
 		end

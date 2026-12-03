@@ -21,6 +21,7 @@ func textFields() map[string]any {
 		"trim":            moelua.GoFunc1(textTrim),
 		"is_blank":        moelua.GoFunc1(textIsBlank),
 		"first_non_space": moelua.GoFunc1(textFirstNonSpace),
+		"first_space":     moelua.GoFunc1(textFirstSpace),
 		"is_space_at":     moelua.GoFunc1(textIsSpaceAt),
 		"last_space_end":  moelua.GoFunc1(textLastSpaceEnd),
 		"replace":         moelua.GoFunc1(textReplace),
@@ -47,7 +48,7 @@ func textIsBlank(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	return moelua.Bool(strings.IndexFunc(text, isNotTextSpace) < 0), nil
 }
 
-func textFirstNonSpace(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
+func textIndexFunc(s *moelua.State, args []moelua.Value, pred func(rune) bool) (moelua.Value, error) {
 	text, err := ArgString(s, args, 0)
 	if err != nil {
 		return moelua.Nil(), err
@@ -65,11 +66,19 @@ func textFirstNonSpace(s *moelua.State, args []moelua.Value) (moelua.Value, erro
 			start = int(pos - 1)
 		}
 	}
-	idx := strings.IndexFunc(text[start:], isNotTextSpace)
+	idx := strings.IndexFunc(text[start:], pred)
 	if idx < 0 {
 		return moelua.Nil(), nil
 	}
 	return moelua.Int(int64(start + idx + 1)), nil
+}
+
+func textFirstNonSpace(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
+	return textIndexFunc(s, args, isNotTextSpace)
+}
+
+func textFirstSpace(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
+	return textIndexFunc(s, args, isTextSpace)
 }
 
 func textIsSpaceAt(s *moelua.State, args []moelua.Value) (moelua.Value, error) {

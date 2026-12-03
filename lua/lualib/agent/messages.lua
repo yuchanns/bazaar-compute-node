@@ -7,8 +7,22 @@ local scope_mod = require "agent.scope"
 
 local messages = {}
 
+local SEND_TIMEOUT_MS <const> = 600000
+local SEND_MAX_ATTEMPTS <const> = 3
+local SEND_INITIAL_BACKOFF_MS <const> = 250
+local SEND_MAXIMUM_BACKOFF_MS <const> = 4000
+local DEFAULT_READ_LIMIT <const> = 100
+local DEFAULT_SEARCH_LIMIT <const> = 20
+local MAX_SEARCH_LIMIT <const> = 50
+local MAX_QUERY_WORDS <const> = 5
+
 -- 0.3's loop.py:1612 passes provider_timeout=600 seconds to OutboundDeliveryService.
-local send_policy = { timeout = 600000, max_attempts = 3, initial_backoff = 250, maximum_backoff = 4000 }
+local send_policy = {
+	timeout = SEND_TIMEOUT_MS,
+	max_attempts = SEND_MAX_ATTEMPTS,
+	initial_backoff = SEND_INITIAL_BACKOFF_MS,
+	maximum_backoff = SEND_MAXIMUM_BACKOFF_MS,
+}
 local nil_identity = {}
 local EMPTY = {}
 
@@ -49,33 +63,37 @@ local function non_empty(v)
 	return type(v) == "string" and #v > 0 and v or nil
 end
 
-local function trim_ascii_ws(s)
-	local len = #s
-	local i = 1
-	while i <= len do
-		local b = string.byte(s, i)
-		if b == 32 or (b >= 9 and b <= 13) then
-			i = i + 1
-		else
-			break
-		end
-	end
-	local j = len
-	while j >= i do
-		local b = string.byte(s, j)
-		if b == 32 or (b >= 9 and b <= 13) then
-			j = j - 1
-		else
-			break
-		end
-	end
-	if i > j then
+-- normalize_query matches 0.3's " ".join(query.split()[:5]) with Unicode whitespace rules.
+local function normalize_query(query)
+	local pos = bcn.text.first_non_space(query)
+	if pos == nil then
 		return ""
 	end
-	if i == 1 and j == len then
-		return s
+	local first_word
+	local parts
+	local count = 0
+	while pos ~= nil do
+		local stop = bcn.text.first_space(query, pos)
+		local word = (pos == 1 and stop == nil) and query or string.sub(query, pos, stop and (stop - 1) or nil)
+		count = count + 1
+		if count == 1 then
+			first_word = word
+		else
+			if parts == nil then
+				parts = table.create(MAX_QUERY_WORDS)
+				parts[1] = first_word
+			end
+			parts[count] = word
+		end
+		if stop == nil or count == MAX_QUERY_WORDS then
+			break
+		end
+		pos = bcn.text.first_non_space(query, stop)
 	end
-	return string.sub(s, i, j)
+	if parts == nil then
+		return first_word
+	end
+	return table.concat(parts, " ")
 end
 
 local function compare_messages(a, b)
@@ -250,11 +268,15 @@ local function serialize_message(m, projections)
 	else
 		source_target = nil
 	end
-	local attachments = {}
+	local attachments
 	if m.attachments ~= nil then
-		for i, a in ipairs(m.attachments) do
-			attachments[i] = serialize_attachment(a)
+		local n = #m.attachments
+		attachments = table.create(n)
+		for i = 1, n do
+			attachments[i] = serialize_attachment(m.attachments[i])
 		end
+	else
+		attachments = {}
 	end
 	local out = {
 		seq = m.seq,
@@ -289,11 +311,15 @@ local function serialize_message(m, projections)
 end
 
 local function serialize_messages(list, projections)
-	local out = {}
+	local out
 	if list ~= nil then
-		for i, m in ipairs(list) do
-			out[i] = serialize_message(m, projections)
+		local n = #list
+		out = table.create(n)
+		for i = 1, n do
+			out[i] = serialize_message(list[i], projections)
 		end
+	else
+		out = {}
 	end
 	return bcn.json.array(out)
 end
@@ -509,10 +535,13 @@ function Messages:transmit(scope, outbound, channel_session, opts)
 	local by_path = {}
 	local by_rel = {}
 	local by_sha = {}
-	local chan_attachments = {}
+	local chan_attachments
 	if outbound.attachments ~= nil then
-		for i, item in ipairs(outbound.attachments) do
-			local full_path = self.agent.workspace .. "/" .. item.relative_path
+		local n = #outbound.attachments
+		chan_attachments = table.create(n)
+		for i = 1, n do
+			local item = outbound.attachments[i]
+			local full_path = bcn.path.join(self.agent.workspace, item.relative_path)
 			by_path[full_path] = item
 			by_rel[item.relative_path] = item
 			if item.sha256 ~= nil then by_sha[item.sha256] = item end
@@ -525,6 +554,8 @@ function Messages:transmit(scope, outbound, channel_session, opts)
 				sha256 = item.sha256,
 			}
 		end
+	else
+		chan_attachments = {}
 	end
 
 	local function on_message(delivery)
@@ -735,30 +766,31 @@ local function with_thread_queues(sk, thread_ids, fn)
 		if index > #thread_ids then
 			return fn()
 		end
-		return bcn.queue(scope_mod.scoped(sk, bcn.actor.thread(thread_ids[index])))(function()
-			return run(index + 1)
-		end)
+		return bcn.queue(scope_mod.scoped(sk, bcn.actor.thread(thread_ids[index])))(run, index + 1)
 	end
 	return run(1)
 end
 
 function Messages:deliver(scope, staged, session, raw_target, sk)
 	sk = sk or scope_mod.key(scope)
-	local ids = {}
-	for i, item in ipairs(staged) do
-		ids[i] = item.target.thread.id
+	local n_staged = #staged
+	local ids = table.create(n_staged)
+	for i = 1, n_staged do
+		ids[i] = staged[i].target.thread.id
 	end
 	table.sort(ids)
 	return with_thread_queues(sk, ids, function()
 		-- Recheck contact approval for every staged target while holding all thread
 		-- queues, before materializing or transmitting any outbound message.
-		for _, item in ipairs(staged) do
+		for i = 1, n_staged do
+			local item = staged[i]
 			local current = self.db(scope, "resolve_target", item.target.canonical_target)
 			require_approved(current.channel_session, raw_target or item.target.canonical_target)
 			item.target = current
 		end
-		local prepared = {}
-		for i, item in ipairs(staged) do
+		local prepared = table.create(n_staged)
+		for i = 1, n_staged do
+			local item = staged[i]
 			local mat = self.db(scope, "materialize", bcn.actor.thread(item.target.thread.id),
 				item.expected_seq, item.payload, bcn.now())
 			if mat.hold ~= nil then
@@ -1020,7 +1052,7 @@ function Messages:handle_send(scope, actor, req, session, sk)
 	if req.send_draft and (req.body ~= "" or #req.attachment_paths > 0 or req.reply_to_message_id ~= nil) then
 		fail("INVALID_COMMAND", "send_draft cannot be combined with body, reply, or attachments")
 	end
-	if not req.send_draft and req.body:find("%S") == nil and #attachments == 0 then
+	if not req.send_draft and bcn.text.is_blank(req.body) and #attachments == 0 then
 		fail("INVALID_COMMAND", "outbound message must not be empty")
 	end
 
@@ -1042,7 +1074,7 @@ function Messages:handle_send(scope, actor, req, session, sk)
 	end
 
 	local bots = {}
-	local sorted_ids = {}
+	local sorted_ids = table.create(#targets)
 	for i, target in ipairs(targets) do
 		self:require_in_reach(actor, target.thread.id, req.target)
 		require_approved(target.channel_session, req.target)
@@ -1126,7 +1158,7 @@ function Messages:handle_send(scope, actor, req, session, sk)
 		return { ok = true, result = { text = format_hold(hold) } }
 	end
 
-	local deliveries = {}
+	local deliveries = table.create(#staged)
 	local all_settled = true
 	for i, item in ipairs(staged) do
 		local outbound = delivered[i]
@@ -1199,7 +1231,7 @@ local function parse_route_request(resource, command, raw, actor)
 		if raw.around_message_id ~= nil and type(raw.around_message_id) ~= "string" then
 			fail("INVALID_AROUND_MESSAGE", "around_message_id must be a string")
 		end
-		local limit = 100
+		local limit = DEFAULT_READ_LIMIT
 		if raw.limit ~= nil then
 			local n = strict_int(raw.limit)
 			if n == nil or n <= 0 then
@@ -1250,10 +1282,10 @@ local function parse_route_request(resource, command, raw, actor)
 			end
 			sort_mode = raw.sort
 		end
-		local limit = 20
+		local limit = DEFAULT_SEARCH_LIMIT
 		if raw.limit ~= nil then
 			local n = strict_int(raw.limit)
-			if n == nil or n < 1 or n > 50 then
+			if n == nil or n < 1 or n > MAX_SEARCH_LIMIT then
 				fail("INVALID_LIMIT", "search limit must be between 1 and 50")
 			end
 			limit = n
@@ -1273,14 +1305,9 @@ local function parse_route_request(resource, command, raw, actor)
 			end
 		end
 		-- 0.3 model validator: truncate query to first 5 whitespace fragments.
-		local parts = {}
-		for word in query:gmatch("%S+") do
-			parts[#parts + 1] = word
-			if #parts == 5 then break end
-		end
-		query = table.concat(parts, " ")
+		query = normalize_query(query)
 		if sender ~= nil then
-			sender = trim_ascii_ws(sender)
+			sender = bcn.text.trim(sender)
 			if sender == "" or sender == "@" then
 				fail("INVALID_SENDER", "sender must be a handle, id, or self")
 			end
@@ -1309,24 +1336,26 @@ local function parse_route_request(resource, command, raw, actor)
 		if type(raw.body) ~= "string" then
 			fail("BODY_REQUIRED", "body must be text")
 		end
-		local attachment_paths = {}
+		local attachment_paths = EMPTY
 		if raw.attachment_paths ~= nil then
-			if type(raw.attachment_paths) ~= "table" then
+			local list = raw.attachment_paths
+			if type(list) ~= "table" then
 				fail("INVALID_ATTACHMENTS", "attachment_paths must be a list of non-empty strings")
 			end
-			local count = 0
-			for k, v in pairs(raw.attachment_paths) do
-				if type(k) ~= "number" or not is_non_empty_string(v) then
+			local count, max_idx = 0, 0
+			for k, v in pairs(list) do
+				if type(k) ~= "number" or k < 1 or k ~= math.floor(k) or k == math.huge or not is_non_empty_string(v) then
 					fail("INVALID_ATTACHMENTS", "attachment_paths must be a list of non-empty strings")
 				end
 				count = count + 1
-			end
-			for i = 1, count do
-				if not is_non_empty_string(raw.attachment_paths[i]) then
-					fail("INVALID_ATTACHMENTS", "attachment_paths must be a list of non-empty strings")
+				if k > max_idx then
+					max_idx = k
 				end
-				attachment_paths[i] = raw.attachment_paths[i]
 			end
+			if max_idx ~= count then
+				fail("INVALID_ATTACHMENTS", "attachment_paths must be a list of non-empty strings")
+			end
+			attachment_paths = list
 		end
 		if raw.reply_to_message_id ~= nil and not is_non_empty_string(raw.reply_to_message_id) then
 			fail("INVALID_REPLY_TO", "reply_to_message_id must be a non-empty string")

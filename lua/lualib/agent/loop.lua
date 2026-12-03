@@ -11,14 +11,14 @@ local EMPTY = {}
 local db_enabled = bcn.getenv("bcn_db") == "on"
 
 local APPROVAL_SCOPE_ORDER = { "once", "session", "always" }
-local STEER_QUIET_MS = 3000
-local RUNTIME_BAN_MS = 3600000
-local DEFAULT_TIMEOUT_MS = 600000
-local RECONCILE_TIMEOUT_MS = 60000
-local SHUTDOWN_STOP_TIMEOUT_MS = 5000
-local RECOVER_RETRY_MS = 500
-local RECOVER_MAX_BACKOFF_MS = 30000
-local ERROR_SEND_POLICY = { timeout = 600000, max_attempts = 3, initial_backoff = 250, maximum_backoff = 4000 }
+local STEER_QUIET_MS <const> = 3000
+local RUNTIME_BAN_MS <const> = 3600000
+local DEFAULT_TIMEOUT_MS <const> = 600000
+local RECONCILE_TIMEOUT_MS <const> = 60000
+local SHUTDOWN_STOP_TIMEOUT_MS <const> = 5000
+local RECOVER_RETRY_MS <const> = 500
+local RECOVER_MAX_BACKOFF_MS <const> = 30000
+local ERROR_SEND_POLICY = { timeout = DEFAULT_TIMEOUT_MS, max_attempts = 3, initial_backoff = 250, maximum_backoff = 4000 }
 
 local function copy_shallow(t)
 	local out = {}
@@ -34,23 +34,7 @@ local function redact_literal(text, secret)
 	if type(text) ~= "string" or type(secret) ~= "string" or secret == "" then
 		return text
 	end
-	local i, j = string.find(text, secret, 1, true)
-	if i == nil then
-		return text
-	end
-	local parts = {}
-	local pos = 1
-	while true do
-		parts[#parts + 1] = string.sub(text, pos, i - 1)
-		parts[#parts + 1] = "<redacted>"
-		pos = j + 1
-		i, j = string.find(text, secret, pos, true)
-		if i == nil then
-			parts[#parts + 1] = string.sub(text, pos)
-			break
-		end
-	end
-	return table.concat(parts)
+	return bcn.text.replace(text, secret, "<redacted>")
 end
 
 local function redact_failure(failure, secret)
@@ -1142,9 +1126,9 @@ function AgentLoop:steer(loop, pending)
 	local summary = self.db(active.scope, "unread_summary", actor_scope, 0)
 	local total = math.max((summary and summary.total) or 0, #fresh)
 	local pending_texts, delivered_notices = self:snapshot_notices(loop)
-	local msgs = {}
-	for i, item in ipairs(fresh) do
-		msgs[i] = item.message
+	local msgs = table.create(#fresh)
+	for i = 1, #fresh do
+		msgs[i] = fresh[i].message
 	end
 	local text = core.render_inbox_notice(msgs, total, false, pending_texts)
 	local steer_cap = loop.state.kind ~= "dormant" and loop.state.binding and loop.state.binding.capability or nil
@@ -1179,6 +1163,11 @@ function AgentLoop:steer(loop, pending)
 end
 
 function AgentLoop:forward(context, event, deliver, secret)
+	-- Drop event.raw up front (before any redaction shallow-copy) so neither audit,
+	-- mid-turn announce, nor terminal outcome announce carries provider wire payloads.
+	if event.raw ~= nil then
+		event.raw = nil
+	end
 	local payload = event.payload or EMPTY
 	local ptype = payload.type or "unknown"
 	if type(secret) == "string" and secret ~= "" then
@@ -1213,12 +1202,10 @@ function AgentLoop:forward(context, event, deliver, secret)
 		audit_err = { kind = "tool_call_failed", message = payload.error_message }
 	end
 	-- bcn.audit.publish copies tables synchronously in Go without yielding; patch context
-	-- and hide event.raw (harness.source.* already records wire traffic) around the call
-	-- to avoid allocating two table copies per streamed event.
+	-- around the call to avoid allocating a copy per streamed event.
 	local prev_psid = context.provider_session_id
 	local prev_ptid = context.provider_turn_id
 	local prev_cid = context.call_id
-	local raw = event.raw
 	if event.provider_session_id ~= nil then
 		context.provider_session_id = event.provider_session_id
 	end
@@ -1228,16 +1215,10 @@ function AgentLoop:forward(context, event, deliver, secret)
 	if call_id ~= nil then
 		context.call_id = call_id
 	end
-	if raw ~= nil then
-		event.raw = nil
-	end
 	local ok, pub_err = pcall(bcn.audit.publish, "harness." .. ptype, context, event, event.occurred_at_ms, audit_err)
 	context.provider_session_id = prev_psid
 	context.provider_turn_id = prev_ptid
 	context.call_id = prev_cid
-	if raw ~= nil then
-		event.raw = raw
-	end
 	if not ok then
 		error(pub_err, 0)
 	end
@@ -1861,17 +1842,8 @@ function AgentLoop:run(loop)
 				-- loop back to wait again (e.g. after idle expiry)
 			else
 				loop.queue:drain_into(pending)
-				local batch_scope = pending[1].scope_key
-				local batch, remaining = {}, {}
-				for i = 1, #pending do
-					local item = pending[i]
-					if item.scope_key == batch_scope then
-						batch[#batch + 1] = item
-					else
-						remaining[#remaining + 1] = item
-					end
-				end
-				pending = remaining
+				local batch = pending
+				pending = {}
 				local joined = {}
 				active_batch = batch
 				active_joined = joined
@@ -1928,64 +1900,38 @@ function AgentLoop:run(loop)
 					end
 					if arrived or not loop.queue:empty() then
 						arrived = false
-						local start_idx = #pending + 1
-						local added = loop.queue:drain_into(pending)
-						if added > 0 then
-							local same_scope_arrived = false
-							for i = start_idx, #pending do
-								if pending[i].scope_key == batch_scope then
-									same_scope_arrived = true
-									break
-								end
+						if loop.queue:drain_into(pending) > 0 then
+							quiet_seq = quiet_seq + 1
+							local seq = quiet_seq
+							if quiet_handle ~= nil then
+								quiet_handle.cancel()
+								quiet_handle = nil
+								active_quiet_handle = nil
 							end
-							if same_scope_arrived then
-								quiet_seq = quiet_seq + 1
-								local seq = quiet_seq
-								if quiet_handle ~= nil then
-									quiet_handle.cancel()
+							quiet_due = false
+							local handle = bcn.timeout(STEER_QUIET_MS, function()
+								if quiet_seq == seq then
 									quiet_handle = nil
 									active_quiet_handle = nil
+									quiet_due = true
+									wake_monitor()
 								end
-								quiet_due = false
-								local handle = bcn.timeout(STEER_QUIET_MS, function()
-									if quiet_seq == seq then
-										quiet_handle = nil
-										active_quiet_handle = nil
-										quiet_due = true
-										wake_monitor()
-									end
-								end)
-								if quiet_seq == seq and not turn_state.done then
-									quiet_handle = handle
-									active_quiet_handle = handle
-								else
-									handle.cancel()
-								end
+							end)
+							if quiet_seq == seq and not turn_state.done then
+								quiet_handle = handle
+								active_quiet_handle = handle
+							else
+								handle.cancel()
 							end
 						end
 					end
 					if quiet_due and not turn_state.done then
 						quiet_due = false
-						if #pending > 0 then
-							local snapshot, others = {}, {}
-							local old_len = #pending
-							for i = 1, old_len do
-								local item = pending[i]
-								if item.scope_key == batch_scope then
-									snapshot[#snapshot + 1] = item
-								else
-									others[#others + 1] = item
-								end
+						if #pending > 0 and self:steer(loop, pending) then
+							for i = 1, #pending do
+								joined[#joined + 1] = pending[i]
 							end
-							if #snapshot > 0 and self:steer(loop, snapshot) then
-								for i = 1, #snapshot do
-									joined[#joined + 1] = snapshot[i]
-								end
-								for i = old_len + 1, #pending do
-									others[#others + 1] = pending[i]
-								end
-								pending = others
-							end
+							pending = {}
 						end
 					end
 					if not turn_state.done and not arrived and not quiet_due and loop.queue:empty()
