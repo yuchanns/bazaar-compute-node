@@ -3,6 +3,7 @@ package bcn
 import (
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/yuchanns/bazaar-compute-node/internal/audit"
 	"github.com/yuchanns/bazaar-compute-node/internal/dbtest"
+	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
 	"github.com/yuchanns/spacenet"
 	"github.com/yuchanns/spacenet/runtime/contrib"
 )
@@ -136,7 +138,11 @@ kind = "codex"
 		t.Fatal(err)
 	}
 
-	socket := filepath.Join(home, "bcn.sock")
+	socket := ipc.Endpoint(home)
+	waitForTimeout(t, 10*time.Second, func() bool {
+		_, err := remote(socket, "agent-configuration", "list")
+		return err == nil
+	})
 	readAllActivity := func() map[string]any {
 		t.Helper()
 		raw, err := remote(socket, "agent-activity", "agents")
@@ -405,7 +411,11 @@ kind = "codex"
 	}
 
 	// Verify duplicate identity deterministically keeps earlier position and fails later position.
-	socket := filepath.Join(home, "bcn.sock")
+	socket := ipc.Endpoint(home)
+	waitForTimeout(t, 10*time.Second, func() bool {
+		_, err := remote(socket, "agent-configuration", "list")
+		return err == nil
+	})
 	_, err = remote(socket, "agent-configuration", "edit", "OrderBot", map[string]any{
 		"name":      "OrderBot",
 		"mode":      "session",
@@ -418,8 +428,9 @@ kind = "codex"
 			map[string]any{"kind": "codex"},
 		},
 	})
-	if err == nil {
-		t.Fatal("duplicate identity update unexpectedly succeeded")
+	var remErr *ipc.RemoteError
+	if !errors.As(err, &remErr) || remErr.Type != "CONFIG_APPLY_FAILED" {
+		t.Fatalf("duplicate identity update err = %v, want RemoteError{Type: CONFIG_APPLY_FAILED}", err)
 	}
 	mu.Lock()
 	gotAll := slices.Clone(order)
