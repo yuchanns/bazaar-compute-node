@@ -179,6 +179,8 @@ func encodingFields() map[string]any {
 			}
 			return moelua.Int(t.UnixMilli()), nil
 		})},
+		"path": pathFields(),
+		"text": textFields(),
 	}
 }
 

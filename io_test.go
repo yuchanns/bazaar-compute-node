@@ -59,6 +59,53 @@ func TestMain(m *testing.M) {
 		}
 		fmt.Println("parent-done")
 		os.Exit(7)
+	case "flood":
+		var wg sync.WaitGroup
+		size := 256 * 1024
+		if os.Getenv("BCN_IO_FLOOD_SIZE") == "small" {
+			size = 128 * 1024
+		}
+		outPayload := strings.Repeat("O", size)
+		errPayload := strings.Repeat("E", size)
+		wg.Go(func() { _, _ = io.WriteString(os.Stdout, outPayload) })
+		wg.Go(func() { _, _ = io.WriteString(os.Stderr, errPayload) })
+		wg.Wait()
+		os.Exit(0)
+	case "read_stdin":
+		data, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			os.Exit(2)
+		}
+		_, _ = os.Stdout.Write(data)
+		os.Exit(0)
+	case "ignore_stdin":
+		time.Sleep(30 * time.Second)
+		os.Exit(0)
+	case "raw_bytes":
+		_, _ = os.Stdout.Write([]byte("line1\r\n\r\n\x00tail"))
+		_, _ = os.Stderr.Write([]byte("err\x00\n\nend"))
+		os.Exit(7)
+	case "tree_hold_pipes":
+		child := exec.Command(os.Args[0])
+		child.Env = append(os.Environ(), "BCN_IO_HELPER=beat")
+		child.Stdout = os.Stdout
+		child.Stderr = os.Stderr
+		if err := child.Start(); err != nil {
+			os.Exit(1)
+		}
+		select {}
+	case "echo_lines":
+		reader := bufio.NewReaderSize(os.Stdin, 64*1024)
+		for {
+			line, err := reader.ReadString('\n')
+			if line != "" {
+				_, _ = io.WriteString(os.Stdout, line)
+			}
+			if err != nil {
+				break
+			}
+		}
+		os.Exit(0)
 	}
 }
 

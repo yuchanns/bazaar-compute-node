@@ -29,16 +29,20 @@ func Core(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 	}
 	fields := map[string]any{
 		"json": map[string]any{
-			"encode": moelua.GoFunc1(jsonEncode),
-			"decode": moelua.GoFunc1(jsonDecode),
-			"array":  moelua.GoFunc1(jsonArray),
-			"null":   null,
+			"encode":      moelua.GoFunc1(jsonEncode),
+			"decode":      moelua.GoFunc1(jsonDecode),
+			"array":       moelua.GoFunc1(jsonArray),
+			"is_array":    moelua.GoFunc1(jsonIsArray),
+			"strip_nulls": moelua.GoFunc1(jsonStripNulls),
+			"null":        null,
 		},
 		"yaml": map[string]any{
-			"encode": moelua.GoFunc1(yamlEncode),
-			"decode": moelua.GoFunc1(yamlDecode),
-			"array":  moelua.GoFunc1(jsonArray),
-			"null":   null,
+			"encode":      moelua.GoFunc1(yamlEncode),
+			"decode":      moelua.GoFunc1(yamlDecode),
+			"array":       moelua.GoFunc1(jsonArray),
+			"is_array":    moelua.GoFunc1(jsonIsArray),
+			"strip_nulls": moelua.GoFunc1(jsonStripNulls),
+			"null":        null,
 		},
 		"uuid": map[string]any{
 			"v7":  moelua.GoFunc1(uuidV7),

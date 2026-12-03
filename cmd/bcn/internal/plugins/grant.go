@@ -1,7 +1,9 @@
 package plugins
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -107,14 +109,44 @@ func (g grant) Read(path string) error {
 		if root == "" {
 			continue
 		}
-		if resolved, err := filepath.EvalSymlinks(root); err == nil {
-			root = resolved
-		}
+		root = evalExistingSymlinks(root)
 		if rel, err := filepath.Rel(root, path); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return nil
 		}
 	}
 	return g.refuse("read %s", path)
+}
+
+// evalExistingSymlinks resolves symlinks on the deepest existing ancestor of path
+// so non-existent grant roots (such as ~/.claude before first run) still align with
+// canonical target paths under symlinked directories (e.g. macOS /var -> /private/var).
+func evalExistingSymlinks(path string) string {
+	clean := filepath.Clean(path)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		return resolved
+	}
+	cur := clean
+	var tail []string
+	for {
+		if _, err := os.Lstat(cur); err == nil {
+			if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+				out := resolved
+				for i := len(tail) - 1; i >= 0; i-- {
+					out = filepath.Join(out, tail[i])
+				}
+				return out
+			}
+			return clean
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return clean
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
 }
 
 func (g grant) Call(service, method string) error {
