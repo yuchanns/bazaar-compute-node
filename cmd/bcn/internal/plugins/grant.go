@@ -1,7 +1,9 @@
 package plugins
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -107,14 +109,36 @@ func (g grant) Read(path string) error {
 		if root == "" {
 			continue
 		}
-		if resolved, err := filepath.EvalSymlinks(root); err == nil {
-			root = resolved
-		}
+		root = evalExistingRoot(root)
 		if rel, err := filepath.Rel(root, path); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return nil
 		}
 	}
 	return g.refuse("read %s", path)
+}
+
+func evalExistingRoot(path string) string {
+	cur := filepath.Clean(path)
+	var tail []string
+	for {
+		if _, err := os.Lstat(cur); err == nil {
+			if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+				for i := len(tail) - 1; i >= 0; i-- {
+					resolved = filepath.Join(resolved, tail[i])
+				}
+				return resolved
+			}
+			return filepath.Clean(path)
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return filepath.Clean(path)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(path)
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
 }
 
 func (g grant) Call(service, method string) error {

@@ -59,6 +59,17 @@ func TestMain(m *testing.M) {
 		}
 		fmt.Println("parent-done")
 		os.Exit(7)
+	case "flood":
+		var wg sync.WaitGroup
+		wg.Go(func() { _, _ = io.WriteString(os.Stdout, strings.Repeat("O", 256*1024)) })
+		wg.Go(func() { _, _ = io.WriteString(os.Stderr, strings.Repeat("E", 256*1024)) })
+		wg.Wait()
+		os.Exit(0)
+	case "raw_eof":
+		data, _ := io.ReadAll(os.Stdin)
+		_, _ = os.Stdout.Write(append([]byte("line1\r\n\x00"), data...))
+		_, _ = os.Stderr.Write([]byte("err\x00end"))
+		os.Exit(7)
 	}
 }
 
@@ -310,6 +321,69 @@ bcn.start({
 			line2 = p:read_line()
 		end
 		return line1, line2
+	end,
+	run_proc = function(opts)
+		local process = require "bcn.process"
+		local ok, res = pcall(process.run, opts)
+		if not ok then
+			return false, type(res) == "table" and res.code or nil, tostring(res)
+		end
+		return true, res.code, res.stdout, res.stderr, res.truncated
+	end,
+	write_lines = function()
+		local process = require "bcn.process"
+		local p = process.spawn { command = "bcnhelper", env = { BCN_IO_HELPER = "echo" }, trim_newline = true }
+		p:read_error_line()
+		local longA, shortB = string.rep("A", 5000), string.rep("B", 100)
+		local done, parent = 0, coroutine.running()
+		local function fin() done = done + 1; if done == 2 then bcn.wakeup(parent) end end
+		bcn.fork(function() for _ = 1, 5 do p:write_line(longA); p:write_line("") end; fin() end)
+		bcn.fork(function() for _ = 1, 5 do p:write_line(shortB); p:write("RAW\n") end; fin() end)
+		while done < 2 do bcn.wait(parent) end
+		p:close_stdin()
+		local a, b, e, r, bad = 0, 0, 0, 0, 0
+		while true do
+			local line = p:read_line()
+			if not line then break end
+			if line == "echo:" .. longA then a = a + 1
+			elseif line == "echo:" .. shortB then b = b + 1
+			elseif line == "echo:" then e = e + 1
+			elseif line == "echo:RAW" then r = r + 1
+			else bad = bad + 1 end
+		end
+		return p:wait(), a, b, e, r, bad
+	end,
+	watch_open = function(paths)
+		local fs = require "bcn.fs"
+		local ok, w = pcall(fs.watch, paths)
+		if not ok then
+			return false, type(w) == "table" and w.code or nil, tostring(w)
+		end
+		_G._watchers = _G._watchers or {}
+		_G._wevents = _G._wevents or {}
+		local id = #_G._watchers + 1
+		_G._watchers[id], _G._wevents[id] = w, {}
+		bcn.fork(function()
+			while true do
+				local path, kind = w:next()
+				if path == nil then
+					_G._wevents[id][#_G._wevents[id] + 1] = "closed"
+					break
+				end
+				_G._wevents[id][#_G._wevents[id] + 1] = path .. ":" .. tostring(kind)
+			end
+		end)
+		return true, id
+	end,
+	watch_drain = function(id)
+		local ev = _G._wevents[id] or {}
+		_G._wevents[id] = {}
+		return table.concat(ev, "|")
+	end,
+	watch_close = function(id)
+		local w = _G._watchers and _G._watchers[id]
+		if w then w:close(); w:close() end
+		return true
 	end,
 })
 `
@@ -964,5 +1038,136 @@ func TestIOLuaDropsLateEventForForgottenHandleDuringConcurrentOpen(t *testing.T)
 		assert(bcn_io.next(id_b, "message") == "from-b", "new handle must deliver events")
 	`); err != nil {
 		t.Fatalf("io.lua R4 interleaving failed: %v", err)
+	}
+}
+
+func TestProcessRunAndWriteLine(t *testing.T) {
+	node, addr, workspace := ioNode(t, nil)
+
+	// Concurrent stdout+stderr flood without trailing newline
+	res := ioCall(t, node, addr, "run_proc", map[string]any{"command": "bcnhelper", "env": map[string]any{"BCN_IO_HELPER": "flood"}, "timeout_ms": int64(5000)})
+	if res[0] != true || res[1] != int64(0) || len(res[2].(string)) != 256*1024 || len(res[3].(string)) != 256*1024 || res[4] != false {
+		t.Fatalf("flood = %v", res)
+	}
+	// Closed stdin + raw bytes/NUL + non-zero exit
+	res = ioCall(t, node, addr, "run_proc", map[string]any{"command": "bcnhelper", "env": map[string]any{"BCN_IO_HELPER": "raw_eof"}, "timeout_ms": int64(5000)})
+	if res[0] != true || res[1] != int64(7) || res[2] != "line1\r\n\x00" || res[3] != "err\x00end" {
+		t.Fatalf("raw_eof = %q", res)
+	}
+	// Output cap drains without deadlock
+	res = ioCall(t, node, addr, "run_proc", map[string]any{"command": "bcnhelper", "env": map[string]any{"BCN_IO_HELPER": "flood"}, "max_output_bytes": int64(64), "timeout_ms": int64(5000)})
+	if res[0] != true || len(res[2].(string)) != 64 || len(res[3].(string)) != 64 || res[4] != true {
+		t.Fatalf("capped = %v", res)
+	}
+	// Timeout kills child + descendant tree
+	beat := filepath.Join(workspace, "run-timeout-beat")
+	res = ioCall(t, node, addr, "run_proc", map[string]any{"command": "bcnhelper", "env": map[string]any{"BCN_IO_HELPER": "tree", "BCN_IO_BEAT": beat}, "timeout_ms": int64(250)})
+	if res[0] != false || res[1] != "timeout" {
+		t.Fatalf("timeout = %v", res)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if beating(beat) {
+		t.Fatal("descendant outlived process.run timeout")
+	}
+	// Direct child exit reaps orphan holding pipes
+	orphanBeat := filepath.Join(workspace, "run-orphan-beat")
+	res = ioCall(t, node, addr, "run_proc", map[string]any{"command": "bcnhelper", "env": map[string]any{"BCN_IO_HELPER": "orphan", "BCN_IO_BEAT": orphanBeat}, "timeout_ms": int64(5000)})
+	if res[0] != true || res[1] != int64(7) || res[2] != "parent-done\n" || beating(orphanBeat) {
+		t.Fatalf("orphan = %v", res)
+	}
+	// Missing dir -> not_found across OSes; grant denied -> grant_denied
+	res = ioCall(t, node, addr, "run_proc", map[string]any{"command": "bcnhelper", "dir": filepath.Join(workspace, "no-such-dir")})
+	if res[0] != false || res[1] != "not_found" {
+		t.Fatalf("missing dir = %v", res)
+	}
+	dn, da, _ := ioNode(t, map[string]string{"exec": "bcnhelper"})
+	res = ioCall(t, dn, da, "run_proc", map[string]any{"command": "bcnhelper"})
+	if res[0] != false || res[1] != "grant_denied" {
+		t.Fatalf("grant denied = %v", res)
+	}
+	// Concurrent write_line + write never interleave
+	res = ioCall(t, node, addr, "write_lines")
+	if res[0] != int64(3) || res[1] != int64(5) || res[2] != int64(5) || res[3] != int64(5) || res[4] != int64(5) || res[5] != int64(0) {
+		t.Fatalf("write_lines = %v", res)
+	}
+}
+
+func TestFSWatch(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if runtime.GOOS == "windows" {
+		t.Setenv("USERPROFILE", home)
+	}
+	node, addr, workspace := ioNode(t, nil)
+	waitEv := func(id int64, want string) {
+		t.Helper()
+		deadline := time.Now().Add(4 * time.Second)
+		var got strings.Builder
+		for time.Now().Before(deadline) {
+			if s := ioCall(t, node, addr, "watch_drain", id)[0].(string); s != "" {
+				got.WriteString(s)
+				if strings.Contains(got.String(), want) {
+					return
+				}
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %q; got %q", want, got.String())
+	}
+
+	// Watch existing file, missing nested config dir, and missing ~/.claude config.
+	existing := filepath.Join(workspace, "AGENTS.md")
+	_ = os.WriteFile(existing, []byte("v1"), 0o600)
+	res := ioCall(t, node, addr, "watch_open", []any{"AGENTS.md", ".agents/AGENTS.md", "~/.claude/CLAUDE.md"})
+	if res[0] != true {
+		t.Fatalf("watch_open = %v", res)
+	}
+	id := res[1].(int64)
+
+	// Unrelated sibling ignored
+	_ = os.WriteFile(filepath.Join(workspace, "other.txt"), []byte("noise"), 0o600)
+	time.Sleep(150 * time.Millisecond)
+	if s := ioCall(t, node, addr, "watch_drain", id)[0].(string); s != "" {
+		t.Fatalf("unexpected unrelated event: %s", s)
+	}
+	// Existing write + atomic rename-replace twice
+	_ = os.WriteFile(existing, []byte("v2"), 0o600)
+	waitEv(id, "AGENTS.md:change")
+	for i := 1; i <= 2; i++ {
+		time.Sleep(40 * time.Millisecond)
+		_ = ioCall(t, node, addr, "watch_drain", id)
+		tmp := filepath.Join(workspace, ".agents.tmp")
+		_ = os.WriteFile(tmp, []byte(fmt.Sprintf("r%d", i)), 0o600)
+		if err := os.Rename(tmp, existing); err != nil {
+			t.Fatal(err)
+		}
+		waitEv(id, "AGENTS.md:change")
+	}
+	// Missing parent dir (.agents) + target created, then modified again
+	_ = os.MkdirAll(filepath.Join(workspace, ".agents"), 0o755)
+	nested := filepath.Join(workspace, ".agents", "AGENTS.md")
+	_ = os.WriteFile(nested, []byte("n1"), 0o600)
+	waitEv(id, ".agents/AGENTS.md:change")
+	time.Sleep(40 * time.Millisecond)
+	_ = ioCall(t, node, addr, "watch_drain", id)
+	_ = os.WriteFile(nested, []byte("n2-longer"), 0o600)
+	waitEv(id, ".agents/AGENTS.md:change")
+
+	// Missing ~/.claude created
+	_ = os.MkdirAll(filepath.Join(home, ".claude"), 0o755)
+	_ = os.WriteFile(filepath.Join(home, ".claude", "CLAUDE.md"), []byte("c1"), 0o600)
+	waitEv(id, "~/.claude/CLAUDE.md:change")
+
+	// Idempotent close wakes blocked next()
+	ioCall(t, node, addr, "watch_close", id)
+	waitEv(id, "closed")
+
+	// Grant denied & empty path list rejected
+	dn, da, _ := ioNode(t, map[string]string{"read": "secret"})
+	if r := ioCall(t, dn, da, "watch_open", []any{"secret/CLAUDE.md"}); r[0] != false || r[1] != "grant_denied" {
+		t.Fatalf("denied watch = %v", r)
+	}
+	if r := ioCall(t, dn, da, "watch_open", []any{}); r[0] != false || r[1] != "invalid_argument" {
+		t.Fatalf("empty watch = %v", r)
 	}
 }

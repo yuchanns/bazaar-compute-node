@@ -14,6 +14,10 @@ function process.spawn(opts)
 	return setmetatable({ id = io.open("process.spawn", opts) }, Process)
 end
 
+function process.run(opts)
+	return io.call("process.run", opts)
+end
+
 local function maybe_forget(self)
 	if self.code ~= nil and self.stdout_done and self.stderr_done and not self.forgotten then
 		self.forgotten = true
@@ -51,6 +55,10 @@ end
 
 function Process:write(data)
 	io.call("process.write", self.id, data)
+end
+
+function Process:write_line(data)
+	io.call("process.write_line", self.id, data)
 end
 
 function Process:close_stdin()
