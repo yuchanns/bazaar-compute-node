@@ -104,13 +104,6 @@ bcn plugin approve <NAME>
 bcn plugin remove <NAME>
 ```
 
-Repositories under [`open-bazaar`](https://github.com/open-bazaar):
-
-[`open-bazaar`](https://github.com/open-bazaar) 下的插件仓库：
-
-- Channels / 渠道: [`plugin-channel-telegram`](https://github.com/open-bazaar/plugin-channel-telegram), [`plugin-channel-lark`](https://github.com/open-bazaar/plugin-channel-lark), [`plugin-channel-wecom`](https://github.com/open-bazaar/plugin-channel-wecom)
-- Harnesses / 运行时: [`plugin-harness-codex`](https://github.com/open-bazaar/plugin-harness-codex), [`plugin-harness-claudecode`](https://github.com/open-bazaar/plugin-harness-claudecode), [`plugin-harness-antigravity`](https://github.com/open-bazaar/plugin-harness-antigravity)
-
 ## Modules & Documentation / 模块与文档
 
 - **Core SDK** (`github.com/yuchanns/bazaar-compute-node`) — Embeddable node and Lua plugin host; see [Plugin Host APIs](./docs/plugin-host.md).
