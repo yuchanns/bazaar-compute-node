@@ -104,6 +104,10 @@ bcn plugin approve <NAME>
 bcn plugin remove <NAME>
 ```
 
+Browse available plugins on GitHub under the [`bazaar-compute-plugin`](https://github.com/topics/bazaar-compute-plugin) topic.
+
+可在 GitHub 的 [`bazaar-compute-plugin`](https://github.com/topics/bazaar-compute-plugin) topic 下浏览可用插件。
+
 ## Modules & Documentation / 模块与文档
 
 - **Core SDK** (`github.com/yuchanns/bazaar-compute-node`) — Embeddable node and Lua plugin host; see [Plugin Host APIs](./docs/plugin-host.md).
