@@ -190,11 +190,14 @@ kind = "codex"
 }
 
 // TestHostRefactorStripRawBeforeChannelAnnounce verifies H2: AgentLoop:forward drops
-// event.raw before calling Channels:announce so channels never receive provider wire data.
+// event.raw up front (including on redacted terminal failed events) so channels never
+// receive provider wire data on content.delta, completed, or redacted failed announcements.
 func TestHostRefactorStripRawBeforeChannelAnnounce(t *testing.T) {
 	const harnessProbe = `
 local bcn = require "bcn"
 local agent_addr
+local session_cap = ""
+local turn_no = 0
 
 bcn.start({
 	start = function()
@@ -202,25 +205,46 @@ bcn.start({
 		return { steer = false, quota = false }
 	end,
 	start_session = function(req)
+		session_cap = req.environment and req.environment.BCN_COMMAND_CAPABILITY or ""
 		return { status = "confirmed", value = { id = req.id, provider_session_id = "p-sess" } }
 	end,
 	start_turn = function(session, turn, stream_id)
 		local target = agent_addr
+		turn_no = turn_no + 1
+		local n = turn_no
+		local cap = session_cap
 		bcn.fork(function()
-			bcn.send(target, "turn_event", stream_id, {
-				session_id = session.id,
-				turn_id = turn.id,
-				occurred_at_ms = bcn.now(),
-				raw = { provider_wire = "huge-raw-blob" },
-				payload = { type = "content.delta", delta = "hi" },
-			})
-			bcn.send(target, "turn_event", stream_id, {
-				session_id = session.id,
-				turn_id = turn.id,
-				occurred_at_ms = bcn.now(),
-				raw = { provider_wire = "done-blob" },
-				payload = { type = "completed" },
-			})
+			if n == 1 then
+				bcn.send(target, "turn_event", stream_id, {
+					session_id = session.id,
+					turn_id = turn.id,
+					occurred_at_ms = bcn.now(),
+					raw = { provider_wire = "huge-raw-blob" },
+					payload = { type = "content.delta", delta = "hi" },
+				})
+				bcn.send(target, "turn_event", stream_id, {
+					session_id = session.id,
+					turn_id = turn.id,
+					occurred_at_ms = bcn.now(),
+					raw = { provider_wire = "done-blob" },
+					payload = { type = "completed" },
+				})
+			else
+				bcn.send(target, "turn_event", stream_id, {
+					session_id = session.id,
+					turn_id = turn.id,
+					occurred_at_ms = bcn.now(),
+					raw = { provider_wire = "failed-redacted-blob" },
+					payload = {
+						type = "failed",
+						failure = {
+							reason = "internal",
+							message = "provider failed with token=" .. cap,
+							needs_reconciliation = false,
+						},
+					},
+				})
+			end
 			bcn.send(target, "turn_event", stream_id, nil)
 		end)
 		return { ok = true }
@@ -233,15 +257,24 @@ bcn.start({
 `
 	var mu sync.Mutex
 	var receivedTurns []map[any]any
+	turn1Done := make(chan struct{}, 1)
 
 	rawCheckChannel := &GoPlugin{
 		Name: "telegram", Kind: KindChannel, Revision: "1",
 		New: func(_ context.Context, instance Instance, peer Peer) (Handler, error) {
 			go func() {
 				time.Sleep(50 * time.Millisecond)
-				msg := inbound("m-raw-1", "ping")
-				msg["metadata"] = map[string]any{"review": "approved", "sender_kind": "human"}
-				_ = peer.Send(".agent."+instance.Agent, "inbound", msg)
+				msg1 := inbound("m-raw-1", "ping 1")
+				msg1["metadata"] = map[string]any{"review": "approved", "sender_kind": "human"}
+				_ = peer.Send(".agent."+instance.Agent, "inbound", msg1)
+				select {
+				case <-turn1Done:
+				case <-time.After(5 * time.Second):
+					return
+				}
+				msg2 := inbound("m-raw-2", "ping 2")
+				msg2["metadata"] = map[string]any{"review": "approved", "sender_kind": "human"}
+				_ = peer.Send(".agent."+instance.Agent, "inbound", msg2)
 			}()
 			return handlerFunc(func(_ context.Context, cmd string, args []any) ([]any, error) {
 				switch cmd {
@@ -253,10 +286,18 @@ bcn.start({
 							mu.Lock()
 							receivedTurns = append(receivedTurns, ev)
 							mu.Unlock()
+							if payload, ok := ev["payload"].(map[any]any); ok && payload["type"] == "completed" {
+								select {
+								case turn1Done <- struct{}{}:
+								default:
+								}
+							}
 						}
 					}
 					return nil, nil
-				case "stop":
+				case "prepare_send":
+					return []any{"p1", []any{}}, nil
+				case "release", "stop":
 					return nil, nil
 				}
 				return nil, nil
@@ -305,14 +346,33 @@ kind = "raw_harness"
 	waitForTimeout(t, 10*time.Second, func() bool {
 		mu.Lock()
 		defer mu.Unlock()
-		return len(receivedTurns) >= 2
+		return len(receivedTurns) >= 3
 	})
 	mu.Lock()
 	defer mu.Unlock()
+	var sawDelta, sawCompleted, sawRedactedFailed bool
 	for i, ev := range receivedTurns {
 		if _, hasRaw := ev["raw"]; hasRaw {
 			t.Fatalf("turn event[%d] leaked raw field to channel: %#v", i, ev)
 		}
+		payload, _ := ev["payload"].(map[any]any)
+		switch payload["type"] {
+		case "content.delta":
+			sawDelta = true
+		case "completed":
+			sawCompleted = true
+		case "failed":
+			failure, _ := payload["failure"].(map[any]any)
+			msg, _ := failure["message"].(string)
+			if !strings.Contains(msg, "<redacted>") {
+				t.Fatalf("terminal failed event was not redacted: %#v", failure)
+			}
+			sawRedactedFailed = true
+		}
+	}
+	if !sawDelta || !sawCompleted || !sawRedactedFailed {
+		t.Fatalf("expected delta/completed/redacted-failed announcements, got delta=%v completed=%v failed=%v",
+			sawDelta, sawCompleted, sawRedactedFailed)
 	}
 }
 

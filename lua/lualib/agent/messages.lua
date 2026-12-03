@@ -65,39 +65,16 @@ end
 
 -- normalize_query matches 0.3's " ".join(query.split()[:5]) with Unicode whitespace rules.
 local function normalize_query(query)
-	local len = #query
-	if len == 0 then
+	local pos = bcn.text.first_non_space(query)
+	if pos == nil then
 		return ""
 	end
 	local first_word
 	local parts
-	local pos = 1
 	local count = 0
-	while pos <= len and count < MAX_QUERY_WORDS do
-		local start = bcn.text.first_non_space(query, pos)
-		if start == nil then
-			break
-		end
-		local i = start + 1
-		local step = 0
-		while i <= len do
-			local b = string.byte(query, i)
-			if b < 0x80 then
-				if b <= 0x20 and (b == 0x20 or (b >= 0x09 and b <= 0x0d) or (b >= 0x1c and b <= 0x1f)) then
-					step = 1
-					break
-				end
-				i = i + 1
-			elseif b < 0xC0 then
-				i = i + 1
-			elseif bcn.text.is_space_at(query, i) then
-				step = b < 0xE0 and 2 or (b < 0xF0 and 3 or 4)
-				break
-			else
-				i = i + 1
-			end
-		end
-		local word = (start == 1 and i > len) and query or string.sub(query, start, i - 1)
+	while pos ~= nil and count < MAX_QUERY_WORDS do
+		local stop = bcn.text.first_space(query, pos)
+		local word = (pos == 1 and stop == nil) and query or string.sub(query, pos, stop and (stop - 1) or nil)
 		count = count + 1
 		if count == 1 then
 			first_word = word
@@ -108,13 +85,10 @@ local function normalize_query(query)
 			end
 			parts[count] = word
 		end
-		if step == 0 then
+		if stop == nil then
 			break
 		end
-		pos = i + step
-	end
-	if count == 0 then
-		return ""
+		pos = bcn.text.first_non_space(query, stop)
 	end
 	if parts == nil then
 		return first_word

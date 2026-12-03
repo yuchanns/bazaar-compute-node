@@ -1163,6 +1163,11 @@ function AgentLoop:steer(loop, pending)
 end
 
 function AgentLoop:forward(context, event, deliver, secret)
+	-- Drop event.raw up front (before any redaction shallow-copy) so neither audit,
+	-- mid-turn announce, nor terminal outcome announce carries provider wire payloads.
+	if event.raw ~= nil then
+		event.raw = nil
+	end
 	local payload = event.payload or EMPTY
 	local ptype = payload.type or "unknown"
 	if type(secret) == "string" and secret ~= "" then
@@ -1197,8 +1202,7 @@ function AgentLoop:forward(context, event, deliver, secret)
 		audit_err = { kind = "tool_call_failed", message = payload.error_message }
 	end
 	-- bcn.audit.publish copies tables synchronously in Go without yielding; patch context
-	-- and drop event.raw (harness.source.* already records wire traffic, and no channel
-	-- plugin reads raw) to avoid allocating table copies or sending raw across IPC.
+	-- around the call to avoid allocating a copy per streamed event.
 	local prev_psid = context.provider_session_id
 	local prev_ptid = context.provider_turn_id
 	local prev_cid = context.call_id
@@ -1210,9 +1214,6 @@ function AgentLoop:forward(context, event, deliver, secret)
 	end
 	if call_id ~= nil then
 		context.call_id = call_id
-	end
-	if event.raw ~= nil then
-		event.raw = nil
 	end
 	local ok, pub_err = pcall(bcn.audit.publish, "harness." .. ptype, context, event, event.occurred_at_ms, audit_err)
 	context.provider_session_id = prev_psid

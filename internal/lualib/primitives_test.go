@@ -80,7 +80,7 @@ func TestTextAndPathPrimitives(t *testing.T) {
 		if err := s.Globals().SetString("ch", v); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.DoString(`assert(bcn.text.is_blank(ch) and bcn.text.trim(ch.."x"..ch) == "x" and bcn.text.first_non_space(ch) == nil and bcn.text.first_non_space(ch.."x") == #ch + 1 and bcn.text.is_space_at(ch.."x", 1) and not bcn.text.is_space_at(ch.."x", #ch + 1) and bcn.text.last_space_end("a"..ch.."b") == 2 + #ch)`); err != nil {
+		if _, err := s.DoString(`assert(bcn.text.is_blank(ch) and bcn.text.trim(ch.."x"..ch) == "x" and bcn.text.first_non_space(ch) == nil and bcn.text.first_non_space(ch.."x") == #ch + 1 and bcn.text.first_space(ch) == 1 and bcn.text.first_space("x"..ch) == 2 and bcn.text.is_space_at(ch.."x", 1) and not bcn.text.is_space_at(ch.."x", #ch + 1) and bcn.text.last_space_end("a"..ch.."b") == 2 + #ch)`); err != nil {
 			t.Fatalf("whitespace U+%04X: %v", r, err)
 		}
 	}
@@ -92,7 +92,7 @@ func TestTextAndPathPrimitives(t *testing.T) {
 		if err := s.Globals().SetString("ns", v); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.DoString(`assert(not bcn.text.is_blank(ns) and bcn.text.trim(" "..ns.."\n") == ns and bcn.text.first_non_space(" "..ns) == 2 and not bcn.text.is_space_at(ns, 1) and bcn.text.last_space_end(ns) == nil)`); err != nil {
+		if _, err := s.DoString(`assert(not bcn.text.is_blank(ns) and bcn.text.trim(" "..ns.."\n") == ns and bcn.text.first_non_space(" "..ns) == 2 and bcn.text.first_space(ns) == nil and bcn.text.first_space(ns.." ") == #ns + 1 and not bcn.text.is_space_at(ns, 1) and bcn.text.last_space_end(ns) == nil)`); err != nil {
 			t.Fatalf("non-space %q: %v", ns, err)
 		}
 	}
@@ -106,6 +106,9 @@ func TestTextAndPathPrimitives(t *testing.T) {
 assert(bcn.text.first_non_space("") == nil and bcn.text.first_non_space("abc", 1) == 1 and bcn.text.first_non_space("abc", 4) == nil)
 assert(bcn.text.first_non_space("~~~\u{3000} ", 4) == nil and bcn.text.first_non_space("~~~\u{3000}x", 4) == 7)
 assert(bcn.text.first_non_space("  x", 0) == 3 and bcn.text.first_non_space("  x", -5) == 3)
+assert(bcn.text.first_space("") == nil and bcn.text.first_space("abc") == nil and bcn.text.first_space("abc", 4) == nil)
+assert(bcn.text.first_space("a\u{3000}b", 1) == 2 and bcn.text.first_space("a\u{3000}b", 2) == 2 and bcn.text.first_space("a\u{3000}b", 3) == nil)
+assert(bcn.text.first_space("a b", 0) == 2 and bcn.text.first_space("a b", -5) == 2)
 assert(not bcn.text.is_space_at(" ", 0) and not bcn.text.is_space_at(" ", 2) and not bcn.text.is_space_at("", 1))
 assert(not bcn.text.is_space_at("\u{3000}", 2))
 assert(bcn.text.last_space_end("") == nil and bcn.text.last_space_end("abc") == nil)
@@ -113,7 +116,7 @@ assert(bcn.text.last_space_end("a b c", 1, 5) == 5 and bcn.text.last_space_end("
 assert(bcn.text.last_space_end("a b c", 4, 4) == 5 and bcn.text.last_space_end("a b c", 5, 4) == nil and bcn.text.last_space_end("a b c", 0, 99) == 5 and bcn.text.last_space_end("a b c", 1, 0) == nil)
 assert(bcn.text.last_space_end("ab\u{3000}cd", 1, 7) == 6 and bcn.text.last_space_end("ab\u{3000}cd", 1, 4) == nil and bcn.text.last_space_end("ab\u{3000}cd", 4, 7) == nil)
 assert(bcn.text.last_space_end("\u{3000}\x80x", 1, 5) == 4)
-assert(not pcall(bcn.text.first_non_space, "a", "bad") and not pcall(bcn.text.is_space_at, "a", "bad") and not pcall(bcn.text.last_space_end, "a", "bad") and not pcall(bcn.text.last_space_end, "a", 1, "bad"))
+assert(not pcall(bcn.text.first_non_space, "a", "bad") and not pcall(bcn.text.first_space, "a", "bad") and not pcall(bcn.text.is_space_at, "a", "bad") and not pcall(bcn.text.last_space_end, "a", "bad") and not pcall(bcn.text.last_space_end, "a", 1, "bad"))
 assert(bcn.text.replace("a.b%1%0\0", "%1", "$") == "a.b$%0\0")
 assert(bcn.text.replace("aaa", "aa", "b") == "ba")
 assert(bcn.text.replace("abc", "", "X") == "abc")
