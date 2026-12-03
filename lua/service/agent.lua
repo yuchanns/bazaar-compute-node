@@ -40,33 +40,32 @@ local function thread_queue(scope, thread)
 end
 
 local DEFAULT_ONLY = { false }
+local DEFAULT_INSPECT_TIMEOUT_MS <const> = 60000
 
 -- candidate_scopes lists every known database metadata scope for this agent:
 -- observed inbound scopes plus embedder background scopes (when configured),
 -- falling back to false (default nil scope) only when no background scopes are configured.
 local function candidate_scopes()
 	local has_observed = agent ~= nil and next(agent.scopes) ~= nil
-	if not has_observed and bcn.background == nil then
+	local ok, sets = pcall(bcn.background, "unread.recover")
+	local has_background = ok and type(sets) == "table"
+	if not has_observed and not has_background then
 		return DEFAULT_ONLY
 	end
 	local list, seen = {}, {}
-	local has_background = false
 	if has_observed then
 		for key, scope in pairs(agent.scopes) do
 			seen[key] = true
 			list[#list + 1] = scope
 		end
 	end
-	if bcn.background then
-		local ok, sets = pcall(bcn.background, "unread.recover")
-		if ok and type(sets) == "table" then
-			has_background = true
-			for i = 1, #sets do
-				local copy, key = scope_mod.copy_and_key(sets[i])
-				if not seen[key] then
-					seen[key] = true
-					list[#list + 1] = copy or false
-				end
+	if has_background then
+		for i = 1, #sets do
+			local s = sets[i]
+			local key = scope_mod.key(s)
+			if not seen[key] then
+				seen[key] = true
+				list[#list + 1] = key ~= "" and s or false
 			end
 		end
 	end
@@ -134,26 +133,25 @@ local function reconcile_attachments(workspace)
 		return
 	end
 	local scopes = DEFAULT_ONLY
-	if bcn.background ~= nil then
-		local ok, sets = pcall(bcn.background, "attachments.reconcile")
-		if not ok then
-			bcn.log.error("attachments reconcile scopes failed (agent=%s): %s", id, tostring(sets))
+	local ok, sets = pcall(bcn.background, "attachments.reconcile")
+	if not ok then
+		bcn.log.error("attachments reconcile scopes failed (agent=%s): %s", id, tostring(sets))
+		return
+	end
+	if sets ~= nil then
+		if type(sets) ~= "table" or #sets == 0 then
 			return
 		end
-		if sets ~= nil then
-			if type(sets) ~= "table" or #sets == 0 then
-				return
+		local list, seen = {}, {}
+		for i = 1, #sets do
+			local s = sets[i]
+			local key = scope_mod.key(s)
+			if not seen[key] then
+				seen[key] = true
+				list[#list + 1] = key ~= "" and s or false
 			end
-			local list, seen = {}, {}
-			for i = 1, #sets do
-				local copy, key = scope_mod.copy_and_key(sets[i])
-				if not seen[key] then
-					seen[key] = true
-					list[#list + 1] = copy or false
-				end
-			end
-			scopes = list
 		end
+		scopes = list
 	end
 	local referenced, seen = {}, {}
 	for i = 1, #scopes do
@@ -319,10 +317,10 @@ bcn.start({
 		end
 		return agent:request_approval(request, timeout_ms)
 	end,
-	-- audit receives subscribed .audit records for agent-activity tracking
-	audit = function(record)
+	-- audit receives subscribed .audit activity fields for this agent
+	audit = function(event_name, occurred_at_ms, a, b, c, d, e, f)
 		if activity ~= nil then
-			activity:observe(record)
+			activity:observe(event_name, occurred_at_ms, a, b, c, d, e, f)
 		end
 	end,
 	-- activity returns this agent's 0.3 Activity snapshot
@@ -335,10 +333,10 @@ bcn.start({
 	-- inspect_harnesses runs optional inspect on each running harness instance
 	inspect_harnesses = function(timeout_ms)
 		local out = {}
-		if runtimes == nil or runtimes.configured == nil then
+		if runtimes == nil then
 			return out
 		end
-		local timeout = timeout_ms or 60000
+		local timeout = timeout_ms or DEFAULT_INSPECT_TIMEOUT_MS
 		for _, entry in ipairs(runtimes.configured) do
 			local runtime = runtimes.runtimes[entry.key]
 			if runtime ~= nil and runtime.state == "running" and runtime.address ~= nil then
@@ -379,7 +377,8 @@ bcn.start({
 			if ok and type(catalog) == "table" then
 				any_ok = true
 				if catalog.targets ~= nil then
-					local meta_copy, sk = scope_mod.copy_and_key(scope)
+					local sk = scope_mod.key(scope)
+					local meta = scope or {}
 					for _, target in ipairs(catalog.targets) do
 						local key = target.thread_id or target.target
 						local skey = key ~= nil and scope_mod.scoped(sk, key) or nil
@@ -388,13 +387,9 @@ bcn.start({
 								seen[skey] = true
 							end
 							if agent and target.thread_id ~= nil then
-								agent:remember_scope(bcn.actor.thread(target.thread_id), scope)
+								agent:remember_scope(bcn.actor.thread(target.thread_id), scope, sk)
 							end
-							if meta_copy ~= nil then
-								target.metadata = scope_mod.copy(meta_copy)
-							else
-								target.metadata = {}
-							end
+							target.metadata = meta
 							merged[#merged + 1] = target
 						end
 					end
@@ -464,5 +459,5 @@ bcn.start({
 	end,
 }, function()
 	bcn.register(".agent." .. id)
-	bcn.audit.subscribe()
+	bcn.audit.subscribe("activity", id)
 end)

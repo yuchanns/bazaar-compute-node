@@ -46,13 +46,20 @@ type subMode uint8
 const (
 	subRecord subMode = iota
 	subRaw
+	subActivity
 )
+
+type subscriber struct {
+	mode    subMode
+	agentID string
+}
 
 type (
 	publish   Event
 	subscribe struct {
 		address uint32
 		mode    subMode
+		agentID string
 		cancel  bool
 	}
 	logEntry struct {
@@ -64,11 +71,13 @@ type (
 )
 
 type service struct {
-	logger      *slog.Logger
-	runID       string
-	sequence    int64
-	timer       *runtime.TimerManager
-	subscribers map[uint32]subMode
+	logger          *slog.Logger
+	runID           string
+	sequence        int64
+	timer           *runtime.TimerManager
+	subscribers     map[uint32]subscriber
+	activityByAgent map[string]map[uint32]struct{}
+	otherSubs       map[uint32]subscriber
 }
 
 // Contrib provides the .audit service, which writes to logger, and the bcn.audit.core preload.
@@ -84,7 +93,9 @@ func Contrib(logger *slog.Logger) *contrib.Contrib {
 func (s *service) Init(actor *runtime.Actor, _ string) error {
 	s.runID = uuid.NewV7().String()
 	s.timer = actor.Node().Timer()
-	s.subscribers = map[uint32]subMode{}
+	s.subscribers = map[uint32]subscriber{}
+	s.activityByAgent = map[string]map[uint32]struct{}{}
+	s.otherSubs = map[uint32]subscriber{}
 	actor.Node().SetExt(extKey, &Audit{node: actor.Node(), handle: actor.Handle()})
 	actor.Node().Command(actor, "REG", ".audit")
 	return nil
@@ -106,7 +117,7 @@ func (s *service) Dispatch(actor *runtime.Actor, msg *runtime.Message) error {
 	return nil
 }
 
-// command handles subscribe(), unsubscribe(), and flush() from Lua services.
+// command handles subscribe([mode[, agent_id]]), unsubscribe(), and flush() from Lua services.
 func (s *service) command(actor *runtime.Actor, msg *runtime.Message) {
 	args, err := runtime.UnpackGoValues(msg.Data)
 	if err != nil || len(args) == 0 {
@@ -118,10 +129,19 @@ func (s *service) command(actor *runtime.Actor, msg *runtime.Message) {
 	switch args[0] {
 	case "subscribe":
 		mode := subRecord
-		if len(args) > 1 && args[1] == "raw" {
-			mode = subRaw
+		if len(args) > 1 {
+			switch args[1] {
+			case "raw":
+				mode = subRaw
+			case "activity":
+				mode = subActivity
+			}
 		}
-		s.subscribe(subscribe{address: msg.Source, mode: mode})
+		var agentID string
+		if len(args) > 2 {
+			agentID, _ = args[2].(string)
+		}
+		s.subscribe(subscribe{address: msg.Source, mode: mode, agentID: agentID})
 	case "unsubscribe":
 		s.subscribe(subscribe{address: msg.Source, cancel: true})
 	case "flush":
@@ -132,17 +152,93 @@ func (s *service) command(actor *runtime.Actor, msg *runtime.Message) {
 	}
 }
 
-func (s *service) subscribe(p subscribe) {
-	if p.cancel {
-		delete(s.subscribers, p.address)
-	} else {
-		s.subscribers[p.address] = p.mode
+func (s *service) removeSubscriber(address uint32) {
+	prev, ok := s.subscribers[address]
+	if !ok {
+		return
 	}
+	delete(s.subscribers, address)
+	if prev.mode == subActivity {
+		if group := s.activityByAgent[prev.agentID]; group != nil {
+			delete(group, address)
+			if len(group) == 0 {
+				delete(s.activityByAgent, prev.agentID)
+			}
+		}
+		return
+	}
+	delete(s.otherSubs, address)
+}
+
+func (s *service) subscribe(p subscribe) {
+	s.removeSubscriber(p.address)
+	if p.cancel {
+		return
+	}
+	sub := subscriber{mode: p.mode, agentID: p.agentID}
+	s.subscribers[p.address] = sub
+	if p.mode == subActivity {
+		group := s.activityByAgent[p.agentID]
+		if group == nil {
+			group = map[uint32]struct{}{}
+			s.activityByAgent[p.agentID] = group
+		}
+		group[p.address] = struct{}{}
+		return
+	}
+	s.otherSubs[p.address] = sub
+}
+
+func scalarNumber(v any) any {
+	switch v.(type) {
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
+		return v
+	}
+	return nil
+}
+
+func packActivity(ev Event, ctx map[string]any, occurred int64) ([]byte, error) {
+	switch ev.Name {
+	case "harness.usage.updated":
+		if payload, ok := ev.Payload.(map[string]any); ok {
+			if sessionID, ok := payload["session_id"].(string); ok {
+				if inner, ok := payload["payload"].(map[string]any); ok {
+					if total, ok := inner["total"].(map[string]any); ok {
+						return runtime.PackGoValues(
+							"audit", ev.Name, occurred,
+							sessionID,
+							scalarNumber(total["input_tokens"]),
+							scalarNumber(total["cache_write_input_tokens"]),
+							scalarNumber(total["output_tokens"]),
+							scalarNumber(total["cached_input_tokens"]),
+							scalarNumber(inner["cost_usd"]),
+						)
+					}
+				}
+			}
+		}
+	case "channel.connected":
+		if conn, ok := ctx["connection"].(string); ok {
+			return runtime.PackGoValues("audit", ev.Name, occurred, conn)
+		}
+	case "channel.connection.failed":
+		if conn, ok := ctx["connection"].(string); ok {
+			var errMsg any
+			if ev.Error != nil && ev.Error.Message != "" {
+				errMsg = ev.Error.Message
+			}
+			payload, _ := ev.Payload.(map[string]any)
+			retrying := payload != nil && payload["retry_in_ms"] != nil
+			return runtime.PackGoValues("audit", ev.Name, occurred, conn, errMsg, retrying)
+		}
+	}
+	return runtime.PackGoValues("audit", ev.Name, occurred)
 }
 
 // publish stamps the event like 0.3 NodeAudit, logs it as sorted JSON at info or
-// error level, and forwards it to every subscriber: record subscribers receive
-// audit(record) and raw subscribers receive audit(run_id, sequence, json_line).
+// error level, and forwards it to matching subscribers: activity subscribers receive
+// flat scalar fields for their own agent_id, record subscribers receive audit(record),
+// and raw subscribers receive audit(run_id, sequence, json_line).
 func (s *service) publish(actor *runtime.Actor, ev Event) {
 	observed := time.Now().UnixMilli()
 	s.sequence++
@@ -151,9 +247,12 @@ func (s *service) publish(actor *runtime.Actor, ev Event) {
 		occurred = observed
 	}
 	ctx := ev.Context
+	evAgentID := ""
 	if ctx == nil {
 		ctx = map[string]any{"agent_id": ""}
-	} else if _, ok := ctx["agent_id"].(string); !ok {
+	} else if id, ok := ctx["agent_id"].(string); ok {
+		evAgentID = id
+	} else {
 		ctx = maps.Clone(ctx)
 		ctx["agent_id"] = ""
 	}
@@ -188,10 +287,21 @@ func (s *service) publish(actor *runtime.Actor, ev Event) {
 	if len(s.subscribers) == 0 {
 		return
 	}
+	if activitySubs := s.activityByAgent[evAgentID]; len(activitySubs) > 0 {
+		if activityData, err := packActivity(ev, ctx, occurred); err == nil {
+			for address := range activitySubs {
+				if actor.Node().Send(actor, 0, address, runtime.PTypeLua, 0, activityData) < 0 {
+					s.removeSubscriber(address)
+				}
+			}
+		}
+	}
+	if len(s.otherSubs) == 0 {
+		return
+	}
 	var recordData, rawData []byte
-	for address, mode := range s.subscribers {
-		var data []byte
-		if mode == subRaw {
+	for address, sub := range s.otherSubs {
+		if sub.mode == subRaw {
 			if rawData == nil {
 				var err error
 				rawData, err = runtime.PackGoValues("audit", s.runID, s.sequence, string(line))
@@ -199,19 +309,23 @@ func (s *service) publish(actor *runtime.Actor, ev Event) {
 					continue
 				}
 			}
-			data = rawData
-		} else {
-			if recordData == nil {
-				var err error
-				recordData, err = runtime.PackGoValues("audit", record)
-				if err != nil {
-					continue
-				}
+			if actor.Node().Send(actor, 0, address, runtime.PTypeLua, 0, rawData) < 0 {
+				s.removeSubscriber(address)
 			}
-			data = recordData
+			continue
 		}
-		if actor.Node().Send(actor, 0, address, runtime.PTypeLua, 0, data) < 0 {
-			delete(s.subscribers, address)
+		if sub.agentID != "" && sub.agentID != evAgentID {
+			continue
+		}
+		if recordData == nil {
+			var err error
+			recordData, err = runtime.PackGoValues("audit", record)
+			if err != nil {
+				continue
+			}
+		}
+		if actor.Node().Send(actor, 0, address, runtime.PTypeLua, 0, recordData) < 0 {
+			s.removeSubscriber(address)
 		}
 	}
 }

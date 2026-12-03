@@ -7,8 +7,18 @@ local sender = {}
 local TIMEOUT = {}
 local EMPTY = {}
 
+local DEFAULT_TIMEOUT_MS <const> = 30000
+local DEFAULT_MAX_ATTEMPTS <const> = 3
+local DEFAULT_INITIAL_BACKOFF_MS <const> = 250
+local DEFAULT_MAXIMUM_BACKOFF_MS <const> = 4000
+
 -- 0.3's ChannelRetryPolicy, in milliseconds.
-sender.policy = { timeout = 30000, max_attempts = 3, initial_backoff = 250, maximum_backoff = 4000 }
+sender.policy = {
+	timeout = DEFAULT_TIMEOUT_MS,
+	max_attempts = DEFAULT_MAX_ATTEMPTS,
+	initial_backoff = DEFAULT_INITIAL_BACKOFF_MS,
+	maximum_backoff = DEFAULT_MAXIMUM_BACKOFF_MS,
+}
 
 local function detail(kind, message, phase, delivery, retryable)
 	return { kind = kind, message = message, phase = phase, delivery = delivery, retryable = retryable }

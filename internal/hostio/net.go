@@ -238,13 +238,13 @@ func (w *socket) close() {
 	w.conn.CloseNow()
 }
 
-// connect({url, headers, timeout_ms, connect_timeout_ms, heartbeat_ms, pong_timeout_ms})
+// connect(url[, {headers, timeout_ms, connect_timeout_ms, heartbeat_ms, pong_timeout_ms}])
 // opens a WebSocket and answers its id. timeout_ms bounds the entire handshake;
 // connect_timeout_ms bounds DNS, TCP, and TLS establishment without capping the
 // HTTP 101 upgrade response; heartbeat_ms enables idle protocol PING/PONG.
 func (s *service) connect(c caller, session int32, args []any) {
-	opts := arg[table](args, 0)
-	url := field[string](opts, "url")
+	url := arg[string](args, 0)
+	opts := arg[table](args, 1)
 	timeout, timeoutDur, err := optTimeout(opts, "timeout_ms")
 	if err != nil {
 		s.reply(c.source, session, nil, err)

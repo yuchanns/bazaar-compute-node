@@ -7,7 +7,7 @@ local audit_core = require "bcn.audit.core"
 
 -- SpaceNet's TIMEOUT command takes signed int32 centiseconds (10ms ticks).
 -- Reserve 1 tick for upward partial-tick rounding so positive delays never fire early.
-local MAX_DELAY_MS = (0x7fffffff - 1) * 10
+local MAX_DELAY_MS <const> = (0x7fffffff - 1) * 10
 
 local bcn = {
 	json = core.json,
@@ -219,8 +219,10 @@ bcn.log = {
 
 bcn.audit = {
 	publish = audit_core.publish,
-	subscribe = function(mode)
-		if mode ~= nil then
+	subscribe = function(mode, agent_id)
+		if agent_id ~= nil then
+			spacenet.call(".audit", "lua", "subscribe", mode, agent_id)
+		elseif mode ~= nil then
 			spacenet.call(".audit", "lua", "subscribe", mode)
 		else
 			spacenet.call(".audit", "lua", "subscribe")
@@ -288,7 +290,7 @@ bcn.db = setmetatable({}, storage_mt)
 local background = require "bcn.background"
 
 -- bcn.background(job) lists the metadata sets a background job runs once for each of,
--- or is nil when the embedder set no hook: the job runs once with no metadata.
+-- or returns nil when the embedder set no hook: the job runs once with no metadata.
 bcn.background = background.sets
 
 local callers = setmetatable({}, { __mode = "k" })

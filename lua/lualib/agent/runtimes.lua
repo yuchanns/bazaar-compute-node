@@ -7,6 +7,9 @@ local provider_util = require "agent.provider"
 
 local handle, same, extract_options = provider_util.handle, provider_util.same, provider_util.options
 
+local STARTUP_TIMEOUT_SEC <const> = 60
+local SHUTDOWN_TIMEOUT_SEC <const> = 5
+
 local runtimes = {}
 
 local Runtimes = {}
@@ -30,7 +33,7 @@ function Runtimes:sender_of(address)
 end
 
 function Runtimes:apply(providers, on_started, on_retire)
-	local wanted, positions, ordered = {}, {}, {}
+	local wanted, positions, ordered = {}, {}, table.create(#providers)
 	for priority, provider in ipairs(providers) do
 		local position = positions[provider.kind] or 0
 		positions[provider.kind] = position + 1
@@ -42,7 +45,7 @@ function Runtimes:apply(providers, on_started, on_retire)
 			priority = priority - 1,
 		}
 		wanted[key] = entry
-		ordered[#ordered + 1] = { key = key, kind = provider.kind, priority = priority - 1 }
+		ordered[priority] = entry
 	end
 	self.configured = ordered
 
@@ -60,8 +63,8 @@ function Runtimes:apply(providers, on_started, on_retire)
 	end
 
 	local started = {}
-	for _, item in ipairs(ordered) do
-		local entry = wanted[item.key]
+	for i = 1, #ordered do
+		local entry = ordered[i]
 		if self.runtimes[entry.key] == nil then
 			started[#started + 1] = self:connect(entry)
 		end
@@ -101,13 +104,13 @@ end
 
 function Runtimes:open(runtime)
 	local id = self:instance(runtime.key)
-	local resolved = bcn.native(".plugins", "options", id, runtime.options or {})
+	local resolved = bcn.native(".plugins", "options", id, runtime.options)
 	local input = {
 		agent_id = self.agent.id,
 		agent_name = self.agent.name,
 		workspace = self.agent.workspace,
-		startup_timeout = 60,
-		shutdown_timeout = 5,
+		startup_timeout = STARTUP_TIMEOUT_SEC,
+		shutdown_timeout = SHUTDOWN_TIMEOUT_SEC,
 	}
 	local caps = bcn.call(runtime.address, "start", input, resolved)
 	if type(caps) == "table" then

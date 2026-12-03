@@ -1,5 +1,6 @@
 -- .supervisor runs one agent service per configured agent and applies configuration
 -- changes one at a time, as 0.3's agent registry does under its lock.
+local spacenet = require "spacenet"
 local bcn = require "bcn"
 local provider = require "agent.provider"
 
@@ -34,7 +35,7 @@ local function apply(list, json_by_id)
 				json = agent_json,
 			}
 			for k, text in pairs(host_notices) do
-				pcall(bcn.call, running.address, "set_notice", k, text, host_notice_seqs[k] or 0)
+				pcall(bcn.send, running.address, "set_notice", k, text, host_notice_seqs[k] or 0)
 			end
 		end
 		-- an agent applies a new order in place: 0.3 changes priorities without restarting
@@ -58,20 +59,21 @@ end
 
 local changes = bcn.queue("configuration")
 
+local function queued_update(...)
+	if stopped then
+		bcn.error("NODE_STOPPING", "node is stopping")
+	end
+	local agent, list, agent_json, list_json = bcn.native(".config", "update", ...)
+	local ok, err = pcall(apply, list, list_json)
+	if not ok then
+		bcn.error("CONFIG_APPLY_FAILED", "configuration saved but not applied: " .. tostring(err))
+	end
+	return agent_json or bcn.json.encode(agent)
+end
+
 -- update saves through .config first; only a saved configuration is applied
 local function update(...)
-	local args = table.pack(...)
-	return changes(function()
-		if stopped then
-			bcn.error("NODE_STOPPING", "node is stopping")
-		end
-		local agent, list, agent_json, list_json = bcn.native(".config", "update", table.unpack(args, 1, args.n))
-		local ok, err = pcall(apply, list, list_json)
-		if not ok then
-			bcn.error("CONFIG_APPLY_FAILED", "configuration saved but not applied: " .. tostring(err))
-		end
-		return agent_json or bcn.json.encode(agent)
-	end)
+	return changes(queued_update, ...)
 end
 
 local function by_agent_name(a, b)
@@ -87,7 +89,7 @@ local function listing()
 		if #entries > 1 then
 			table.sort(entries, by_agent_name)
 		end
-		local parts = {}
+		local parts = table.create(#entries)
 		for i = 1, #entries do
 			parts[i] = entries[i].json or bcn.json.encode(entries[i].config)
 		end
@@ -131,8 +133,8 @@ local function bind_args(spec, pos_args, pos_n, kwargs)
 		end
 		return pos_args, n_pos
 	end
-	local bound = {}
-	local present = {}
+	local bound = table.create(n_params)
+	local present = table.create(n_params)
 	for i = 1, n_pos do
 		bound[i] = pos_args[i]
 		present[i] = true
@@ -507,8 +509,21 @@ bcn.start({
 			else
 				host_notices[key] = nil
 			end
+			local first_addr
+			local packed
 			for _, running in pairs(agents) do
-				pcall(bcn.call, running.address, "set_notice", key, text, seq)
+				if first_addr == nil then
+					first_addr = running.address
+				else
+					if packed == nil then
+						packed = spacenet.packstring("set_notice", key, text, seq)
+						pcall(spacenet.rawsend, first_addr, "lua", packed)
+					end
+					pcall(spacenet.rawsend, running.address, "lua", packed)
+				end
+			end
+			if first_addr ~= nil and packed == nil then
+				pcall(bcn.send, first_addr, "set_notice", key, text, seq)
 			end
 		end)
 	end,

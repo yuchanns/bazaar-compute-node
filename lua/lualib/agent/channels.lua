@@ -3,6 +3,7 @@
 -- speaks for a conversation. Translated from 0.3's agent channel_lifespan, loop.py's
 -- receive and accept, routing.py, and collaboration's record_inbound and
 -- answer_unreviewed.
+local spacenet = require "spacenet"
 local bcn = require "bcn"
 local provider_util = require "agent.provider"
 local sender = require "agent.sender"
@@ -114,14 +115,14 @@ end
 -- <kind>:<position among its kind>; a changed one is replaced, a new order applies in
 -- place.
 function Channels:apply(providers)
-	local wanted, positions, ordered = {}, {}, {}
+	local wanted, positions, ordered = {}, {}, table.create(#providers)
 	for priority, provider in ipairs(providers) do
 		local position = positions[provider.kind] or 0
 		positions[provider.kind] = position + 1
 		local key = provider.kind .. ":" .. position
 		local entry = { key = key, kind = provider.kind, options = options(provider), priority = priority - 1 }
 		wanted[key] = entry
-		ordered[#ordered + 1] = { key = key, kind = provider.kind, priority = priority - 1 }
+		ordered[priority] = entry
 	end
 	self.configured = ordered
 	for key, connection in pairs(self.connections) do
@@ -132,8 +133,9 @@ function Channels:apply(providers)
 			connection.priority = entry.priority
 		end
 	end
-	for key, entry in pairs(wanted) do
-		if self.connections[key] == nil then
+	for i = 1, #ordered do
+		local entry = ordered[i]
+		if self.connections[entry.key] == nil then
 			self:connect(entry)
 		end
 	end
@@ -169,7 +171,7 @@ end
 -- open connects the instance and checks its bot is not configured twice.
 function Channels:open(connection)
 	-- field_env options are filled in by the node; the instance never reads the environment
-	local options = bcn.native(".plugins", "options", self:instance(connection.key), connection.options or {})
+	local options = bcn.native(".plugins", "options", self:instance(connection.key), connection.options)
 	connection.identity = bcn.call(connection.address, "connect",
 		{ agent_id = self.agent.id, agent_name = self.agent.name, workspace = self.agent.workspace }, options)
 	if type(connection.identity) ~= "table" or connection.identity.id == nil then
@@ -425,18 +427,45 @@ function Channels:announce(event)
 	if routes == nil then
 		return
 	end
+	local first_addr, first_target
+	local event_tail
 	for _, route in pairs(routes) do
 		local connection = self.connections[route.key]
 		if connection ~= nil and connection.state ~= "stopped" then
-			bcn.send(connection.address, "turn", route.target, event)
+			if first_addr == nil then
+				first_addr = connection.address
+				first_target = route.target
+			else
+				if event_tail == nil then
+					event_tail = spacenet.packstring(event)
+					spacenet.rawsend(first_addr, "lua", spacenet.packstring("turn", first_target) .. event_tail)
+				end
+				spacenet.rawsend(connection.address, "lua", spacenet.packstring("turn", route.target) .. event_tail)
+			end
 		end
+	end
+	if first_addr ~= nil and event_tail == nil then
+		bcn.send(first_addr, "turn", first_target, event)
 	end
 end
 
 -- reviewed is CONTACT_REVIEWED, to every channel.
 function Channels:reviewed(event)
+	local first_addr
+	local packed
 	for _, connection in pairs(self.connections) do
-		bcn.send(connection.address, "reviewed", event)
+		if first_addr == nil then
+			first_addr = connection.address
+		else
+			if packed == nil then
+				packed = spacenet.packstring("reviewed", event)
+				spacenet.rawsend(first_addr, "lua", packed)
+			end
+			spacenet.rawsend(connection.address, "lua", packed)
+		end
+	end
+	if first_addr ~= nil and packed == nil then
+		bcn.send(first_addr, "reviewed", event)
 	end
 end
 
@@ -533,9 +562,12 @@ function Channels:accept(inbound, connection, sk)
 		target_kind = inbound.target.kind, thread_id = inbound.thread_id, message_id = inbound.id,
 		sender_id = inbound.sender.id,
 	}, inbound, inbound.occurred_at_ms)
-	local attachments = {}
+	local attachments
 	if inbound.attachments ~= nil then
-		for i, source in ipairs(inbound.attachments) do
+		local n = #inbound.attachments
+		attachments = table.create(n)
+		for i = 1, n do
+			local source = inbound.attachments[i]
 			local name = basename(source.name)
 			attachments[i] = {
 				attachment_id = bcn.uuid.v7(),
@@ -546,13 +578,10 @@ function Channels:accept(inbound, connection, sk)
 				error = source.error,
 			}
 		end
+	else
+		attachments = {}
 	end
-	local metadata = {}
-	if inbound.metadata ~= nil then
-		for k, v in pairs(inbound.metadata) do
-			metadata[k] = v
-		end
-	end
+	local metadata = inbound.metadata or {}
 	if metadata.sender_kind == nil then
 		metadata.sender_kind = inbound.sender.kind or "human"
 	end
@@ -643,11 +672,16 @@ function Channels:record(scope, message)
 		message.metadata.review == "approved" and "approved" or "pending")
 	if recorded.message_created then
 		local m, session = recorded.message, recorded.channel_session
-		local attachments = {}
+		local attachments
 		if m.attachments ~= nil then
-			for i, a in ipairs(m.attachments) do
+			local n = #m.attachments
+			attachments = table.create(n)
+			for i = 1, n do
+				local a = m.attachments[i]
 				attachments[i] = { name = a.name, media_type = a.media_type, size_bytes = a.size_bytes }
 			end
+		else
+			attachments = {}
 		end
 		self:publish("channel.inbound.persisted", "completed", {
 			channel = m.channel, channel_session_id = m.channel_session_id, thread_id = m.thread_id,

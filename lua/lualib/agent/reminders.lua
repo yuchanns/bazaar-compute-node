@@ -57,32 +57,6 @@ local function copy_table(t)
 	return out
 end
 
-local function trim_ascii_ws(s, i, j)
-	while i <= j do
-		local b = string.byte(s, i)
-		if b == 32 or (b >= 9 and b <= 13) then
-			i = i + 1
-		else
-			break
-		end
-	end
-	while j >= i do
-		local b = string.byte(s, j)
-		if b == 32 or (b >= 9 and b <= 13) then
-			j = j - 1
-		else
-			break
-		end
-	end
-	if i > j then
-		return ""
-	end
-	if i == 1 and j == #s then
-		return s
-	end
-	return string.sub(s, i, j)
-end
-
 local function compare_wake(a, b)
 	if a.thread_id ~= b.thread_id then
 		return a.thread_id < b.thread_id
@@ -123,12 +97,7 @@ function Reminders:stop()
 end
 
 function Reminders:report_frontier(scope)
-	local ok, next_owned = pcall(self.rem_db, scope, "get_next_scheduled", self.actor, nil)
-	local next_ms = nil
-	if ok and type(next_owned) == "table" and type(next_owned.reminder) == "table" then
-		next_ms = next_owned.reminder.next_fire_at_ms
-	end
-	pcall(bcn.send, ".reminder", "report", self.agent.id, scope, next_ms)
+	pcall(bcn.send, ".reminder", "report", self.agent.id, scope)
 end
 
 function Reminders:append_audit(event_name, state, reminder, anchor, extra_meta, error_kind, error_message, message_id)
@@ -231,7 +200,7 @@ local function parse_listed_statuses(all_flag, status_text)
 	while pos <= len + 1 do
 		local comma = string.find(status_text, ",", pos, true)
 		local stop = comma and (comma - 1) or len
-		local trimmed = trim_ascii_ws(status_text, pos, stop)
+		local trimmed = bcn.text.trim(string.sub(status_text, pos, stop))
 		if trimmed ~= "" then
 			if not valid_statuses[trimmed] then
 				fail("INVALID_COMMAND", "invalid Reminder status list: " .. status_text)

@@ -4,6 +4,8 @@
 local bcn = require "bcn"
 local core = require "bcn.agent.core"
 
+local QUOTA_TIMEOUT_MS <const> = 60000
+
 local activity = {}
 
 local Activity = {}
@@ -41,76 +43,68 @@ function Activity:roll_ms(ms)
 	end
 end
 
-function Activity:observe(record)
-	if type(record) ~= "table" then
+function Activity:observe(event_name, occurred_at_ms, a, b, c, d, e, f)
+	if type(event_name) ~= "string" then
 		return
 	end
-	local ctx = record.context
-	if type(ctx) ~= "table" or ctx.agent_id ~= self.agent.id then
-		return
-	end
-	local occurred_at_ms = record.occurred_at_ms
 	if type(occurred_at_ms) == "number" and occurred_at_ms >= self.day_end_ms then
 		self:roll_ms(occurred_at_ms)
 	end
-	local event_name = record.event_name
-	local payload = record.payload
-	if event_name == "harness.usage.updated" and type(payload) == "table" then
-		local inner = payload.payload
-		if type(inner) == "table" and type(inner.total) == "table" and type(payload.session_id) == "string" then
-			local total = inner.total
+	if event_name == "harness.usage.updated" then
+		if type(a) == "string" then
 			-- cache writes were read fresh first, so they count as input; reasoning is part of output already
-			local input = (total.input_tokens or 0) + (total.cache_write_input_tokens or 0)
-			local output = total.output_tokens or 0
-			local cached = total.cached_input_tokens or 0
-			local entry = self.totals[payload.session_id]
+			local input = (b or 0) + (c or 0)
+			local output = d or 0
+			local cached = e or 0
+			local entry = self.totals[a]
 			if entry == nil then
-				self.totals[payload.session_id] = {
+				self.totals[a] = {
 					input = input,
 					output = output,
 					cached = cached,
-					cost = inner.cost_usd,
+					cost = f,
 				}
 			else
 				entry.input = input
 				entry.output = output
 				entry.cached = cached
-				entry.cost = inner.cost_usd
+				entry.cost = f
 			end
 		end
-	elseif event_name == "channel.connected" and type(ctx.connection) == "string" then
-		local link = self.links[ctx.connection]
-		if link == nil then
-			self.links[ctx.connection] = {
-				connected_at_ms = occurred_at_ms,
-				failures = 0,
-				error = nil,
-				retrying = false,
-			}
-		else
-			link.connected_at_ms = occurred_at_ms
-			link.failures = 0
-			link.error = nil
-			link.retrying = false
+	elseif event_name == "channel.connected" then
+		if type(a) == "string" then
+			local link = self.links[a]
+			if link == nil then
+				self.links[a] = {
+					connected_at_ms = occurred_at_ms,
+					failures = 0,
+					error = nil,
+					retrying = false,
+				}
+			else
+				link.connected_at_ms = occurred_at_ms
+				link.failures = 0
+				link.error = nil
+				link.retrying = false
+			end
 		end
-	elseif event_name == "channel.connection.failed" and type(ctx.connection) == "string" then
-		local err_msg = nil
-		if type(record.error) == "table" and type(record.error.message) == "string" then
-			err_msg = record.error.message
-		end
-		local retrying = type(payload) == "table" and payload.retry_in_ms ~= nil
-		local link = self.links[ctx.connection]
-		if link == nil then
-			self.links[ctx.connection] = {
-				connected_at_ms = nil,
-				failures = 1,
-				error = err_msg,
-				retrying = retrying,
-			}
-		else
-			link.failures = (link.failures or 0) + 1
-			link.error = err_msg
-			link.retrying = retrying
+	elseif event_name == "channel.connection.failed" then
+		if type(a) == "string" then
+			local err_msg = type(b) == "string" and b or nil
+			local retrying = c == true
+			local link = self.links[a]
+			if link == nil then
+				self.links[a] = {
+					connected_at_ms = nil,
+					failures = 1,
+					error = err_msg,
+					retrying = retrying,
+				}
+			else
+				link.failures = (link.failures or 0) + 1
+				link.error = err_msg
+				link.retrying = retrying
+			end
 		end
 	end
 	self.last_event = event_name
@@ -144,39 +138,40 @@ function Activity:snapshot(include_quota)
 	end
 	local today_usage = { input = today_input, output = today_output, cached = today_cached, cost = today_cost }
 
-	local channel_statuses = {}
-	if self.channels.configured ~= nil then
-		for _, entry in ipairs(self.channels.configured) do
-			local conn = self.channels.connections[entry.key]
-			local link = self.links[entry.key]
-			local base_state = conn ~= nil and conn.state or "stopped"
-			local state = base_state
-			if base_state == "running" and link ~= nil and (link.failures or 0) > 0 then
-				state = link.retrying and "reconnecting" or "disconnected"
-			end
-			channel_statuses[#channel_statuses + 1] = {
-				kind = entry.kind,
-				connection = entry.key,
-				state = state,
-				identity = conn ~= nil and conn.identity or nil,
-				connected_at_ms = link ~= nil and link.connected_at_ms or nil,
-				received_at_ms = conn ~= nil and conn.received_at_ms or nil,
-				failures = link ~= nil and (link.failures or 0) or 0,
-				error = link ~= nil and link.error or nil,
-			}
+	local configured_channels = self.channels.configured
+	local channel_statuses = table.create(#configured_channels)
+	for i = 1, #configured_channels do
+		local entry = configured_channels[i]
+		local conn = self.channels.connections[entry.key]
+		local link = self.links[entry.key]
+		local base_state = conn ~= nil and conn.state or "stopped"
+		local state = base_state
+		if base_state == "running" and link ~= nil and (link.failures or 0) > 0 then
+			state = link.retrying and "reconnecting" or "disconnected"
 		end
+		channel_statuses[i] = {
+			kind = entry.kind,
+			connection = entry.key,
+			state = state,
+			identity = conn ~= nil and conn.identity or nil,
+			connected_at_ms = link ~= nil and link.connected_at_ms or nil,
+			received_at_ms = conn ~= nil and conn.received_at_ms or nil,
+			failures = link ~= nil and (link.failures or 0) or 0,
+			error = link ~= nil and link.error or nil,
+		}
 	end
 
 	local selected = self.runtimes:select()
 	local quota_by_key = {}
 	local configured_runtimes = self.runtimes.configured
-	if include_quota and configured_runtimes ~= nil then
+	if include_quota and #configured_runtimes > 0 then
 		local req <close> = bcn.request()
 		local calls = {}
-		for _, entry in ipairs(configured_runtimes) do
+		for i = 1, #configured_runtimes do
+			local entry = configured_runtimes[i]
 			local runtime = self.runtimes.runtimes[entry.key]
 			if runtime ~= nil and runtime.state == "running" and runtime.capabilities and runtime.capabilities.quota then
-				calls[req:add(runtime.address, "read_quota", 60000)] = entry.key
+				calls[req:add(runtime.address, "read_quota", QUOTA_TIMEOUT_MS)] = entry.key
 			end
 		end
 		if next(calls) ~= nil then
@@ -194,24 +189,23 @@ function Activity:snapshot(include_quota)
 		end
 	end
 
-	local runtime_statuses = {}
-	if configured_runtimes ~= nil then
-		for _, entry in ipairs(configured_runtimes) do
-			local runtime = self.runtimes.runtimes[entry.key]
-			local state = runtime ~= nil and runtime.state or "stopped"
-			local banned_remaining = 0
-			if runtime ~= nil and (runtime.banned_until_ms or 0) > now_mono then
-				banned_remaining = runtime.banned_until_ms - now_mono
-			end
-			runtime_statuses[#runtime_statuses + 1] = {
-				kind = entry.kind,
-				connection = entry.key,
-				state = state,
-				in_use = runtime ~= nil and runtime == selected,
-				banned_until_ms = banned_remaining > 0 and (said_at_ms + banned_remaining) or nil,
-				quota = quota_by_key[entry.key],
-			}
+	local runtime_statuses = table.create(#configured_runtimes)
+	for i = 1, #configured_runtimes do
+		local entry = configured_runtimes[i]
+		local runtime = self.runtimes.runtimes[entry.key]
+		local state = runtime ~= nil and runtime.state or "stopped"
+		local banned_remaining = 0
+		if runtime ~= nil and (runtime.banned_until_ms or 0) > now_mono then
+			banned_remaining = runtime.banned_until_ms - now_mono
 		end
+		runtime_statuses[i] = {
+			kind = entry.kind,
+			connection = entry.key,
+			state = state,
+			in_use = runtime ~= nil and runtime == selected,
+			banned_until_ms = banned_remaining > 0 and (said_at_ms + banned_remaining) or nil,
+			quota = quota_by_key[entry.key],
+		}
 	end
 
 	local working, turns = self.actor_loop:working_summary()
