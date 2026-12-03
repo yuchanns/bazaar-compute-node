@@ -12,6 +12,10 @@ func isTextSpace(r rune) bool {
 	return unicode.IsSpace(r) || (r >= 0x1c && r <= 0x1f)
 }
 
+func isNotTextSpace(r rune) bool {
+	return !isTextSpace(r)
+}
+
 func textFields() map[string]any {
 	return map[string]any{
 		"trim":            moelua.GoFunc1(textTrim),
@@ -21,24 +25,6 @@ func textFields() map[string]any {
 		"replace":         moelua.GoFunc1(textReplace),
 		"splitlines":      moelua.GoFunc1(textSplitLines),
 	}
-}
-
-func firstNonSpace(text string, start int) int {
-	for i := start; i < len(text); {
-		if b := text[i]; b < utf8.RuneSelf {
-			if !isTextSpace(rune(b)) {
-				return i
-			}
-			i++
-			continue
-		}
-		r, size := utf8.DecodeRuneInString(text[i:])
-		if !isTextSpace(r) {
-			return i
-		}
-		i += size
-	}
-	return -1
 }
 
 func textTrim(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
@@ -57,7 +43,7 @@ func textIsBlank(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	return moelua.Bool(firstNonSpace(text, 0) < 0), nil
+	return moelua.Bool(strings.IndexFunc(text, isNotTextSpace) < 0), nil
 }
 
 func textFirstNonSpace(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
@@ -78,11 +64,11 @@ func textFirstNonSpace(s *moelua.State, args []moelua.Value) (moelua.Value, erro
 			start = int(pos - 1)
 		}
 	}
-	idx := firstNonSpace(text, start)
+	idx := strings.IndexFunc(text[start:], isNotTextSpace)
 	if idx < 0 {
 		return moelua.Nil(), nil
 	}
-	return moelua.Int(int64(idx + 1)), nil
+	return moelua.Int(int64(start + idx + 1)), nil
 }
 
 func textIsSpaceAt(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
@@ -97,11 +83,7 @@ func textIsSpaceAt(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	if pos < 1 || pos > int64(len(text)) {
 		return moelua.Bool(false), nil
 	}
-	i := int(pos - 1)
-	if b := text[i]; b < utf8.RuneSelf {
-		return moelua.Bool(isTextSpace(rune(b))), nil
-	}
-	r, _ := utf8.DecodeRuneInString(text[i:])
+	r, _ := utf8.DecodeRuneInString(text[pos-1:])
 	return moelua.Bool(isTextSpace(r)), nil
 }
 
