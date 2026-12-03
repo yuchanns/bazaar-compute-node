@@ -404,6 +404,12 @@ bcn.start({
 		poke()
 	end,
 }, function()
-	bcn.register(".reminder")
-	bcn.fork(run)
+	local ok, err = pcall(function()
+		bcn.register(".reminder")
+		bcn.fork(run)
+	end)
+	if not ok then
+		bcn.record_fatal("reminder", err)
+		error(err, 0)
+	end
 end)

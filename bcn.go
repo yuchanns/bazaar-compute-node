@@ -21,6 +21,7 @@ import (
 
 	"github.com/yuchanns/moelua"
 	"github.com/yuchanns/spacenet"
+	"github.com/yuchanns/spacenet/runtime"
 	"github.com/yuchanns/spacenet/runtime/contrib"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/agentprompt"
@@ -198,10 +199,49 @@ type noticeEntry struct {
 	seq  int64
 }
 
+type fatalState struct {
+	mu  sync.Mutex
+	err error
+}
+
+func (f *fatalState) record(component, reason string) string {
+	component = strings.TrimSpace(component)
+	reason = strings.TrimSpace(reason)
+	var detail string
+	switch {
+	case component != "" && reason != "":
+		if strings.HasPrefix(reason, component+":") {
+			detail = reason
+		} else {
+			detail = component + ": " + reason
+		}
+	case component != "":
+		detail = component
+	default:
+		detail = reason
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err == nil && detail != "" {
+		f.err = fmt.Errorf("%w: %s", ErrNodeStopped, detail)
+	}
+	if f.err != nil {
+		return f.err.Error()
+	}
+	return ErrNodeStopped.Error()
+}
+
+func (f *fatalState) error() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.err
+}
+
 // Node is a running Bazaar Compute Node.
 type Node struct {
 	sn            *spacenet.Node
 	hasSupervisor bool
+	fatal         *fatalState
 	noticeMu      sync.Mutex
 	noticeReady   bool
 	noticeSeq     int64
@@ -266,6 +306,8 @@ func New(opts ...Option) (*Node, error) {
 	}
 	contribs = append(contribs, ipc.Contrib(endpoint, route, cfg.remotes, ipcOpts...))
 	native = append(native, ipc.ServiceName)
+	fatal := &fatalState{}
+	contribs = append(contribs, lifecycleContrib(fatal))
 	sn, err := spacenet.New(
 		spacenet.WithContrib(contribs...),
 		spacenet.WithEnv("bcn_native", strings.Join(native, " ")),
@@ -277,7 +319,60 @@ func New(opts ...Option) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Node{sn: sn, hasSupervisor: supervisor == "on"}, nil
+	return &Node{sn: sn, hasSupervisor: supervisor == "on", fatal: fatal}, nil
+}
+
+// lifecycleContrib exposes native service launching (with the underlying Go Init error)
+// and fatal startup failure recording to trusted host Lua services.
+func lifecycleContrib(fatal *fatalState) *contrib.Contrib {
+	return contrib.New("lifecycle", contrib.WithPreload("bcn.lifecycle", func(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+		mod, err := lualib.Namespace(s, map[string]any{
+			"launch": moelua.GoFunc(func(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+				name, err := lualib.ArgString(s, args, 0)
+				if err != nil {
+					return nil, err
+				}
+				param := ""
+				if len(args) > 1 && !args[1].IsNil() {
+					param, err = lualib.ArgString(s, args, 1)
+					if err != nil {
+						return nil, err
+					}
+				}
+				actor, err := runtime.ActorFromState(s)
+				if err != nil {
+					return nil, err
+				}
+				h, err := actor.Node().Launch(name, param)
+				if err != nil {
+					msg, strErr := s.TryString(err.Error())
+					if strErr != nil {
+						return nil, strErr
+					}
+					return []moelua.Value{moelua.Nil(), msg}, nil
+				}
+				return []moelua.Value{moelua.Int(int64(h))}, nil
+			}),
+			"record": moelua.GoFunc1(func(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
+				component, err := lualib.ArgString(s, args, 0)
+				if err != nil {
+					return moelua.Nil(), err
+				}
+				reason := ""
+				if len(args) > 1 && !args[1].IsNil() {
+					reason, err = lualib.ArgString(s, args, 1)
+					if err != nil {
+						return moelua.Nil(), err
+					}
+				}
+				return s.TryString(fatal.record(component, reason))
+			}),
+		})
+		if err != nil {
+			return nil, err
+		}
+		return []moelua.Value{mod}, nil
+	}))
 }
 
 // logLevel is the lowest level logger records, named as bcn.log names levels; Lua
@@ -372,16 +467,19 @@ func (n *Node) Run(ctx context.Context) error {
 	}
 	if err := n.sn.Wait(ctx); err == nil && ctx.Err() == nil && !n.closing.Load() {
 		// every service is gone without ctx ending or Close being called: the node
-		// stopped itself because a service it cannot run without did not start
+		// stopped itself because a required component failed to start
 		n.aborted.Store(true)
+		if err := n.fatal.error(); err != nil {
+			return err
+		}
 		return ErrNodeStopped
 	}
 	return nil
 }
 
-// ErrNodeStopped is returned by Run when the node stops on its own because a service
-// it cannot run without, such as the supervisor, could not start.
-var ErrNodeStopped = errors.New("bcn: node stopped because a core service could not start")
+// ErrNodeStopped is wrapped by the error Run returns when the node stops on its own
+// because a required component failed to start.
+var ErrNodeStopped = errors.New("bcn: node stopped")
 
 // SetNotice pushes an in-memory host notice to the node's running agents. Each
 // distinct non-empty text for key overwrites any prior value for key and is

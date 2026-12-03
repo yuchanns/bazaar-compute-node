@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/yuchanns/moelua"
 	"github.com/yuchanns/spacenet/runtime"
@@ -24,6 +25,11 @@ const ServiceName = "bcn_plugins"
 const goService = "bcn_plugin_go"
 
 const extKey = "bcn.plugins"
+
+var (
+	applyQuitTimeout  = 5 * time.Second
+	applyStartTimeout = 60 * time.Second
+)
 
 // Registry is what the instances' own services read: each instance by id while it
 // starts, and by address while it runs.
@@ -46,10 +52,28 @@ type instance struct {
 	started func(address string, err error)
 	// quitting is set once quit was asked; after runs once the service has exited, and
 	// reconcile restarts or notifies according to the latest s.plugins when it exits.
-	quitting  bool
-	reconcile bool
-	after     []func()
+	quitting   bool
+	reconcile  bool
+	after      []func()
+	quitTimer  *time.Timer
+	startTimer *time.Timer
 }
+
+func (i *instance) stopTimers() {
+	if i.quitTimer != nil {
+		i.quitTimer.Stop()
+		i.quitTimer = nil
+	}
+	if i.startTimer != nil {
+		i.startTimer.Stop()
+		i.startTimer = nil
+	}
+}
+
+type (
+	quitTimeout  struct{ i *instance }
+	startTimeout struct{ i *instance }
+)
 
 // ready is what a Go instance's service sends .plugins once New has returned.
 type ready struct{ address uint32 }
@@ -176,6 +200,12 @@ func (s *service) Dispatch(actor *runtime.Actor, msg *runtime.Message) error {
 	case launched:
 		s.launched(p)
 		return nil
+	case quitTimeout:
+		s.onQuitTimeout(p.i)
+		return nil
+	case startTimeout:
+		s.onStartTimeout(p.i)
+		return nil
 	}
 	if msg.Type == runtime.PTypeClient && msg.Payload == nil {
 		s.exited(msg.Source)
@@ -295,6 +325,7 @@ func (s *service) launched(l launched) {
 
 // failed forgets an instance that did not come up and answers whoever waited on it.
 func (s *service) failed(i *instance, err error) {
+	i.stopTimers()
 	if h := i.handle.Load(); h != 0 {
 		s.reg.handles.Delete(h)
 	}
@@ -319,6 +350,10 @@ func (s *service) up(address uint32) {
 		return
 	}
 	i := v.(*instance)
+	if i.startTimer != nil {
+		i.startTimer.Stop()
+		i.startTimer = nil
+	}
 	if i.started != nil {
 		i.started(runtime.FormatHandle(address), nil)
 		i.started = nil
@@ -375,6 +410,38 @@ func (s *service) kill(id string, after func()) bool {
 	return true
 }
 
+func (s *service) onQuitTimeout(i *instance) {
+	if s.running[i.ID] != i || !i.quitting {
+		return
+	}
+	i.quitTimer = nil
+	if h := i.handle.Load(); h != 0 {
+		// Keep i.reconcile intact so exited() still launches the replacement.
+		s.node.Kill(s.actor, h)
+		return
+	}
+	reconcile := i.reconcile
+	starting := i.started != nil
+	s.failed(i, fmt.Errorf("plugins: %s quit timed out", i.ID))
+	if reconcile && !starting {
+		s.reconcileAfterExit(i)
+	}
+}
+
+func (s *service) onStartTimeout(i *instance) {
+	if s.running[i.ID] != i || i.started == nil {
+		return
+	}
+	i.startTimer = nil
+	i.quitting = true
+	i.reconcile = false
+	if h := i.handle.Load(); h != 0 {
+		s.node.Kill(s.actor, h)
+		return
+	}
+	s.failed(i, fmt.Errorf("plugins: %s start timed out", i.ID))
+}
+
 // exited forgets the instance at address, if it was one, and runs what waited for it.
 func (s *service) exited(address uint32) {
 	if forward := s.reg.exits.Load(); forward != 0 {
@@ -389,6 +456,7 @@ func (s *service) exited(address uint32) {
 		s.failed(i, fmt.Errorf("plugins: %s exited while starting", i.ID))
 		return
 	}
+	i.stopTimers()
 	s.reg.instances.Delete(i.ID)
 	delete(s.running, i.ID)
 	reconcile := i.reconcile
@@ -418,6 +486,11 @@ func (s *service) reconcileAfterExit(i *instance) {
 		}
 		s.notify(i.starter, i.ID, address)
 	})
+	if next := s.running[i.ID]; next != nil && next.started != nil {
+		next.startTimer = time.AfterFunc(applyStartTimeout, func() {
+			s.node.PushTypedMessage(s.handle, runtime.Message{Type: runtime.PTypeClient, Payload: startTimeout{i: next}})
+		})
+	}
 }
 
 func (s *service) apply(list []Plugin) error {
@@ -443,6 +516,12 @@ func (s *service) apply(list []Plugin) error {
 		}
 		i.reconcile = true
 		s.quit(id, nil)
+		if i.quitTimer == nil {
+			inst := i
+			i.quitTimer = time.AfterFunc(applyQuitTimeout, func() {
+				s.node.PushTypedMessage(s.handle, runtime.Message{Type: runtime.PTypeClient, Payload: quitTimeout{i: inst}})
+			})
+		}
 	}
 	return nil
 }
@@ -469,7 +548,11 @@ func (s *service) reply(msg *runtime.Message, out []any, err error) {
 }
 
 func (s *service) Signal(*runtime.Actor, int) {}
-func (s *service) Close(*runtime.Actor)       {}
+func (s *service) Close(*runtime.Actor) {
+	for _, i := range s.running {
+		i.stopTimers()
+	}
+}
 
 func argAt[T any](args []any, i int) T {
 	var zero T

@@ -4,10 +4,21 @@ local lifecycle = bcn.queue("lifecycle")
 local child_addr
 local stopped = false
 
--- fail stops the whole node when a service it cannot run without does not start, so
--- the process exits and its service manager restarts it.
+local NATIVE_COMPONENTS = {
+	bcn_audit = "audit",
+	bcn_plugins = "plugins",
+	bcn_io = "io",
+	bcn_bcc = "bcc",
+	bcn_db = "db",
+	bcn_config = "config",
+	bcn_ipc = "ipc",
+}
+
+-- fail stops the whole node when a required component does not start, recording the
+-- specific component and error for Node.Run before exiting so the service manager restarts it.
 local function fail(what, err)
-	bcn.log.error("node stopped: %s could not start: %s", what, tostring(err))
+	local recorded = bcn.record_fatal(what, err)
+	bcn.log.error("%s", recorded)
 	pcall(bcn.call_within, 2000, ".audit", "flush")
 	bcn.abort()
 end
@@ -31,8 +42,9 @@ bcn.start({
 	end,
 }, function()
 	for name in string.gmatch(bcn.getenv("bcn_native"), "%S+") do
-		if bcn.launch(name) == nil then
-			return fail(name, "launch failed")
+		local addr, err = bcn.launch_native(name)
+		if addr == nil then
+			return fail(NATIVE_COMPONENTS[name] or name, err)
 		end
 	end
 	bcn.register(".bcn")

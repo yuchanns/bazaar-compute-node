@@ -120,10 +120,8 @@ local function apply(list, json_by_id)
 			if ok then
 				cancel_agent_retry(id)
 				-- its channels and harnesses that could not start are retried by the agent
-				if type(result) == "table" then
-					for _, failure in ipairs(result) do
-						failures[#failures + 1] = name .. ": " .. tostring(failure)
-					end
+				for _, failure in ipairs(result) do
+					failures[#failures + 1] = name .. ": " .. tostring(failure)
 				end
 			else
 				failures[#failures + 1] = name .. ": " .. tostring(result)
@@ -684,12 +682,25 @@ bcn.start({
 		if stopped then
 			return
 		end
-		local list, list_json = bcn.native(".config", "agents")
+		local ok_agents, list, list_json = pcall(bcn.native, ".config", "agents")
+		if not ok_agents then
+			bcn.record_fatal("config", list)
+			error(list, 0)
+		end
 		apply(list, list_json)
 		if db_enabled then
-			reminder_addr = bcn.newservice("reminder")
+			local ok_rem, addr = pcall(bcn.newservice, "reminder")
+			if not ok_rem then
+				bcn.record_fatal("reminder", addr)
+				error(addr, 0)
+			end
+			reminder_addr = addr
 		end
-		local sl_cfg = bcn.native(".config", "starlink")
+		local ok_sl, sl_cfg = pcall(bcn.native, ".config", "starlink")
+		if not ok_sl then
+			bcn.record_fatal("config", sl_cfg)
+			error(sl_cfg, 0)
+		end
 		if sl_cfg ~= nil then
 			start_starlink(sl_cfg)
 		end

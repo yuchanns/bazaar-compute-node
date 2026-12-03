@@ -202,8 +202,8 @@ func TestFailedAgentDoesNotStopOthers(t *testing.T) {
 	}
 }
 
-// A service the node cannot run without that does not start stops the node: Run
-// returns instead of leaving a process with nothing running.
+// A required component that fails to start stops the node and reports the
+// specific component and underlying cause wrapped with ErrNodeStopped.
 func TestRunReturnsWhenCoreServiceFails(t *testing.T) {
 	home := testHome(t)
 	h := newTestHarness()
@@ -215,11 +215,68 @@ func TestRunReturnsWhenCoreServiceFails(t *testing.T) {
 		if !errors.Is(err, ErrNodeStopped) {
 			t.Fatalf("Run = %v, want ErrNodeStopped", err)
 		}
+		if !strings.Contains(err.Error(), "plugins") || !strings.Contains(err.Error(), "dup") {
+			t.Fatalf("Run error = %v, want specific component (plugins) and cause (dup)", err)
+		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("Run kept running after a core service failed to start")
 	}
 	if err := n.Close(); err != nil {
 		t.Fatalf("Close after ErrNodeStopped = %v, want nil", err)
+	}
+}
+
+// Node.Apply hot-reloading a plugin whose old Close() hangs must force-retire the
+// old instance after the quit deadline and start the replacement.
+func TestHotReloadForcesQuitOfHungOldPlugin(t *testing.T) {
+	home := testHome(t)
+	ch := newBCCTestChannel("hot-reload-bot")
+	h := newTestHarness()
+	unblock := make(chan struct{})
+	entered := make(chan struct{}, 1)
+
+	oldPlugin := h.plugin("reload-rt").(*GoPlugin)
+	oldPlugin.Revision = "v1"
+	origNew := oldPlugin.New
+	oldPlugin.New = func(ctx context.Context, inst Instance, peer Peer) (Handler, error) {
+		handler, err := origNew(ctx, inst, peer)
+		return &closePanicHandler{Handler: handler, panicClose: func() {
+			entered <- struct{}{}
+			<-unblock
+		}}, err
+	}
+
+	_, data := isolationAgent(t, home, "HotReload", "[[agents.channel]]\nkind=\"reload-ch\"\n[[agents.harness]]\nkind=\"reload-rt\"\n")
+	n, done := runIsolationNode(t, home, data, ch.plugin("reload-ch"), oldPlugin)
+	t.Cleanup(func() { close(unblock) })
+	waitForTimeout(t, 5*time.Second, func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return h.startCount >= 1
+	})
+
+	newPlugin := h.plugin("reload-rt").(*GoPlugin)
+	newPlugin.Revision = "v2"
+	if err := n.Apply(t.Context(), ch.plugin("reload-ch"), newPlugin); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("hot reload did not enter old Close()")
+	}
+	waitForTimeout(t, 8*time.Second, func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return h.startCount >= 2
+	})
+	if !supervising(n) {
+		t.Fatal("supervisor stopped during hot reload")
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("Run returned: %v", err)
+	default:
 	}
 }
 

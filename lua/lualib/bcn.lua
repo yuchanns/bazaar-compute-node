@@ -4,6 +4,7 @@ require "spacenet.manager"
 local newqueue = require "spacenet.queue"
 local core = require "bcn.core"
 local audit_core = require "bcn.audit.core"
+local lifecycle_ok, lifecycle_core = pcall(require, "bcn.lifecycle")
 
 -- SpaceNet's TIMEOUT command takes signed int32 centiseconds (10ms ticks).
 -- Reserve 1 tick for upward partial-tick rounding so positive delays never fire early.
@@ -52,6 +53,29 @@ local error_mt = {
 		return e.message
 	end,
 }
+
+-- bcn.launch_native launches a native Go service, returning (handle) on success
+-- or (nil, err_message) on failure so the underlying Go Init error is preserved.
+function bcn.launch_native(name, param)
+	if lifecycle_ok then
+		return lifecycle_core.launch(name, param)
+	end
+	local addr = spacenet.launch(name, param)
+	if addr == nil then
+		return nil, "launch failed"
+	end
+	return addr
+end
+
+-- bcn.record_fatal records the specific component and underlying error that caused
+-- node startup to abort so Node.Run returns it wrapped with ErrNodeStopped.
+function bcn.record_fatal(component, err)
+	local msg = tostring(err)
+	if lifecycle_ok then
+		return lifecycle_core.record(component, msg)
+	end
+	return component .. ": " .. msg
+end
 
 -- bcn.error raises a structured error table (level 0, without Lua file:line prefixing)
 -- so callers read e.code / e.message directly instead of parsing error strings.
