@@ -80,7 +80,7 @@ func TestTextAndPathPrimitives(t *testing.T) {
 		if err := s.Globals().SetString("ch", v); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.DoString(`assert(bcn.text.is_blank(ch) and bcn.text.trim(ch.."x"..ch) == "x")`); err != nil {
+		if _, err := s.DoString(`assert(bcn.text.is_blank(ch) and bcn.text.trim(ch.."x"..ch) == "x" and bcn.text.first_non_space(ch) == nil and bcn.text.first_non_space(ch.."x") == #ch + 1 and bcn.text.is_space_at(ch.."x", 1) and not bcn.text.is_space_at(ch.."x", #ch + 1))`); err != nil {
 			t.Fatalf("whitespace U+%04X: %v", r, err)
 		}
 	}
@@ -92,7 +92,7 @@ func TestTextAndPathPrimitives(t *testing.T) {
 		if err := s.Globals().SetString("ns", v); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.DoString(`assert(not bcn.text.is_blank(ns) and bcn.text.trim(" "..ns.."\n") == ns)`); err != nil {
+		if _, err := s.DoString(`assert(not bcn.text.is_blank(ns) and bcn.text.trim(" "..ns.."\n") == ns and bcn.text.first_non_space(" "..ns) == 2 and not bcn.text.is_space_at(ns, 1))`); err != nil {
 			t.Fatalf("non-space %q: %v", ns, err)
 		}
 	}
@@ -103,6 +103,12 @@ func TestTextAndPathPrimitives(t *testing.T) {
 	_ = s.Globals().SetString("want_clean", wantClean)
 
 	script := `
+assert(bcn.text.first_non_space("") == nil and bcn.text.first_non_space("abc", 1) == 1 and bcn.text.first_non_space("abc", 4) == nil)
+assert(bcn.text.first_non_space("~~~\u{3000} ", 4) == nil and bcn.text.first_non_space("~~~\u{3000}x", 4) == 7)
+assert(bcn.text.first_non_space("  x", 0) == 3 and bcn.text.first_non_space("  x", -5) == 3)
+assert(not bcn.text.is_space_at(" ", 0) and not bcn.text.is_space_at(" ", 2) and not bcn.text.is_space_at("", 1))
+assert(not bcn.text.is_space_at("\u{3000}", 2))
+assert(not pcall(bcn.text.first_non_space, "a", "bad") and not pcall(bcn.text.is_space_at, "a", "bad"))
 assert(bcn.text.replace("a.b%1%0\0", "%1", "$") == "a.b$%0\0")
 assert(bcn.text.replace("aaa", "aa", "b") == "ba")
 assert(bcn.text.replace("abc", "", "X") == "abc")
