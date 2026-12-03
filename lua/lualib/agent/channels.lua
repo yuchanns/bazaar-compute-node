@@ -268,6 +268,7 @@ function Channels:connect(entry)
 		provider_util.stop_instance(id)
 		error(err, 0)
 	end
+	connection.priority = entry.priority
 	self.connections[entry.key] = connection
 	self:flush_buffered(connection)
 end

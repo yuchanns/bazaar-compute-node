@@ -499,23 +499,25 @@ bcn.start({
 		assert(rt.runtimes["hang-lua-rt:0"] ~= nil and started_keys["hang-lua-rt:0"] == 1,
 			"hang-lua-rt did not recover or fire on_started")
 
-		-- 4. In-flight config oscillation: A -> B -> A must clear stale want=B and keep A;
-		-- A -> B -> remove (while retiring) must not resurrect B via false-or-want.
-		local slow = channels_mod.new(info, function() return nil end)
+		-- 4. In-flight config oscillation: A -> B -> A must clear stale want=B and keep A,
+		-- and an in-flight priority reorder must propagate to the connected provider.
+		local slow = channels_mod.new({ id = "probe-agent-osc", name = "ProbeOsc", mode = "session", workspace = "/tmp/probe-osc" }, function() return nil end)
 		local done_osc = false
 		bcn.fork(function()
 			slow:apply({ { kind = "slow-ch", tag = "A" } })
 			done_osc = true
 		end)
 		bcn.sleep(20)
-		-- While A is connecting: switch to B, then back to A.
+		-- While A is connecting: switch to B, then back to A behind healthy-ch (priority 1).
 		slow:apply({ { kind = "slow-ch", tag = "B" } })
-		slow:apply({ { kind = "slow-ch", tag = "A" } })
+		slow:apply({ { kind = "healthy-ch" }, { kind = "slow-ch", tag = "A" } })
 		deadline = bcn.monotonic_ms() + 2000
 		while not done_osc and bcn.monotonic_ms() < deadline do bcn.sleep(20) end
 		assert(done_osc, "A->B->A apply did not finish")
 		assert(slow.connections["slow-ch:0"] ~= nil and slow.connections["slow-ch:0"].options.tag == "A",
 			"A->B->A did not keep A")
+		assert(slow.connections["slow-ch:0"].priority == 1,
+			"in-flight priority reorder did not propagate: got " .. tostring(slow.connections["slow-ch:0"].priority))
 
 		-- Remove while connecting (and after switching want to B -> false):
 		local slow2 = channels_mod.new({ id = "probe-agent-2", name = "Probe2", mode = "session", workspace = "/tmp/probe2" }, function() return nil end)

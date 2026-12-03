@@ -203,6 +203,7 @@ function Runtimes:connect(entry)
 		provider_util.stop_instance(id)
 		error(err, 0)
 	end
+	runtime.priority = entry.priority
 	self.runtimes[entry.key] = runtime
 	return runtime
 end
