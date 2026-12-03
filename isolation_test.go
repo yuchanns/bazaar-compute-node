@@ -558,9 +558,55 @@ bcn.start({
 		assert(rt2.runtimes["healthy-rt:0"] == nil and rt2.retries["healthy-rt:0"] == nil,
 			"removed harness was resurrected after failed reopen cleanup")
 
+		-- 6. A->B->A where A is restored while retire(A) yields must reconnect A, not stale B.
+		local ch_rev = channels_mod.new({ id = "probe-rev", name = "Rev", mode = "session", workspace = "/tmp/rev" }, function() return nil end)
+		local orig_stop2 = provider.stop_instance
+		local rev_done = false
+		local retire_yielded = false
+		provider.stop_instance = function(id)
+			if id == ch_rev:instance("slow-ch:0") and not retire_yielded then
+				retire_yielded = true
+				bcn.sleep(60)
+			end
+			orig_stop2(id)
+		end
+		bcn.fork(function()
+			ch_rev:apply({ { kind = "slow-ch", tag = "A" } })
+			rev_done = true
+		end)
+		bcn.sleep(20)
+		-- While A is connecting, switch to B.
+		ch_rev:apply({ { kind = "slow-ch", tag = "B" } })
+		-- Wait until A connects and enters retire(A) (yielding inside stop_instance), then restore A.
+		deadline = bcn.monotonic_ms() + 2000
+		while not retire_yielded and bcn.monotonic_ms() < deadline do bcn.sleep(10) end
+		assert(retire_yielded, "retire(A) did not run")
+		ch_rev:apply({ { kind = "slow-ch", tag = "A" } })
+		deadline = bcn.monotonic_ms() + 2000
+		while not rev_done and bcn.monotonic_ms() < deadline do bcn.sleep(20) end
+		provider.stop_instance = orig_stop2
+		assert(rev_done, "A->B->retire->A did not finish")
+		assert(ch_rev.connections["slow-ch:0"] ~= nil and ch_rev.connections["slow-ch:0"].options.tag == "A",
+			"A restored during retire(A) started stale option: " .. tostring(ch_rev.connections["slow-ch:0"] and ch_rev.connections["slow-ch:0"].options.tag))
+
+		-- 7. Channels:stop() while an instance is connecting must stop/kill it before returning,
+		-- leaving no orphan in .plugins.
+		local ch_stop = channels_mod.new({ id = "probe-stop", name = "Stop", mode = "session", workspace = "/tmp/stop" }, function() return nil end)
+		bcn.fork(function()
+			ch_stop:apply({ { kind = "slow-ch", tag = "Z" } })
+		end)
+		bcn.sleep(15)
+		ch_stop:stop()
+		-- If the connecting instance were orphaned in .plugins, starting the same id would fail.
+		local orphan_id = ch_stop:instance("slow-ch:0")
+		local addr_check = bcn.native(".plugins", "start", orphan_id, "slow-ch", "probe-stop", "/tmp/stop")
+		assert(addr_check ~= nil, "expected no orphaned plugin instance after stop()")
+		provider.stop_instance(orphan_id)
+
 		ch:stop()
 		rt:stop()
 		rt2:stop()
+		ch_rev:stop()
 		slow:stop()
 		slow2:stop()
 		provider.retry_delay = orig_delay
@@ -709,12 +755,13 @@ end)
 	}
 }
 
-// A harness that fails its initial start and recovers on retry must still run
-// on_started/recover so unread messages that arrived while it was down are processed.
+// A harness that fails its initial start and recovers on retry—as well as one that
+// crashes after startup recovery has already run—must rescan and wake unread messages
+// that arrived while no harness was available.
 func TestRecoveredHarnessWakesPendingUnread(t *testing.T) {
 	ch := newBCCTestChannel("bot-recover")
 	h := newTestHarness()
-	var startAttempts atomic.Int64
+	var startAttempts, inspectCalls atomic.Int64
 	flaky := &GoPlugin{Name: "flaky-rt", Kind: KindHarness, Revision: "1", New: func(ctx context.Context, inst Instance, peer Peer) (Handler, error) {
 		inner, err := h.plugin("flaky-rt").(*GoPlugin).New(ctx, inst, peer)
 		if err != nil {
@@ -724,10 +771,13 @@ func TestRecoveredHarnessWakesPendingUnread(t *testing.T) {
 			if cmd == "start" && startAttempts.Add(1) == 1 {
 				return nil, errors.New("transient harness startup error")
 			}
+			if cmd == "inspect" && inspectCalls.Add(1) == 1 {
+				panic("injected post-startup outage")
+			}
 			return inner.Call(ctx, cmd, args)
 		}}, nil
 	}}
-	socket, _, _, _ := startNodeDB(t, &memory{},
+	socket, node, _, _ := startNodeDB(t, &memory{},
 		WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
 		WithPlugin(ch.plugin("ok-ch"), flaky),
 	)
@@ -745,23 +795,46 @@ func TestRecoveredHarnessWakesPendingUnread(t *testing.T) {
 	}
 	waitForTimeout(t, 5*time.Second, ch.ready)
 	now := time.Now().UnixMilli()
-	// Deliver an approved inbound message while no harness is running yet.
+	// Phase 1: Deliver an approved inbound message while initial harness start has failed.
 	ch.bring(t, map[string]any{
 		"id": uuid.NewV7().String(), "provider_message_id": "p-recover-1",
 		"channel_session_id": "dm-erin", "thread_id": "dm-erin",
 		"target":              map[string]any{"kind": "dm", "thread_id": "dm:erin"},
 		"target_presentation": map[string]any{"handle": "erin", "display_name": "Erin"},
 		"sender":              map[string]any{"id": "erin", "name": "erin", "kind": "human"},
-		"body":                "wake up after recovery",
+		"body":                "wake up after startup recovery",
 		"occurred_at_ms":      now, "received_at_ms": now,
 		"notifies_runtime": true,
 		"metadata":         map[string]any{"review": "approved"},
 	})
-	// Once flaky-rt recovers ~1s later, on_started -> actor_loop:recover() must wake
-	// and execute the queued turn.
+	// Once flaky-rt recovers ~1s later, on_started -> actor_loop:recover() wakes turn 1
+	// and marks the default scope as recovered.
 	waitForTimeout(t, 10*time.Second, func() bool {
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		return h.startCount >= 1 && len(h.turns) >= 1
+	})
+	// Phase 2: Crash the sole harness AFTER startup recovery completed, then send a
+	// second message during the ~1s outage before the retry restarts it.
+	agentID := agentIDFor(t, socket)
+	_, _ = node.sn.Call(t.Context(), ".agent."+agentID, "inspect_harnesses", int64(5000))
+	waitForTimeout(t, 5*time.Second, func() bool { return inspectCalls.Load() >= 1 })
+	now2 := time.Now().UnixMilli()
+	ch.bring(t, map[string]any{
+		"id": uuid.NewV7().String(), "provider_message_id": "p-recover-2",
+		"channel_session_id": "dm-bob", "thread_id": "dm-bob",
+		"target":              map[string]any{"kind": "dm", "thread_id": "dm:bob"},
+		"target_presentation": map[string]any{"handle": "bob", "display_name": "Bob"},
+		"sender":              map[string]any{"id": "bob", "name": "bob", "kind": "human"},
+		"body":                "wake up after runtime crash",
+		"occurred_at_ms":      now2, "received_at_ms": now2,
+		"notifies_runtime": true,
+		"metadata":         map[string]any{"review": "approved"},
+	})
+	// The retry must rescan unread messages even though recovered_scopes was already set.
+	waitForTimeout(t, 10*time.Second, func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return h.startCount >= 2 && len(h.turns) >= 2
 	})
 }

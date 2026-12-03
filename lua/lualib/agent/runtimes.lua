@@ -117,11 +117,11 @@ function Runtimes:attempt(retry)
 		if ok then
 			self:retire(result, self.on_retire)
 		end
-		if retry.want ~= nil then
-			want = retry.want
-		end
+		-- Revalidate against self.configured after retire yields so updates like A->B->A
+		-- during cleanup never start a stale entry.
+		want = provider_util.configured_entry(self.configured, entry.key)
 		retry.want = nil
-		if want == false or self.stopped then
+		if want == nil or self.stopped then
 			retry.connecting = false
 			self.retries[entry.key] = nil
 			return
@@ -266,25 +266,27 @@ function Runtimes:plugin(id, address, on_replaced)
 				return true
 			end
 			if not ok then
+				local key = runtime.key
 				local retry = { entry = runtime_entry(runtime), connecting = true }
 				runtime.state = "stopped"
 				runtime.address = nil
-				self.runtimes[runtime.key] = nil
+				self.runtimes[key] = nil
 				self.addresses[handle(address)] = nil
-				self.retries[runtime.key] = retry
+				self.retries[key] = retry
 				provider_util.stop_instance(id)
-				local want = retry.want
 				retry.want = nil
 				retry.connecting = false
-				if want ~= nil then
-					if want == false or self.stopped then
-						self.retries[runtime.key] = nil
-						return true
-					end
-					retry.entry, retry.delay = want, nil
+				local current = provider_util.configured_entry(self.configured, key)
+				if current == nil or self.stopped then
+					self.retries[key] = nil
+					return true
+				end
+				if not same(current.options, retry.entry.options) then
+					retry.entry, retry.delay = current, nil
 					self:attempt(retry)
 					return true
 				end
+				retry.entry.priority = current.priority
 				self:retry_later(retry, err)
 				return true
 			end
@@ -302,15 +304,16 @@ end
 
 function Runtimes:stop(on_retire)
 	self.stopped = true
+	local connecting = {}
 	for key, retry in pairs(self.retries) do
+		if retry.timer ~= nil then
+			retry.timer()
+		end
 		if retry.connecting then
 			retry.want = false
-		else
-			if retry.timer ~= nil then
-				retry.timer()
-			end
-			self.retries[key] = nil
+			connecting[#connecting + 1] = key
 		end
+		self.retries[key] = nil
 	end
 	local list = {}
 	for _, runtime in pairs(self.runtimes) do
@@ -318,6 +321,9 @@ function Runtimes:stop(on_retire)
 	end
 	for _, runtime in ipairs(list) do
 		self:retire(runtime, on_retire)
+	end
+	for i = 1, #connecting do
+		provider_util.stop_instance(self:instance(connecting[i]))
 	end
 end
 

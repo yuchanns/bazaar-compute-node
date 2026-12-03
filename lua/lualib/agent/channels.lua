@@ -120,7 +120,7 @@ end
 -- changes apply in place. A provider that cannot connect fails alone and is
 -- retried until it connects or leaves the configuration; apply returns why each one
 -- that could not connect now failed.
-function Channels:apply(providers)
+function Channels:apply(providers, on_connected)
 	local wanted, positions, ordered = {}, {}, table.create(#providers)
 	for priority, provider in ipairs(providers) do
 		local position = positions[provider.kind] or 0
@@ -131,6 +131,9 @@ function Channels:apply(providers)
 		ordered[priority] = entry
 	end
 	self.configured = ordered
+	if on_connected ~= nil then
+		self.on_connected = on_connected
+	end
 	for key, connection in pairs(self.connections) do
 		local entry = wanted[key]
 		if entry == nil or not same(entry.options, connection.options) then
@@ -190,11 +193,11 @@ function Channels:attempt(retry)
 		if connection ~= nil then
 			self:retire(connection)
 		end
-		if retry.want ~= nil then
-			want = retry.want
-		end
+		-- Revalidate against self.configured after retire yields so updates like A->B->A
+		-- during cleanup never start a stale entry.
+		want = provider_util.configured_entry(self.configured, entry.key)
 		retry.want = nil
-		if want == false or self.stopped then
+		if want == nil or self.stopped then
 			retry.connecting = false
 			self.retries[entry.key] = nil
 			return
@@ -205,6 +208,12 @@ function Channels:attempt(retry)
 	retry.connecting = false
 	if ok then
 		self.retries[entry.key] = nil
+		if self.on_connected ~= nil then
+			local cb_ok, cb_err = pcall(self.on_connected, self.connections[entry.key])
+			if not cb_ok then
+				bcn.log.error("agent %s channel %s connected but could not resume: %s", self.agent.id, entry.key, tostring(cb_err))
+			end
+		end
 		return
 	end
 	self:retry_later(retry, err)
@@ -329,29 +338,37 @@ function Channels:plugin(id, address)
 				return
 			end
 			if not ok then
+				local key = connection.key
 				local retry = { entry = connection_entry(connection), connecting = true }
 				connection.state = "stopped"
 				connection.buffered = nil
-				self.connections[connection.key] = nil
+				self.connections[key] = nil
 				self.addresses[handle(address)] = nil
-				self.retries[connection.key] = retry
+				self.retries[key] = retry
 				provider_util.stop_instance(id)
-				local want = retry.want
 				retry.want = nil
 				retry.connecting = false
-				if want ~= nil then
-					if want == false or self.stopped then
-						self.retries[connection.key] = nil
-						return
-					end
-					retry.entry, retry.delay = want, nil
+				local current = provider_util.configured_entry(self.configured, key)
+				if current == nil or self.stopped then
+					self.retries[key] = nil
+					return
+				end
+				if not same(current.options, retry.entry.options) then
+					retry.entry, retry.delay = current, nil
 					self:attempt(retry)
 					return
 				end
+				retry.entry.priority = current.priority
 				self:retry_later(retry, err)
 				return
 			end
 			self:flush_buffered(connection)
+			if self.on_connected ~= nil then
+				local cb_ok, cb_err = pcall(self.on_connected, connection)
+				if not cb_ok then
+					bcn.log.error("agent %s channel %s reopened but could not resume: %s", self.agent.id, connection.key, tostring(cb_err))
+				end
+			end
 			return
 		end
 	end
@@ -359,18 +376,22 @@ end
 
 function Channels:stop()
 	self.stopped = true
+	local connecting = {}
 	for key, retry in pairs(self.retries) do
+		if retry.timer ~= nil then
+			retry.timer()
+		end
 		if retry.connecting then
 			retry.want = false
-		else
-			if retry.timer ~= nil then
-				retry.timer()
-			end
-			self.retries[key] = nil
+			connecting[#connecting + 1] = key
 		end
+		self.retries[key] = nil
 	end
 	for _, connection in pairs(self.connections) do
 		self:retire(connection)
+	end
+	for i = 1, #connecting do
+		provider_util.stop_instance(self:instance(connecting[i]))
 	end
 end
 

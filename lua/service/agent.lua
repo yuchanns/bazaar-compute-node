@@ -247,7 +247,11 @@ bcn.start({
 		end
 		-- a channel or harness that cannot start now fails alone and keeps being
 		-- retried; configure reports why to the caller without failing the agent
-		local failures = agent:apply(values.channel or {})
+		local failures = agent:apply(values.channel or {}, function()
+			bcn.fork(function()
+				actor_loop:recover()
+			end)
+		end)
 		if agent.stopped then
 			return failures
 		end

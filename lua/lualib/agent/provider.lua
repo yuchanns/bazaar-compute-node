@@ -47,6 +47,16 @@ function provider.remaining_ms(deadline)
 	return left
 end
 
+-- configured_entry returns the configured entry matching key from list, or nil.
+function provider.configured_entry(list, key)
+	for i = 1, #list do
+		if list[i].key == key then
+			return list[i]
+		end
+	end
+	return nil
+end
+
 -- stop_instance asks .plugins to stop id gracefully, falling back to force-killing
 -- it if the instance does not exit within STOP_TIMEOUT_MS.
 function provider.stop_instance(id)
