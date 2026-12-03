@@ -22,6 +22,7 @@ func textFields() map[string]any {
 		"is_blank":        moelua.GoFunc1(textIsBlank),
 		"first_non_space": moelua.GoFunc1(textFirstNonSpace),
 		"is_space_at":     moelua.GoFunc1(textIsSpaceAt),
+		"last_space_end":  moelua.GoFunc1(textLastSpaceEnd),
 		"replace":         moelua.GoFunc1(textReplace),
 		"splitlines":      moelua.GoFunc1(textSplitLines),
 	}
@@ -85,6 +86,49 @@ func textIsSpaceAt(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	}
 	r, _ := utf8.DecodeRuneInString(text[pos-1:])
 	return moelua.Bool(isTextSpace(r)), nil
+}
+
+func textLastSpaceEnd(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
+	text, err := ArgString(s, args, 0)
+	if err != nil {
+		return moelua.Nil(), err
+	}
+	start := 0
+	if iArg := Arg(args, 1); !iArg.IsNil() {
+		pos, err := ArgInt(args, 1)
+		if err != nil {
+			return moelua.Nil(), err
+		}
+		if pos > int64(len(text)) {
+			return moelua.Nil(), nil
+		}
+		if pos > 1 {
+			start = int(pos - 1)
+		}
+	}
+	end := len(text)
+	if jArg := Arg(args, 2); !jArg.IsNil() {
+		pos, err := ArgInt(args, 2)
+		if err != nil {
+			return moelua.Nil(), err
+		}
+		if pos < 1 {
+			return moelua.Nil(), nil
+		}
+		if pos < int64(end) {
+			end = int(pos)
+		}
+	}
+	if start >= end {
+		return moelua.Nil(), nil
+	}
+	sub := text[start:end]
+	idx := strings.LastIndexFunc(sub, isTextSpace)
+	if idx < 0 {
+		return moelua.Nil(), nil
+	}
+	_, size := utf8.DecodeRuneInString(sub[idx:])
+	return moelua.Int(int64(start + idx + size + 1)), nil
 }
 
 func textReplace(s *moelua.State, args []moelua.Value) (moelua.Value, error) {

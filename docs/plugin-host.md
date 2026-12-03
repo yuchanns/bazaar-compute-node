@@ -30,6 +30,7 @@ local trimmed = bcn.text.trim(" \u{3000}hello\t")
 local blank = bcn.text.is_blank("\t\u{00a0}\r\n")
 local first = bcn.text.first_non_space("\u{3000}- item", 1) -- 4 (1-based byte index)
 local at_space = bcn.text.is_space_at("-\u{00a0}item", 2) -- true
+local last_end = bcn.text.last_space_end("ab\u{3000}cd", 1, 7) -- 6 (1-based byte after space)
 local replaced = bcn.text.replace("a%1b", "%1", "$")
 local lines = bcn.text.splitlines("a\r\nb\n")
 local full = bcn.path.join(workspace, ".agents", "AGENTS.md")
@@ -45,10 +46,11 @@ raise Lua errors. `bcn.yaml.decode` parses a single YAML document into Lua table
 `bcn.json.is_array(v)` matches `bcn.json.encode`'s array rule (array-marked table or
 non-empty `1..n` sequence); `bcn.json.strip_nulls(v)` removes `nil`/`bcn.json.null` object
 fields and compacts arrays copy-on-write (depth limit 64).
-`bcn.text.{trim, is_blank, first_non_space, is_space_at}` match all 29 Unicode/Python
+`bcn.text.{trim, is_blank, first_non_space, is_space_at, last_space_end}` match all 29 Unicode/Python
 whitespace codepoints without altering invalid UTF-8 bytes (`first_non_space(s [, pos])`
 returns the 1-based byte index at or after `pos` or `nil`; `is_space_at(s, pos)` checks the
-single rune at 1-based byte `pos`); `bcn.text.replace` performs literal replacement (returning
+single rune at 1-based byte `pos`; `last_space_end(s [, i [, j]])` returns the 1-based byte
+index immediately after the last whitespace rune within `[i, j]`, or `nil`); `bcn.text.replace` performs literal replacement (returning
 input unchanged when `old == ""`); `bcn.text.splitlines` splits Unicode line breaks
 (excluding `U+001F`) into an array-marked list.
 `bcn.path.{join, clean, base, dir, ext}` wrap host-platform `filepath`;
