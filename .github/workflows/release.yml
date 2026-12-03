@@ -130,12 +130,82 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v8
         if: startsWith(inputs.module, 'cmd/')
         with:
           pattern: dist-*
           path: dist
           merge-multiple: true
+      - id: changelog
+        name: Update CHANGELOG for stable release
+        if: needs.prepare.outputs.prerelease == 'false'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          MODULE: ${{ inputs.module }}
+          VERSION: ${{ inputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          BRANCH: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          SOURCE_SHA: ${{ github.sha }}
+        with:
+          script: |
+            const fs = require('fs');
+            const findPrev = async (match) => {
+              const out = await exec.getExecOutput(
+                'git',
+                ['describe', '--tags', '--abbrev=0', '--match', match, '--exclude', '*-*', '--exclude', '*rc*', process.env.SOURCE_SHA],
+                {ignoreReturnCode: true, silent: true},
+              );
+              return out.exitCode === 0 ? out.stdout.trim() : '';
+            };
+            const previousTag = process.env.MODULE === 'sdk'
+              ? await findPrev('v*')
+              : (await findPrev(process.env.MODULE + '/v*')) || (await findPrev('v*'));
+            const generated = await github.rest.repos.generateReleaseNotes({
+              ...context.repo,
+              tag_name: process.env.TAG,
+              target_commitish: process.env.SOURCE_SHA,
+              ...(previousTag ? {previous_tag_name: previousTag} : {}),
+            });
+            const notes = generated.data.body.trim();
+            core.setOutput('notes', notes);
+            const changelog = fs.readFileSync('CHANGELOG.md', 'utf8');
+            if (changelog.includes('## ' + process.env.VERSION + ' - ')) {
+              core.setOutput('oid', process.env.SOURCE_SHA);
+              return;
+            }
+            if (process.env.REF_TYPE !== 'branch') {
+              throw new Error('Stable releases must run from a branch to update CHANGELOG.md');
+            }
+            const index = changelog.indexOf('\n## ');
+            if (index < 0) {
+              throw new Error('CHANGELOG.md does not contain a release section');
+            }
+            const section = '## ' + process.env.VERSION + ' - ' + new Date().toISOString().slice(0, 10);
+            const updated = changelog.slice(0, index + 1) + section + '\n\n' + notes + '\n\n' + changelog.slice(index + 1);
+            const result = await github.graphql(
+              'mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid signature { isValid wasSignedByGitHub } } } }',
+              {
+                input: {
+                  branch: {
+                    repositoryNameWithOwner: context.repo.owner + '/' + context.repo.repo,
+                    branchName: process.env.BRANCH,
+                  },
+                  expectedHeadOid: process.env.SOURCE_SHA,
+                  message: {headline: 'Release ' + process.env.TAG},
+                  fileChanges: {
+                    additions: [{path: 'CHANGELOG.md', contents: Buffer.from(updated, 'utf8').toString('base64')}],
+                  },
+                },
+              },
+            );
+            const commit = result.createCommitOnBranch.commit;
+            if (!commit.signature?.isValid || !commit.signature.wasSignedByGitHub) {
+              throw new Error('Release commit was not signed and verified by GitHub');
+            }
+            core.setOutput('oid', commit.oid);
       - name: Tag and release
         shell: bash
         env:
@@ -143,13 +213,15 @@ jobs:
           TAG: ${{ needs.prepare.outputs.tag }}
           PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
           MODULE: ${{ inputs.module }}
+          OID: ${{ steps.changelog.outputs.oid || github.sha }}
+          NOTES: ${{ steps.changelog.outputs.notes }}
         run: |
           repo_id=$(gh api graphql -f owner="${GITHUB_REPOSITORY%/*}" -f name="${GITHUB_REPOSITORY#*/}" \
             -f query='query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { id } }' \
             --jq .data.repository.id)
-          gh api graphql -f repo="$repo_id" -f ref="refs/tags/$TAG" -f oid="$GITHUB_SHA" \
+          gh api graphql -f repo="$repo_id" -f ref="refs/tags/$TAG" -f oid="$OID" \
             -f query='mutation($repo: ID!, $ref: String!, $oid: GitObjectID!) { createRef(input: {repositoryId: $repo, name: $ref, oid: $oid}) { ref { name } } }'
-          flags=(--title "$TAG" --notes "" --verify-tag)
+          flags=(--title "$TAG" --notes "$NOTES" --verify-tag)
           [ "$PRERELEASE" = true ] && flags+=(--prerelease)
           if [[ "$MODULE" != cmd/* ]]; then
             gh release create "$TAG" "${flags[@]}"
