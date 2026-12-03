@@ -50,7 +50,7 @@ var (
 	weeklyRE   = regexp.MustCompile(`^weekly:([a-z]+(?:,[a-z]+)*)@([0-9]{2}):([0-9]{2})$`)
 )
 
-// Python weekday numbering (Mon=0..Sun=6) for exact 0.3 canonical ordering.
+// ISO-style weekday numbering (Mon=0..Sun=6) for canonical weekday ordering.
 var weekdayNumbers = map[string]int{
 	"mon": 0,
 	"tue": 1,
@@ -76,7 +76,7 @@ type Duration struct {
 	Canonical    string
 }
 
-// Recurrence is a parsed 0.3 repeat rule (every / daily / weekly).
+// Recurrence is a parsed repeat rule (every / daily / weekly).
 type Recurrence struct {
 	Kind       RecurrenceKind
 	Canonical  string
@@ -116,7 +116,7 @@ func (r Recurrence) NextAfter(scheduledForMs int64, timezoneName string) (int64,
 	return r.FirstAfter(scheduledForMs, timezoneName)
 }
 
-// ParseDuration parses <positive-int><m|h|d> matching 0.3's parse_duration.
+// ParseDuration parses a positive duration string of the form <positive-int><m|h|d>.
 func ParseDuration(value string) (Duration, error) {
 	m := durationRE.FindStringSubmatch(value)
 	if m == nil {
@@ -255,7 +255,7 @@ func ParseFireAt(value string) (int64, error) {
 	return 0, errCoded("REMINDER_TIME_REQUIRED", "fire_at must be an ISO-8601 timestamp with an offset")
 }
 
-// FormatUTCTimestamp formats epoch milliseconds as YYYY-MM-DDTHH:MM:SS.mmmZ matching 0.3.
+// FormatUTCTimestamp formats epoch milliseconds as YYYY-MM-DDTHH:MM:SS.mmmZ.
 func FormatUTCTimestamp(timestampMs int64) string {
 	return time.UnixMilli(timestampMs).UTC().Format("2006-01-02T15:04:05.000Z")
 }
@@ -360,8 +360,7 @@ func ValidateTitle(value string) error {
 	return nil
 }
 
-// RenderFireBody formats the system message body written when a reminder fires,
-// matching 0.3's render_reminder_fire_body.
+// RenderFireBody formats the system message body written when a reminder fires.
 func RenderFireBody(reminderID, title string, repeatRule *string, target string, nextFireAtMs *int64) (string, error) {
 	if reminderID == "" {
 		return "", errCoded("INVALID_COMMAND", "reminder_id must be a non-empty string")
@@ -426,8 +425,8 @@ func loadTimezone(value string) (*time.Location, error) {
 	if value == "" {
 		return nil, errCoded("REMINDER_TIMEZONE_INVALID", "timezone must be a non-empty IANA name")
 	}
-	// Go's time.LoadLocation special-cases "Local" (and rejects nothing for local paths
-	// on some platforms), whereas 0.3's ZoneInfo only accepts canonical IANA zone keys.
+	// Go's time.LoadLocation special-cases "Local" (and accepts relative paths on
+	// some platforms); only canonical IANA zone keys are valid here.
 	if value == "Local" || strings.HasPrefix(value, "/") || strings.Contains(value, "..") || strings.Contains(value, "\\") {
 		return nil, errCoded("REMINDER_TIMEZONE_INVALID", fmt.Sprintf("timezone is invalid: %s", value))
 	}
@@ -458,7 +457,7 @@ func nextCalendarSlot(rec Recurrence, timestampMs int64, loc *time.Location) (in
 	return 0, errCoded("REMINDER_TIME_REQUIRED", "calendar recurrence could not find a next slot")
 }
 
-// resolveLocalDatetime matches 0.3's _resolve_local_datetime:
+// resolveLocalDatetime resolves a wall-clock local time in loc:
 //   - Ambiguous fall-back times resolve to fold=0 (the earliest UTC instant matching wall clock).
 //   - Non-existent spring-forward gap times advance minute-by-minute until the first valid local minute.
 func resolveLocalDatetime(year int, month time.Month, day, hour, minute int, loc *time.Location) (time.Time, error) {

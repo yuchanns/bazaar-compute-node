@@ -93,9 +93,9 @@ func (s *service) stat(c caller, session int32, args []any) {
 }
 
 // download({url, headers, attachment_id, name, media_type, timeout_ms, connect_timeout_ms,
-// read_timeout_ms}) saves an inbound attachment where 0.3's materializer does:
-// attachments/<attachment_id><suffix> in the workspace, written aside and moved into
-// place once whole. It answers {relative_path, size_bytes, name, media_type}.
+// read_timeout_ms}) saves an inbound attachment to attachments/<attachment_id><suffix>
+// in the workspace, written aside and moved into place once whole. It answers
+// {relative_path, size_bytes, name, media_type}.
 func (s *service) download(c caller, session int32, args []any) {
 	opts := arg[table](args, 0)
 	url := field[string](opts, "url")
@@ -177,8 +177,8 @@ func suffix(name, mediaType string) string {
 	return lualib.MIMEExtension(mediaType)
 }
 
-// stage is 0.3's _stage: write r aside in destination's directory, then move it into
-// place once it is whole.
+// stage writes r to a temporary file in destination's directory, then atomically
+// moves it into place once complete.
 func stage(r io.Reader, destination string) (int64, error) {
 	if err := os.MkdirAll(filepath.Dir(destination), 0o700); err != nil {
 		return 0, err

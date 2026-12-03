@@ -128,8 +128,7 @@ func TestCalendarRecurrenceDST(t *testing.T) {
 	}
 
 	// 2. America/New_York fall-back fold on 2026-11-01 (02:00 EDT -> 01:00 EST).
-	// 01:30 occurs twice: 05:30Z (EDT, fold=0) and 06:30Z (EST, fold=1).
-	// 0.3 resolves fold=0 (05:30Z).
+	// 01:30 occurs twice: 05:30Z (EDT, fold=0) and 06:30Z (EST, fold=1); resolve fold=0.
 	beforeFold := time.Date(2026, 11, 1, 5, 0, 0, 0, time.UTC).UnixMilli() // 01:00 EDT
 	nextMs, err = NextRecurrenceMs(beforeFold, "daily@01:30", "America/New_York")
 	if err != nil {

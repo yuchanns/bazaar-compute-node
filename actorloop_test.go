@@ -1119,7 +1119,7 @@ func TestActorLoopIdleTimeoutAndBackgroundDeferral(t *testing.T) {
 	})
 
 	// Repeating the same notice text is a no-op, and a new session after idle expiry
-	// must NOT re-announce an already-consumed notice (matching 0.3 ActorLoop semantics).
+	// must NOT re-announce an already-consumed notice.
 	node.SetNotice("maintenance", "Actor-scoped maintenance notice.")
 	ch.bring(t, map[string]any{
 		"id": uuid.NewV7().String(), "provider_message_id": "i2", "channel_session_id": "dm-i", "thread_id": "dm-i",

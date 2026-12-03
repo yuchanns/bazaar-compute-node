@@ -1,8 +1,6 @@
 -- One agent's channels: the plugin instances its configuration names, the messages
 -- they bring in, and every send, DM address and approval routed back to the one that
--- speaks for a conversation. Translated from 0.3's agent channel_lifespan, loop.py's
--- receive and accept, routing.py, and collaboration's record_inbound and
--- answer_unreviewed.
+-- speaks for a conversation.
 local spacenet = require "spacenet"
 local bcn = require "bcn"
 local provider_util = require "agent.provider"
@@ -106,14 +104,14 @@ function Channels:single_thread_scope(thread)
 	return v
 end
 
--- local_id is routing.py's: an id of the provider's, scoped to this agent.
+-- local_id derives a provider ID scoped to this agent.
 function Channels:local_id(kind, id)
 	return bcn.uuid.v5(bcn.uuid.url, "bcn:" .. self.agent.id .. ":" .. kind .. ":" .. id)
 end
 
--- apply runs the channels providers names, as 0.3's registry: each provider is
--- <kind>:<position among its kind>; a changed one is replaced, a new order applies in
--- place.
+-- apply reconciles configured channel providers: each provider is keyed as
+-- <kind>:<position among its kind>; changed providers are replaced and order
+-- changes apply in place.
 function Channels:apply(providers)
 	local wanted, positions, ordered = {}, {}, table.create(#providers)
 	for priority, provider in ipairs(providers) do
@@ -379,7 +377,7 @@ function Channels:route(request)
 	return setmetatable({ connection = connection }, Route)
 end
 
--- send delivers request as 0.3's ChannelSender does, with policy when given.
+-- send delivers request through the shared sender retry policy when given.
 function Channels:send(request, policy, on_message)
 	return sender.send(self:route(request), request, policy, on_message)
 end

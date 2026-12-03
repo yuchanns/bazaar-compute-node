@@ -1,7 +1,6 @@
 -- One agent's harness runtimes: the plugin instances its configuration names,
 -- priority-ordered selection with monotonic ban cooldowns, in-place priority updates,
--- and graceful retirement. Translated from 0.3's agent harness_lifespan and loop.py's
--- Runtime / select.
+-- and graceful retirement.
 local bcn = require "bcn"
 local provider_util = require "agent.provider"
 
@@ -179,7 +178,7 @@ function Runtimes:stop(on_retire)
 	end
 end
 
--- select mirrors 0.3's AgentLoop.select: prefer the actor loop's bound runtime if still
+-- select picks the best runtime: prefer the actor loop's bound runtime if still
 -- running and not banned/excluded; otherwise pick the lowest-priority running unbanned
 -- candidate, or if all candidates are banned, the one whose ban expires soonest.
 function Runtimes:select(binding, exclude)

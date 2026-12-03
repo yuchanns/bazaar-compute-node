@@ -14,8 +14,7 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/lualib"
 )
 
-// v03_schema.sql is a live 0.3 database's schema, without its FTS5 shadow tables; the
-// postgres and mysql files are the same tables in those dialects.
+// Test schemas for SQLite (without FTS5 shadow tables), PostgreSQL, and MySQL.
 var (
 	//go:embed testdata/v03_schema.sql
 	v03SQLite string

@@ -10,8 +10,8 @@ import (
 	"testing"
 )
 
-func TestPipeNameFollows03(t *testing.T) {
-	// 0.3: uuid5(NAMESPACE_URL, str(path.resolve()).casefold()).hex
+func TestPipeName(t *testing.T) {
+	// Deterministic UUIDv5 of the resolved, case-folded home path.
 	want := `\\.\pipe\bcn-` + "a36a89ce6b4f5501a1bfaa3f8b22314b"
 	if got := pipeName("/no/such/home/.bcn"); got != want {
 		t.Fatalf("pipe %s, want %s", got, want)

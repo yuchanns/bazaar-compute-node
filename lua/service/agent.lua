@@ -34,7 +34,7 @@ local function rem_db(scope, name, ...)
 	return bcn.db.reminders[name](scope, ...)
 end
 
--- each thread's operations run in arrival order, as 0.3's per-thread locks keep them
+-- serialize each thread's operations in arrival order
 local function thread_queue(scope, thread)
 	return bcn.queue(scope_mod.scoped(scope_mod.key(scope), thread))
 end
@@ -323,7 +323,7 @@ bcn.start({
 			activity:observe(event_name, occurred_at_ms, a, b, c, d, e, f)
 		end
 	end,
-	-- activity returns this agent's 0.3 Activity snapshot
+	-- activity returns this agent's current activity snapshot
 	activity = function(include_quota)
 		if activity == nil then
 			return nil

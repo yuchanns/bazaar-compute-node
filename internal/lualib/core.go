@@ -122,7 +122,7 @@ func uuidV7(s *moelua.State, _ []moelua.Value) (moelua.Value, error) {
 	return s.TryString(uuid.NewV7().String())
 }
 
-// uuidV5 is uuid.v5(namespace, name), Python's uuid5.
+// uuidV5 implements uuid.v5(namespace, name) (RFC 9562 SHA-1 name-based UUID).
 func uuidV5(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	ns, err := ArgString(s, args, 0)
 	if err != nil {

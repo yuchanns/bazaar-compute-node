@@ -10,7 +10,7 @@ import (
 // Projection maps a canonical target to the form shown to readers.
 type Projection map[string]string
 
-// CheckResult is 0.3's MessageCheckResult.
+// CheckResult is the result of draining unread messages for one or more threads.
 type CheckResult struct {
 	Messages            []Message
 	SnapshotSeq         int64
@@ -19,7 +19,7 @@ type CheckResult struct {
 	Projection          Projection
 }
 
-// ReadResult is 0.3's MessageReadResult with its source thread.
+// ReadResult is a window of conversation messages along with its source thread.
 type ReadResult struct {
 	Thread      Thread
 	Messages    []Message
@@ -37,7 +37,7 @@ type UnreadSummary struct {
 	Messages []Message
 }
 
-// InboxList is 0.3's InboxListResult.
+// InboxList is one page of inbox targets with pagination metadata.
 type InboxList struct {
 	Targets       []InboxTarget
 	Total         int64
@@ -46,7 +46,7 @@ type InboxList struct {
 	PendingReview int64
 }
 
-// Draft is 0.3's MessageDraft: an outbound message waiting for its target to be fresh.
+// Draft is an outbound message waiting for its target to be fresh.
 type Draft struct {
 	Target      string
 	Thread      actor.Thread
@@ -56,7 +56,7 @@ type Draft struct {
 	CreatedAtMs int64
 }
 
-// Hold is 0.3's MessageSendFreshnessHold: messages arrived since the sender last looked.
+// Hold reports newer inbound messages that arrived since the sender last observed the target.
 type Hold struct {
 	Target        string
 	Messages      []Message
@@ -68,7 +68,7 @@ type Hold struct {
 	Projection    Projection
 }
 
-// Materialized is 0.3's MaterializeOutboundResult: the outbound to send, or a hold.
+// Materialized holds either the pending outbound message to send or a freshness hold.
 type Materialized struct {
 	Session           ChannelSession
 	Thread            Thread
@@ -205,9 +205,8 @@ func (s *Store) ReadUnreadSummary(thread *actor.Thread, limit int64) (UnreadSumm
 	return UnreadSummary{total, msgs}, err
 }
 
-// ReadHistory is 0.3's read_message_history: a conversation's messages around one of
-// them; a conversation not in the review state asked for is not there, unless review
-// is empty.
+// ReadHistory reads a conversation's messages around an optional anchor message;
+// conversations outside the requested review state are rejected unless review is empty.
 func (s *Store) ReadHistory(rawTarget, around string, limit int64, review string) (ReadResult, error) {
 	target, err := s.ResolveTarget(rawTarget)
 	if err != nil {
@@ -308,8 +307,8 @@ func (s *Store) CheckOutboundFreshness(thread actor.Thread, snapshot *int64, d D
 	return current, &Hold{d.Target, newer, refs, total, snapshot, current, replaced, projection}, nil
 }
 
-// MaterializeOutbound is 0.3's materialize_outbound_if_fresh: hold when the target moved
-// past expected, otherwise the pending outbound message to send.
+// MaterializeOutbound returns a freshness hold when the target moved past expected,
+// otherwise persists and returns the pending outbound message to send.
 func (s *Store) MaterializeOutbound(thread actor.Thread, expected int64, d Draft, attemptedAtMs int64) (Materialized, error) {
 	if d.Thread != thread {
 		return Materialized{}, codedf("INVALID_COMMAND", "outbound draft target binding cannot change")

@@ -30,7 +30,7 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/messages"
 )
 
-// testChannel stands in for a chat platform, as 0.3's workbench TestChannel: the test
+// testChannel stands in for a chat platform in tests: the test
 // brings messages in through it and reads what the node sent out.
 type testChannel struct {
 	mu        sync.Mutex
@@ -143,8 +143,7 @@ type platform interface {
 func (c *testChannel) options() map[string]any { return map[string]any{} }
 
 // luaChannel is the same platform behind an HTTP server, which a Lua test channel
-// polls and reports to through bcn.http, as 0.3's workbench channel talks to its
-// peer over TCP.
+// polls and reports to through bcn.http.
 const luaChannel = `
 local bcn = require "bcn"
 local http = require "bcn.http"

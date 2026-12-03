@@ -1,4 +1,4 @@
-// Package reminders implements 0.3's durable reminders: DTO validation,
+// Package reminders implements durable reminders: DTO validation,
 // recurrence/timezone schedule rules, dialect-agnostic SQL storage, and .db ops.
 package reminders
 
@@ -9,14 +9,14 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/actor"
 )
 
-// Reminder states matching 0.3's ReminderState enum.
+// Reminder lifecycle states.
 const (
 	StateScheduled = "scheduled"
 	StateFired     = "fired"
 	StateCanceled  = "canceled"
 )
 
-// ValidState reports whether state is one of the 0.3 ReminderState values.
+// ValidState reports whether state is a valid reminder lifecycle state.
 func ValidState(state string) bool {
 	switch state {
 	case StateScheduled, StateFired, StateCanceled:
@@ -55,7 +55,7 @@ func (o OwnedReminder) OwnerThread() actor.Thread {
 	return actor.Thread(o.Reminder.OwnerThreadID)
 }
 
-// Validate enforces 0.3's Reminder.__post_init__ invariants.
+// Validate enforces Reminder invariants.
 func (r Reminder) Validate() error {
 	if r.ReminderID == "" {
 		return errors.New("reminder_id must be a non-empty string")

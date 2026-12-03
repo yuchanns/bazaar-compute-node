@@ -1,5 +1,4 @@
-// Package sqlite is bcn's database: the 0.3 SQLite file opened with 0.3's settings and
-// its final table shapes.
+// Package sqlite provides cmd/bcn's SQLite database storage and dialect.
 package sqlite
 
 import (
@@ -17,11 +16,10 @@ import (
 //go:embed schema.sql
 var schema string
 
-// Open opens path with 0.3's connection settings (WAL, synchronous NORMAL, 5s busy
-// timeout, idle connections kept for 60s) and creates any missing table, index or
-// trigger in 0.3's final shape; existing ones are left as they are. Write
-// transactions begin IMMEDIATE, so they take the write lock up front and wait out the
-// busy timeout for it instead of failing when a read upgrades to a write.
+// Open opens path with WAL mode, synchronous NORMAL, 5s busy timeout, and 60s idle
+// connection lifetime, creating any missing table, index, or trigger while leaving
+// existing ones intact. Write transactions begin IMMEDIATE, so they take the write lock
+// up front and wait out the busy timeout instead of failing when a read upgrades to a write.
 func Open(ctx context.Context, path string) (*sql.DB, error) {
 	q := url.Values{"_txlock": {"immediate"}}
 	for _, p := range []string{"journal_mode(WAL)", "synchronous(NORMAL)", "busy_timeout(5000)"} {
@@ -67,12 +65,12 @@ func (Database) Rebind(query string) string {
 	return query
 }
 
-// Contains is 0.3's instr(lower(expr), lower(?)) > 0.
+// Contains builds a case-insensitive substring match using instr(lower(expr), lower(?)) > 0.
 func (Database) Contains(expr string) string {
 	return "instr(lower(" + expr + "), lower(?)) > 0"
 }
 
-// Search matches the trigram message_search index with 0.3's { body } : "term" query.
+// Search matches the trigram message_search index with a { body } : "term" FTS5 query.
 func (Database) Search(rowKey string) (string, func(string) any) {
 	return rowKey + " IN (SELECT rowid FROM message_search WHERE message_search MATCH ?)", func(term string) any {
 		return `{ body } : "` + strings.ReplaceAll(term, `"`, `""`) + `"`

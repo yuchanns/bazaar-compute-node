@@ -1,7 +1,6 @@
 -- One agent's message commands: check, read, search, send (with freshness snapshots,
 -- in-memory drafts, multi-bot DM broadcast and first-contact DM opening), inbox check,
--- and thread unfollow. Translated from 0.3's messages node/service.py, node/dispatch.py,
--- node/serialize.py and delivery.py.
+-- and thread unfollow.
 local bcn = require "bcn"
 local scope_mod = require "agent.scope"
 
@@ -16,7 +15,7 @@ local DEFAULT_SEARCH_LIMIT <const> = 20
 local MAX_SEARCH_LIMIT <const> = 50
 local MAX_QUERY_WORDS <const> = 5
 
--- 0.3's loop.py:1612 passes provider_timeout=600 seconds to OutboundDeliveryService.
+-- Outbound delivery retry policy (600s per-attempt provider timeout).
 local send_policy = {
 	timeout = SEND_TIMEOUT_MS,
 	max_attempts = SEND_MAX_ATTEMPTS,
@@ -63,7 +62,7 @@ local function non_empty(v)
 	return type(v) == "string" and #v > 0 and v or nil
 end
 
--- normalize_query matches 0.3's " ".join(query.split()[:5]) with Unicode whitespace rules.
+-- normalize_query collapses Unicode whitespace and keeps at most MAX_QUERY_WORDS terms.
 local function normalize_query(query)
 	local pos = bcn.text.first_non_space(query)
 	if pos == nil then
@@ -233,7 +232,7 @@ function Messages:publish(event_name, state, correlation, metadata, error_kind, 
 	self.channels:publish(event_name, state, correlation, metadata, error_kind, error_message)
 end
 
--- serialize_attachment mirrors 0.3's serialize.py:16-41.
+-- serialize_attachment formats an inbound or outbound attachment payload.
 local function serialize_attachment(a)
 	if a.attachment_id ~= nil then
 		return {
@@ -258,7 +257,7 @@ local function serialize_attachment(a)
 	}
 end
 
--- serialize_message mirrors 0.3's serialize.py:44-106.
+-- serialize_message formats a stored message with target projection and attachments.
 local function serialize_message(m, projections)
 	projections = projections or EMPTY
 	local meta = m.metadata or EMPTY
@@ -324,7 +323,7 @@ local function serialize_messages(list, projections)
 	return bcn.json.array(out)
 end
 
--- from_receipt mirrors 0.3's delivery.py:9-121.
+-- from_receipt normalizes a channel send receipt into an outbound delivery outcome.
 local default_error_kind = {
 	partial = "provider_partial",
 	failed = "provider_failed",
@@ -807,7 +806,7 @@ function Messages:deliver(scope, staged, session, raw_target, sk)
 		if #prepared == 1 then
 			return { self:deliver_one(scope, prepared[1], session) }, nil
 		end
-		-- Multiple conversations on different bots run side by side, matching 0.3's asyncio.gather.
+		-- Deliver to multiple conversations on different bots concurrently.
 		local results, errs = {}, {}
 		local remaining = #prepared
 		local co = coroutine.running()
@@ -1304,7 +1303,7 @@ local function parse_route_request(resource, command, raw, actor)
 				fail("INVALID_COMMAND", "command request is invalid")
 			end
 		end
-		-- 0.3 model validator: truncate query to first 5 whitespace fragments.
+		-- Truncate query to the first 5 whitespace-separated terms.
 		query = normalize_query(query)
 		if sender ~= nil then
 			sender = bcn.text.trim(sender)

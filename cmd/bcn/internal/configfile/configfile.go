@@ -1,5 +1,4 @@
-// Package configfile is cmd/bcn's configuration source: a TOML file, as 0.3's
-// config-filesystem.
+// Package configfile is cmd/bcn's TOML file configuration source.
 package configfile
 
 import (
@@ -19,7 +18,7 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/config"
 )
 
-// Version is the version of the documents this source reads and writes; 0.3 wrote "5".
+// Version is the schema version of the configuration documents this source reads and writes.
 const Version = "6"
 
 // File is the configuration at Path; its revision is the sha256 of the bytes on disk.

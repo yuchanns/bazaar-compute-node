@@ -1,6 +1,6 @@
 // Package systemservice registers, drives, and inspects the user-level host
 // service that runs bcn on Linux (systemd), macOS (launchd), and Windows
-// (Task Scheduler), matching 0.3 contrib-system-service rc3.
+// (Task Scheduler).
 package systemservice
 
 import (
@@ -129,9 +129,9 @@ func expandTilde(path string) string {
 	return path
 }
 
-// cleanResolvedPath mimics Python Path.resolve(): returns an absolute path with
-// symlinks resolved along its longest existing ancestor so paths that do not yet
-// exist still normalize macOS /var -> /private/var and /tmp -> /private/tmp.
+// cleanResolvedPath returns an absolute path with symlinks resolved along its
+// longest existing ancestor so paths that do not yet exist still normalize
+// macOS /var -> /private/var and /tmp -> /private/tmp.
 func cleanResolvedPath(path string) (string, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
@@ -458,7 +458,7 @@ func Install(ctx context.Context, opts Options) ([]string, error) {
 	return platformInstall(ctx, sctx, opts.Force)
 }
 
-// Start starts (or restarts, matching 0.3) the installed native service and waits until ready.
+// Start starts (or restarts) the installed native service and waits until ready.
 func Start(ctx context.Context, opts Options) ([]string, error) {
 	return startOrRestart(ctx, opts, "start", "started")
 }

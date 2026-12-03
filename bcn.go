@@ -85,7 +85,7 @@ type Resolver = db.Resolver
 type Dialect = db.Dialect
 
 // WithDatabase stores data in the databases resolver picks. Creating tables is the
-// embedder's job; the node expects 0.3's table shapes.
+// embedder's job; the node expects the standard BCN table schema.
 func WithDatabase(resolver Resolver, dialect Dialect) Option {
 	return func(c *config) { c.resolver, c.dialect = resolver, dialect }
 }

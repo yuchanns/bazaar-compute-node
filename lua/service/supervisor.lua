@@ -1,5 +1,5 @@
 -- .supervisor runs one agent service per configured agent and applies configuration
--- changes one at a time, as 0.3's agent registry does under its lock.
+-- changes sequentially.
 local spacenet = require "spacenet"
 local bcn = require "bcn"
 local provider = require "agent.provider"
@@ -38,7 +38,7 @@ local function apply(list, json_by_id)
 				pcall(bcn.send, running.address, "set_notice", k, text, host_notice_seqs[k] or 0)
 			end
 		end
-		-- an agent applies a new order in place: 0.3 changes priorities without restarting
+		-- an agent applies provider priority changes in place without restarting
 		local ok, err = pcall(bcn.call, running.address, "configure", agent)
 		if not ok then
 			if is_new then

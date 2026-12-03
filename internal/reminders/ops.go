@@ -154,7 +154,7 @@ var Ops = []db.Op{
 	},
 }
 
-// ReminderToLua encodes r using 0.3's serialize_reminder field names.
+// ReminderToLua encodes r using its wire field names.
 func ReminderToLua(r Reminder) map[string]any {
 	out := map[string]any{
 		"reminder_id":        r.ReminderID,

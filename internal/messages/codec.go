@@ -13,11 +13,10 @@ import (
 
 var folder = cases.Fold()
 
-// casefold is Python's str.casefold, which 0.3 keys handles with.
+// casefold performs Unicode full case folding for handle keys.
 func casefold(s string) string { return folder.String(s) }
 
-// encodeMetadata is 0.3's encode_metadata: compact JSON with sorted keys and unescaped
-// non-ASCII.
+// encodeMetadata encodes m as compact JSON with sorted keys and unescaped non-ASCII.
 func encodeMetadata(m map[string]any) (string, error) {
 	if m == nil {
 		m = map[string]any{}
@@ -136,7 +135,7 @@ const messageColumns = `message_id, seq, direction, agent_id, thread_id, channel
 	mentions_agent, notifies_runtime, provider_payload_ref, delivery_state, provider_receipt_ref, created_at_ms,
 	provider_attempted_at_ms, completed_at_ms, error_kind, error_message, metadata_json, attachments_json`
 
-// scanMessage is 0.3's message_from_row, without inbound attachments.
+// scanMessage scans one message row without loading inbound attachments.
 func scanMessage(row scanner, extra ...any) (Message, error) {
 	var m Message
 	var agentID, channel, providerThread, editVersion string

@@ -9,11 +9,11 @@ import (
 	"github.com/Microsoft/go-winio"
 )
 
-// Endpoint is the node's named pipe for home, as 0.3's sidecar-windows names it.
+// Endpoint returns the node's Windows named pipe for home.
 func Endpoint(home string) string { return pipeName(home) }
 
 // listen creates the pipe's first instance, which another node cannot take while this
-// one serves; remote clients are rejected and the default security applies, as in 0.3.
+// one serves; remote clients are rejected and the default security applies.
 func listen(endpoint string) (net.Listener, error) {
 	return winio.ListenPipe(endpoint, &winio.PipeConfig{MessageMode: true})
 }

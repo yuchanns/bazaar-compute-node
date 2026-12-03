@@ -2,7 +2,7 @@ package messages
 
 import "github.com/yuchanns/bazaar-compute-node/internal/actor"
 
-// RecordResult is 0.3's RecordInboundResult.
+// RecordResult holds the records opened or written by RecordInbound.
 type RecordResult struct {
 	Session        ChannelSession
 	Thread         Thread
@@ -45,8 +45,8 @@ func (s *Store) inboundSession(m Message, nowMs int64, newMessage bool, opening 
 	return session, false, nil
 }
 
-// RecordInbound is 0.3's record_inbound: find or open the conversation, keep a message
-// not approved quiet, and write down a message never seen before.
+// RecordInbound finds or opens the conversation, keeps unapproved messages quiet,
+// and stores any message not seen before.
 func (s *Store) RecordInbound(m Message, nowMs int64, opening string) (RecordResult, error) {
 	if m.Channel == nil || m.ProviderThreadID == nil || m.ProviderMessageID == nil {
 		return RecordResult{}, errorf("inbound message identity is incomplete")
@@ -111,8 +111,8 @@ func (s *Store) RecordInbound(m Message, nowMs int64, opening string) (RecordRes
 	return RecordResult{session, thread, m, sessionCreated, threadCreated, !found}, nil
 }
 
-// ActivatePendingInbound is 0.3's activate_pending_inbound: once a conversation is
-// approved, the quiet messages that asked to notify and would have now notify.
+// ActivatePendingInbound marks previously quiet messages that requested notification
+// as notifying once a conversation is approved.
 func (s *Store) ActivatePendingInbound(actor actor.Thread) error {
 	thread, ok, err := s.GetThread(actor)
 	if err != nil {

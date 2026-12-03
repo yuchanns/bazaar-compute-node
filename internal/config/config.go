@@ -38,7 +38,7 @@ func (p Provider) Kind() string {
 	return kind
 }
 
-// Agent is 0.3's AgentConfig, with session.config.sandbox.policy as Sandbox.
+// Agent holds one configured agent's settings and provider lists.
 type Agent struct {
 	ID          string     `toml:"id"`
 	Name        string     `toml:"name"`
@@ -87,7 +87,7 @@ func Parse(data []byte) (Config, error) {
 	return c, c.Validate()
 }
 
-// Validate applies 0.3's rules: well-formed unique ids and unique names, a known mode
+// Validate checks well-formed unique ids and unique names, a known mode
 // and sandbox, a non-negative idle timeout, and at least one channel and one harness,
 // each naming its kind.
 func (c Config) Validate() error {
@@ -204,7 +204,7 @@ func (c Config) Select(selector string) (Agent, error) {
 	return Agent{}, fmt.Errorf("Agent selector is ambiguous: %s", selector)
 }
 
-// Add appends a with a new id, as 0.3 does: ids are generated and stay stable.
+// Add appends a with a newly generated stable id.
 func (c Config) Add(a Agent) (Config, Agent, error) {
 	a.ID = uuid.NewV7().String()
 	if a.Mode == "" {

@@ -1,7 +1,7 @@
 -- One agent's ActorLoop coordinator: per-actor queues, runtime session lifecycle,
 -- turn execution & event forwarding, mid-turn quiet-period steering, approval routing,
 -- session reconciliation, runtime failover/banning, idle timeout with background-job
--- deferral, and error feedback. Translated from 0.3's agent loop.py, events.py, and states.py.
+-- deferral, and error feedback.
 local bcn = require "bcn"
 local core = require "bcn.agent.core"
 local scope_mod = require "agent.scope"
@@ -439,8 +439,8 @@ function AgentLoop:wake(message, connection, runtime, scope, sk)
 	if self.stopping then
 		return false
 	end
-	-- Commit the notified watermark only after all yielding DB lookups succeed (matching 0.3
-	-- loop.py:343), so transient DB errors never poison future recovery retries.
+	-- Commit the notified watermark only after all yielding DB lookups succeed,
+	-- so transient DB errors never poison future recovery retries.
 	local prev = self.notified[notified_key]
 	if is_recovery and prev ~= nil and seq <= prev then
 		return true
@@ -1233,7 +1233,7 @@ function AgentLoop:handle_approval(runtime, request, timeout_ms)
 	end
 	local route = self.approvals[approval_key(request.session_id, request.turn_id)]
 	if route == nil or route.runtime ~= runtime then
-		-- find any active route belonging to this runtime so session/turn mismatches are audited per 0.3 events.py:68-88
+		-- find any active route belonging to this runtime so session/turn mismatches are still audited
 		for _, candidate in pairs(self.approvals) do
 			if candidate.runtime == runtime then
 				route = candidate

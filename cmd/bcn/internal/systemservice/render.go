@@ -47,8 +47,7 @@ func vbsLiteral(value string) string {
 	return `"` + strings.ReplaceAll(value, `"`, `""`) + `"`
 }
 
-// quoteWindowsArg quotes one argument using Windows CommandLineToArgvW rules,
-// matching Python's subprocess.list2cmdline.
+// quoteWindowsArg quotes one argument using Windows CommandLineToArgvW rules.
 func quoteWindowsArg(arg string) string {
 	if arg == "" {
 		return `""`

@@ -30,7 +30,7 @@ type Error struct {
 	Message string `json:"message,omitempty"`
 }
 
-// Event is one publish from Go code. Context holds the 0.3 AuditContext fields
+// Event is one publish from Go code. Context holds structured audit context fields
 // (agent_id, channel, connection, harness, target_kind, thread_id, message_id,
 // sender_id, session_id, turn_id, call_id, provider_session_id, provider_turn_id).
 type Event struct {
@@ -235,7 +235,7 @@ func packActivity(ev Event, ctx map[string]any, occurred int64) ([]byte, error) 
 	return runtime.PackGoValues("audit", ev.Name, occurred)
 }
 
-// publish stamps the event like 0.3 NodeAudit, logs it as sorted JSON at info or
+// publish stamps the audit record, logs it as sorted JSON at info or
 // error level, and forwards it to matching subscribers: activity subscribers receive
 // flat scalar fields for their own agent_id, record subscribers receive audit(record),
 // and raw subscribers receive audit(run_id, sequence, json_line).

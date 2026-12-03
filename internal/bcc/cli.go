@@ -37,7 +37,7 @@ type Outcome struct {
 // Invoker calls a node remote service (e.g. messages.request).
 type Invoker func(ctx context.Context, service, method string, args ...any) (any, error)
 
-// CommandError is 0.3's BccCommandError: a structured command failure rendered to stderr.
+// CommandError represents a structured command failure rendered to stderr.
 type CommandError struct {
 	Code       string
 	Message    string
@@ -60,7 +60,7 @@ type runtimeError struct {
 func (e *runtimeError) Error() string { return e.err.Error() }
 func (e *runtimeError) Unwrap() error { return e.err }
 
-// Run parses inv as a 0.3 bcc invocation, executes it through invoke, and returns its Outcome.
+// Run parses inv as a bcc invocation, executes it through invoke, and returns its Outcome.
 func Run(ctx context.Context, inv Invocation, invoke Invoker) Outcome {
 	showInbox, err := resolveInboxVisibility(inv.Env)
 	if err != nil {
@@ -636,8 +636,8 @@ func resolveLocation(tz string) *time.Location {
 	return loc
 }
 
-// resolveInboxVisibility mirrors 0.3's bcc.py:37-48: inbox is registered only when
-// the resolved actor is an Agent (dangerous_individual mode).
+// resolveInboxVisibility registers the inbox command only when the resolved
+// actor is an Agent (dangerous_individual mode).
 func resolveInboxVisibility(env map[string]string) (bool, error) {
 	agentID := env["BCN_AGENT_ID"]
 	mode := env["BCN_AGENT_MODE"]
@@ -727,8 +727,8 @@ func sendRequest(ctx context.Context, env map[string]string, invoke Invoker, ser
 	return result, nil
 }
 
-// parseTimeBound mirrors 0.3's _parse_time_bound: ISO 8601 date (local midnight or
-// 23:59:59.999) or ISO 8601 datetime (naive values interpreted in loc).
+// parseTimeBound parses an ISO 8601 date (local midnight or 23:59:59.999)
+// or ISO 8601 datetime (naive values interpreted in loc).
 func parseTimeBound(text string, endOfDay bool, loc *time.Location) (int64, error) {
 	if loc == nil {
 		loc = time.Local

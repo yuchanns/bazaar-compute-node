@@ -693,7 +693,7 @@ func TestBCCSessionModeAndBindingIsolation(t *testing.T) {
 		t.Fatalf("unknown thread: code=%d err=%q", code, errOut)
 	}
 
-	// Direct NDJSON call to messages.request with missing/unknown agent_id matches 0.3 codes
+	// Direct NDJSON call to messages.request with missing/unknown agent_id returns the expected error codes
 	res, err := ipc.Call(context.Background(), socket, ipc.Request{
 		Service: "messages", Method: "request", Args: []any{map[string]any{}},
 	})

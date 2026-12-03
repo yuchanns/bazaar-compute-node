@@ -1,4 +1,4 @@
-// Package agentprompt renders the 0.3 agent instruction, inbox notice, approval, and
+// Package agentprompt renders agent instruction, inbox notice, approval, and
 // failure templates using Go's text/template and exposes them to Lua via bcn.agent.core.
 package agentprompt
 
@@ -80,7 +80,7 @@ func joinBotNames(names []string) string {
 	}
 }
 
-// RenderDeveloperInstructions renders 0.3's developer_instructions.md verbatim.
+// RenderDeveloperInstructions renders developer_instructions.md.
 func RenderDeveloperInstructions(in DeveloperInstructionInput) (string, error) {
 	if err := validateLine("agent_name", in.AgentName); err != nil {
 		return "", err
@@ -142,7 +142,7 @@ type inboxNoticeView struct {
 	ClosingBracketOnOwnLine bool
 }
 
-// RenderInboxNotice renders inbox_notice.tpl with 0.3 grouping, sorting,
+// RenderInboxNotice renders inbox_notice.tpl with target grouping, sorting,
 // short message IDs, flags, and optional host-supplied notices.
 func RenderInboxNotice(
 	messages []NoticeMessage,
@@ -230,7 +230,7 @@ func shortID(id string) string {
 	return id[:8]
 }
 
-// RenderRuntimeFailed renders 0.3's runtime_failed.tpl verbatim.
+// RenderRuntimeFailed renders runtime_failed.tpl.
 func RenderRuntimeFailed(errText string, unknown bool) (string, error) {
 	return render("runtime_failed.tpl", struct {
 		Error   string
@@ -238,7 +238,7 @@ func RenderRuntimeFailed(errText string, unknown bool) (string, error) {
 	}{Error: errText, Unknown: unknown})
 }
 
-// RenderApprovalNoPerson renders 0.3's approval_no_person.tpl verbatim.
+// RenderApprovalNoPerson renders approval_no_person.tpl.
 func RenderApprovalNoPerson() (string, error) {
 	return render("approval_no_person.tpl", nil)
 }

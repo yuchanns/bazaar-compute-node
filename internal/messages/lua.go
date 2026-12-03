@@ -137,7 +137,7 @@ func attachmentsFromLua(t table, key string) []Attachment {
 	return out
 }
 
-// MessageToLua carries every field of m under 0.3's names, plus sender_kind.
+// MessageToLua converts m into its Lua table representation, including sender_kind.
 func MessageToLua(m Message) map[string]any {
 	out := map[string]any{
 		"direction": m.Direction, "seq": m.Seq, "message_id": m.MessageID, "thread_id": m.ThreadID,

@@ -157,7 +157,7 @@ type reminderMutationView struct {
 	NextFire   string
 }
 
-// FormatError renders 0.3's error.tpl (without trailing newline).
+// FormatError renders error.tpl (without trailing newline).
 func FormatError(message, code string, draftSaved bool, nextAction string) string {
 	return renderTemplate("error.tpl", errorView{
 		Message:    message,
@@ -223,7 +223,7 @@ func formatAttachmentSuffix(v any) string {
 	return renderTemplate("attachment_suffix.tpl", attachmentSuffixView{Attachments: views})
 }
 
-// FormatCheckMessage renders 0.3's check_message.tpl.
+// FormatCheckMessage renders check_message.tpl.
 func FormatCheckMessage(msg map[string]any, loc *time.Location) string {
 	ts, _ := messageTimestamp(msg)
 	body := strVal(msg["body"])
@@ -242,7 +242,7 @@ func FormatCheckMessage(msg map[string]any, loc *time.Location) string {
 	})
 }
 
-// FormatReadMessage renders 0.3's read_message.tpl.
+// FormatReadMessage renders read_message.tpl.
 func FormatReadMessage(msg map[string]any, index, count int, loc *time.Location) string {
 	ts, _ := messageTimestamp(msg)
 	seq, _ := int64Val(msg["seq"])
@@ -262,7 +262,7 @@ func FormatReadMessage(msg map[string]any, index, count int, loc *time.Location)
 	})
 }
 
-// FormatInboxCheck renders 0.3's inbox_check.tpl.
+// FormatInboxCheck renders inbox_check.tpl.
 func FormatInboxCheck(result map[string]any) string {
 	rawTargets := listVal(result["targets"])
 	targets := make([]inboxTargetView, 0, len(rawTargets))
@@ -282,7 +282,7 @@ func FormatInboxCheck(result map[string]any) string {
 	return renderTemplate("inbox_check.tpl", inboxCheckView{Targets: targets})
 }
 
-// FormatCheck renders 0.3's check.tpl.
+// FormatCheck renders check.tpl.
 func FormatCheck(result map[string]any, loc *time.Location) string {
 	msgs := listVal(result["messages"])
 	refs := listVal(result["referenced_messages"])
@@ -300,7 +300,7 @@ func FormatCheck(result map[string]any, loc *time.Location) string {
 	})
 }
 
-// FormatRead renders 0.3's read.tpl.
+// FormatRead renders read.tpl.
 func FormatRead(result map[string]any, loc *time.Location) string {
 	msgs := listVal(result["messages"])
 	refs := listVal(result["referenced_messages"])
@@ -347,7 +347,7 @@ func searchText(text string, references bool) string {
 	return searchChannelRE.ReplaceAllString(text, "${1}channel:${2}")
 }
 
-// FormatSearch renders 0.3's search.tpl.
+// FormatSearch renders search.tpl.
 func FormatSearch(result map[string]any, loc *time.Location) string {
 	rawMsgs := listVal(result["messages"])
 	shown, _ := int64Val(result["shown"])
@@ -400,7 +400,7 @@ func FormatSearch(result map[string]any, loc *time.Location) string {
 	})
 }
 
-// FormatSend validates and extracts the text from 0.3's message send response.
+// FormatSend validates and extracts the text from a message send response.
 func FormatSend(result map[string]any) (string, *CommandError) {
 	if len(result) != 1 {
 		return "", &CommandError{Code: "SEND_RESPONSE_INVALID", Message: "Message send returned an invalid response."}
@@ -412,7 +412,7 @@ func FormatSend(result map[string]any) (string, *CommandError) {
 	return text, nil
 }
 
-// FormatSendResult renders 0.3's send_result.tpl.
+// FormatSendResult renders send_result.tpl.
 func FormatSendResult(deliveryState, target, messageID string) string {
 	return renderTemplate("send_result.tpl", sendResultView{
 		DeliveryState: deliveryState,
@@ -421,7 +421,7 @@ func FormatSendResult(deliveryState, target, messageID string) string {
 	})
 }
 
-// FormatUnfollow renders 0.3's unfollow.tpl.
+// FormatUnfollow renders unfollow.tpl.
 func FormatUnfollow(result map[string]any) string {
 	return renderTemplate("unfollow.tpl", unfollowView{
 		Changed: boolVal(result["changed"]),
@@ -429,7 +429,7 @@ func FormatUnfollow(result map[string]any) string {
 	})
 }
 
-// FormatFreshnessHold renders 0.3's freshness_hold.tpl (using node-local time).
+// FormatFreshnessHold renders freshness_hold.tpl (using node-local time).
 func FormatFreshnessHold(hold map[string]any, loc *time.Location) string {
 	msgs := listVal(hold["messages"])
 	refs := listVal(hold["referenced_messages"])
@@ -459,7 +459,7 @@ func FormatFreshnessHold(hold map[string]any, loc *time.Location) string {
 	})
 }
 
-// FormatUTCTimestamp formats epoch milliseconds as YYYY-MM-DDTHH:MM:SS.mmmZ matching 0.3.
+// FormatUTCTimestamp formats epoch milliseconds as YYYY-MM-DDTHH:MM:SS.mmmZ.
 func FormatUTCTimestamp(ms int64) string {
 	return time.UnixMilli(ms).UTC().Format("2006-01-02T15:04:05.000Z")
 }
@@ -469,7 +469,7 @@ func quotedReminderTitle(reminder map[string]any) string {
 	return string(raw)
 }
 
-// FormatReminderSchedule renders 0.3's reminder_schedule.tpl.
+// FormatReminderSchedule renders reminder_schedule.tpl.
 func FormatReminderSchedule(result map[string]any) string {
 	reminder := mapVal(result["reminder"])
 	nextFire, _ := int64Val(reminder["next_fire_at_ms"])
@@ -481,7 +481,7 @@ func FormatReminderSchedule(result map[string]any) string {
 	})
 }
 
-// FormatReminderList renders 0.3's reminder_list.tpl.
+// FormatReminderList renders reminder_list.tpl.
 func FormatReminderList(result map[string]any) string {
 	rawItems := listVal(result["reminders"])
 	items := make([]reminderListItemView, 0, len(rawItems))
@@ -526,17 +526,17 @@ func formatReminderMutation(result map[string]any, verb string, includeNext bool
 	})
 }
 
-// FormatReminderSnooze renders 0.3's reminder_mutation.tpl for snooze.
+// FormatReminderSnooze renders reminder_mutation.tpl for snooze.
 func FormatReminderSnooze(result map[string]any) string {
 	return formatReminderMutation(result, "snoozed", true)
 }
 
-// FormatReminderUpdate renders 0.3's reminder_mutation.tpl for update.
+// FormatReminderUpdate renders reminder_mutation.tpl for update.
 func FormatReminderUpdate(result map[string]any) string {
 	return formatReminderMutation(result, "updated", true)
 }
 
-// FormatReminderCancel renders 0.3's reminder_mutation.tpl for cancel.
+// FormatReminderCancel renders reminder_mutation.tpl for cancel.
 func FormatReminderCancel(result map[string]any) string {
 	return formatReminderMutation(result, "canceled", false)
 }

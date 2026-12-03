@@ -43,8 +43,8 @@ func (n node) load(ctx context.Context) (config.Config, string, error) {
 	return c, revision, err
 }
 
-// local applies change to the configuration through the source when no node runs, as
-// 0.3 commits without applying. When expectedRevision is non-nil, the current source
+// local applies change to the configuration through the source when no node runs,
+// committing without applying live. When expectedRevision is non-nil, the current source
 // revision must still match it before the change is applied.
 func (n node) local(ctx context.Context, expectedRevision *string, change func(config.Config) (config.Config, config.Agent, error)) (config.Agent, error) {
 	data, revision, err := n.source().Load(ctx)
@@ -77,8 +77,8 @@ func (n node) agents(ctx context.Context) ([]config.Agent, error) {
 
 var optionPath = regexp.MustCompile(`^(?:[0-9]+\.)?[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*)*$`)
 
-// parameters is 0.3's: start from current, select providers by kind keeping the options
-// of kinds already there, then apply each --set SCOPE.KEY=VALUE.
+// parameters starts from current, selects providers by kind while keeping existing
+// options of retained kinds, then applies each --set SCOPE.KEY=VALUE.
 func parameters(current map[string]any, name string, channels, harnesses, options []string) (map[string]any, error) {
 	values := deepCopy(current).(map[string]any)
 	if name != "" {

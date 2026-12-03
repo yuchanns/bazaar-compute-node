@@ -11,8 +11,7 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/ids"
 )
 
-// Store is 0.3's Repository: one agent's view of the message tables inside one
-// transaction.
+// Store provides one agent's view of the message tables inside a transaction.
 type Store struct {
 	ctx   context.Context
 	q     db.Querier
@@ -78,7 +77,7 @@ func all[T any](rows *sql.Rows, err error, scan func(scanner) (T, error)) ([]T, 
 func scanSession(r scanner) (ChannelSession, error) { return scanChannelSession(r) }
 func scanThreadRow(r scanner) (Thread, error)       { return scanThread(r) }
 
-// eqNullable is 0.3's equal(): a nil value matches NULL.
+// eqNullable builds an SQL equality predicate where nil matches NULL.
 func eqNullable(column string, value *string) (string, []any) {
 	if value == nil {
 		return column + " IS NULL", nil
@@ -255,7 +254,7 @@ func (s *Store) SaveThread(t Thread) error {
 		t.UpdatedAtMs, t.LastActivityAtMs, encodedMeta, t.ID)
 }
 
-// filter is 0.3's _message_filters.
+// filter specifies query filters for message lookups.
 type filter struct {
 	thread         *actor.Thread
 	afterSeq       *int64
@@ -333,7 +332,7 @@ func (s *Store) ListThreadIDs(thread *actor.Thread) ([]actor.Thread, error) {
 	})
 }
 
-// messagesFromRows loads inbound attachments for rows, as 0.3's messages_from_rows.
+// messagesFromRows scans message rows and loads their inbound attachments.
 func (s *Store) messagesFromRows(rows *sql.Rows, err error) ([]Message, error) {
 	msgs, err := all(rows, err, func(r scanner) (Message, error) { return scanMessage(r) })
 	if err != nil {
@@ -388,7 +387,7 @@ func (s *Store) oneMessage(query string, args ...any) (Message, bool, error) {
 	return msgs[0], true, nil
 }
 
-// listOptions are the rest of 0.3's list_messages arguments.
+// listOptions specifies windowing and ordering options for ListMessages.
 type listOptions struct {
 	around string
 	latest bool
@@ -491,7 +490,7 @@ func (s *Store) RecordRuntimeAttempt(turnID, sessionID, clientUserMessageID stri
 		VALUES (?, ?, ?, ?, ?)`, turnID, sessionID, clientUserMessageID, startedAtMs, s.agent)
 }
 
-// localID is 0.3's _agent_local_id: an id scoped to this agent when another owns it.
+// localID derives an agent-scoped identifier when another agent already owns id.
 func (s *Store) localID(kind, id string) string {
 	return ids.V5(ids.URL, "bcn:"+s.agent.ID()+":"+kind+":"+id)
 }

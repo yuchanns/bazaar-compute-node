@@ -189,7 +189,7 @@ func TestReminderRealShimEndToEnd(t *testing.T) {
 	)
 	t.Cleanup(stop)
 
-	// Add Cloud (session mode) and Tifa (dangerous_individual mode), matching 0.3's installed_smoke.
+	// Add Cloud (session mode) and Tifa (dangerous_individual mode).
 	for _, spec := range []map[string]any{
 		{
 			"name":    "Cloud",
@@ -289,7 +289,7 @@ func TestReminderRealShimEndToEnd(t *testing.T) {
 		t.Fatalf("drain tifa: code=%d err=%q", code, errOut)
 	}
 
-	// 1. Help & validation error codes match 0.3.
+	// 1. Help & validation error codes.
 	out, errOut, code := runShim(t, cloudWS, cloudEnvA, "", "reminder", "--help")
 	if code != 0 || errOut != "" || !strings.Contains(out, "schedule") || !strings.Contains(out, "snooze") || !strings.Contains(out, "cancel") {
 		t.Fatalf("reminder --help: code=%d out=%q err=%q", code, out, errOut)
@@ -339,7 +339,7 @@ func TestReminderRealShimEndToEnd(t *testing.T) {
 		t.Fatalf("list fired: code=%d out=%q err=%q", code, out, errOut)
 	}
 
-	// `bcc message check` drains the fired system message with 0.3's one-time reminder footer!
+	// `bcc message check` drains the fired system message with the one-time reminder footer.
 	out, errOut, code = runShim(t, cloudWS, cloudEnvA, "", "message", "check")
 	if code != 0 || errOut != "" ||
 		!strings.Contains(out, "msg="+firedMsgID) ||

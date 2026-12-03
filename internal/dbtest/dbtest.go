@@ -17,7 +17,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// Schemas is the 0.3 schema in each dialect; tests pass their own files.
+// Schemas holds the DDL schema in each dialect; tests pass their own files.
 type Schemas struct {
 	SQLite, Postgres, MySQL string
 }

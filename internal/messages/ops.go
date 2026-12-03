@@ -55,8 +55,7 @@ func (c call) thread(i int) actor.Thread {
 	return t
 }
 
-// scope is 0.3's ThreadActor | None: the conversation argument i names, or nil
-// for the whole agent.
+// scope returns the thread named by argument i, or nil for agent-wide scope.
 func (c call) scope(i int) *actor.Thread {
 	if t, ok := actorFromLua(c.arg(i)).(actor.Thread); ok {
 		return &t
