@@ -150,7 +150,7 @@ func (s *Store) SearchMessages(r SearchRequest, thread *actor.Thread, review str
 		}
 		rank = strings.Join(parts, " + ")
 	}
-	searchPredicate, searchArg := s.d.Search("message.seq")
+	searchPredicate, searchArg := s.d.Search("message.message_id")
 	for _, f := range fragments {
 		if runeLen(f) >= 3 {
 			conds, args = append(conds, searchPredicate), append(args, searchArg(f))
@@ -158,7 +158,7 @@ func (s *Store) SearchMessages(r SearchRequest, thread *actor.Thread, review str
 			conds, args = append(conds, s.d.Contains("message.body")), append(args, f)
 		}
 	}
-	order := searchTime + " DESC, message.seq DESC"
+	order := searchTime + " DESC, message.seq DESC, message.message_id DESC"
 	if sort == "relevance" {
 		order = rank + " DESC, " + order
 	}

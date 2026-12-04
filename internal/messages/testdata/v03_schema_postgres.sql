@@ -13,7 +13,7 @@ CREATE TABLE threads (
 );
 CREATE INDEX idx_threads_channel ON threads (agent_id, channel_session_id);
 CREATE TABLE messages (
-    message_id TEXT PRIMARY KEY, seq BIGINT NOT NULL UNIQUE CHECK (seq > 0),
+    message_id TEXT PRIMARY KEY, seq BIGINT NOT NULL CHECK (seq > 0),
     direction TEXT NOT NULL CHECK (direction IN ('inbound', 'outbound')), agent_id TEXT NOT NULL,
     thread_id TEXT NOT NULL, channel_session_id TEXT NOT NULL, channel TEXT NOT NULL, provider_thread_id TEXT NOT NULL,
     provider_message_id TEXT, provider_time_ms BIGINT, received_at_ms BIGINT, sender TEXT, message_type TEXT NOT NULL,
@@ -23,7 +23,8 @@ CREATE TABLE messages (
     delivery_state TEXT CHECK (delivery_state IN ('pending', 'queued', 'sent', 'partial', 'failed', 'unknown')),
     provider_receipt_ref TEXT, created_at_ms BIGINT, provider_attempted_at_ms BIGINT, completed_at_ms BIGINT,
     error_kind TEXT, error_message TEXT, metadata_json TEXT, attachments_json TEXT, sender_id TEXT,
-    sender_display_name TEXT, edit_version TEXT NOT NULL DEFAULT '', edit_of_message_id TEXT
+    sender_display_name TEXT, edit_version TEXT NOT NULL DEFAULT '', edit_of_message_id TEXT,
+    UNIQUE (thread_id, seq)
 );
 CREATE INDEX idx_messages_agent_direction_seq ON messages (agent_id, direction, seq);
 CREATE INDEX idx_messages_agent_thread_target_seq ON messages (agent_id, thread_id, target, seq);

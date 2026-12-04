@@ -547,20 +547,20 @@ func TestMetadataPrecisionNullAndCorruptionErrors(t *testing.T) {
 	// Record inbound message via MessageFromLua carrying explicit JSON null and >2^53 int64.
 	const bigID int64 = 9007199254740993 // 2^53 + 1
 	rawLua := map[any]any{
-		"direction":          Inbound,
-		"message_id":         "msg-meta-1",
-		"thread_id":          "thread-meta-1",
-		"channel_session_id": "cs-meta-1",
-		"channel":            "telegram",
-		"channel_identity":   "bot-1",
-		"provider_thread_id": "chat-meta-1",
+		"direction":           Inbound,
+		"message_id":          "msg-meta-1",
+		"thread_id":           "thread-meta-1",
+		"channel_session_id":  "cs-meta-1",
+		"channel":             "telegram",
+		"channel_identity":    "bot-1",
+		"provider_thread_id":  "chat-meta-1",
 		"provider_message_id": "p-meta-1",
-		"received_at_ms":     int64(100),
-		"sender":             map[any]any{"id": "u1", "name": "alice"},
-		"message_type":       "text",
-		"target":             "dm:@alice",
-		"target_kind":        "dm",
-		"body":               "hello",
+		"received_at_ms":      int64(100),
+		"sender":              map[any]any{"id": "u1", "name": "alice"},
+		"message_type":        "text",
+		"target":              "dm:@alice",
+		"target_kind":         "dm",
+		"body":                "hello",
 		"metadata": map[any]any{
 			"snowflake":     bigID,
 			"explicit_null": lualib.NullToken,
@@ -742,6 +742,86 @@ func TestStorePrefixedTables(t *testing.T) {
 		savedOut, err := s.SaveMessage(*mat.Outbound)
 		if err != nil || savedOut.Seq <= firstSeq {
 			return fmt.Errorf("save outbound = %+v, %v", savedOut, err)
+		}
+		return nil
+	})
+}
+
+func TestThreadScopedSeqAndCrossThreadOrdering(t *testing.T) {
+	f := newFixture(t)
+	// Thread A accumulates 3 messages (seq 1..3) at older timestamps.
+	a1 := f.record(inbound{kind: KindGroup, chat: "900", id: "1", body: "alpha group chatter", sender: "shared", mentions: true, at: 100}, ReviewApproved)
+	a2 := f.record(inbound{kind: KindGroup, chat: "900", id: "2", body: "alpha follow up", sender: "shared", mentions: true, at: 101}, ReviewApproved)
+	a3 := f.record(inbound{kind: KindGroup, chat: "900", id: "3", body: "alpha third note", sender: "shared", mentions: true, at: 102}, ReviewApproved)
+	if a1.Message.Seq != 1 || a2.Message.Seq != 2 || a3.Message.Seq != 3 {
+		t.Fatalf("thread A seqs = %d,%d,%d, want 1,2,3", a1.Message.Seq, a2.Message.Seq, a3.Message.Seq)
+	}
+
+	// Thread B starts independently at seq 1 on a different channel with a newer timestamp and same sender.
+	var b1 RecordResult
+	f.tx(func(s *Store) error {
+		ch := "lark"
+		pt := "chat-901"
+		var err error
+		b1, err = s.RecordInbound(Message{
+			Direction: Inbound, MessageID: "provider-901-1", ThreadID: "thread-901", ChannelSessionID: "session-901",
+			Target: "dm:session-901", Body: "beta deploy target",
+			Sender:      &Sender{ID: ptr("id-shared-lark"), Name: ptr("shared"), DisplayName: ptr("Shared Newer")},
+			MessageType: "text", TargetKind: KindDM, Channel: &ch, ProviderThreadID: &pt,
+			ProviderMessageID: ptr("1"), ProviderTimeMs: ptr(int64(500)), ReceivedAtMs: ptr(int64(500)),
+			NotifiesRuntime: true, Metadata: map[string]any{"sender_kind": SenderHuman},
+		}, 500, ReviewApproved)
+		return err
+	})
+	if b1.Message.Seq != 1 {
+		t.Fatalf("thread B first seq = %d, want 1", b1.Message.Seq)
+	}
+
+	f.tx(func(s *Store) error {
+		// Outbound reply on thread B gets seq 2, colliding with thread A's seq 2 across threads.
+		draft := Draft{Target: "dm:session-901", Thread: actor.Thread(b1.Thread.ID), Body: "copy beta", CreatedAtMs: 510}
+		out, err := s.MaterializeOutbound(actor.Thread(b1.Thread.ID), b1.Message.Seq, draft, 511)
+		if err != nil || out.Outbound == nil {
+			return fmt.Errorf("materialize B = %+v %v", out, err)
+		}
+		savedOut, err := s.SaveMessage(*out.Outbound)
+		if err != nil || savedOut.Seq != 2 {
+			return fmt.Errorf("thread B outbound seq = %d err = %v, want 2", savedOut.Seq, err)
+		}
+
+		// Full-text search matching thread B's seq=1 row must not leak thread A's seq=1 row.
+		res, err := s.SearchMessages(SearchRequest{Query: "beta deploy", Sort: "time", Limit: 10}, nil, ReviewApproved)
+		if err != nil {
+			return err
+		}
+		if len(res.Hits) != 1 || res.Hits[0].MessageID != b1.Message.MessageID {
+			return fmt.Errorf("search hits = %+v, want only %s", res.Hits, b1.Message.MessageID)
+		}
+
+		// Agent-wide unread listing must rank thread B's newer seq=1 ahead of thread A's older seq=3.
+		unread, err := s.ListUnreadMessages(1)
+		if err != nil {
+			return err
+		}
+		if len(unread) != 1 || unread[0].MessageID != b1.Message.MessageID {
+			return fmt.Errorf("latest unread = %+v, want %s", unread, b1.Message.MessageID)
+		}
+
+		// Known-sender lookup must prefer the most recently received message across threads
+		// (thread B on lark, seq=1, at=500), not thread A (telegram, seq=3, at=102).
+		known, ok, err := s.FindKnownSender("shared")
+		if err != nil || !ok || known.Channel != "lark" || known.Sender.ID == nil || *known.Sender.ID != "id-shared-lark" {
+			return fmt.Errorf("known sender = %+v %v %v, want lark/id-shared-lark", known, ok, err)
+		}
+
+		// Checking thread A advances only thread A's cursor; thread B stays unread.
+		checkedA, err := s.CheckMessages([]actor.Thread{actor.Thread(a1.Thread.ID)}, 600)
+		if err != nil || len(checkedA[0].Messages) != 3 || checkedA[0].DeliveredThroughSeq != 3 {
+			return fmt.Errorf("check A = %+v %v", checkedA, err)
+		}
+		unreadAfter, err := s.ListUnreadMessages(10)
+		if err != nil || len(unreadAfter) != 1 || unreadAfter[0].MessageID != b1.Message.MessageID {
+			return fmt.Errorf("unread after check A = %+v %v", unreadAfter, err)
 		}
 		return nil
 	})
