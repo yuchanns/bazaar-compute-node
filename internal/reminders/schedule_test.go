@@ -52,6 +52,8 @@ func TestParseRepeatRule(t *testing.T) {
 		{"daily@23:59", RecurrenceDaily, "daily@23:59"},
 		{"weekly:fri,mon,fri@09:30", RecurrenceWeekly, "weekly:mon,fri@09:30"},
 		{"weekly:sun,wed@00:00", RecurrenceWeekly, "weekly:wed,sun@00:00"},
+		{"monthly:31,1,15,1@09:00", RecurrenceMonthly, "monthly:1,15,31@09:00"},
+		{"monthly:01,05@08:30", RecurrenceMonthly, "monthly:1,5@08:30"},
 	}
 	for _, tc := range cases {
 		got, err := ParseRepeatRule(tc.in)
@@ -64,7 +66,10 @@ func TestParseRepeatRule(t *testing.T) {
 	}
 	for _, bad := range []string{
 		"", "every:0m", "every:10s", "daily@24:00", "daily@09:60", "daily@9:00",
-		"weekly:funday@09:00", "weekly:@09:00", "weekly:MON@09:00", "hourly",
+		"weekly:funday@09:00", "weekly:@09:00", "weekly:MON@09:00",
+		"monthly:@09:00", "monthly:0@09:00", "monthly:32@09:00",
+		"monthly:1,@09:00", "monthly:1@24:00", "monthly:1@9:00",
+		"monthly:abc@09:00", "monthly:999999999999999999999@09:00", "hourly",
 	} {
 		if _, err := ParseRepeatRule(bad); err == nil {
 			t.Fatalf("ParseRepeatRule(%q) succeeded, want error", bad)
@@ -159,6 +164,136 @@ func TestCalendarRecurrenceDST(t *testing.T) {
 	}
 }
 
+func TestMonthlyRecurrence(t *testing.T) {
+	// 1. Strictly after base instant, multiple days, short-month clamping (31 -> 28/29/30),
+	// deduplication (30,31 firing once on Feb 28 / Apr 30), and cross-year roll.
+	cases := []struct {
+		name string
+		base string
+		rule string
+		tz   string
+		want string
+	}{
+		{
+			name: "same day before slot",
+			base: "2026-05-15T00:59:59.999Z", // 08:59:59.999+08:00
+			rule: "monthly:31,1,15@09:00",
+			tz:   "Asia/Shanghai",
+			want: "2026-05-15T01:00:00.000Z",
+		},
+		{
+			name: "strictly after exact slot",
+			base: "2026-05-15T01:00:00.000Z", // 09:00+08:00
+			rule: "monthly:1,15,31@09:00",
+			tz:   "Asia/Shanghai",
+			want: "2026-05-31T01:00:00.000Z",
+		},
+		{
+			name: "31-day to 30-day clamp",
+			base: "2026-03-31T09:00:00.000Z",
+			rule: "monthly:31@09:00",
+			tz:   "UTC",
+			want: "2026-04-30T09:00:00.000Z",
+		},
+		{
+			name: "30-day back to 31-day",
+			base: "2026-04-30T09:00:00.000Z",
+			rule: "monthly:31@09:00",
+			tz:   "UTC",
+			want: "2026-05-31T09:00:00.000Z",
+		},
+		{
+			name: "non-leap feb clamp",
+			base: "2026-01-31T09:00:00.000Z",
+			rule: "monthly:31@09:00",
+			tz:   "UTC",
+			want: "2026-02-28T09:00:00.000Z",
+		},
+		{
+			name: "leap feb clamp",
+			base: "2028-01-31T09:00:00.000Z",
+			rule: "monthly:31@09:00",
+			tz:   "UTC",
+			want: "2028-02-29T09:00:00.000Z",
+		},
+		{
+			name: "short month dedup 30 and 31 in feb",
+			base: "2026-02-28T09:00:00.000Z",
+			rule: "monthly:30,31@09:00",
+			tz:   "UTC",
+			want: "2026-03-30T09:00:00.000Z",
+		},
+		{
+			name: "30 and 31 both fire in 31-day month",
+			base: "2026-03-30T09:00:00.000Z",
+			rule: "monthly:30,31@09:00",
+			tz:   "UTC",
+			want: "2026-03-31T09:00:00.000Z",
+		},
+		{
+			name: "short month dedup 30 and 31 in apr",
+			base: "2026-04-30T09:00:00.000Z",
+			rule: "monthly:30,31@09:00",
+			tz:   "UTC",
+			want: "2026-05-30T09:00:00.000Z",
+		},
+		{
+			name: "cross year",
+			base: "2026-12-31T09:00:00.000Z",
+			rule: "monthly:31@09:00",
+			tz:   "UTC",
+			want: "2027-01-31T09:00:00.000Z",
+		},
+		{
+			name: "dst spring forward gap",
+			base: "2026-03-08T06:30:00.000Z", // 01:30 EST
+			rule: "monthly:8@02:30",
+			tz:   "America/New_York",
+			want: "2026-03-08T07:00:00.000Z", // 03:00 EDT
+		},
+		{
+			name: "dst fall back fold 0",
+			base: "2026-11-01T05:00:00.000Z", // 01:00 EDT
+			rule: "monthly:1@01:30",
+			tz:   "America/New_York",
+			want: "2026-11-01T05:30:00.000Z", // 01:30 EDT (fold=0)
+		},
+		{
+			name: "dst post fold advances to next month",
+			base: "2026-11-01T05:30:00.000Z",
+			rule: "monthly:1@01:30",
+			tz:   "America/New_York",
+			want: "2026-12-01T06:30:00.000Z", // 01:30 EST
+		},
+	}
+	for _, tc := range cases {
+		baseMs, err := ParseFireAt(tc.base)
+		if err != nil {
+			t.Fatalf("%s: ParseFireAt(%q): %v", tc.name, tc.base, err)
+		}
+		gotMs, err := NextRecurrenceMs(baseMs, tc.rule, tc.tz)
+		if err != nil {
+			t.Fatalf("%s: NextRecurrenceMs: %v", tc.name, err)
+		}
+		if got := FormatUTCTimestamp(gotMs); got != tc.want {
+			t.Fatalf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	// ResolveSchedule normalizes monthly rule and computes first fire in timezone.
+	now := time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC).UnixMilli()
+	sched, err := ResolveSchedule(now, nil, nil, strPtr("monthly:31,15,31@09:00"), strPtr("Asia/Shanghai"))
+	if err != nil {
+		t.Fatalf("ResolveSchedule(monthly): %v", err)
+	}
+	if sched.RepeatRule == nil || *sched.RepeatRule != "monthly:15,31@09:00" || sched.Timezone != "Asia/Shanghai" {
+		t.Fatalf("ResolveSchedule(monthly) = %+v", sched)
+	}
+	if got := FormatUTCTimestamp(sched.NextFireAtMs); got != "2026-02-15T01:00:00.000Z" {
+		t.Fatalf("ResolveSchedule(monthly) next = %q, want 2026-02-15T01:00:00.000Z", got)
+	}
+}
+
 func TestResolveScheduleAndHelpers(t *testing.T) {
 	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC).UnixMilli()
 	sched, err := ResolveSchedule(now, intPtr(60), nil, nil, nil)
@@ -239,6 +374,8 @@ func TestScheduleStructuredErrorCodes(t *testing.T) {
 	check("bad repeat", err, "REMINDER_REPEAT_INVALID")
 	_, err = ResolveSchedule(now, nil, nil, strPtr("weekly:funday@09:00"), nil)
 	check("bad weekday", err, "REMINDER_REPEAT_INVALID")
+	_, err = ResolveSchedule(now, nil, nil, strPtr("monthly:32@09:00"), nil)
+	check("bad monthday", err, "REMINDER_REPEAT_INVALID")
 	_, err = ParseFireAt("2026-12-01T11:00:00")
 	check("naive fire_at", err, "REMINDER_TIME_REQUIRED")
 	_, err = ParseDuration("0m")

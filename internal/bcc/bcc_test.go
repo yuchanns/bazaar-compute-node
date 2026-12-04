@@ -335,6 +335,17 @@ func TestReminderCLIRequestPayloads(t *testing.T) {
 	if bad.ExitCode != 2 {
 		t.Fatalf("bad delay-seconds = %+v, want exit 2", bad)
 	}
+
+	// Help text documents monthly recurrence.
+	for _, helpArgs := range [][]string{
+		{"reminder", "schedule", "--help"},
+		{"reminder", "update", "--help"},
+	} {
+		help := Run(context.Background(), Invocation{Args: helpArgs, Env: env}, invoke)
+		if help.ExitCode != 0 || !strings.Contains(help.Stdout, "monthly:1,15,31@09:00") {
+			t.Fatalf("%v help = %+v, want monthly grammar", helpArgs, help)
+		}
+	}
 }
 
 func TestReconcileAttachments(t *testing.T) {

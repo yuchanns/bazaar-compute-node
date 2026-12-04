@@ -430,8 +430,8 @@ func newReminderScheduleCommand(inv Invocation, invoke Invoker) *cobra.Command {
 			"one of --delay-seconds, --fire-at, or --repeat; --delay-seconds and " +
 			"--fire-at cannot be combined.\n\n" +
 			"Recurrence rules: every:15m | every:2h | every:1d | daily@09:00 | " +
-			"weekly:mon,fri@09:00. Use --tz with calendar recurrences when a specific " +
-			"IANA timezone is required.",
+			"weekly:mon,fri@09:00 | monthly:1,15,31@09:00. Use --tz with calendar " +
+			"recurrences when a specific IANA timezone is required.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			payload := map[string]any{}
@@ -577,7 +577,7 @@ func newReminderUpdateCommand(inv Invocation, invoke Invoker) *cobra.Command {
 	cmd.Flags().StringVar(&reminderID, "id", "", "Reminder id (full uuid)")
 	cmd.Flags().StringVar(&fireAt, "fire-at", "", "New absolute next fire time")
 	cmd.Flags().StringVar(&inDuration, "in", "", "New relative next fire time, e.g. 30m, 2h")
-	cmd.Flags().StringVar(&cadence, "cadence", "", "New recurrence rule: every:15m | daily@09:00 | weekly:mon,fri@09:00")
+	cmd.Flags().StringVar(&cadence, "cadence", "", "New recurrence rule: every:15m | daily@09:00 | weekly:mon,fri@09:00 | monthly:1,15,31@09:00")
 	cmd.Flags().StringVar(&title, "title", "", "New reminder title")
 	return cmd
 }
