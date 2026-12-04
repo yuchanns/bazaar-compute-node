@@ -217,7 +217,7 @@ func packActivity(ev Event, ctx map[string]any, occurred int64) ([]byte, error) 
 				}
 			}
 		}
-	case "channel.connected":
+	case "channel.connection.connected":
 		if conn, ok := ctx["connection"].(string); ok {
 			return runtime.PackGoValues("audit", ev.Name, occurred, conn)
 		}

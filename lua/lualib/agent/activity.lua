@@ -71,7 +71,7 @@ function Activity:observe(event_name, occurred_at_ms, a, b, c, d, e, f)
 				entry.cost = f
 			end
 		end
-	elseif event_name == "channel.connected" then
+	elseif event_name == "channel.connection.connected" then
 		if type(a) == "string" then
 			local link = self.links[a]
 			if link == nil then

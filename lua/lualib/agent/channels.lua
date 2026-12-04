@@ -907,8 +907,12 @@ function Channels:publish(event_name, state, correlation, metadata, error_kind, 
 		payload.error_message = error_message
 	end
 	bcn.audit.publish(event_name, {
-		agent_id = self.agent.id, channel = correlation.channel, thread_id = correlation.thread_id,
-		message_id = message_id,
+		agent_id = self.agent.id,
+		channel = correlation.channel,
+		thread_id = correlation.thread_id,
+		message_id = message_id or correlation.outbound_message_id,
+		session_id = correlation.runtime_session_id,
+		turn_id = correlation.turn_id,
 	}, payload, at_ms, error_kind and { kind = error_kind, message = error_message })
 end
 
