@@ -12,6 +12,9 @@ local starlink
 local stopped = false
 local ready = false
 local db_enabled = bcn.getenv("bcn_db") == "on"
+local ephemeral_seq = 0
+
+local DEFAULT_INSPECT_TIMEOUT_MS <const> = 60000
 
 local changes = bcn.queue("configuration")
 local agent_retries = {}
@@ -318,12 +321,197 @@ local function start_starlink(cfg)
 	starlink = entry
 end
 
+local function normalize_inspection(res)
+	if type(res) ~= "table" then
+		return res
+	end
+	if type(res.models) == "table" then
+		bcn.json.array(res.models)
+		for i = 1, #res.models do
+			local m = res.models[i]
+			if type(m) == "table" and type(m.efforts) == "table" then
+				bcn.json.array(m.efforts)
+			end
+		end
+	end
+	if type(res.skills) == "table" then
+		bcn.json.array(res.skills)
+	end
+	if type(res.mcp_servers) == "table" then
+		bcn.json.array(res.mcp_servers)
+		for i = 1, #res.mcp_servers do
+			local srv = res.mcp_servers[i]
+			if type(srv) == "table" and type(srv.tools) == "table" then
+				bcn.json.array(srv.tools)
+			end
+		end
+	end
+	return res
+end
+
+local function inspect_harness(kind, agent_id, timeout_ms)
+	if stopped then
+		bcn.error("NODE_STOPPING", "node is stopping")
+	end
+	if type(kind) ~= "string" or kind == "" then
+		bcn.error("INVALID_ARGUMENTS", "kind must be a non-empty string")
+	end
+	local timeout = DEFAULT_INSPECT_TIMEOUT_MS
+	if timeout_ms ~= nil and timeout_ms ~= bcn.json.null then
+		if type(timeout_ms) ~= "number" or timeout_ms <= 0 then
+			bcn.error("INVALID_ARGUMENTS", "timeout_ms must be a positive number")
+		end
+		timeout = math.floor(timeout_ms)
+	end
+	local target_agent_id, workspace = "", ""
+	if agent_id ~= nil and agent_id ~= bcn.json.null then
+		if type(agent_id) ~= "string" or agent_id == "" then
+			bcn.error("INVALID_ARGUMENTS", "agent_id must be a non-empty string")
+		end
+		local info = bcn.native(".config", "agent", agent_id, true)
+		target_agent_id = info.id or agent_id
+		workspace = info.workspace or ""
+	end
+	ephemeral_seq = ephemeral_seq + 1
+	local id = "node/inspect:" .. tostring(ephemeral_seq) .. ":" .. kind
+	local addr, effective_ws = bcn.native(".plugins", "start_ephemeral", id, kind, "harness", target_agent_id, workspace)
+	local ok, res = pcall(bcn.call, addr, "inspect", effective_ws, timeout)
+	pcall(bcn.native, ".plugins", "stop", id)
+	if not ok then
+		error(res, 0)
+	end
+	return bcn.json.encode(normalize_inspection(res))
+end
+
+local function agent_channel_configs(agent_id)
+	local running = agents[agent_id]
+	if running ~= nil and type(running.config) == "table" and type(running.config.channel) == "table" then
+		return running.config.channel
+	end
+	local ok, cfg = pcall(bcn.native, ".config", "agent", agent_id, false)
+	if ok and type(cfg) == "table" and type(cfg.channel) == "table" then
+		return cfg.channel
+	end
+	return nil
+end
+
+local function is_unknown_command(err)
+	return tostring(err):find("unknown command", 1, true) ~= nil
+end
+
+local function hydrate_conversations(agent_id, items)
+	if type(items) ~= "table" or #items == 0 then
+		return false
+	end
+	local groups = {}
+	local kinds = {}
+	for i = 1, #items do
+		local conv = items[i]
+		if type(conv) == "table"
+			and type(conv.channel) == "string" and conv.channel ~= ""
+			and type(conv.provider_thread_id) == "string" and conv.provider_thread_id ~= ""
+		then
+			local bucket = groups[conv.channel]
+			if bucket == nil then
+				bucket = {}
+				groups[conv.channel] = bucket
+				kinds[#kinds + 1] = conv.channel
+			end
+			bucket[#bucket + 1] = conv
+		end
+	end
+	if #kinds == 0 then
+		return false
+	end
+	local all_channels = agent_channel_configs(agent_id)
+	local running = agents[agent_id]
+	local changed = false
+	for k = 1, #kinds do
+		local channel_kind = kinds[k]
+		local configs = {}
+		if type(all_channels) == "table" then
+			for i = 1, #all_channels do
+				local entry = all_channels[i]
+				if type(entry) == "table" and entry.kind == channel_kind then
+					configs[#configs + 1] = provider.options(entry)
+				end
+			end
+		end
+		local addr, ephemeral_id
+		if running ~= nil then
+			local ok_addr, live_addr = pcall(bcn.call, running.address, "channel_address", channel_kind)
+			if ok_addr and live_addr ~= nil then
+				addr = live_addr
+			end
+		end
+		if addr == nil and not stopped then
+			ephemeral_seq = ephemeral_seq + 1
+			local eid = "node/conversation-key:" .. tostring(ephemeral_seq) .. ":" .. channel_kind
+			local ok_start, started_addr = pcall(bcn.native, ".plugins", "start_ephemeral", eid, channel_kind, "channel", agent_id, "")
+			if ok_start and started_addr ~= nil then
+				addr, ephemeral_id = started_addr, eid
+			end
+		end
+		if addr ~= nil then
+			local bucket = groups[channel_kind]
+			for i = 1, #bucket do
+				local conv = bucket[i]
+				local target = { kind = conv.kind, thread_id = conv.provider_thread_id }
+				local ok_key, key = pcall(bcn.call, addr, "conversation_key", target, configs)
+				if not ok_key then
+					if is_unknown_command(key) then
+						break
+					end
+				elseif type(key) == "string" and key ~= "" then
+					conv.conversation_key = key
+					changed = true
+				end
+			end
+			if ephemeral_id ~= nil then
+				pcall(bcn.native, ".plugins", "stop", ephemeral_id)
+			end
+		end
+	end
+	return changed
+end
+
+local function hydrate_page(agent_id, raw)
+	local page = bcn.json.decode(raw)
+	if type(page) ~= "table" or not hydrate_conversations(agent_id, page.conversations) then
+		return raw
+	end
+	return bcn.json.encode(page)
+end
+
+local function hydrate_detail(agent_id, raw)
+	local detail = bcn.json.decode(raw)
+	if type(detail) ~= "table" or type(detail.conversation) ~= "table" then
+		return raw
+	end
+	if not hydrate_conversations(agent_id, { detail.conversation }) then
+		return raw
+	end
+	return bcn.json.encode(detail)
+end
+
 local remotes = {
 	["agent-configuration"] = {
 		list = {
 			params = {},
 			raw_json = true,
 			fn = listing,
+		},
+		revision = {
+			params = {},
+			fn = function()
+				return bcn.native(".config", "revision")
+			end,
+		},
+		inspect = {
+			params = { "kind", "agent_id", "timeout_ms" },
+			required = 1,
+			raw_json = true,
+			fn = inspect_harness,
 		},
 		add = {
 			params = { "values" },
@@ -444,7 +632,8 @@ local remotes = {
 			raw_json = true,
 			fn = function(agent_id, review, offset, limit, metadata)
 				require_db()
-				return bcn.db.conversation.page(validate_metadata(metadata), agent_id, review, offset, limit)
+				local raw = bcn.db.conversation.page(validate_metadata(metadata), agent_id, review, offset, limit)
+				return hydrate_page(agent_id, raw)
 			end,
 		},
 		conversation = {
@@ -453,7 +642,8 @@ local remotes = {
 			raw_json = true,
 			fn = function(agent_id, thread_id, metadata)
 				require_db()
-				return bcn.db.conversation.detail(validate_metadata(metadata), agent_id, thread_id)
+				local raw = bcn.db.conversation.detail(validate_metadata(metadata), agent_id, thread_id)
+				return hydrate_detail(agent_id, raw)
 			end,
 		},
 		history = {

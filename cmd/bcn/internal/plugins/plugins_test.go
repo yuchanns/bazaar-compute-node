@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -387,5 +388,133 @@ func TestGitHubResolveAndDownload(t *testing.T) {
 	store.Discard(pkg)
 	if _, err := gh.Download(t.Context(), Release{Tag: "v1.2.0", Assets: []ReleaseAsset{{Name: Asset}}}, store); err == nil {
 		t.Fatal("Download with missing repo/asset ID unexpectedly succeeded")
+	}
+}
+
+func TestStoreProvidersReturnsLocalizedChannelsAndHarnesses(t *testing.T) {
+	store := Store{Dir: filepath.Join(t.TempDir(), "plugins")}
+
+	empty, err := store.Providers("en")
+	if err != nil {
+		t.Fatalf("empty Providers: %v", err)
+	}
+	rawEmpty, err := json.Marshal(empty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(rawEmpty) != `{"channel":[],"harness":[]}` {
+		t.Fatalf("empty Providers JSON = %s, want {\"channel\":[],\"harness\":[]}", rawEmpty)
+	}
+
+	installPkg := func(files map[string]string, source string) {
+		t.Helper()
+		pkg, err := open(t, store, files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Install(pkg, source, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	installPkg(map[string]string{
+		"plugin.toml": `
+name = "demo-chan"
+version = "1.0.0"
+kind = "channel"
+main = "main.lua"
+description = "Demo channel EN"
+
+[locales]
+en = "locales/en.json"
+zh-CN = "locales/zh-CN.json"
+
+[permissions]
+env = ["token"]
+
+[options.token]
+type = "string"
+write_only = true
+description = "Token EN"
+
+[options.enabled]
+type = "boolean"
+default = false
+description = "Enabled EN"
+
+[options.region]
+type = "string"
+default = "feishu"
+enum = ["feishu", "lark"]
+`,
+		"locales/en.json":    `{"plugin.description":"Demo channel EN","options.token.description":"Token EN"}`,
+		"locales/zh-CN.json": `{"plugin.description":"演示通道","options.token.description":"令牌说明"}`,
+		"main.lua":           "return",
+	}, "github.com/o/demo-chan")
+
+	installPkg(map[string]string{
+		"plugin.toml": `
+name = "demo-harness"
+version = "2.0.0"
+kind = "harness"
+main = "main.lua"
+description = "Demo harness"
+
+[options.retries]
+type = "integer"
+default = 0
+required = true
+`,
+		"main.lua": "return",
+	}, "github.com/o/demo-harness")
+
+	installPkg(map[string]string{
+		"plugin.toml": `
+name = "demo-starlink"
+version = "1.0.0"
+kind = "starlink"
+main = "main.lua"
+`,
+		"main.lua": "return",
+	}, "github.com/o/demo-starlink")
+
+	installPkg(map[string]string{
+		"plugin.toml": `
+name = "demo-locale"
+version = "1.0.0"
+kind = "locale"
+
+[locales]
+zh-CN = "zh-CN.json"
+`,
+		"zh-CN.json": `{"k":"v"}`,
+	}, "github.com/o/demo-locale")
+
+	gotZH, err := store.Providers("zh-CN")
+	if err != nil {
+		t.Fatalf("Providers(zh-CN): %v", err)
+	}
+	if len(gotZH.Channel) != 1 || len(gotZH.Harness) != 1 {
+		t.Fatalf("Providers counts = ch:%d h:%d, want 1/1", len(gotZH.Channel), len(gotZH.Harness))
+	}
+	ch := gotZH.Channel[0]
+	if ch.Name != "demo-chan" || ch.Description != "演示通道" || ch.Options["token"].Description != "令牌说明" ||
+		!ch.Options["token"].WriteOnly || len(ch.Env) != 1 || ch.Env[0] != "token" {
+		t.Fatalf("channel provider = %+v", ch)
+	}
+	if ch.Options["enabled"].Default != false {
+		t.Fatalf("boolean false default lost: %#v", ch.Options["enabled"])
+	}
+	h := gotZH.Harness[0]
+	if h.Name != "demo-harness" || !h.Options["retries"].Required {
+		t.Fatalf("harness provider = %+v", h)
+	}
+	// Verify JSON encoding keeps default=false and default=0.
+	encoded, err := json.Marshal(gotZH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(encoded), `"default":false`) || !strings.Contains(string(encoded), `"default":0`) {
+		t.Fatalf("Providers JSON omitted falsy defaults: %s", encoded)
 	}
 }

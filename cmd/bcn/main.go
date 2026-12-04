@@ -67,6 +67,7 @@ func run(ctx context.Context, n *node) error {
 		return err
 	}
 	var doc struct {
+		Lang    string         `toml:"lang"`
 		Logging logging.Config `toml:"logging"`
 	}
 	if _, err := toml.Decode(string(data), &doc); err != nil {
@@ -93,16 +94,47 @@ func run(ctx context.Context, n *node) error {
 	}
 	var node *bcn.Node
 	// bcn plugin install, update, approve and remove ask the running node to run what
-	// is installed now
-	apply := func(ctx context.Context, r bcn.Request) (any, error) {
-		if r.Method != "apply" {
+	// is installed now; plugins.providers returns installed channel/harness contracts.
+	pluginsRemote := func(ctx context.Context, r bcn.Request) (any, error) {
+		switch r.Method {
+		case "apply":
+			installed, err := n.plugins().Plugins()
+			if err != nil {
+				return nil, err
+			}
+			return nil, node.Apply(ctx, installed...)
+		case "providers":
+			lang := doc.Lang
+			if len(r.Args) > 1 {
+				return nil, &bcn.RemoteError{Type: "TypeError", Message: "plugins.providers takes at most one argument: lang"}
+			}
+			hasLang := false
+			if len(r.Args) == 1 && r.Args[0] != nil {
+				s, ok := r.Args[0].(string)
+				if !ok {
+					return nil, &bcn.RemoteError{Type: "TypeError", Message: "plugins.providers lang must be a string"}
+				}
+				lang, hasLang = s, true
+			}
+			for k, v := range r.Kwargs {
+				if k != "lang" {
+					return nil, &bcn.RemoteError{Type: "TypeError", Message: fmt.Sprintf("plugins.providers unexpected keyword argument: %s", k)}
+				}
+				if hasLang {
+					return nil, &bcn.RemoteError{Type: "TypeError", Message: "plugins.providers received multiple values for lang"}
+				}
+				if v != nil {
+					s, ok := v.(string)
+					if !ok {
+						return nil, &bcn.RemoteError{Type: "TypeError", Message: "plugins.providers lang must be a string"}
+					}
+					lang = s
+				}
+			}
+			return n.plugins().Providers(lang)
+		default:
 			return nil, &bcn.RemoteError{Type: "LookupError", Message: fmt.Sprintf("unknown plugins.%s", r.Method)}
 		}
-		installed, err := n.plugins().Plugins()
-		if err != nil {
-			return nil, err
-		}
-		return nil, node.Apply(ctx, installed...)
 	}
 	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -146,7 +178,7 @@ func run(ctx context.Context, n *node) error {
 		bcn.WithDatabase(database, database),
 		bcn.WithPlugin(installed...),
 		bcn.WithLuaModule(protobuf.ModuleName, protobuf.Load),
-		bcn.WithRemote("plugins", apply),
+		bcn.WithRemote("plugins", pluginsRemote),
 	}
 	// Only expose system-service.restart when launched by the managed host service
 	// so foreground `bcn run` is never terminated without a supervisor to restart it.

@@ -5,6 +5,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 
 	"github.com/yuchanns/spacenet/runtime"
@@ -53,6 +54,18 @@ func (s *service) Dispatch(_ *runtime.Actor, msg *runtime.Message) error {
 	switch args[0] {
 	case "agents":
 		s.reply(msg.Source, msg.Session, []any{s.running(s.initial.Agents), s.runningJSON(s.initial.Agents)}, nil)
+	case "revision":
+		go func(source uint32, session int32) {
+			_, rev, err := s.source.Load(context.Background())
+			s.reply(source, session, []any{rev}, err)
+		}(msg.Source, msg.Session)
+	case "agent":
+		selector, _ := at(args, 1).(string)
+		ensureDir, _ := at(args, 2).(bool)
+		go func(source uint32, session int32) {
+			out, err := s.agent(selector, ensureDir)
+			s.reply(source, session, []any{out}, err)
+		}(msg.Source, msg.Session)
 	case "starlink":
 		var sl any
 		if len(s.initial.Starlink) > 0 {
@@ -66,6 +79,30 @@ func (s *service) Dispatch(_ *runtime.Actor, msg *runtime.Message) error {
 		}(msg.Source, msg.Session)
 	}
 	return nil
+}
+
+func (s *service) agent(selector string, ensureDir bool) (map[string]any, error) {
+	data, _, err := s.source.Load(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	c, err := Parse(data)
+	if err != nil {
+		return nil, err
+	}
+	a, err := c.Select(selector)
+	if err != nil {
+		return nil, err
+	}
+	ws := filepath.Join(s.workspaces, a.ID)
+	if ensureDir {
+		if err := os.MkdirAll(ws, 0o700); err != nil {
+			return nil, err
+		}
+	}
+	m := AgentToLua(a)
+	m["workspace"] = ws
+	return m, nil
 }
 
 func (s *service) update(args []any) (Agent, []Agent, error) {

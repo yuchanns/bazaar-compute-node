@@ -15,9 +15,10 @@ function fs.list(path)
 	return io.call("fs.list", path)
 end
 
--- fs.stat(path) is {size, dir, modified_ms}.
-function fs.stat(path)
-	return io.call("fs.stat", path)
+-- fs.stat(path[, opts]) is {size, dir, modified_ms, symlink}.
+-- Pass { no_follow = true } to inspect a path without following a final symlink.
+function fs.stat(path, opts)
+	return io.call("fs.stat", path, opts)
 end
 
 -- fs.watch(paths) watches file paths (relative to workspace or "~") and returns a Watcher.

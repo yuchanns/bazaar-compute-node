@@ -19,6 +19,7 @@ type grant struct {
 	kind      bcn.Kind
 	approved  Permissions
 	workspace string
+	bcnHome   string
 }
 
 func (g grant) refuse(format string, args ...any) error {
@@ -35,7 +36,7 @@ func (g grant) Module(name string) error {
 	case "bcn.http", "bcn.websocket":
 		ok = len(g.approved.Network) > 0 || len(g.approved.PrivateHosts) > 0
 	case "bcn.fs":
-		ok = g.kind == bcn.KindHarness
+		ok = g.kind == bcn.KindHarness || len(g.approved.FSRead) > 0
 	case "bcn.attachments":
 		ok = g.approved.Attachments
 	}
@@ -95,13 +96,39 @@ func (g grant) Env(field string) error {
 	return nil
 }
 
-// Read lets a harness read its workspace and the paths it was approved for.
+// Read lets a plugin read its workspace and the paths it was approved for.
 func (g grant) Read(path string) error {
 	roots := []string{g.workspace}
 	home, _ := os.UserHomeDir()
+	bcnHome := g.bcnHome
+	if bcnHome == "" {
+		bcnHome = strings.TrimSpace(os.Getenv("BCN_HOME"))
+		if bcnHome == "" && home != "" {
+			bcnHome = filepath.Join(home, ".bcn")
+		}
+	}
 	for _, root := range g.approved.FSRead {
-		if rest, ok := strings.CutPrefix(root, "~"); ok && home != "" {
-			root = filepath.Join(home, rest)
+		switch {
+		case root == "$BCN_HOME":
+			if bcnHome == "" {
+				continue
+			}
+			root = bcnHome
+		case strings.HasPrefix(root, "$BCN_HOME/"), strings.HasPrefix(root, `$BCN_HOME\`):
+			if bcnHome == "" {
+				continue
+			}
+			root = filepath.Join(bcnHome, root[len("$BCN_HOME")+1:])
+		case root == "~":
+			if home == "" {
+				continue
+			}
+			root = home
+		case strings.HasPrefix(root, "~/"), strings.HasPrefix(root, `~\`):
+			if home == "" {
+				continue
+			}
+			root = filepath.Join(home, root[2:])
 		}
 		roots = append(roots, root)
 	}

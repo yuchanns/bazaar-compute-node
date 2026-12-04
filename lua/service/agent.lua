@@ -40,7 +40,6 @@ local function thread_queue(scope, thread)
 end
 
 local DEFAULT_ONLY = { false }
-local DEFAULT_INSPECT_TIMEOUT_MS <const> = 60000
 
 -- candidate_scopes lists every known database metadata scope for this agent:
 -- observed inbound scopes plus embedder background scopes (when configured),
@@ -332,25 +331,20 @@ bcn.start({
 		end
 		return activity:snapshot(include_quota ~= false)
 	end,
-	-- inspect_harnesses runs optional inspect on each running harness instance
-	inspect_harnesses = function(timeout_ms)
-		local out = {}
-		if runtimes == nil then
-			return out
+	-- channel_address returns the actor address of a running channel instance of kind.
+	channel_address = function(kind)
+		if agent == nil then
+			return nil
 		end
-		local timeout = timeout_ms or DEFAULT_INSPECT_TIMEOUT_MS
-		for _, entry in ipairs(runtimes.configured) do
-			local runtime = runtimes.runtimes[entry.key]
-			if runtime ~= nil and runtime.state == "running" and runtime.address ~= nil then
-				local ok, res = pcall(bcn.call, runtime.address, "inspect", config.workspace, timeout)
-				out[#out + 1] = {
-					kind = entry.kind,
-					connection = entry.key,
-					result = ok and res or { available = false, error = tostring(res) },
-				}
+		for _, entry in ipairs(agent.configured) do
+			if entry.kind == kind then
+				local conn = agent.connections[entry.key]
+				if conn ~= nil and conn.address ~= nil and conn.state == "running" then
+					return conn.address
+				end
 			end
 		end
-		return out
+		return nil
 	end,
 	plugin = function(instance, address)
 		if runtimes and runtimes:plugin(instance, address, function(runtime, new_addr)

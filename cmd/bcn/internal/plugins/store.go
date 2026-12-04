@@ -21,7 +21,12 @@ import (
 // and its packages named by their sha256: the running one, and an upgrade waiting for
 // approval. A package is written once and never changed, so an instance still
 // reading the one it started from is not disturbed by an upgrade.
-type Store struct{ Dir string }
+type Store struct {
+	Dir string
+	// Home is the node home directory used to resolve $BCN_HOME in fs_read grants.
+	// When empty and Dir ends with "plugins", the parent of Dir is used.
+	Home string
+}
 
 // Receipt is what was installed from where, and what was approved.
 type Receipt struct {
@@ -437,10 +442,75 @@ func (s Store) pruneStaging() error {
 type approved struct {
 	*bcn.LuaPlugin
 	permissions Permissions
+	bcnHome     string
 }
 
 func (a approved) Grant(i bcn.Instance) (bcn.Grant, error) {
-	return grant{name: i.Plugin, kind: i.Kind, approved: a.permissions, workspace: i.Workspace}, nil
+	return grant{name: i.Plugin, kind: i.Kind, approved: a.permissions, workspace: i.Workspace, bcnHome: a.bcnHome}, nil
+}
+
+func (s Store) bcnHome() string {
+	if s.Home != "" {
+		return s.Home
+	}
+	if s.Dir != "" {
+		clean := filepath.Clean(s.Dir)
+		if filepath.Base(clean) == "plugins" {
+			return filepath.Dir(clean)
+		}
+	}
+	return ""
+}
+
+// Provider describes one installed channel or harness plugin's configuration contract.
+type Provider struct {
+	Name        string            `json:"name"`
+	Version     string            `json:"version"`
+	Kind        bcn.Kind          `json:"kind"`
+	Description string            `json:"description,omitempty"`
+	Options     map[string]Option `json:"options,omitempty"`
+	Env         []string          `json:"env,omitempty"`
+}
+
+// Providers groups installed channel and harness providers by kind.
+type Providers struct {
+	Channel []Provider `json:"channel"`
+	Harness []Provider `json:"harness"`
+}
+
+// Providers returns localized metadata for every installed channel and harness plugin.
+func (s Store) Providers(preferred string) (Providers, error) {
+	installed, err := s.List()
+	if err != nil {
+		return Providers{}, err
+	}
+	out := Providers{
+		Channel: []Provider{},
+		Harness: []Provider{},
+	}
+	for _, p := range installed {
+		if p.Kind != bcn.KindChannel && p.Kind != bcn.KindHarness {
+			continue
+		}
+		m, err := p.Package.Localized(preferred)
+		if err != nil {
+			return Providers{}, fmt.Errorf("%s: %w", p.Name, err)
+		}
+		item := Provider{
+			Name:        m.Name,
+			Version:     m.Version,
+			Kind:        m.Kind,
+			Description: m.Description,
+			Options:     m.Options,
+			Env:         slices.Clone(p.Approved.Env),
+		}
+		if p.Kind == bcn.KindChannel {
+			out.Channel = append(out.Channel, item)
+		} else {
+			out.Harness = append(out.Harness, item)
+		}
+	}
+	return out, nil
 }
 
 // Plugins are the installed packages for the node to run.
@@ -449,6 +519,7 @@ func (s Store) Plugins() ([]bcn.Plugin, error) {
 	if err != nil {
 		return nil, err
 	}
+	bcnHome := s.bcnHome()
 	out := make([]bcn.Plugin, len(installed))
 	for i, p := range installed {
 		m := p.Package.Manifest
@@ -456,7 +527,7 @@ func (s Store) Plugins() ([]bcn.Plugin, error) {
 			Manifest: bcn.Manifest{Name: m.Name, Version: m.Version, Kind: m.Kind, Main: m.Main, Locales: m.Locales},
 			Files:    p.Package.Files,
 			Revision: p.SHA256,
-		}, p.Approved}
+		}, p.Approved, bcnHome}
 	}
 	return out, nil
 }

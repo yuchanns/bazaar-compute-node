@@ -76,10 +76,17 @@ func (s *service) list(c caller, session int32, args []any) {
 	})
 }
 
-// stat(path) is {size, dir, modified_ms}.
+// stat(path[, opts]) is {size, dir, modified_ms, symlink}. When opts.no_follow is
+// true, a final symbolic link is inspected with os.Lstat without following it, after
+// confirming its resolved parent + name stays within the caller's read grant.
 func (s *service) stat(c caller, session int32, args []any) {
 	path := arg[string](args, 0)
+	opts := arg[table](args, 1)
 	s.async(c, session, 0, func(context.Context) ([]any, error) {
+		if field[bool](opts, "no_follow") {
+			out, err := statNoFollow(c, path)
+			return []any{out}, err
+		}
 		resolved, err := readable(c, path)
 		if err != nil {
 			return nil, err
@@ -88,8 +95,85 @@ func (s *service) stat(c caller, session int32, args []any) {
 		if err != nil {
 			return nil, err
 		}
-		return []any{map[string]any{"size": info.Size(), "dir": info.IsDir(), "modified_ms": info.ModTime().UnixMilli()}}, nil
+		symlink := false
+		if full, err := within(c.Workspace, path); err == nil {
+			if linfo, err := os.Lstat(full); err == nil {
+				symlink = linfo.Mode()&os.ModeSymlink != 0
+			}
+		}
+		return []any{map[string]any{
+			"size":        info.Size(),
+			"dir":         info.IsDir(),
+			"modified_ms": info.ModTime().UnixMilli(),
+			"symlink":     symlink,
+		}}, nil
 	})
+}
+
+func statNoFollow(c caller, path string) (map[string]any, error) {
+	full, err := within(c.Workspace, path)
+	if err != nil {
+		return nil, err
+	}
+	full, err = filepath.Abs(full)
+	if err != nil {
+		return nil, err
+	}
+	candidate := full
+	if parent := filepath.Dir(full); parent != full {
+		parentResolved, err := evalExistingPath(parent)
+		if err != nil {
+			return nil, err
+		}
+		candidate = filepath.Join(parentResolved, filepath.Base(full))
+	}
+	if c.grant != nil {
+		if err := c.grant.Read(candidate); err != nil {
+			return nil, coded(CodeGrantDenied, err)
+		}
+	}
+	info, err := os.Lstat(candidate)
+	if err != nil {
+		return nil, err
+	}
+	symlink := info.Mode()&os.ModeSymlink != 0
+	return map[string]any{
+		"size":        info.Size(),
+		"dir":         !symlink && info.IsDir(),
+		"modified_ms": info.ModTime().UnixMilli(),
+		"symlink":     symlink,
+	}, nil
+}
+
+// evalExistingPath resolves symlinks through the deepest existing ancestor of p and
+// rejoins any non-existent tail components so grant checks run before os.Lstat.
+func evalExistingPath(p string) (string, error) {
+	cur := filepath.Clean(p)
+	var tail []string
+	for {
+		if _, err := os.Lstat(cur); err == nil {
+			resolved, err := filepath.EvalSymlinks(cur)
+			if err != nil {
+				return "", err
+			}
+			resolved, err = filepath.Abs(resolved)
+			if err != nil {
+				return "", err
+			}
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return resolved, nil
+		} else if !os.IsNotExist(err) {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Abs(p)
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
 }
 
 // download({url, headers, attachment_id, name, media_type, timeout_ms, connect_timeout_ms,
