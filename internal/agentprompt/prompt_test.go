@@ -64,12 +64,12 @@ func TestDeveloperInstructionsParity(t *testing.T) {
 func TestInboxNoticeParity(t *testing.T) {
 	msgs := []NoticeMessage{
 		{
-			Target:        "dm:cs-1",
-			Seq:           10,
-			MessageID:     "019a0000-0000-7000-8000-000000000001",
-			TargetKind:    "dm",
-			HasSender:     true,
-			SenderLabel:   "erin",
+			Target:      "dm:cs-1",
+			Seq:         10,
+			MessageID:   "019a0000-0000-7000-8000-000000000001",
+			TargetKind:  "dm",
+			HasSender:   true,
+			SenderLabel: "erin",
 		},
 		{
 			Target:        "group:cs-2",
@@ -118,6 +118,38 @@ func TestInboxNoticeParity(t *testing.T) {
 		"dm:cs-1  pending: 1 message · first msg=019a0000 · latest sender @erin · latest msg=019a0000 · dm]"
 	if steer != wantSteer {
 		t.Fatalf("steer notice:\ngot:\n%q\nwant:\n%q", steer, wantSteer)
+	}
+}
+
+func TestInboxNoticeOrdersTargetsByTimestampBeforeSeq(t *testing.T) {
+	msgs := []NoticeMessage{
+		{
+			Target:       "group:old",
+			Seq:          50,
+			ReceivedAtMs: 1000,
+			MessageID:    "019a0000-0000-7000-8000-000000000010",
+			TargetKind:   "group",
+			HasSender:    true,
+			SenderLabel:  "alice",
+		},
+		{
+			Target:       "dm:new",
+			Seq:          1,
+			ReceivedAtMs: 5000,
+			MessageID:    "019a0000-0000-7000-8000-000000000020",
+			TargetKind:   "dm",
+			HasSender:    true,
+			SenderLabel:  "bob",
+		},
+	}
+	got, err := RenderInboxNotice(msgs, 2, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newIdx := strings.Index(got, "dm:new")
+	oldIdx := strings.Index(got, "group:old")
+	if newIdx < 0 || oldIdx < 0 || newIdx >= oldIdx {
+		t.Fatalf("expected dm:new (at=5000, seq=1) before group:old (at=1000, seq=50), got:\n%s", got)
 	}
 }
 

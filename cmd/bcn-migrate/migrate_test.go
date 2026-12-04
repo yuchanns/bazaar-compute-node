@@ -201,6 +201,29 @@ func TestHistoricalDatabases(t *testing.T) {
 			if err := db.QueryRow(`SELECT COUNT(*) FROM message_search WHERE message_search MATCH '"historical"'`).Scan(&count); err != nil || count != 2 {
 				t.Fatalf("search=%d err=%v", count, err)
 			}
+			// Existing seq and cursor values remain untouched verbatim.
+			var s1, s2, cursorSeq int64
+			if err := db.QueryRow(`SELECT seq FROM messages WHERE message_id='message-1'`).Scan(&s1); err != nil || s1 != 1 {
+				t.Fatalf("message-1 seq=%d err=%v", s1, err)
+			}
+			if err := db.QueryRow(`SELECT seq FROM messages WHERE message_id='message-2'`).Scan(&s2); err != nil || s2 != 2 {
+				t.Fatalf("message-2 seq=%d err=%v", s2, err)
+			}
+			if err := db.QueryRow(`SELECT delivered_through_seq FROM consumer_cursors WHERE thread_id='thread-old'`).Scan(&cursorSeq); err != nil || cursorSeq != 1 {
+				t.Fatalf("cursor=%d err=%v", cursorSeq, err)
+			}
+			// A new thread can now allocate seq=1 independently, while duplicate (thread_id, seq) is rejected.
+			if _, err := db.Exec(`INSERT INTO messages(message_id,seq,direction,agent_id,thread_id,channel_session_id,channel,provider_thread_id,provider_message_id,received_at_ms,message_type,target,target_kind,body,mentions_agent,notifies_runtime)
+  VALUES('message-other',1,'inbound','agent-old','thread-new','channel-new','telegram','group-new','p-new',3000,'text','group:channel-new','group','post migration gamma',1,1)`); err != nil {
+				t.Fatalf("new thread seq=1 failed after migration: %v", err)
+			}
+			if _, err := db.Exec(`INSERT INTO messages(message_id,seq,direction,agent_id,thread_id,channel_session_id,channel,provider_thread_id,provider_message_id,received_at_ms,message_type,target,target_kind,body,mentions_agent,notifies_runtime)
+  VALUES('message-dup',1,'inbound','agent-old','thread-old','channel-old','telegram','group-old','p-dup',3001,'text','group:channel-old','group','dup',1,1)`); err == nil {
+				t.Fatal("duplicate (thread_id, seq) accepted after migration")
+			}
+			if _, err := db.Exec(`INSERT INTO message_search(message_search) VALUES('integrity-check')`); err != nil {
+				t.Fatalf("fts integrity-check: %v", err)
+			}
 			if err := db.QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE checksum='original-checksum'`).Scan(&count); err != nil || count != version {
 				t.Fatalf("ledger=%d err=%v", count, err)
 			}
@@ -332,5 +355,198 @@ func TestCurrentDatabase(t *testing.T) {
 	}
 	if err := migrateDatabase(t.Context(), path); err != nil {
 		t.Fatal(err)
+	}
+}
+
+const unledgeredGlobalSeqSchema = `
+CREATE TABLE messages (
+    message_id TEXT PRIMARY KEY,
+    seq INTEGER NOT NULL UNIQUE CHECK (seq > 0),
+    direction TEXT NOT NULL CHECK (direction IN ('inbound', 'outbound')),
+    agent_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    channel_session_id TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    provider_thread_id TEXT NOT NULL,
+    provider_message_id TEXT,
+    provider_time_ms INTEGER,
+    received_at_ms INTEGER,
+    sender TEXT,
+    message_type TEXT NOT NULL,
+    target TEXT NOT NULL,
+    target_kind TEXT NOT NULL CHECK (target_kind IN ('dm', 'group')),
+    reply_to_message_id TEXT,
+    body TEXT NOT NULL,
+    mentions_agent INTEGER CHECK (mentions_agent IN (0, 1)),
+    notifies_runtime INTEGER CHECK (notifies_runtime IN (0, 1)),
+    provider_payload_ref TEXT,
+    delivery_state TEXT CHECK (delivery_state IN ('pending', 'queued', 'sent', 'partial', 'failed', 'unknown')),
+    provider_receipt_ref TEXT,
+    created_at_ms INTEGER,
+    provider_attempted_at_ms INTEGER,
+    completed_at_ms INTEGER,
+    error_kind TEXT,
+    error_message TEXT,
+    metadata_json TEXT,
+    attachments_json TEXT,
+    sender_id TEXT,
+    sender_display_name TEXT,
+    edit_version TEXT NOT NULL DEFAULT '',
+    edit_of_message_id TEXT
+);
+CREATE VIRTUAL TABLE message_search USING fts5(
+    body,
+    content = 'messages',
+    content_rowid = 'seq',
+    tokenize = 'trigram'
+);
+CREATE TRIGGER message_search_insert AFTER INSERT ON messages BEGIN
+    INSERT INTO message_search(rowid, body) VALUES (new.seq, new.body);
+END;
+CREATE TRIGGER message_search_delete AFTER DELETE ON messages BEGIN
+    INSERT INTO message_search(message_search, rowid, body) VALUES ('delete', old.seq, old.body);
+END;
+CREATE TRIGGER message_search_update AFTER UPDATE OF body, seq ON messages BEGIN
+    INSERT INTO message_search(message_search, rowid, body) VALUES ('delete', old.seq, old.body);
+    INSERT INTO message_search(rowid, body) VALUES (new.seq, new.body);
+END;
+CREATE TABLE consumer_cursors (
+    thread_id TEXT PRIMARY KEY,
+    delivered_through_seq INTEGER NOT NULL,
+    last_check_at_ms INTEGER,
+    last_read_at_ms INTEGER,
+    updated_at_ms INTEGER NOT NULL
+);
+`
+
+func TestThreadScopedSeqMigrationUnledgeredAndFTS(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "node.sqlite3")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	if _, err := db.Exec(unledgeredGlobalSeqSchema); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`
+INSERT INTO messages(message_id,seq,direction,agent_id,thread_id,channel_session_id,channel,provider_thread_id,provider_message_id,received_at_ms,message_type,target,target_kind,body,mentions_agent,notifies_runtime)
+VALUES
+  ('m-a1',1,'inbound','agent-1','thread-a','cs-a','telegram','pt-a','p1',1000,'text','dm:cs-a','dm','alpha historic message',1,1),
+  ('m-a2',2,'inbound','agent-1','thread-a','cs-a','telegram','pt-a','p2',2000,'text','dm:cs-a','dm','alpha second message',1,1),
+  ('m-b5',5,'inbound','agent-1','thread-b','cs-b','telegram','pt-b','p5',3000,'text','dm:cs-b','dm','beta legacy gap',1,1);
+INSERT INTO consumer_cursors(thread_id,delivered_through_seq,updated_at_ms)
+VALUES ('thread-a',1,1000), ('thread-b',5,3000);
+`); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := migrateDatabase(t.Context(), path); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unledgered DB remains ledger-free.
+	var hasLedger bool
+	if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='contrib_schema_migrations')`).Scan(&hasLedger); err != nil || hasLedger {
+		t.Fatalf("unexpected ledger created: %v err=%v", hasLedger, err)
+	}
+	// Existing seqs and cursors are preserved verbatim.
+	for id, want := range map[string]int64{"m-a1": 1, "m-a2": 2, "m-b5": 5} {
+		var got int64
+		if err := db.QueryRow(`SELECT seq FROM messages WHERE message_id=?`, id).Scan(&got); err != nil || got != want {
+			t.Fatalf("%s seq=%d err=%v, want %d", id, got, err, want)
+		}
+	}
+	for tid, want := range map[string]int64{"thread-a": 1, "thread-b": 5} {
+		var got int64
+		if err := db.QueryRow(`SELECT delivered_through_seq FROM consumer_cursors WHERE thread_id=?`, tid).Scan(&got); err != nil || got != want {
+			t.Fatalf("%s cursor=%d err=%v, want %d", tid, got, err, want)
+		}
+	}
+
+	// A brand-new thread can insert seq=1 without colliding with thread-a's seq=1,
+	// while duplicate (thread-a, seq=1) fails.
+	if _, err := db.Exec(`INSERT INTO messages(message_id,seq,direction,agent_id,thread_id,channel_session_id,channel,provider_thread_id,provider_message_id,received_at_ms,message_type,target,target_kind,body,mentions_agent,notifies_runtime)
+VALUES ('m-c1',1,'inbound','agent-1','thread-c','cs-c','telegram','pt-c','pc1',4000,'text','dm:cs-c','dm','gamma fresh deploy',1,1)`); err != nil {
+		t.Fatalf("thread-c seq=1 insert failed: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO messages(message_id,seq,direction,agent_id,thread_id,channel_session_id,channel,provider_thread_id,provider_message_id,received_at_ms,message_type,target,target_kind,body,mentions_agent,notifies_runtime)
+VALUES ('m-a-dup',1,'inbound','agent-1','thread-a','cs-a','telegram','pt-a','pdup',4001,'text','dm:cs-a','dm','dup',1,1)`); err == nil {
+		t.Fatal("duplicate (thread-a, 1) was accepted")
+	}
+
+	// FTS search resolves by message_id via rowid without cross-thread seq=1 collision.
+	var matched string
+	if err := db.QueryRow(`SELECT message_id FROM messages WHERE rowid IN (SELECT rowid FROM message_search WHERE message_search MATCH '{ body } : "gamma"')`).Scan(&matched); err != nil || matched != "m-c1" {
+		t.Fatalf("FTS match gamma = %q err=%v", matched, err)
+	}
+	// FTS update and delete triggers stay in sync with implicit rowid.
+	if _, err := db.Exec(`UPDATE messages SET body='delta updated copy' WHERE message_id='m-c1'`); err != nil {
+		t.Fatal(err)
+	}
+	var hits int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM message_search WHERE message_search MATCH '{ body } : "gamma"'`).Scan(&hits); err != nil || hits != 0 {
+		t.Fatalf("stale FTS hit after update=%d err=%v", hits, err)
+	}
+	if err := db.QueryRow(`SELECT message_id FROM messages WHERE rowid IN (SELECT rowid FROM message_search WHERE message_search MATCH '{ body } : "delta"')`).Scan(&matched); err != nil || matched != "m-c1" {
+		t.Fatalf("FTS match delta = %q err=%v", matched, err)
+	}
+	if _, err := db.Exec(`DELETE FROM messages WHERE message_id='m-c1'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM message_search WHERE message_search MATCH '{ body } : "delta"'`).Scan(&hits); err != nil || hits != 0 {
+		t.Fatalf("stale FTS hit after delete=%d err=%v", hits, err)
+	}
+	if _, err := db.Exec(`INSERT INTO message_search(message_search) VALUES('integrity-check')`); err != nil {
+		t.Fatalf("FTS integrity-check failed: %v", err)
+	}
+
+	// Idempotent repeat migration leaves everything intact.
+	if err := migrateDatabase(t.Context(), path); err != nil {
+		t.Fatalf("repeat migration: %v", err)
+	}
+	var check string
+	if err := db.QueryRow(`PRAGMA integrity_check`).Scan(&check); err != nil || check != "ok" {
+		t.Fatalf("integrity=%q err=%v", check, err)
+	}
+}
+
+func TestThreadScopedSeqMigrationRollbackOnFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "node.sqlite3")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	if _, err := db.Exec(unledgeredGlobalSeqSchema); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`
+INSERT INTO messages(message_id,seq,direction,agent_id,thread_id,channel_session_id,channel,provider_thread_id,provider_message_id,received_at_ms,message_type,target,target_kind,body,mentions_agent,notifies_runtime)
+VALUES ('m-1',1,'inbound','agent-1','thread-a','cs-a','telegram','pt-a','p1',1000,'text','dm:cs-a','dm','rollback sentinel body',1,1);
+CREATE TABLE _messages_thread_seq (blocker INTEGER);
+`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fails mid-transaction after DROP TABLE message_search because _messages_thread_seq already exists.
+	if err := migrateDatabase(t.Context(), path); err == nil {
+		t.Fatal("expected migration error when staging table already exists")
+	}
+
+	// Full transaction rolled back: messages, global UNIQUE(seq), and message_search remain intact.
+	var hits int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM message_search WHERE message_search MATCH '"sentinel"'`).Scan(&hits); err != nil || hits != 1 {
+		t.Fatalf("message_search not rolled back: hits=%d err=%v", hits, err)
+	}
+	if _, err := db.Exec(`INSERT INTO messages(message_id,seq,direction,agent_id,thread_id,channel_session_id,channel,provider_thread_id,provider_message_id,received_at_ms,message_type,target,target_kind,body,mentions_agent,notifies_runtime)
+VALUES ('m-2',1,'inbound','agent-1','thread-b','cs-b','telegram','pt-b','p2',2000,'text','dm:cs-b','dm','other',1,1)`); err == nil {
+		t.Fatal("expected original global UNIQUE(seq) to remain after rollback")
+	}
+	var check string
+	if err := db.QueryRow(`PRAGMA integrity_check`).Scan(&check); err != nil || check != "ok" {
+		t.Fatalf("integrity=%q err=%v", check, err)
 	}
 }

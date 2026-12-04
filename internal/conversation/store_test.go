@@ -338,8 +338,28 @@ func testConversationsFull(t *testing.T, prefix string) {
 		if err != nil {
 			return err
 		}
-		if len(whole.Messages) != 5 || whole.HasBefore || whole.HasAfter {
+		if len(whole.Messages) != 5 || whole.HasBefore || whole.HasAfter || whole.Messages[0].Seq != 1 {
 			t.Fatalf("unexpected whole history: %+v", whole)
+		}
+		grpHist, err := s.History(grpThread, nil, 10)
+		if err != nil {
+			return err
+		}
+		if len(grpHist.Messages) != 2 || grpHist.Messages[0].MessageID != grpMsg1 || grpHist.Messages[0].Seq != 1 || grpHist.Messages[1].Seq != 2 {
+			t.Fatalf("unexpected group per-thread seqs: %+v", grpHist)
+		}
+		// Full-text search for a term unique to seq=1 rows in grpThread/pendingThread must not leak dmMsg1 (also seq=1).
+		sharedHits, err := s.Search(SearchParams{Query: "共享盘", Sort: "time", Offset: 0, Limit: 10})
+		if err != nil {
+			return err
+		}
+		if sharedHits.Total != 2 || len(sharedHits.Messages) != 2 {
+			t.Fatalf("unexpected 共享盘 search hits: %+v", sharedHits)
+		}
+		for _, h := range sharedHits.Messages {
+			if h.MessageID == dmMsg1 {
+				t.Fatalf("cross-thread seq=1 leaked dmMsg1 into search hits: %+v", sharedHits.Messages)
+			}
 		}
 		// Outbound message carries its attachment without attachment_id
 		if len(whole.Messages[3].Attachments) != 1 || whole.Messages[3].Attachments[0].AttachmentID != nil || whole.Messages[3].Attachments[0].Name != "summary.txt" {

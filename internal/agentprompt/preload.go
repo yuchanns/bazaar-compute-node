@@ -133,12 +133,22 @@ func noticeMessageFromLua(s *moelua.State, tbl *moelua.Table) (NoticeMessage, er
 		str, _ := s.ToString(v)
 		return str
 	}
-	var seq int64
-	if sv := tbl.GetString("seq"); !sv.IsNil() {
-		if sv.IsInt() {
-			seq = sv.Int()
-		} else if sv.IsFloat() {
-			seq = int64(sv.Float())
+	getInt := func(key string) (int64, bool) {
+		v := tbl.GetString(key)
+		if v.IsInt() {
+			return v.Int(), true
+		}
+		if v.IsFloat() {
+			return int64(v.Float()), true
+		}
+		return 0, false
+	}
+	seq, _ := getInt("seq")
+	var receivedAtMs int64
+	for _, key := range []string{"received_at_ms", "provider_time_ms", "created_at_ms"} {
+		if v, ok := getInt(key); ok {
+			receivedAtMs = v
+			break
 		}
 	}
 	threaded := false
@@ -165,6 +175,7 @@ func noticeMessageFromLua(s *moelua.State, tbl *moelua.Table) (NoticeMessage, er
 	return NoticeMessage{
 		Target:        getStr("target"),
 		Seq:           seq,
+		ReceivedAtMs:  receivedAtMs,
 		MessageID:     getStr("message_id"),
 		TargetKind:    getStr("target_kind"),
 		MentionsAgent: tbl.GetString("mentions_agent").IsTrue(),

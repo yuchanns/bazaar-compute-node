@@ -154,7 +154,8 @@ func (sqlite) Contains(expr string) string   { return "instr(lower(" + expr + ")
 func (sqlite) CharLength(expr string) string { return "LENGTH(" + expr + ")" }
 func (s sqlite) Search(rowKey string) (string, func(string) any) {
 	tbl := s.prefix + "message_search"
-	return rowKey + " IN (SELECT rowid FROM " + tbl + " WHERE " + tbl + " MATCH ?)", func(t string) any {
+	msgs := s.prefix + "messages"
+	return rowKey + " IN (SELECT message_id FROM " + msgs + " WHERE rowid IN (SELECT rowid FROM " + tbl + " WHERE " + tbl + " MATCH ?))", func(t string) any {
 		return `{ body } : "` + strings.ReplaceAll(t, `"`, `""`) + `"`
 	}
 }
@@ -184,7 +185,7 @@ func (postgres) Contains(expr string) string {
 }
 func (postgres) CharLength(expr string) string { return "LENGTH((" + expr + ")::text)" }
 func (p postgres) Search(rowKey string) (string, func(string) any) {
-	return rowKey + " IN (SELECT seq FROM " + p.prefix + "messages WHERE strpos(lower(body), lower(?::text)) > 0)", func(t string) any { return t }
+	return rowKey + " IN (SELECT message_id FROM " + p.prefix + "messages WHERE strpos(lower(body), lower(?::text)) > 0)", func(t string) any { return t }
 }
 
 type mysql struct{ prefix string }
@@ -194,5 +195,5 @@ func (mysql) Greatest(e ...string) string   { return "GREATEST(" + strings.Join(
 func (mysql) Contains(expr string) string   { return "INSTR(LOWER(" + expr + "), LOWER(?)) > 0" }
 func (mysql) CharLength(expr string) string { return "CHAR_LENGTH(" + expr + ")" }
 func (m mysql) Search(rowKey string) (string, func(string) any) {
-	return rowKey + " IN (SELECT seq FROM " + m.prefix + "messages WHERE INSTR(LOWER(body), LOWER(?)) > 0)", func(t string) any { return t }
+	return rowKey + " IN (SELECT message_id FROM " + m.prefix + "messages WHERE INSTR(LOWER(body), LOWER(?)) > 0)", func(t string) any { return t }
 }

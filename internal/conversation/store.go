@@ -213,7 +213,7 @@ func (s *Store) directoryCTE() (string, []any) {
 			ON channel.agent_id = ? AND channel.id = thread.channel_session_id
 		LEFT JOIN ends ON ends.thread_id = thread.id
 		LEFT JOIN unread ON unread.thread_id = thread.id
-		LEFT JOIN ` + s.t.Messages + ` AS latest ON latest.seq = ends.seq
+		LEFT JOIN ` + s.t.Messages + ` AS latest ON latest.thread_id = ends.thread_id AND latest.seq = ends.seq
 		WHERE thread.agent_id = ?
 	)`
 	return cte, []any{s.agent, s.agent, s.agent, s.agent}
@@ -245,15 +245,15 @@ func (s *Store) ends(threads []string, latest bool) (map[string][]said, error) {
 		args = append(args, id)
 	}
 	q := `WITH ends AS (
-		SELECT ` + agg + `(message.seq) AS seq
+		SELECT message.thread_id AS thread_id, ` + agg + `(message.seq) AS seq
 		FROM ` + s.t.Messages + ` AS message
 		WHERE ` + historyFilter + ` AND message.thread_id IN (` + placeholders(len(threads)) + `)
 		GROUP BY ` + groupBy + `
 	)
 	SELECT ` + saidColumns + `
 	FROM ` + s.t.Messages + ` AS message
-	JOIN ends ON ends.seq = message.seq
-	ORDER BY message.seq DESC`
+	JOIN ends ON ends.thread_id = message.thread_id AND ends.seq = message.seq
+	ORDER BY message.thread_id ASC, message.seq DESC`
 	rows, err := s.query(q, args...)
 	if err != nil {
 		return nil, err
@@ -797,7 +797,7 @@ func (s *Store) Search(p SearchParams) (Found, error) {
 		conds = append(conds, saidAtExpr+" <= ?")
 		whereArgs = append(whereArgs, *p.BeforeMs)
 	}
-	searchPred, searchArg := s.d.Search("message.seq")
+	searchPred, searchArg := s.d.Search("message.message_id")
 	for _, f := range fragments {
 		if utf8.RuneCountInString(f) >= 3 {
 			conds = append(conds, searchPred)
@@ -831,7 +831,7 @@ func (s *Store) Search(p SearchParams) (Found, error) {
 		selectSQL = `SELECT ` + saidColumns + `, ` + scoreExpr + ` AS score
 			FROM ` + s.t.Messages + ` AS message
 			WHERE ` + whereClause + `
-			ORDER BY score DESC, ` + saidAtExpr + ` DESC, message.seq DESC
+			ORDER BY score DESC, ` + saidAtExpr + ` DESC, message.seq DESC, message.message_id DESC
 			LIMIT ? OFFSET ?`
 		selectArgs = append(scoreArgs, whereArgs...)
 		selectArgs = append(selectArgs, p.Limit+1, p.Offset)
@@ -839,7 +839,7 @@ func (s *Store) Search(p SearchParams) (Found, error) {
 		selectSQL = `SELECT ` + saidColumns + `
 			FROM ` + s.t.Messages + ` AS message
 			WHERE ` + whereClause + `
-			ORDER BY ` + saidAtExpr + ` DESC, message.seq DESC
+			ORDER BY ` + saidAtExpr + ` DESC, message.seq DESC, message.message_id DESC
 			LIMIT ? OFFSET ?`
 		selectArgs = append(slices.Clone(whereArgs), p.Limit+1, p.Offset)
 	}

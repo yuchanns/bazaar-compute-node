@@ -72,7 +72,7 @@ func (Database) Contains(expr string) string {
 
 // Search matches the trigram message_search index with a { body } : "term" FTS5 query.
 func (Database) Search(rowKey string) (string, func(string) any) {
-	return rowKey + " IN (SELECT rowid FROM message_search WHERE message_search MATCH ?)", func(term string) any {
+	return rowKey + " IN (SELECT message_id FROM messages WHERE rowid IN (SELECT rowid FROM message_search WHERE message_search MATCH ?))", func(term string) any {
 		return `{ body } : "` + strings.ReplaceAll(term, `"`, `""`) + `"`
 	}
 }

@@ -157,7 +157,7 @@ func (single) CharLength(expr string) string { return "LENGTH(" + expr + ")" }
 func (single) Contains(expr string) string { return "instr(lower(" + expr + "), lower(?)) > 0" }
 
 func (single) Search(rowKey string) (string, func(string) any) {
-	return rowKey + " IN (SELECT rowid FROM message_search WHERE message_search MATCH ?)", func(t string) any { return t }
+	return rowKey + " IN (SELECT message_id FROM messages WHERE rowid IN (SELECT rowid FROM message_search WHERE message_search MATCH ?))", func(t string) any { return t }
 }
 
 func startProbe(t *testing.T) (*spacenet.Node, *syncBuffer) {

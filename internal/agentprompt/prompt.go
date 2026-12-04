@@ -116,6 +116,7 @@ func RenderDeveloperInstructions(in DeveloperInstructionInput) (string, error) {
 type NoticeMessage struct {
 	Target        string
 	Seq           int64
+	ReceivedAtMs  int64
 	MessageID     string
 	TargetKind    string
 	MentionsAgent bool
@@ -132,6 +133,7 @@ type noticeRow struct {
 	LatestSender    string
 	LatestID        string
 	Flags           []string
+	latestAtMs      int64
 	latestSeq       int64
 }
 
@@ -200,10 +202,14 @@ func RenderInboxNotice(
 			LatestSender:    latest.SenderLabel,
 			LatestID:        shortID(latest.MessageID),
 			Flags:           flags,
+			latestAtMs:      latest.ReceivedAtMs,
 			latestSeq:       latest.Seq,
 		})
 	}
 	slices.SortFunc(rows, func(a, b noticeRow) int {
+		if c := cmp.Compare(b.latestAtMs, a.latestAtMs); c != 0 {
+			return c
+		}
 		if c := cmp.Compare(b.latestSeq, a.latestSeq); c != 0 {
 			return c
 		}

@@ -76,17 +76,51 @@ func TestFreshDatabaseHas03Tables(t *testing.T) {
 	}
 	if _, err := db.Exec(`INSERT INTO messages (message_id, seq, direction, agent_id, thread_id, channel_session_id,
 		channel, provider_thread_id, provider_message_id, received_at_ms, message_type, target, target_kind, body,
-		mentions_agent, notifies_runtime) VALUES ('m1', 1, 'inbound', 'a', 't', 'c', 'telegram', 'p', '1', 1, 'text',
-		'group:c', 'group', '今天的部署计划', 0, 1)`); err != nil {
+		mentions_agent, notifies_runtime) VALUES ('m1', 1, 'inbound', 'a', 't1', 'c1', 'telegram', 'p1', '1', 1, 'text',
+		'group:c1', 'group', '今天的部署计划', 0, 1)`); err != nil {
 		t.Fatal(err)
 	}
-	var seq int64
-	if err := db.QueryRow(`SELECT rowid FROM message_search WHERE message_search MATCH '部署计'`).Scan(&seq); err != nil || seq != 1 {
-		t.Fatalf("trigram search = %d, %v", seq, err)
+	// A different thread starts at seq=1 independently without violating uniqueness or FTS rowids.
+	if _, err := db.Exec(`INSERT INTO messages (message_id, seq, direction, agent_id, thread_id, channel_session_id,
+		channel, provider_thread_id, provider_message_id, received_at_ms, message_type, target, target_kind, body,
+		mentions_agent, notifies_runtime) VALUES ('m2', 1, 'inbound', 'a', 't2', 'c2', 'telegram', 'p2', '1', 2, 'text',
+		'group:c2', 'group', '明天的发布清单', 0, 1)`); err != nil {
+		t.Fatalf("second thread seq=1 rejected: %v", err)
+	}
+	// Duplicate (thread_id, seq) must be rejected.
+	if _, err := db.Exec(`INSERT INTO messages (message_id, seq, direction, agent_id, thread_id, channel_session_id,
+		channel, provider_thread_id, provider_message_id, received_at_ms, message_type, target, target_kind, body,
+		mentions_agent, notifies_runtime) VALUES ('m1-dup', 1, 'inbound', 'a', 't1', 'c1', 'telegram', 'p1', '2', 3, 'text',
+		'group:c1', 'group', '重复序号', 0, 1)`); err == nil {
+		t.Fatal("duplicate (thread_id, seq) was accepted")
+	}
+	pred, arg := (Database{DB: db}).Search("message.message_id")
+	var matchedID string
+	if err := db.QueryRow(`SELECT message.message_id FROM messages AS message WHERE `+pred, arg("部署计")).Scan(&matchedID); err != nil || matchedID != "m1" {
+		t.Fatalf("trigram search = %q, %v; want m1", matchedID, err)
+	}
+	if _, err := db.Exec(`UPDATE messages SET body = '改期到下周发布' WHERE message_id = 'm1'`); err != nil {
+		t.Fatal(err)
+	}
+	var hits int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM messages AS message WHERE `+pred, arg("部署计")).Scan(&hits); err != nil || hits != 0 {
+		t.Fatalf("stale FTS hit after update = %d, %v", hits, err)
+	}
+	if err := db.QueryRow(`SELECT message.message_id FROM messages AS message WHERE `+pred, arg("下周发")).Scan(&matchedID); err != nil || matchedID != "m1" {
+		t.Fatalf("updated FTS search = %q, %v; want m1", matchedID, err)
+	}
+	if _, err := db.Exec(`DELETE FROM messages WHERE message_id = 'm2'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM messages AS message WHERE `+pred, arg("发布清")).Scan(&hits); err != nil || hits != 0 {
+		t.Fatalf("stale FTS hit after delete = %d, %v", hits, err)
+	}
+	if _, err := db.Exec(`INSERT INTO message_search(message_search) VALUES('integrity-check')`); err != nil {
+		t.Fatalf("message_search integrity-check failed: %v", err)
 	}
 	if _, err := db.Exec(`INSERT INTO messages (message_id, seq, direction, agent_id, thread_id, channel_session_id,
-		channel, provider_thread_id, message_type, target, target_kind, body) VALUES ('m2', 2, 'inbound', 'a', 't', 'c',
-		'telegram', 'p', 'text', 'group:c', 'group', 'x')`); err == nil {
+		channel, provider_thread_id, message_type, target, target_kind, body) VALUES ('m3', 2, 'inbound', 'a', 't1', 'c1',
+		'telegram', 'p1', 'text', 'group:c1', 'group', 'x')`); err == nil {
 		t.Fatal("an inbound message without received_at_ms was accepted")
 	}
 	for _, table := range []string{"channel_sessions", "threads", "inbound_attachments", "consumer_cursors", "reminders", "runtime_attempts", "settings"} {

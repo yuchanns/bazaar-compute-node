@@ -25,7 +25,7 @@ func (s *Store) FindKnownSender(token string) (KnownSender, bool, error) {
 		var channelSession string
 		var sender, senderID, display, metadata sql.NullString
 		err := s.row(`SELECT channel_session_id, sender, sender_id, sender_display_name, metadata_json FROM `+s.t.Messages+`
-			WHERE agent_id = ? AND direction = 'inbound' AND `+cond+` ORDER BY seq DESC LIMIT 1`, s.agent, token).
+			WHERE agent_id = ? AND direction = 'inbound' AND `+cond+` ORDER BY COALESCE(received_at_ms, provider_time_ms, 0) DESC, seq DESC, message_id DESC LIMIT 1`, s.agent, token).
 			Scan(&channelSession, &sender, &senderID, &display, &metadata)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
@@ -129,7 +129,7 @@ func (s *Store) ListUnreadMessages(limit int64) ([]Message, error) {
 	}
 	where, args := unreadWhere(&s.agent)
 	msgs, err := s.messagesFromRows(s.query(`SELECT `+prefixed(messageColumns, "message")+` `+s.unreadFrom()+
-		` WHERE `+where+` ORDER BY message.seq DESC LIMIT ?`, append(args, limit)...))
+		` WHERE `+where+` ORDER BY COALESCE(message.received_at_ms, message.provider_time_ms, 0) DESC, message.seq DESC, message.message_id DESC LIMIT ?`, append(args, limit)...))
 	for i, j := 0, len(msgs)-1; i < j; i, j = i+1, j-1 {
 		msgs[i], msgs[j] = msgs[j], msgs[i]
 	}
@@ -143,9 +143,9 @@ func (s *Store) CountUnreadMessages() (int64, error) {
 	return n, err
 }
 
-func (s *Store) nextSeq() (int64, error) {
+func (s *Store) nextSeq(threadID string) (int64, error) {
 	var seq int64
-	err := s.row(`SELECT COALESCE(MAX(seq), 0) + 1 FROM `+s.t.Messages).Scan(&seq)
+	err := s.row(`SELECT COALESCE(MAX(seq), 0) + 1 FROM `+s.t.Messages+` WHERE thread_id = ?`, threadID).Scan(&seq)
 	return seq, err
 }
 
@@ -291,7 +291,7 @@ func (s *Store) saveInbound(m Message) (Message, error) {
 	if m.MessageID, err = s.availableMessageID(id); err != nil {
 		return m, err
 	}
-	if m.Seq, err = s.nextSeq(); err != nil {
+	if m.Seq, err = s.nextSeq(m.ThreadID); err != nil {
 		return m, err
 	}
 	if m, err = s.resolveReply(m); err != nil {
@@ -321,7 +321,7 @@ func (s *Store) saveSystem(m Message) (Message, error) {
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return m, err
 	}
-	if m.Seq, err = s.nextSeq(); err != nil {
+	if m.Seq, err = s.nextSeq(m.ThreadID); err != nil {
 		return m, err
 	}
 	return m, s.insertInbound(m)
@@ -441,7 +441,7 @@ func (s *Store) insertOutbound(m Message, session ChannelSession) (Message, erro
 		m.MessageID = uuid.NewV7().String()
 	}
 	var err error
-	if m.Seq, err = s.nextSeq(); err != nil {
+	if m.Seq, err = s.nextSeq(m.ThreadID); err != nil {
 		return m, err
 	}
 	m.Channel, m.ProviderThreadID, m.TargetKind = &session.Channel, &session.ProviderThreadID, session.TargetKind
