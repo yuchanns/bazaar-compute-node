@@ -111,7 +111,6 @@ func stringsToLua(list []string) []any {
 // Ops returns the storage operations the agent services call as bcn.db.messages.<name>,
 // bound to tables.
 func Ops(tables db.Tables) []db.Op {
-	tables = tables.Normalize()
 	op := func(name string, write bool, run func(c call) ([]any, error)) db.Op {
 		return db.Op{Name: "messages." + name, Write: write, Run: func(ctx context.Context, q db.Querier, d db.Dialect, args []any) ([]any, error) {
 			agent, _ := actorFromLua(argAt(args, 0)).(actor.Agent)

@@ -14,7 +14,6 @@ type table = map[any]any
 // Ops returns the storage operations exposed by .db as bcn.db.reminders.<name>,
 // bound to tables.
 func Ops(tables db.Tables) []db.Op {
-	tables = tables.Normalize()
 	return []db.Op{
 		{
 			Name:  "reminders.get",

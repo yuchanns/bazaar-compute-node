@@ -31,7 +31,7 @@ type Store struct {
 // NewStore returns a reminder store on q using tables; pass an empty agent for
 // node-wide queries.
 func NewStore(ctx context.Context, q db.Querier, d db.Dialect, tables db.Tables, agent actor.Agent) *Store {
-	return &Store{ctx: ctx, q: q, d: d, t: tables.Normalize(), agent: agent}
+	return &Store{ctx: ctx, q: q, d: d, t: tables, agent: agent}
 }
 
 func (s *Store) query(query string, args ...any) (*sql.Rows, error) {

@@ -24,7 +24,6 @@ const segmentBytes = 512 * 1024
 // tables. Each operation returns a single Go-marshaled JSON string so empty lists, null
 // fields, and 2-element highlight tuples survive the Lua boundary verbatim.
 func Ops(workspacesDir string, tables db.Tables) []db.Op {
-	tables = tables.Normalize()
 	return []db.Op{
 		{
 			Name: "conversation.page",

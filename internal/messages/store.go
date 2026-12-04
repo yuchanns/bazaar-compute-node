@@ -23,7 +23,7 @@ type Store struct {
 
 // NewStore scopes q to agent, whose outbound messages are sent as name, using tables.
 func NewStore(ctx context.Context, q db.Querier, d db.Dialect, tables db.Tables, agent actor.Agent, name string) *Store {
-	return &Store{ctx: ctx, q: q, d: d, t: tables.Normalize(), agent: agent, name: name}
+	return &Store{ctx: ctx, q: q, d: d, t: tables, agent: agent, name: name}
 }
 
 func (s *Store) query(query string, args ...any) (*sql.Rows, error) {

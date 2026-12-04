@@ -64,9 +64,6 @@ func Contrib(endpoint string, route Route, remotes map[string]Handler, opts ...S
 				s.remotes[name] = build(s.invoke)
 			}
 		}
-		if s.bindCall != nil {
-			s.bindCall(s.callDirect)
-		}
 		return s
 	}))
 }
@@ -102,35 +99,31 @@ type server struct {
 // Init registers .ipc and, when endpoint is non-empty, listens on the socket/pipe,
 // refusing to bind an endpoint another running node already owns.
 func (s *server) Init(actor *runtime.Actor, _ string) error {
-	ctx, cancel := context.WithCancel(context.Background())
-	s.mu.Lock()
 	s.node, s.handle = actor.Node(), actor.Handle()
-	s.ctx, s.cancel = ctx, cancel
+	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.conns = map[net.Conn]struct{}{}
 	s.luaCalls = map[uint32]map[uint64]*luaCall{}
-	s.mu.Unlock()
 	s.node.Command(actor, "REG", ".ipc")
-	if s.endpoint == "" {
-		return nil
-	}
-	l, err := listen(s.endpoint)
-	if err != nil {
-		cancel()
-		s.mu.Lock()
-		s.closed = true
-		s.mu.Unlock()
-		return fmt.Errorf("ipc: %w", err)
-	}
-	s.listener = l
-	if s.httpHandler != nil {
-		s.httpListener = newConnListener(l.Addr())
-		s.httpServer = &http.Server{
-			Handler:     s.httpHandler,
-			BaseContext: func(net.Listener) context.Context { return s.ctx },
+	if s.endpoint != "" {
+		l, err := listen(s.endpoint)
+		if err != nil {
+			s.cancel()
+			return fmt.Errorf("ipc: %w", err)
 		}
-		go func() { _ = s.httpServer.Serve(s.httpListener) }()
+		s.listener = l
+		if s.httpHandler != nil {
+			s.httpListener = newConnListener(l.Addr())
+			s.httpServer = &http.Server{
+				Handler:     s.httpHandler,
+				BaseContext: func(net.Listener) context.Context { return s.ctx },
+			}
+			go func() { _ = s.httpServer.Serve(s.httpListener) }()
+		}
+		go s.accept()
 	}
-	go s.accept()
+	if s.bindCall != nil {
+		s.bindCall(s.callDirect)
+	}
 	return nil
 }
 
@@ -259,19 +252,14 @@ func (s *server) invoke(ctx context.Context, service, method string, args ...any
 }
 
 func (s *server) callDirect(ctx context.Context, r Request) (any, error) {
-	s.mu.Lock()
-	closed := s.closed
-	node := s.node
-	baseCtx := s.ctx
-	s.mu.Unlock()
-	if closed || node == nil || baseCtx == nil {
+	if s.ctx.Err() != nil {
 		return nil, ErrUnavailable
 	}
 	if r.Args == nil {
 		r.Args = []any{}
 	}
 	callCtx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(baseCtx, cancel)
+	stop := context.AfterFunc(s.ctx, cancel)
 	defer func() {
 		stop()
 		cancel()
@@ -281,7 +269,7 @@ func (s *server) callDirect(ctx context.Context, r Request) (any, error) {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if baseCtx.Err() != nil {
+		if s.ctx.Err() != nil {
 			return nil, ErrUnavailable
 		}
 		return nil, &RemoteError{Type: resp.Type, Message: resp.Message}
