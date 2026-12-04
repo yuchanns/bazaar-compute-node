@@ -75,14 +75,6 @@ func (c call) arg(i int) any {
 	return c.args[i]
 }
 
-func opWithTables(tables db.Tables, name string, write bool, run func(c call) ([]any, error)) db.Op {
-	return db.Op{Name: "messages." + name, Write: write, Run: func(ctx context.Context, q db.Querier, d db.Dialect, args []any) ([]any, error) {
-		agent, _ := actorFromLua(argAt(args, 0)).(actor.Agent)
-		agentName, _ := argAt(args, 1).(string)
-		return run(call{NewStoreWithTables(ctx, q, d, tables, agent, agentName), args[min(2, len(args)):]})
-	}}
-}
-
 func argAt(args []any, i int) any {
 	if i >= len(args) {
 		return nil
@@ -116,15 +108,16 @@ func stringsToLua(list []string) []any {
 	return out
 }
 
-// Ops are the storage operations the agent services call as bcn.db.messages.<name>
-// using default Core table names.
-var Ops = OpsWithTables(db.DefaultTables())
-
-// OpsWithTables returns the message storage operations bound to tables.
-func OpsWithTables(tables db.Tables) []db.Op {
+// Ops returns the storage operations the agent services call as bcn.db.messages.<name>,
+// bound to tables.
+func Ops(tables db.Tables) []db.Op {
 	tables = tables.Normalize()
 	op := func(name string, write bool, run func(c call) ([]any, error)) db.Op {
-		return opWithTables(tables, name, write, run)
+		return db.Op{Name: "messages." + name, Write: write, Run: func(ctx context.Context, q db.Querier, d db.Dialect, args []any) ([]any, error) {
+			agent, _ := actorFromLua(argAt(args, 0)).(actor.Agent)
+			agentName, _ := argAt(args, 1).(string)
+			return run(call{NewStore(ctx, q, d, tables, agent, agentName), args[min(2, len(args)):]})
+		}}
 	}
 	return []db.Op{
 		op("record_inbound", true, func(c call) ([]any, error) {
@@ -261,7 +254,7 @@ func OpsWithTables(tables db.Tables) []db.Op {
 				}
 				defer stop()
 				searchCtx = bounded
-				store = NewStoreWithTables(bounded, store.q, store.d, store.t, store.agent, store.name)
+				store = NewStore(bounded, store.q, store.d, store.t, store.agent, store.name)
 			}
 			res, err := store.SearchMessages(r, scope, c.str(2))
 			if err != nil {

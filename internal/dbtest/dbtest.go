@@ -18,8 +18,11 @@ import (
 )
 
 // Schemas holds the DDL schema in each dialect; tests pass their own files.
+// When Prefix is non-empty, Open rewrites Core DDL identifiers and the test dialect
+// to target that table prefix.
 type Schemas struct {
 	SQLite, Postgres, MySQL string
+	Prefix                  string
 }
 
 // Dialect is the test-side twin of the embedder's dialect for the opened database.
@@ -34,24 +37,18 @@ type Dialect interface {
 // Open returns a database holding only schema, dropped when the test ends.
 func Open(t *testing.T, schemas Schemas) (*sql.DB, Dialect) {
 	t.Helper()
-	return OpenWithPrefix(t, schemas, "")
-}
-
-// OpenWithPrefix returns a database initialized with schemas prefixed by prefix,
-// alongside a dialect targeting those prefixed tables.
-func OpenWithPrefix(t *testing.T, schemas Schemas, prefix string) (*sql.DB, Dialect) {
-	t.Helper()
+	prefix := schemas.Prefix
 	name := "t" + strings.ReplaceAll(uuid.NewV7().String(), "-", "")
 	switch {
 	case os.Getenv("BCN_TEST_POSTGRES") != "":
 		return open(t, "pgx", os.Getenv("BCN_TEST_POSTGRES"), "CREATE SCHEMA "+name, "DROP SCHEMA "+name+" CASCADE",
-			addParam(os.Getenv("BCN_TEST_POSTGRES"), "search_path="+name), PrefixSchema(schemas.Postgres, prefix)), postgres{prefix: prefix}
+			addParam(os.Getenv("BCN_TEST_POSTGRES"), "search_path="+name), prefixSchema(schemas.Postgres, prefix)), postgres{prefix: prefix}
 	case os.Getenv("BCN_TEST_MYSQL") != "":
 		dsn := os.Getenv("BCN_TEST_MYSQL")
 		base, query, _ := strings.Cut(dsn, "?")
 		server := base[:strings.LastIndex(base, "/")+1]
 		return open(t, "mysql", dsn, "CREATE DATABASE "+name+" CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",
-			"DROP DATABASE "+name, server+name+"?"+query+"&multiStatements=true", PrefixSchema(schemas.MySQL, prefix)), mysql{prefix: prefix}
+			"DROP DATABASE "+name, server+name+"?"+query+"&multiStatements=true", prefixSchema(schemas.MySQL, prefix)), mysql{prefix: prefix}
 	}
 	// the node's own connection settings: WAL so a test reading alongside the
 	// node does not lock it out, and a busy timeout for the writers
@@ -61,15 +58,15 @@ func OpenWithPrefix(t *testing.T, schemas Schemas, prefix string) (*sql.DB, Dial
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
-	if _, err := db.Exec(PrefixSchema(schemas.SQLite, prefix)); err != nil {
+	if _, err := db.Exec(prefixSchema(schemas.SQLite, prefix)); err != nil {
 		t.Fatal(err)
 	}
 	return db, sqlite{prefix: prefix}
 }
 
-// PrefixSchema rewrites Core table, index, trigger, and FTS5 identifiers in a DDL
+// prefixSchema rewrites Core table, index, trigger, and FTS5 identifiers in a DDL
 // fixture script to include prefix.
-func PrefixSchema(schema, prefix string) string {
+func prefixSchema(schema, prefix string) string {
 	if prefix == "" {
 		return schema
 	}

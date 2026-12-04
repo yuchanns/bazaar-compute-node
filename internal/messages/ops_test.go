@@ -22,7 +22,7 @@ func TestSearchTimeoutDetectsCancelCause(t *testing.T) {
 	cancel(context.DeadlineExceeded)
 
 	var searchOp db.Op
-	for _, candidate := range Ops {
+	for _, candidate := range Ops(db.DefaultTables()) {
 		if candidate.Name == "messages.search" {
 			searchOp = candidate
 			break

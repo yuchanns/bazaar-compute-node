@@ -46,7 +46,7 @@ func (f *fixture) tx(fn func(*Store) error) {
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	if err := fn(NewStore(context.Background(), tx, f.dialect, agent, "有马佳奈")); err != nil {
+	if err := fn(NewStore(context.Background(), tx, f.dialect, db.DefaultTables(), agent, "有马佳奈")); err != nil {
 		tx.Rollback()
 		f.t.Fatal(err)
 	}
@@ -612,7 +612,7 @@ func TestMetadataPrecisionNullAndCorruptionErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := NewStore(context.Background(), tx, f.dialect, agent, "Ada")
+	s := NewStore(context.Background(), tx, f.dialect, db.DefaultTables(), agent, "Ada")
 	if _, _, err := s.GetMessage("msg-meta-1", Inbound); err == nil {
 		_ = tx.Rollback()
 		t.Fatal("expected error reading corrupted metadata_json, got nil")
@@ -645,7 +645,7 @@ func TestMetadataPrecisionNullAndCorruptionErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s = NewStore(context.Background(), tx, f.dialect, agent, "Ada")
+	s = NewStore(context.Background(), tx, f.dialect, db.DefaultTables(), agent, "Ada")
 	if _, _, err := s.GetMessage(outID, Outbound); err == nil {
 		_ = tx.Rollback()
 		t.Fatal("expected error reading corrupted attachments_json, got nil")
@@ -654,11 +654,12 @@ func TestMetadataPrecisionNullAndCorruptionErrors(t *testing.T) {
 }
 
 func TestStorePrefixedTables(t *testing.T) {
-	conn, dialect := dbtest.OpenWithPrefix(t, dbtest.Schemas{
+	conn, dialect := dbtest.Open(t, dbtest.Schemas{
 		SQLite:   v03SQLite,
 		Postgres: v03Postgres,
 		MySQL:    v03MySQL,
-	}, "app_")
+		Prefix:   "app_",
+	})
 	tables, err := db.NewTables("app_")
 	if err != nil {
 		t.Fatal(err)
@@ -673,7 +674,7 @@ func TestStorePrefixedTables(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := fn(NewStoreWithTables(t.Context(), tx, dialect, tables, agent, "Ada")); err != nil {
+		if err := fn(NewStore(t.Context(), tx, dialect, tables, agent, "Ada")); err != nil {
 			_ = tx.Rollback()
 			t.Fatal(err)
 		}

@@ -28,14 +28,9 @@ type Store struct {
 	agent actor.Agent
 }
 
-// NewStore returns a reminder store on q using default Core table names; pass an empty
-// agent for node-wide queries.
-func NewStore(ctx context.Context, q db.Querier, d db.Dialect, agent actor.Agent) *Store {
-	return NewStoreWithTables(ctx, q, d, db.DefaultTables(), agent)
-}
-
-// NewStoreWithTables returns a reminder store on q using tables.
-func NewStoreWithTables(ctx context.Context, q db.Querier, d db.Dialect, tables db.Tables, agent actor.Agent) *Store {
+// NewStore returns a reminder store on q using tables; pass an empty agent for
+// node-wide queries.
+func NewStore(ctx context.Context, q db.Querier, d db.Dialect, tables db.Tables, agent actor.Agent) *Store {
 	return &Store{ctx: ctx, q: q, d: d, t: tables.Normalize(), agent: agent}
 }
 
@@ -133,7 +128,7 @@ func (s *Store) SaveNewReminder(r Reminder) (Reminder, error) {
 	if err := r.Validate(); err != nil {
 		return Reminder{}, err
 	}
-	msgStore := messages.NewStoreWithTables(s.ctx, s.q, s.d, s.t, s.agent, "")
+	msgStore := messages.NewStore(s.ctx, s.q, s.d, s.t, s.agent, "")
 	thread := actor.Thread(r.OwnerThreadID)
 	if _, ok, err := msgStore.GetThread(thread); err != nil {
 		return Reminder{}, err
@@ -317,7 +312,7 @@ func (s *Store) MaterializeOwnedReminderMessage(expectedRevision int64, owned Ow
 	if incoming.LastOccurrenceNo != existing.LastOccurrenceNo+1 {
 		return messages.Message{}, false, errors.New("reminder fire must advance occurrence count by one")
 	}
-	msgStore := messages.NewStoreWithTables(s.ctx, s.q, s.d, s.t, owned.Agent, "")
+	msgStore := messages.NewStore(s.ctx, s.q, s.d, s.t, owned.Agent, "")
 	if _, ok, err := msgStore.ResolveMessage(&thread, incoming.AnchorMessageID, messages.Inbound, nil); err != nil {
 		return messages.Message{}, false, err
 	} else if !ok {
@@ -351,7 +346,7 @@ func (s *Store) ResolveReminderAnchor(owner actor.Agent, msg messages.Message) (
 		return messages.Message{}, false, err
 	}
 	thread := owned.OwnerThread()
-	msgStore := messages.NewStoreWithTables(s.ctx, s.q, s.d, s.t, owner, "")
+	msgStore := messages.NewStore(s.ctx, s.q, s.d, s.t, owner, "")
 	return msgStore.ResolveMessage(&thread, owned.Reminder.AnchorMessageID, messages.Inbound, nil)
 }
 

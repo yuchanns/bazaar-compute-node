@@ -402,11 +402,12 @@ func TestWithTablePrefixValidation(t *testing.T) {
 
 func TestNodeCallCustomAgentIDAndTablePrefixEndToEnd(t *testing.T) {
 	const prefix = "app_"
-	storeDB, dialect := dbtest.OpenWithPrefix(t, dbtest.Schemas{
+	storeDB, dialect := dbtest.Open(t, dbtest.Schemas{
 		SQLite:   v03SQLite,
 		Postgres: v03Postgres,
 		MySQL:    v03MySQL,
-	}, prefix)
+		Prefix:   prefix,
+	})
 	if _, err := storeDB.Exec(`SELECT 1 FROM messages LIMIT 1`); err == nil {
 		t.Fatal("expected unprefixed messages table to be absent")
 	}

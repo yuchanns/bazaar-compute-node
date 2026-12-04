@@ -34,7 +34,7 @@ func TestNewTablesDefaultAndPrefixed(t *testing.T) {
 	}
 }
 
-func TestValidateTablePrefixRejectsUnsafeValues(t *testing.T) {
+func TestNewTablesRejectsUnsafePrefix(t *testing.T) {
 	bad := []string{
 		"123_",
 		"app-prefix_",

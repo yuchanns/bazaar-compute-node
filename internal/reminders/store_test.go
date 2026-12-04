@@ -31,22 +31,18 @@ func readSchema(t *testing.T, name string) string {
 	return string(raw)
 }
 
-func newStoreFixture(t *testing.T) *storeFixture {
-	t.Helper()
-	return newStoreFixtureWithPrefix(t, "")
-}
-
-func newStoreFixtureWithPrefix(t *testing.T, prefix string) *storeFixture {
+func newStoreFixture(t *testing.T, prefix string) *storeFixture {
 	t.Helper()
 	tables, err := db.NewTables(prefix)
 	if err != nil {
 		t.Fatal(err)
 	}
-	d, dialect := dbtest.OpenWithPrefix(t, dbtest.Schemas{
+	d, dialect := dbtest.Open(t, dbtest.Schemas{
 		SQLite:   readSchema(t, "v03_schema.sql"),
 		Postgres: readSchema(t, "v03_schema_postgres.sql"),
 		MySQL:    readSchema(t, "v03_schema_mysql.sql"),
-	}, prefix)
+		Prefix:   prefix,
+	})
 	return &storeFixture{t: t, db: d, dialect: dialect, tables: tables}
 }
 
@@ -57,7 +53,7 @@ func (f *storeFixture) tx(agent actor.Agent, fn func(*Store, *messages.Store) er
 		f.t.Fatal(err)
 	}
 	ctx := context.Background()
-	if err := fn(NewStoreWithTables(ctx, tx, f.dialect, f.tables, agent), messages.NewStoreWithTables(ctx, tx, f.dialect, f.tables, agent, "Agent")); err != nil {
+	if err := fn(NewStore(ctx, tx, f.dialect, f.tables, agent), messages.NewStore(ctx, tx, f.dialect, f.tables, agent, "Agent")); err != nil {
 		_ = tx.Rollback()
 		f.t.Fatal(err)
 	}
@@ -105,7 +101,7 @@ func TestStoreLifecycleAndMultiAgentFrontier(t *testing.T) {
 }
 
 func testStoreLifecycleAndMultiAgentFrontier(t *testing.T, prefix string) {
-	f := newStoreFixtureWithPrefix(t, prefix)
+	f := newStoreFixture(t, prefix)
 	anchorA := f.seedInbound("agent-a", "thread-a", "sess-a", 1000)
 	anchorB := f.seedInbound("agent-b", "thread-b", "sess-b", 1000)
 

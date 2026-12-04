@@ -250,9 +250,9 @@ func New(opts ...Option) (*Node, error) {
 	dbEnabled := "off"
 	if cfg.resolver != nil {
 		ops := slices.Concat(
-			messages.OpsWithTables(tables),
-			reminders.OpsWithTables(tables),
-			conversation.OpsWithTables(workspaces, tables),
+			messages.Ops(tables),
+			reminders.Ops(tables),
+			conversation.Ops(workspaces, tables),
 		)
 		contribs = append(contribs, db.Contrib(cfg.resolver, cfg.dialect, ops))
 		native = append(native, db.ServiceName)

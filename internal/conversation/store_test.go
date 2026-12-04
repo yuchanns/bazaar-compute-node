@@ -34,22 +34,18 @@ func readSchema(t *testing.T, name string) string {
 	return string(raw)
 }
 
-func newFixture(t *testing.T) *fixture {
-	t.Helper()
-	return newFixtureWithPrefix(t, "")
-}
-
-func newFixtureWithPrefix(t *testing.T, prefix string) *fixture {
+func newFixture(t *testing.T, prefix string) *fixture {
 	t.Helper()
 	tables, err := db.NewTables(prefix)
 	if err != nil {
 		t.Fatal(err)
 	}
-	d, dialect := dbtest.OpenWithPrefix(t, dbtest.Schemas{
+	d, dialect := dbtest.Open(t, dbtest.Schemas{
 		SQLite:   readSchema(t, "v03_schema.sql"),
 		Postgres: readSchema(t, "v03_schema_postgres.sql"),
 		MySQL:    readSchema(t, "v03_schema_mysql.sql"),
-	}, prefix)
+		Prefix:   prefix,
+	})
 	return &fixture{t: t, db: d, dialect: dialect, tables: tables}
 }
 
@@ -61,7 +57,7 @@ func (f *fixture) write(agentID string, fn func(*messages.Store, *reminders.Stor
 	}
 	ctx := context.Background()
 	ag := actor.Agent(agentID)
-	if err := fn(messages.NewStoreWithTables(ctx, tx, f.dialect, f.tables, ag, "Kana"), reminders.NewStoreWithTables(ctx, tx, f.dialect, f.tables, ag)); err != nil {
+	if err := fn(messages.NewStore(ctx, tx, f.dialect, f.tables, ag, "Kana"), reminders.NewStore(ctx, tx, f.dialect, f.tables, ag)); err != nil {
 		_ = tx.Rollback()
 		f.t.Fatal(err)
 	}
@@ -77,7 +73,7 @@ func (f *fixture) read(agentID string, fn func(*Store) error) {
 		f.t.Fatal(err)
 	}
 	defer tx.Rollback()
-	if err := fn(NewStoreWithTables(context.Background(), tx, f.dialect, f.tables, agentID)); err != nil {
+	if err := fn(NewStore(context.Background(), tx, f.dialect, f.tables, agentID)); err != nil {
 		f.t.Fatal(err)
 	}
 }
@@ -93,7 +89,7 @@ func TestConversationsPageDetailHistoryTimelineSearchAttachmentsAndReminders(t *
 }
 
 func testConversationsFull(t *testing.T, prefix string) {
-	f := newFixtureWithPrefix(t, prefix)
+	f := newFixture(t, prefix)
 	agentID := "agent-kana"
 	dmThread := "thread-dm-hanchin"
 	dmSession := "sess-dm-hanchin"

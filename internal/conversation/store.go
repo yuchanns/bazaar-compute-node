@@ -35,13 +35,8 @@ type Store struct {
 	agent string
 }
 
-// NewStore opens a read store scoped to agent inside q using default Core table names.
-func NewStore(ctx context.Context, q db.Querier, d db.Dialect, agent string) *Store {
-	return NewStoreWithTables(ctx, q, d, db.DefaultTables(), agent)
-}
-
-// NewStoreWithTables opens a read store scoped to agent inside q using tables.
-func NewStoreWithTables(ctx context.Context, q db.Querier, d db.Dialect, tables db.Tables, agent string) *Store {
+// NewStore opens a read store scoped to agent inside q using tables.
+func NewStore(ctx context.Context, q db.Querier, d db.Dialect, tables db.Tables, agent string) *Store {
 	return &Store{ctx: ctx, q: q, d: d, t: tables.Normalize(), agent: agent}
 }
 

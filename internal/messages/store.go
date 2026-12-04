@@ -21,14 +21,8 @@ type Store struct {
 	name  string
 }
 
-// NewStore scopes q to agent, whose outbound messages are sent as name, using default
-// Core table names.
-func NewStore(ctx context.Context, q db.Querier, d db.Dialect, agent actor.Agent, name string) *Store {
-	return NewStoreWithTables(ctx, q, d, db.DefaultTables(), agent, name)
-}
-
-// NewStoreWithTables scopes q to agent using tables.
-func NewStoreWithTables(ctx context.Context, q db.Querier, d db.Dialect, tables db.Tables, agent actor.Agent, name string) *Store {
+// NewStore scopes q to agent, whose outbound messages are sent as name, using tables.
+func NewStore(ctx context.Context, q db.Querier, d db.Dialect, tables db.Tables, agent actor.Agent, name string) *Store {
 	return &Store{ctx: ctx, q: q, d: d, t: tables.Normalize(), agent: agent, name: name}
 }
 

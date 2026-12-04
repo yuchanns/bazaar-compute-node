@@ -11,19 +11,16 @@ import (
 
 type table = map[any]any
 
-// Ops are the storage operations exposed by .db as bcn.db.reminders.<name> using
-// default Core table names.
-var Ops = OpsWithTables(db.DefaultTables())
-
-// OpsWithTables returns the reminder storage operations bound to tables.
-func OpsWithTables(tables db.Tables) []db.Op {
+// Ops returns the storage operations exposed by .db as bcn.db.reminders.<name>,
+// bound to tables.
+func Ops(tables db.Tables) []db.Op {
 	tables = tables.Normalize()
 	return []db.Op{
 		{
 			Name:  "reminders.get",
 			Write: false,
 			Run: func(ctx context.Context, q db.Querier, d db.Dialect, args []any) ([]any, error) {
-				store := NewStoreWithTables(ctx, q, d, tables, agentArg(args, 0))
+				store := NewStore(ctx, q, d, tables, agentArg(args, 0))
 				r, ok, err := store.GetReminder(threadArg(args, 1), strArg(args, 2))
 				if err != nil || !ok {
 					return []any{nil}, err
@@ -35,7 +32,7 @@ func OpsWithTables(tables db.Tables) []db.Op {
 			Name:  "reminders.list",
 			Write: false,
 			Run: func(ctx context.Context, q db.Querier, d db.Dialect, args []any) ([]any, error) {
-				store := NewStoreWithTables(ctx, q, d, tables, agentArg(args, 0))
+				store := NewStore(ctx, q, d, tables, agentArg(args, 0))
 				items, err := store.ListReminders(threadArg(args, 1), stringListArg(args, 2))
 				if err != nil {
 					return nil, err
@@ -51,7 +48,7 @@ func OpsWithTables(tables db.Tables) []db.Op {
 			Name:  "reminders.save_new",
 			Write: true,
 			Run: func(ctx context.Context, q db.Querier, d db.Dialect, args []any) ([]any, error) {
-				store := NewStoreWithTables(ctx, q, d, tables, agentArg(args, 0))
+				store := NewStore(ctx, q, d, tables, agentArg(args, 0))
 				saved, err := store.SaveNewReminder(ReminderFromLua(tableArg(args, 1)))
 				if err != nil {
 					return nil, err
@@ -63,7 +60,7 @@ func OpsWithTables(tables db.Tables) []db.Op {
 			Name:  "reminders.save_transition",
 			Write: true,
 			Run: func(ctx context.Context, q db.Querier, d db.Dialect, args []any) ([]any, error) {
-				store := NewStoreWithTables(ctx, q, d, tables, agentArg(args, 0))
+				store := NewStore(ctx, q, d, tables, agentArg(args, 0))
 				saved, err := store.SaveReminderTransition(intArg(args, 1), ReminderFromLua(tableArg(args, 2)))
 				if err != nil {
 					return nil, err
@@ -76,7 +73,7 @@ func OpsWithTables(tables db.Tables) []db.Op {
 			Write: false,
 			Run: func(ctx context.Context, q db.Querier, d db.Dialect, args []any) ([]any, error) {
 				owner := agentArg(args, 0)
-				store := NewStoreWithTables(ctx, q, d, tables, "")
+				store := NewStore(ctx, q, d, tables, "")
 				owned, ok, err := store.GetOwnedReminder(owner, threadArg(args, 1), strArg(args, 2))
 				if err != nil || !ok {
 					return []any{nil}, err
@@ -88,7 +85,7 @@ func OpsWithTables(tables db.Tables) []db.Op {
 			Name:  "reminders.get_next_scheduled",
 			Write: false,
 			Run: func(ctx context.Context, q db.Querier, d db.Dialect, args []any) ([]any, error) {
-				store := NewStoreWithTables(ctx, q, d, tables, agentArg(args, 0))
+				store := NewStore(ctx, q, d, tables, agentArg(args, 0))
 				owned, ok, err := store.GetNextScheduledOwnedReminder(stringListArg(args, 1))
 				if err != nil || !ok {
 					return []any{nil}, err
@@ -100,7 +97,7 @@ func OpsWithTables(tables db.Tables) []db.Op {
 			Name:  "reminders.list_due",
 			Write: false,
 			Run: func(ctx context.Context, q db.Querier, d db.Dialect, args []any) ([]any, error) {
-				store := NewStoreWithTables(ctx, q, d, tables, "")
+				store := NewStore(ctx, q, d, tables, "")
 				items, err := store.ListDueOwnedReminders(intArg(args, 0), intArg(args, 1), stringListArg(args, 2))
 				if err != nil {
 					return nil, err
@@ -116,7 +113,7 @@ func OpsWithTables(tables db.Tables) []db.Op {
 			Name:  "reminders.save_owned_transition",
 			Write: true,
 			Run: func(ctx context.Context, q db.Querier, d db.Dialect, args []any) ([]any, error) {
-				store := NewStoreWithTables(ctx, q, d, tables, "")
+				store := NewStore(ctx, q, d, tables, "")
 				owned := OwnedReminder{
 					Agent:    agentArg(args, 1),
 					Reminder: ReminderFromLua(tableArg(args, 2)),
@@ -132,7 +129,7 @@ func OpsWithTables(tables db.Tables) []db.Op {
 			Name:  "reminders.materialize_message",
 			Write: true,
 			Run: func(ctx context.Context, q db.Querier, d db.Dialect, args []any) ([]any, error) {
-				store := NewStoreWithTables(ctx, q, d, tables, "")
+				store := NewStore(ctx, q, d, tables, "")
 				owned := OwnedReminder{
 					Agent:    agentArg(args, 1),
 					Reminder: ReminderFromLua(tableArg(args, 2)),
@@ -150,7 +147,7 @@ func OpsWithTables(tables db.Tables) []db.Op {
 			Write: false,
 			Run: func(ctx context.Context, q db.Querier, d db.Dialect, args []any) ([]any, error) {
 				owner := agentArg(args, 0)
-				store := NewStoreWithTables(ctx, q, d, tables, "")
+				store := NewStore(ctx, q, d, tables, "")
 				anchor, ok, err := store.ResolveReminderAnchor(owner, messages.MessageFromLua(tableArg(args, 1)))
 				if err != nil || !ok {
 					return []any{nil}, err

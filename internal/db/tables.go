@@ -24,25 +24,16 @@ type Tables struct {
 	Settings           string
 }
 
-// ValidateTablePrefix checks that prefix is either empty or a plain ASCII SQL
-// identifier prefix matching ^[A-Za-z_][A-Za-z0-9_]*$ with length at most 40 bytes.
-func ValidateTablePrefix(prefix string) error {
-	if prefix == "" {
-		return nil
-	}
-	if len(prefix) > maxTablePrefixLen {
-		return fmt.Errorf("db: table prefix %q exceeds maximum length %d", prefix, maxTablePrefixLen)
-	}
-	if !tablePrefixPattern.MatchString(prefix) {
-		return fmt.Errorf("db: invalid table prefix %q: must match ^[A-Za-z_][A-Za-z0-9_]*$", prefix)
-	}
-	return nil
-}
-
 // NewTables validates prefix and returns the physical Core table names.
+// A non-empty prefix must match ^[A-Za-z_][A-Za-z0-9_]*$ and be at most 40 bytes.
 func NewTables(prefix string) (Tables, error) {
-	if err := ValidateTablePrefix(prefix); err != nil {
-		return Tables{}, err
+	if prefix != "" {
+		if len(prefix) > maxTablePrefixLen {
+			return Tables{}, fmt.Errorf("db: table prefix %q exceeds maximum length %d", prefix, maxTablePrefixLen)
+		}
+		if !tablePrefixPattern.MatchString(prefix) {
+			return Tables{}, fmt.Errorf("db: invalid table prefix %q: must match ^[A-Za-z_][A-Za-z0-9_]*$", prefix)
+		}
 	}
 	return Tables{
 		Prefix:             prefix,
