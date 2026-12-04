@@ -59,55 +59,6 @@ function provider.retry_delay(delay)
 	return next_delay
 end
 
-local Retries = {}
-Retries.__index = Retries
-
--- retries creates a keyed cycling-backoff timer table for supervisor-managed
--- components (agents and Starlink).
-function provider.retries()
-	return setmetatable({ items = {} }, Retries)
-end
-
-function Retries:get(key)
-	return self.items[key]
-end
-
-function Retries:is(key, slot)
-	return slot ~= nil and self.items[key] == slot
-end
-
-function Retries:cancel(key)
-	local slot = self.items[key]
-	if slot ~= nil then
-		self.items[key] = nil
-		if slot.timer ~= nil then
-			slot.timer()
-		end
-	end
-end
-
-function Retries:cancel_all()
-	for key in pairs(self.items) do
-		self:cancel(key)
-	end
-end
-
-function Retries:schedule(key, payload, fn)
-	local slot = self.items[key] or {}
-	if slot.timer ~= nil then
-		slot.timer()
-	end
-	slot.delay = provider.retry_delay(slot.delay)
-	slot.payload = payload
-	self.items[key] = slot
-	slot.timer = bcn.timeout(slot.delay, function()
-		if self.items[key] == slot then
-			fn(slot)
-		end
-	end)
-	return slot.delay
-end
-
 local function configured_entry(list, key)
 	for i = 1, #list do
 		if list[i].key == key then
@@ -125,7 +76,7 @@ end
 -- Each provider fails alone and retries with cycling backoff until it succeeds or
 -- leaves configuration; class supplies open(item) and spec supplies kind-specific hooks.
 function provider.manage(class, spec)
-	local kind, active = spec.kind, spec.active
+	local kind, active, retry_enabled = spec.kind, spec.active, spec.retry == true
 	local handle, extract_options = provider.handle, provider.options
 
 	local function detach(self, item, addr)
@@ -171,18 +122,6 @@ function provider.manage(class, spec)
 		self.configured = ordered
 		if on_ready ~= nil then self.on_ready = on_ready end
 		if on_retire ~= nil then self.on_retire = on_retire end
-		local items, to_retire = self[active], {}
-		for key, item in pairs(items) do
-			local entry = wanted[key]
-			if entry == nil or not same(entry.options, item.options) then
-				to_retire[#to_retire + 1] = item
-			else
-				item.priority = entry.priority
-			end
-		end
-		for _, item in ipairs(to_retire) do
-			self:retire(item, on_retire)
-		end
 		for key, retry in pairs(self.retries) do
 			local entry = wanted[key]
 			if entry ~= nil and same(entry.options, retry.entry.options) then
@@ -194,6 +133,18 @@ function provider.manage(class, spec)
 				if retry.timer ~= nil then retry.timer() end
 				self.retries[key] = nil
 			end
+		end
+		local items, to_retire = self[active], {}
+		for key, item in pairs(items) do
+			local entry = wanted[key]
+			if entry == nil or not same(entry.options, item.options) then
+				to_retire[#to_retire + 1] = item
+			else
+				item.priority = entry.priority
+			end
+		end
+		for _, item in ipairs(to_retire) do
+			self:retire(item, on_retire)
 		end
 		local failures = {}
 		for i = 1, #ordered do
@@ -234,7 +185,12 @@ function provider.manage(class, spec)
 		end
 		retry.connecting = false
 		if not ok then
-			self:retry_later(retry, result)
+			if retry_enabled then
+				self:retry_later(retry, result)
+			else
+				self.retries[entry.key] = nil
+				bcn.log.error("agent %s %s %s failed: %s", self.agent.id, kind, entry.key, tostring(result))
+			end
 			return result
 		end
 		self.retries[entry.key] = nil
@@ -297,7 +253,17 @@ function provider.manage(class, spec)
 				local key = item.key
 				if address == nil then
 					detach(self, item)
-					self:retry_later({ entry = item_entry(item) }, kind .. " instance stopped")
+					if retry_enabled then
+						local current = configured_entry(self.configured, key)
+						if current ~= nil then
+							self:retry_later({ entry = current }, kind .. " instance stopped")
+						end
+					end
+					return true
+				end
+				if configured_entry(self.configured, key) == nil or self.stopped then
+					detach(self, item, address)
+					pcall(bcn.native, ".plugins", "stop", id)
 					return true
 				end
 				item.address, item.state = address, "starting"
@@ -321,8 +287,13 @@ function provider.manage(class, spec)
 						self:attempt(retry)
 						return true
 					end
-					retry.entry.priority = current.priority
-					self:retry_later(retry, err)
+					if retry_enabled then
+						retry.entry.priority = current.priority
+						self:retry_later(retry, err)
+					else
+						self.retries[key] = nil
+						bcn.log.error("agent %s %s %s could not reopen: %s", self.agent.id, kind, key, tostring(err))
+					end
 					return true
 				end
 				if spec.published ~= nil then spec.published(self, item) end

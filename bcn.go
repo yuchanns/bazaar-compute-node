@@ -356,11 +356,24 @@ func (n *Node) Run(ctx context.Context) error {
 		n.sn.Abort()
 		return fmt.Errorf("%w: %w", ErrNodeStopped, err)
 	}
+	waitCh := make(chan error, 1)
+	go func() { waitCh <- n.sn.Wait(ctx) }()
 	for n.sn.Runtime().Handles().FindName("boot") == 0 {
+		select {
+		case err := <-waitCh:
+			if err == nil && ctx.Err() == nil && !n.closing.Load() {
+				n.aborted.Store(true)
+				if reason, ok := n.sn.GetEnv("bcn_fatal"); ok && reason != "" {
+					return fmt.Errorf("%w: %s", ErrNodeStopped, reason)
+				}
+				return ErrNodeStopped
+			}
+			return nil
+		case <-time.After(time.Millisecond):
+		}
 		if n.closing.Load() || ctx.Err() != nil {
 			return nil
 		}
-		time.Sleep(time.Millisecond)
 	}
 	for _, name := range n.native {
 		if _, err := n.sn.Launch(name, ""); err != nil {
@@ -404,7 +417,7 @@ func (n *Node) Run(ctx context.Context) error {
 			n.pushNotice(p.key, p.text, p.seq)
 		}
 	}
-	if err := n.sn.Wait(ctx); err == nil && ctx.Err() == nil && !n.closing.Load() {
+	if err := <-waitCh; err == nil && ctx.Err() == nil && !n.closing.Load() {
 		n.aborted.Store(true)
 		if reason, ok := n.sn.GetEnv("bcn_fatal"); ok && reason != "" {
 			return fmt.Errorf("%w: %s", ErrNodeStopped, reason)

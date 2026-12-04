@@ -82,22 +82,11 @@ func flakyHarness(name string, fail int64, attempts *atomic.Int64, inner *testHa
 	}}
 }
 
-func flakyStarlink(name string, fail int64, attempts *atomic.Int64) Plugin {
-	return &GoPlugin{Name: name, Kind: KindStarlink, Revision: "1", New: func(context.Context, Instance, Peer) (Handler, error) {
-		return &funcHandler{fn: func(_ context.Context, cmd string, _ []any) ([]any, error) {
-			if cmd == "start" && attempts.Add(1) <= fail {
-				return nil, errors.New("injected starlink start failure")
-			}
-			return nil, nil
-		}}, nil
-	}}
-}
-
-// A failing channel, harness, or Starlink fails alone: healthy siblings and the
-// supervisor keep running, and the failed provider retries with backoff until it
-// succeeds and stops retrying once healthy.
+// Channels fail alone and retry with cycling backoff until connected; harnesses
+// and other plugins (such as Starlink) stay isolated on startup failure without
+// auto-retrying.
 func TestProviderFailuresStayIsolatedAndRetry(t *testing.T) {
-	for _, kind := range []string{"missing_channel", "flaky_channel", "flaky_harness", "flaky_starlink"} {
+	for _, kind := range []string{"missing_channel", "flaky_channel", "failing_harness", "failing_starlink"} {
 		t.Run(kind, func(t *testing.T) {
 			home := testHome(t)
 			var attempts atomic.Int64
@@ -111,12 +100,20 @@ func TestProviderFailuresStayIsolatedAndRetry(t *testing.T) {
 			case "flaky_channel":
 				providers = "[[agents.channel]]\nkind=\"flaky\"\n"
 				plugins = append(plugins, flakyChannel("flaky", 2, &attempts))
-			case "flaky_harness":
-				providers = "[[agents.harness]]\nkind=\"flaky\"\n"
-				plugins = append(plugins, flakyHarness("flaky", 2, &attempts, newTestHarness()))
-			case "flaky_starlink":
-				prefix = "[starlink]\nkind=\"flaky-sl\"\n"
-				plugins = append(plugins, flakyStarlink("flaky-sl", 2, &attempts))
+			case "failing_harness":
+				providers = "[[agents.harness]]\nkind=\"broken-rt\"\n"
+				plugins = append(plugins, flakyHarness("broken-rt", 1<<62, &attempts, newTestHarness()))
+			case "failing_starlink":
+				prefix = "[starlink]\nkind=\"broken-sl\"\n"
+				plugins = append(plugins, &GoPlugin{Name: "broken-sl", Kind: KindStarlink, Revision: "1", New: func(context.Context, Instance, Peer) (Handler, error) {
+					return &funcHandler{fn: func(_ context.Context, cmd string, _ []any) ([]any, error) {
+						if cmd == "start" {
+							attempts.Add(1)
+							return nil, errors.New("injected starlink failure")
+						}
+						return nil, nil
+					}}, nil
+				}})
 			}
 			providers += "[[agents.channel]]\nkind=\"ok-channel\"\n[[agents.harness]]\nkind=\"healthy\"\n"
 			_, data := isolationAgent(t, home, "Isolated", providers)
@@ -130,12 +127,19 @@ func TestProviderFailuresStayIsolatedAndRetry(t *testing.T) {
 			if !supervising(n) {
 				t.Fatal("a failed provider stopped the supervisor")
 			}
-			if kind != "missing_channel" {
+			switch kind {
+			case "flaky_channel":
 				// Fails at once, again after 1s, succeeds after 2s more, then settles.
 				waitForTimeout(t, 10*time.Second, func() bool { return attempts.Load() >= 3 })
 				time.Sleep(200 * time.Millisecond)
 				if got := attempts.Load(); got != 3 {
-					t.Fatalf("attempts = %d, want 3 (retrying must stop once recovered)", got)
+					t.Fatalf("channel attempts = %d, want 3 (retrying must stop once recovered)", got)
+				}
+			case "failing_harness", "failing_starlink":
+				waitForTimeout(t, 5*time.Second, func() bool { return attempts.Load() >= 1 })
+				time.Sleep(1200 * time.Millisecond)
+				if got := attempts.Load(); got != 1 {
+					t.Fatalf("%s attempts = %d, want 1 (must stay isolated without auto-retrying)", kind, got)
 				}
 			}
 			select {
@@ -243,9 +247,9 @@ func TestFailedAgentIsolatedAndRetried(t *testing.T) {
 	})
 }
 
-// A harness recovering from either initial startup failure or a post-startup
-// outage rescans and wakes approved unread messages that arrived while no harness
-// was available.
+// A harness restored after an initial startup failure or a post-startup outage
+// rescans and wakes approved unread messages that arrived while no harness was
+// available.
 func TestRecoveredHarnessWakesPendingUnread(t *testing.T) {
 	ch := newBCCTestChannel("bot-recover")
 	h := newTestHarness()
@@ -258,7 +262,7 @@ func TestRecoveredHarnessWakesPendingUnread(t *testing.T) {
 		"name":    "RecoverAgent",
 		"mode":    "session",
 		"channel": []any{map[string]any{"kind": "ok-ch"}},
-		"harness": []any{map[string]any{"kind": "flaky-rt"}},
+		"harness": []any{map[string]any{"kind": "flaky-rt", "tag": "v1"}},
 	})
 	var remErr *ipc.RemoteError
 	if !errors.As(err, &remErr) || remErr.Type != "CONFIG_APPLY_FAILED" {
@@ -279,16 +283,25 @@ func TestRecoveredHarnessWakesPendingUnread(t *testing.T) {
 		})
 	}
 
-	// Phase 1: message arrives during initial harness outage; recovery wakes turn 1.
+	// Phase 1: message arrives while no harness is up; editing config brings the
+	// harness up and wakes turn 1.
 	sendDM("erin", "wake after initial recovery")
+	if _, err := remote(socket, "agent-configuration", "edit", "RecoverAgent", map[string]any{
+		"name":    "RecoverAgent",
+		"mode":    "session",
+		"channel": []any{map[string]any{"kind": "ok-ch"}},
+		"harness": []any{map[string]any{"kind": "flaky-rt", "tag": "v2"}},
+	}); err != nil {
+		t.Fatalf("edit to bring up harness failed: %v", err)
+	}
 	waitForTimeout(t, 10*time.Second, func() bool {
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		return h.startCount >= 1 && len(h.turns) >= 1
 	})
 
-	// Phase 2: post-startup replacement fails once (sending nil exit notice), leaving
-	// the agent briefly without a harness; recovery must rescan recovered_scopes.
+	// Phase 2: post-startup replacement fails (leaving no running harness); a new
+	// message arrives during the outage, then bringing the harness back wakes turn 2.
 	v2 := h.plugin("flaky-rt").(*GoPlugin)
 	v2.Revision = "2"
 	origNew := v2.New
@@ -303,6 +316,14 @@ func TestRecoveredHarnessWakesPendingUnread(t *testing.T) {
 	}
 	waitForTimeout(t, 5*time.Second, func() bool { return reloadNewCalls.Load() >= 1 })
 	sendDM("bob", "wake after post-startup outage")
+	if _, err := remote(socket, "agent-configuration", "edit", "RecoverAgent", map[string]any{
+		"name":    "RecoverAgent",
+		"mode":    "session",
+		"channel": []any{map[string]any{"kind": "ok-ch"}},
+		"harness": []any{map[string]any{"kind": "flaky-rt", "tag": "v3"}},
+	}); err != nil {
+		t.Fatalf("edit to restore harness failed: %v", err)
+	}
 	waitForTimeout(t, 10*time.Second, func() bool {
 		h.mu.Lock()
 		defer h.mu.Unlock()
@@ -349,6 +370,37 @@ func TestCoreServiceFailureAndExplicitClose(t *testing.T) {
 				}
 			case <-time.After(10 * time.Second):
 				t.Fatal("Run did not stop on core ipc failure")
+			}
+		})
+	}
+
+	for _, service := range []string{"supervisor", "reminder"} {
+		t.Run("lua_"+service+"_init_error", func(t *testing.T) {
+			cs, native := services(slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+			script := fmt.Sprintf(`local bcn = require "bcn"
+bcn.start({}, function() error("injected %s init failure") end)`, service)
+			envKey := "bcn_supervisor"
+			if service == "reminder" {
+				envKey = "bcn_db"
+			}
+			sn, err := spacenet.New(spacenet.WithContrib(cs...),
+				spacenet.WithFS(fstest.MapFS{"service/" + service + ".lua": {Data: []byte(script)}}),
+				spacenet.WithEnv(envKey, "on"), spacenet.WithStart("bcn"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			n := &Node{sn: sn, native: native}
+			ctx, cancel := context.WithCancel(t.Context())
+			t.Cleanup(func() { cancel(); _ = n.Close() })
+			done := make(chan error, 1)
+			go func() { done <- n.Run(ctx) }()
+			select {
+			case err := <-done:
+				if !errors.Is(err, ErrNodeStopped) || !strings.Contains(err.Error(), "injected "+service+" init failure") {
+					t.Fatalf("Run = %v, want ErrNodeStopped with original %s cause", err, service)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("Run did not stop on %s init failure", service)
 			}
 		})
 	}
@@ -481,7 +533,23 @@ bcn.start({
 		bcn.native = orig_native
 		assert(done and rt.runtimes["healthy-rt:0"] == nil and rt.retries["healthy-rt:0"] == nil, "failed reopen resurrected removed harness")
 
-		-- 5. stop() while connecting stops the in-flight instance with no orphan in .plugins.
+		-- 5. Removing both a running provider and a retrying sibling cancels the retry
+		-- before yielding in retire, so the removed sibling cannot recover during Close.
+		local sib = channels_mod.new({ id = "p-sib", name = "Sib", mode = "session", workspace = "/tmp/p-sib" }, function() return nil end)
+		assert(#sib:apply({ { kind = "healthy-ch" }, { kind = "fail-once-ch" } }) == 1, "expected fail-once-ch to fail first")
+		bcn.native = function(addr, cmd, id, ...)
+			if addr == ".plugins" and cmd == "stop" and id == sib:instance("healthy-ch:0") then
+				bcn.sleep(100)
+			end
+			return orig_native(addr, cmd, id, ...)
+		end
+		assert(#sib:apply({}) == 0, "remove both failed")
+		bcn.native = orig_native
+		bcn.sleep(80)
+		assert(sib.connections["fail-once-ch:0"] == nil and sib.retries["fail-once-ch:0"] == nil,
+			"removed retrying sibling recovered during retire yield")
+
+		-- 6. stop() while connecting stops the in-flight instance with no orphan in .plugins.
 		local st = channels_mod.new({ id = "p-stop", name = "Stop", mode = "session", workspace = "/tmp/p-stop" }, function() return nil end)
 		bcn.fork(function() st:apply({ { kind = "slow-ch", tag = "Z" } }) end)
 		bcn.sleep(15)
@@ -490,7 +558,7 @@ bcn.start({
 		assert(bcn.native(".plugins", "start", oid, "slow-ch", "p-stop", "/tmp/p-stop") ~= nil, "orphan left after stop")
 		pcall(bcn.native, ".plugins", "stop", oid)
 
-		slow:stop(); rm:stop(); rev:stop(); rt:stop()
+		slow:stop(); rm:stop(); rev:stop(); rt:stop(); sib:stop()
 		provider.retry_delay = orig_delay
 		return "ok"
 	end,
@@ -500,9 +568,11 @@ bcn.start({
 	bcn.register(".raceprobe")
 end)
 `
+	var failOnceCalls atomic.Int64
 	plugins := []Plugin{
 		newBCCTestChannel("bot-healthy").plugin("healthy-ch"),
 		newTestHarness().plugin("healthy-rt"),
+		flakyChannel("fail-once-ch", 1, &failOnceCalls),
 		&GoPlugin{Name: "slow-ch", Kind: KindChannel, Revision: "1", New: func(_ context.Context, _ Instance, _ Peer) (Handler, error) {
 			return &funcHandler{fn: func(_ context.Context, cmd string, args []any) ([]any, error) {
 				if cmd == "connect" {

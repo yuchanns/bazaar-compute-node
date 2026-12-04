@@ -113,6 +113,7 @@ end
 provider_util.manage(Channels, {
 	kind = "channel",
 	active = "connections",
+	retry = true,
 	create = function(entry)
 		return {
 			key = entry.key,

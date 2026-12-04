@@ -20,11 +20,11 @@ local function start_child()
 		end
 		local ok, addr = pcall(bcn.newservice, service)
 		if not ok then
-			local reason = service .. ": " .. tostring(addr)
+			local reason = bcn.getenv("bcn_fatal") or (service .. ": " .. tostring(addr))
 			pcall(spacenet.setenv, "bcn_fatal", reason)
 			bcn.log.error("bcn: %s", reason)
 			pcall(bcn.call, ".audit", "flush")
-			bcn.abort()
+			spacenet.abort()
 			return
 		end
 		child_addr = addr

@@ -367,7 +367,13 @@ function bcn.start(commands, init)
 			end
 		end)
 		if init then
-			init()
+			local ok, err = pcall(init)
+			if not ok then
+				if SERVICE_NAME == "supervisor" or SERVICE_NAME == "reminder" then
+					pcall(spacenet.setenv, "bcn_fatal", SERVICE_NAME .. ": " .. tostring(err))
+				end
+				error(err, 0)
+			end
 		end
 	end)
 end
