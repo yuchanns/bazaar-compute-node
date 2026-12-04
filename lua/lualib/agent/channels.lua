@@ -7,7 +7,7 @@ local provider_util = require "agent.provider"
 local sender = require "agent.sender"
 local scope_mod = require "agent.scope"
 
-local handle = provider_util.handle
+local handle, same, options = provider_util.handle, provider_util.same, provider_util.options
 
 local channels = {}
 local EMPTY = {}
@@ -110,31 +110,179 @@ function Channels:local_id(kind, id)
 	return bcn.uuid.v5(bcn.uuid.url, "bcn:" .. self.agent.id .. ":" .. kind .. ":" .. id)
 end
 
-provider_util.manage(Channels, {
-	kind = "channel",
-	active = "connections",
-	retry = true,
-	create = function(entry)
-		return {
-			key = entry.key,
-			kind = entry.kind,
-			options = entry.options,
-			priority = entry.priority,
-			state = "starting",
-			buffered = new_buffer(),
-		}
-	end,
-	reset = function(connection)
-		connection.identity = nil
-		connection.buffered = new_buffer()
-	end,
-	published = function(self, connection)
-		self:flush_buffered(connection)
-	end,
-	cleanup = function(connection)
-		connection.buffered = nil
-	end,
-})
+local function configured_entry(list, key)
+	for i = 1, #list do
+		if list[i].key == key then
+			return list[i]
+		end
+	end
+	return nil
+end
+
+local function connection_entry(connection)
+	return { key = connection.key, kind = connection.kind, options = connection.options, priority = connection.priority }
+end
+
+function Channels:instance(key)
+	return self.agent.id .. "/channel:" .. key
+end
+
+function Channels:sender_of(address)
+	return self.addresses[handle(address)]
+end
+
+function Channels:detach(connection, addr)
+	connection.state = "stopped"
+	connection.buffered = nil
+	if self.connections[connection.key] == connection then
+		self.connections[connection.key] = nil
+	end
+	addr = addr or connection.address
+	if addr ~= nil then
+		self.addresses[handle(addr)] = nil
+	end
+end
+
+function Channels:notify_connected(connection)
+	if self.on_connected ~= nil then
+		local ok, err = pcall(self.on_connected, connection)
+		if not ok then
+			bcn.log.error("agent %s channel %s connected callback failed: %s", self.agent.id, connection.key, tostring(err))
+		end
+	end
+end
+
+-- apply reconciles configured channel providers: each provider is keyed as
+-- <kind>:<position among its kind>; changed providers are replaced and order
+-- changes apply in place. A channel that fails to connect fails alone and retries
+-- with cycling backoff until it connects or leaves configuration.
+function Channels:apply(providers, on_connected)
+	local wanted, positions, ordered = {}, {}, table.create(#providers)
+	for priority, provider in ipairs(providers) do
+		local position = positions[provider.kind] or 0
+		positions[provider.kind] = position + 1
+		local key = provider.kind .. ":" .. position
+		local entry = { key = key, kind = provider.kind, options = options(provider), priority = priority - 1 }
+		wanted[key] = entry
+		ordered[priority] = entry
+	end
+	self.configured = ordered
+	if on_connected ~= nil then
+		self.on_connected = on_connected
+	end
+	for key, retry in pairs(self.retries) do
+		local entry = wanted[key]
+		if entry ~= nil and same(entry.options, retry.entry.options) then
+			retry.entry.priority = entry.priority
+			retry.want = nil
+		elseif retry.connecting then
+			retry.want = entry or false
+		else
+			if retry.timer ~= nil then retry.timer() end
+			self.retries[key] = nil
+		end
+	end
+	local to_retire = {}
+	for key, connection in pairs(self.connections) do
+		local entry = wanted[key]
+		if entry == nil or not same(entry.options, connection.options) then
+			to_retire[#to_retire + 1] = connection
+		else
+			connection.priority = entry.priority
+		end
+	end
+	for _, connection in ipairs(to_retire) do
+		self:retire(connection)
+	end
+	local failures = {}
+	for i = 1, #ordered do
+		if self.stopped then break end
+		local entry = ordered[i]
+		if self.connections[entry.key] == nil and self.retries[entry.key] == nil then
+			local err = self:attempt({ entry = entry })
+			if err ~= nil then
+				failures[#failures + 1] = entry.key .. ": " .. tostring(err)
+			end
+		end
+	end
+	return failures
+end
+
+function Channels:attempt(retry)
+	local entry = retry.entry
+	if self.stopped then
+		retry.connecting = false
+		self.retries[entry.key] = nil
+		return
+	end
+	self.retries[entry.key] = retry
+	retry.connecting = true
+	local ok, result = pcall(self.connect, self, entry)
+	if retry.want ~= nil then
+		retry.want = nil
+		if ok then self:retire(result) end
+		local current = configured_entry(self.configured, entry.key)
+		retry.want = nil
+		if current == nil or self.stopped then
+			retry.connecting = false
+			self.retries[entry.key] = nil
+			return
+		end
+		retry.entry, retry.delay = current, nil
+		return self:attempt(retry)
+	end
+	retry.connecting = false
+	if not ok then
+		self:retry_later(retry, result)
+		return result
+	end
+	self.retries[entry.key] = nil
+	self:notify_connected(result)
+end
+
+function Channels:retry_later(retry, err)
+	local entry = retry.entry
+	if self.stopped then
+		self.retries[entry.key] = nil
+		return
+	end
+	local prev = self.retries[entry.key]
+	if prev ~= nil and prev ~= retry and prev.timer ~= nil then prev.timer() end
+	if retry.timer ~= nil then retry.timer() end
+	retry.delay = provider_util.retry_delay(retry.delay)
+	self.retries[entry.key] = retry
+	bcn.log.error("agent %s channel %s failed, retrying in %dms: %s",
+		self.agent.id, entry.key, retry.delay, tostring(err))
+	retry.timer = bcn.timeout(retry.delay, function()
+		if self.retries[entry.key] == retry then
+			self:attempt(retry)
+		end
+	end)
+end
+
+function Channels:connect(entry)
+	local connection = {
+		key = entry.key,
+		kind = entry.kind,
+		options = entry.options,
+		priority = entry.priority,
+		state = "starting",
+		buffered = new_buffer(),
+	}
+	local id = self:instance(entry.key)
+	connection.address = bcn.native(".plugins", "start", id, entry.kind, self.agent.id, self.agent.workspace)
+	self.addresses[handle(connection.address)] = connection
+	local ok, err = pcall(self.open, self, connection)
+	if not ok then
+		self:detach(connection)
+		pcall(bcn.native, ".plugins", "stop", id)
+		error(err, 0)
+	end
+	connection.priority = entry.priority
+	self.connections[entry.key] = connection
+	self:flush_buffered(connection)
+	return connection
+end
 
 -- open connects the instance and checks its bot is not configured twice.
 function Channels:open(connection)
@@ -158,6 +306,87 @@ function Channels:open(connection)
 		end
 	end
 	connection.state = "running"
+end
+
+function Channels:retire(connection)
+	self:detach(connection)
+	pcall(bcn.native, ".plugins", "stop", self:instance(connection.key))
+end
+
+-- plugin is .plugins telling that an instance was replaced, or stopped when address
+-- is nil.
+function Channels:plugin(id, address)
+	for _, connection in pairs(self.connections) do
+		if self:instance(connection.key) == id then
+			if connection.address ~= nil then self.addresses[handle(connection.address)] = nil end
+			local key = connection.key
+			if address == nil then
+				self:detach(connection)
+				local current = configured_entry(self.configured, key)
+				if current ~= nil then
+					self:retry_later({ entry = current }, "channel instance stopped")
+				end
+				return
+			end
+			if configured_entry(self.configured, key) == nil or self.stopped then
+				self:detach(connection, address)
+				pcall(bcn.native, ".plugins", "stop", id)
+				return
+			end
+			connection.address = address
+			connection.identity = nil
+			connection.state = "starting"
+			connection.buffered = new_buffer()
+			self.addresses[handle(address)] = connection
+			local ok, err = pcall(self.open, self, connection)
+			if self.connections[key] ~= connection then return end
+			if not ok then
+				local retry = { entry = connection_entry(connection), connecting = true }
+				self:detach(connection, address)
+				self.retries[key] = retry
+				pcall(bcn.native, ".plugins", "stop", id)
+				retry.want, retry.connecting = nil, false
+				local current = configured_entry(self.configured, key)
+				if current == nil or self.stopped then
+					self.retries[key] = nil
+					return
+				end
+				if not same(current.options, retry.entry.options) then
+					retry.entry, retry.delay = current, nil
+					self:attempt(retry)
+					return
+				end
+				retry.entry.priority = current.priority
+				self:retry_later(retry, err)
+				return
+			end
+			self:flush_buffered(connection)
+			self:notify_connected(connection)
+			return
+		end
+	end
+end
+
+function Channels:stop()
+	self.stopped = true
+	local connecting, list = {}, {}
+	for key, retry in pairs(self.retries) do
+		if retry.timer ~= nil then retry.timer() end
+		if retry.connecting then
+			retry.want = false
+			connecting[#connecting + 1] = key
+		end
+		self.retries[key] = nil
+	end
+	for _, connection in pairs(self.connections) do
+		list[#list + 1] = connection
+	end
+	for _, connection in ipairs(list) do
+		self:retire(connection)
+	end
+	for i = 1, #connecting do
+		pcall(bcn.native, ".plugins", "stop", self:instance(connecting[i]))
+	end
 end
 
 -- running picks the connection of kind whose bot is identity, as routing.py's select.

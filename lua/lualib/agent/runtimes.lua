@@ -4,6 +4,8 @@
 local bcn = require "bcn"
 local provider_util = require "agent.provider"
 
+local handle, same, extract_options = provider_util.handle, provider_util.same, provider_util.options
+
 local STARTUP_TIMEOUT_SEC <const> = 60
 local SHUTDOWN_TIMEOUT_SEC <const> = 5
 
@@ -17,31 +19,106 @@ function runtimes.new(agent)
 		agent = agent,
 		configured = {}, -- ordered list of { key, kind, priority }
 		runtimes = {}, -- key -> runtime
-		retries = {}, -- key -> retry state of a harness that could not start
 		addresses = {}, -- handle -> runtime
 	}, Runtimes)
 end
 
-provider_util.manage(Runtimes, {
-	kind = "harness",
-	active = "runtimes",
-	create = function(entry)
-		return {
-			key = entry.key,
-			name = entry.kind,
-			kind = entry.kind,
-			options = entry.options,
-			priority = entry.priority,
-			state = "starting",
-			pending = 0,
-			banned_until_ms = 0,
-			capabilities = {},
+function Runtimes:instance(key)
+	return self.agent.id .. "/harness:" .. key
+end
+
+function Runtimes:sender_of(address)
+	return self.addresses[handle(address)]
+end
+
+-- apply reconciles configured harnesses. A harness that fails to start is isolated
+-- and logged without affecting healthy siblings or retrying automatically; apply
+-- returns the list of startup failures.
+function Runtimes:apply(providers, on_started, on_retire)
+	local wanted, positions, ordered = {}, {}, table.create(#providers)
+	for priority, provider in ipairs(providers) do
+		local position = positions[provider.kind] or 0
+		positions[provider.kind] = position + 1
+		local key = provider.kind .. ":" .. position
+		local entry = {
+			key = key,
+			kind = provider.kind,
+			options = extract_options(provider),
+			priority = priority - 1,
 		}
-	end,
-	cleanup = function(runtime)
-		runtime.address = nil
-	end,
-})
+		wanted[key] = entry
+		ordered[priority] = entry
+	end
+	self.configured = ordered
+	if on_started ~= nil then
+		self.on_started = on_started
+	end
+
+	local to_retire = {}
+	for key, runtime in pairs(self.runtimes) do
+		local entry = wanted[key]
+		if entry == nil or not same(entry.options, runtime.options) then
+			to_retire[#to_retire + 1] = runtime
+		else
+			runtime.priority = entry.priority
+		end
+	end
+	for _, runtime in ipairs(to_retire) do
+		self:retire(runtime, on_retire)
+	end
+
+	local started, failures = {}, {}
+	for i = 1, #ordered do
+		if self.stopped then
+			break
+		end
+		local entry = ordered[i]
+		if self.runtimes[entry.key] == nil then
+			local ok, result = pcall(self.connect, self, entry)
+			if ok then
+				started[#started + 1] = result
+			else
+				bcn.log.error("agent %s harness %s failed to start: %s", self.agent.id, entry.key, tostring(result))
+				failures[#failures + 1] = entry.key .. ": " .. tostring(result)
+			end
+		end
+	end
+	if self.on_started ~= nil then
+		for _, runtime in ipairs(started) do
+			local ok, err = pcall(self.on_started, runtime)
+			if not ok then
+				bcn.log.error("agent %s harness %s ready callback failed: %s", self.agent.id, runtime.key, tostring(err))
+			end
+		end
+	end
+	return failures
+end
+
+function Runtimes:connect(entry)
+	local runtime = {
+		key = entry.key,
+		name = entry.kind,
+		kind = entry.kind,
+		options = entry.options,
+		priority = entry.priority,
+		state = "starting",
+		pending = 0,
+		banned_until_ms = 0,
+		capabilities = {},
+	}
+	local id = self:instance(entry.key)
+	runtime.address = bcn.native(".plugins", "start", id, entry.kind, self.agent.id, self.agent.workspace)
+	self.addresses[handle(runtime.address)] = runtime
+	local ok, err = pcall(self.open, self, runtime)
+	if not ok then
+		runtime.state = "stopped"
+		self.addresses[handle(runtime.address)] = nil
+		pcall(bcn.native, ".plugins", "stop", id)
+		error(err, 0)
+	end
+	self.runtimes[entry.key] = runtime
+	return runtime
+end
 
 function Runtimes:open(runtime)
 	local id = self:instance(runtime.key)
@@ -60,6 +137,76 @@ function Runtimes:open(runtime)
 		runtime.capabilities = {}
 	end
 	runtime.state = "running"
+end
+
+function Runtimes:retire(runtime, on_retire)
+	runtime.state = "stopping"
+	if on_retire ~= nil then
+		pcall(on_retire, runtime)
+	end
+	runtime.state = "stopped"
+	if self.runtimes[runtime.key] == runtime then
+		self.runtimes[runtime.key] = nil
+	end
+	if runtime.address ~= nil then
+		self.addresses[handle(runtime.address)] = nil
+	end
+	pcall(bcn.native, ".plugins", "stop", self:instance(runtime.key))
+end
+
+-- plugin handles .plugins hot-reload or unexpected exit notifications for harness instances.
+function Runtimes:plugin(id, address, on_replaced)
+	for _, runtime in pairs(self.runtimes) do
+		if self:instance(runtime.key) == id then
+			if runtime.address ~= nil then
+				self.addresses[handle(runtime.address)] = nil
+			end
+			if on_replaced ~= nil then
+				pcall(on_replaced, runtime, address)
+			end
+			if address == nil then
+				runtime.state = "stopped"
+				runtime.address = nil
+				self.runtimes[runtime.key] = nil
+				return true
+			end
+			runtime.address = address
+			runtime.state = "starting"
+			self.addresses[handle(address)] = runtime
+			local ok, err = pcall(self.open, self, runtime)
+			if self.runtimes[runtime.key] ~= runtime then
+				return true
+			end
+			if not ok then
+				runtime.state = "stopped"
+				runtime.address = nil
+				self.runtimes[runtime.key] = nil
+				self.addresses[handle(address)] = nil
+				pcall(bcn.native, ".plugins", "stop", id)
+				bcn.log.error("agent could not reopen harness %s: %s", id, tostring(err))
+				return true
+			end
+			if self.on_started ~= nil then
+				local cb_ok, cb_err = pcall(self.on_started, runtime)
+				if not cb_ok then
+					bcn.log.error("agent %s harness %s reopened callback failed: %s", self.agent.id, runtime.key, tostring(cb_err))
+				end
+			end
+			return true
+		end
+	end
+	return false
+end
+
+function Runtimes:stop(on_retire)
+	self.stopped = true
+	local list = {}
+	for _, runtime in pairs(self.runtimes) do
+		list[#list + 1] = runtime
+	end
+	for _, runtime in ipairs(list) do
+		self:retire(runtime, on_retire)
+	end
 end
 
 -- select picks the best runtime: prefer the actor loop's bound runtime if still

@@ -510,7 +510,6 @@ func TestProviderBackoffAndReconcileRaces(t *testing.T) {
 local bcn = require "bcn"
 local provider = require "agent.provider"
 local channels_mod = require "agent.channels"
-local runtimes_mod = require "agent.runtimes"
 
 bcn.start({
 	run_all = function()
@@ -580,25 +579,25 @@ bcn.start({
 		assert(done and rev.connections["slow-ch:0"] ~= nil and rev.connections["slow-ch:0"].options.tag == "A", "restored A started stale option")
 
 		-- 4. Failed hot-reload reopen removed during stop cleanup does not resurrect.
-		local rt = runtimes_mod.new({ id = "p-reopen", name = "Reopen", mode = "session", workspace = "/tmp/p-reopen" })
-		assert(#rt:apply({ { kind = "healthy-rt" } }) == 0, "initial healthy-rt failed")
+		local ch_reopen = channels_mod.new({ id = "p-reopen", name = "Reopen", mode = "session", workspace = "/tmp/p-reopen" }, function() return nil end)
+		assert(#ch_reopen:apply({ { kind = "healthy-ch" } }) == 0, "initial healthy-ch failed")
 		bcn.native = function(addr, cmd, id, ...)
-			if addr == ".plugins" and cmd == "stop" and id == rt:instance("healthy-rt:0") then
+			if addr == ".plugins" and cmd == "stop" and id == ch_reopen:instance("healthy-ch:0") then
 				bcn.sleep(60)
 			end
 			return orig_native(addr, cmd, id, ...)
 		end
 		done = false
 		bcn.fork(function()
-			rt:plugin(rt:instance("healthy-rt:0"), ":deadbeef")
+			ch_reopen:plugin(ch_reopen:instance("healthy-ch:0"), ":deadbeef")
 			done = true
 		end)
 		bcn.sleep(20)
-		rt:apply({})
+		ch_reopen:apply({})
 		deadline = bcn.monotonic_ms() + 2000
 		while not done and bcn.monotonic_ms() < deadline do bcn.sleep(20) end
 		bcn.native = orig_native
-		assert(done and rt.runtimes["healthy-rt:0"] == nil and rt.retries["healthy-rt:0"] == nil, "failed reopen resurrected removed harness")
+		assert(done and ch_reopen.connections["healthy-ch:0"] == nil and ch_reopen.retries["healthy-ch:0"] == nil, "failed reopen resurrected removed channel")
 
 		-- 5. Removing both a running provider and a retrying sibling cancels the retry
 		-- before yielding in retire, so the removed sibling cannot recover during Close.
@@ -625,7 +624,7 @@ bcn.start({
 		assert(bcn.native(".plugins", "start", oid, "slow-ch", "p-stop", "/tmp/p-stop") ~= nil, "orphan left after stop")
 		pcall(bcn.native, ".plugins", "stop", oid)
 
-		slow:stop(); rm:stop(); rev:stop(); rt:stop(); sib:stop()
+		slow:stop(); rm:stop(); rev:stop(); ch_reopen:stop(); sib:stop()
 		provider.retry_delay = orig_delay
 		return "ok"
 	end,
