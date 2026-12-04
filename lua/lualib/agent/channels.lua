@@ -671,10 +671,6 @@ function Channels:flush_buffered(connection)
 	end)
 end
 
-local function record_pcall(self, scope, message)
-	return pcall(self.record, self, scope, message)
-end
-
 local function accept_inbound(self, inbound, connection, sk)
 	local state = { settled = false }
 	local ok, err = pcall(self.accept, self, inbound, connection, sk, state)
@@ -776,13 +772,11 @@ function Channels:accept(inbound, connection, sk, state)
 	}
 	connection.received_at_ms = message.received_at_ms
 	local thread = bcn.actor.thread(message.thread_id)
-	local rec_ok, recorded = bcn.queue(scope_mod.scoped(sk, thread))(record_pcall, self, scope, message)
+	local rec_ok, recorded = bcn.queue(scope_mod.scoped(sk, thread))(pcall, self.record, self, scope, message)
 	if not rec_ok then
 		error(recorded, 0)
 	end
-	if state ~= nil then
-		state.settled = true
-	end
+	state.settled = true
 	if recorded ~= nil then
 		self:remember_scope(thread, scope, sk)
 	end

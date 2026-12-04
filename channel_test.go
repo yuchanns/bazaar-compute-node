@@ -1203,6 +1203,9 @@ func (c *auditSubChannel) Call(ctx context.Context, command string, args []any) 
 		c.mu.Lock()
 		c.downloads++
 		c.mu.Unlock()
+		if len(args) > 0 && args[0] == "att-fail-post" {
+			return nil, errors.New("attachment download failed")
+		}
 		return []any{map[string]any{
 			"relative_path": "attachments/sample.txt",
 			"size_bytes":    int64(5),
@@ -1478,4 +1481,34 @@ kind = "codex"
 	if finalDownloads != 1 || h.turnsFinished() != 1 {
 		t.Fatalf("unreviewed message unexpectedly downloaded or woke runtime: downloads=%d turns=%d", finalDownloads, h.turnsFinished())
 	}
+
+	// 5. Post-persistence attachment failure must NOT emit a contradicting channel.inbound.failed.
+	postFailID := uuid.NewV7().String()
+	recPostFail := ch.submitAndWait(t, map[string]any{
+		"id": postFailID, "provider_message_id": "pm-post-fail-1",
+		"channel_session_id": "cs-audit-1", "thread_id": "th-audit-1",
+		"target":      map[string]any{"kind": "dm", "thread_id": "dm:audit-1"},
+		"sender":      map[string]any{"id": "u-alice", "name": "alice", "kind": "human"},
+		"body":        "attachment fails after persist", "occurred_at_ms": now, "received_at_ms": now,
+		"attachments": []any{map[string]any{"name": "bad.txt", "kind": "file", "state": "ready", "ref": "att-fail-post"}},
+		"metadata":    map[string]any{"review": "approved"},
+	})
+	if recPostFail["event_name"] != "channel.inbound.persisted" {
+		t.Fatalf("post-fail message audit = %#v", recPostFail)
+	}
+	waitForTimeout(t, 10*time.Second, func() bool { return h.turnsFinished() == 2 })
+	if _, err := node.sn.Call(t.Context(), ".audit", "flush"); err != nil {
+		t.Fatalf("audit flush: %v", err)
+	}
+	ch.mu.Lock()
+	for _, ev := range ch.events {
+		if ev["event_name"] == "channel.inbound.failed" {
+			corr, _ := ev["payload"].(map[any]any)["correlation"].(map[any]any)
+			if corr["inbound_id"] == postFailID {
+				ch.mu.Unlock()
+				t.Fatalf("unexpected channel.inbound.failed after persistence for %s: %#v", postFailID, ev)
+			}
+		}
+	}
+	ch.mu.Unlock()
 }
