@@ -12,6 +12,7 @@ import (
 	"uuid"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/actor"
+	"github.com/yuchanns/bazaar-compute-node/internal/db"
 	"github.com/yuchanns/bazaar-compute-node/internal/dbtest"
 	"github.com/yuchanns/bazaar-compute-node/internal/messages"
 	"github.com/yuchanns/bazaar-compute-node/internal/reminders"
@@ -21,6 +22,7 @@ type fixture struct {
 	t       *testing.T
 	db      *sql.DB
 	dialect dbtest.Dialect
+	tables  db.Tables
 }
 
 func readSchema(t *testing.T, name string) string {
@@ -32,14 +34,19 @@ func readSchema(t *testing.T, name string) string {
 	return string(raw)
 }
 
-func newFixture(t *testing.T) *fixture {
+func newFixture(t *testing.T, prefix string) *fixture {
 	t.Helper()
+	tables, err := db.NewTables(prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
 	d, dialect := dbtest.Open(t, dbtest.Schemas{
 		SQLite:   readSchema(t, "v03_schema.sql"),
 		Postgres: readSchema(t, "v03_schema_postgres.sql"),
 		MySQL:    readSchema(t, "v03_schema_mysql.sql"),
+		Prefix:   prefix,
 	})
-	return &fixture{t: t, db: d, dialect: dialect}
+	return &fixture{t: t, db: d, dialect: dialect, tables: tables}
 }
 
 func (f *fixture) write(agentID string, fn func(*messages.Store, *reminders.Store) error) {
@@ -50,7 +57,7 @@ func (f *fixture) write(agentID string, fn func(*messages.Store, *reminders.Stor
 	}
 	ctx := context.Background()
 	ag := actor.Agent(agentID)
-	if err := fn(messages.NewStore(ctx, tx, f.dialect, ag, "Kana"), reminders.NewStore(ctx, tx, f.dialect, ag)); err != nil {
+	if err := fn(messages.NewStore(ctx, tx, f.dialect, f.tables, ag, "Kana"), reminders.NewStore(ctx, tx, f.dialect, f.tables, ag)); err != nil {
 		_ = tx.Rollback()
 		f.t.Fatal(err)
 	}
@@ -66,7 +73,7 @@ func (f *fixture) read(agentID string, fn func(*Store) error) {
 		f.t.Fatal(err)
 	}
 	defer tx.Rollback()
-	if err := fn(NewStore(context.Background(), tx, f.dialect, agentID)); err != nil {
+	if err := fn(NewStore(context.Background(), tx, f.dialect, f.tables, agentID)); err != nil {
 		f.t.Fatal(err)
 	}
 }
@@ -74,7 +81,15 @@ func (f *fixture) read(agentID string, fn func(*Store) error) {
 func ptr[T any](v T) *T { return &v }
 
 func TestConversationsPageDetailHistoryTimelineSearchAttachmentsAndReminders(t *testing.T) {
-	f := newFixture(t)
+	for _, prefix := range []string{"", "app_"} {
+		t.Run("prefix="+prefix, func(t *testing.T) {
+			testConversationsFull(t, prefix)
+		})
+	}
+}
+
+func testConversationsFull(t *testing.T, prefix string) {
+	f := newFixture(t, prefix)
 	agentID := "agent-kana"
 	dmThread := "thread-dm-hanchin"
 	dmSession := "sess-dm-hanchin"

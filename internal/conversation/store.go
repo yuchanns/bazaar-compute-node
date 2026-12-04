@@ -31,12 +31,13 @@ type Store struct {
 	ctx   context.Context
 	q     db.Querier
 	d     db.Dialect
+	t     db.Tables
 	agent string
 }
 
-// NewStore opens a read store scoped to agent inside q.
-func NewStore(ctx context.Context, q db.Querier, d db.Dialect, agent string) *Store {
-	return &Store{ctx: ctx, q: q, d: d, agent: agent}
+// NewStore opens a read store scoped to agent inside q using tables.
+func NewStore(ctx context.Context, q db.Querier, d db.Dialect, tables db.Tables, agent string) *Store {
+	return &Store{ctx: ctx, q: q, d: d, t: tables, agent: agent}
 }
 
 func (s *Store) query(sqlText string, args ...any) (*sql.Rows, error) {
@@ -180,14 +181,14 @@ func (s *Store) directoryCTE() (string, []any) {
 	)
 	cte := `WITH ends AS (
 		SELECT message.thread_id AS thread_id, MAX(message.seq) AS seq
-		FROM messages AS message
+		FROM ` + s.t.Messages + ` AS message
 		WHERE ` + historyFilter + `
 		GROUP BY message.thread_id
 	),
 	unread AS (
 		SELECT message.thread_id AS thread_id, COUNT(*) AS pending_count
-		FROM messages AS message
-		LEFT JOIN consumer_cursors AS cc ON cc.thread_id = message.thread_id
+		FROM ` + s.t.Messages + ` AS message
+		LEFT JOIN ` + s.t.ConsumerCursors + ` AS cc ON cc.thread_id = message.thread_id
 		WHERE message.agent_id = ?
 			AND message.direction = 'inbound'
 			AND message.notifies_runtime = 1
@@ -207,12 +208,12 @@ func (s *Store) directoryCTE() (string, []any) {
 			COALESCE(channel.created_at_ms, 0) AS created_at_ms,
 			COALESCE(unread.pending_count, 0) AS pending_count,
 			` + lastActivity + ` AS last_activity_at_ms
-		FROM threads AS thread
-		JOIN channel_sessions AS channel
+		FROM ` + s.t.Threads + ` AS thread
+		JOIN ` + s.t.ChannelSessions + ` AS channel
 			ON channel.agent_id = ? AND channel.id = thread.channel_session_id
 		LEFT JOIN ends ON ends.thread_id = thread.id
 		LEFT JOIN unread ON unread.thread_id = thread.id
-		LEFT JOIN messages AS latest ON latest.seq = ends.seq
+		LEFT JOIN ` + s.t.Messages + ` AS latest ON latest.seq = ends.seq
 		WHERE thread.agent_id = ?
 	)`
 	return cte, []any{s.agent, s.agent, s.agent, s.agent}
@@ -245,12 +246,12 @@ func (s *Store) ends(threads []string, latest bool) (map[string][]said, error) {
 	}
 	q := `WITH ends AS (
 		SELECT ` + agg + `(message.seq) AS seq
-		FROM messages AS message
+		FROM ` + s.t.Messages + ` AS message
 		WHERE ` + historyFilter + ` AND message.thread_id IN (` + placeholders(len(threads)) + `)
 		GROUP BY ` + groupBy + `
 	)
 	SELECT ` + saidColumns + `
-	FROM messages AS message
+	FROM ` + s.t.Messages + ` AS message
 	JOIN ends ON ends.seq = message.seq
 	ORDER BY message.seq DESC`
 	rows, err := s.query(q, args...)
@@ -294,8 +295,8 @@ func (s *Store) names(threads []string) (map[string]threadName, error) {
 		args = append(args, id)
 	}
 	rows, err := s.query(`SELECT thread.id, channel.target_kind, channel.target_display_name, channel.target_handle
-		FROM threads AS thread
-		JOIN channel_sessions AS channel ON channel.agent_id = ? AND channel.id = thread.channel_session_id
+		FROM `+s.t.Threads+` AS thread
+		JOIN `+s.t.ChannelSessions+` AS channel ON channel.agent_id = ? AND channel.id = thread.channel_session_id
 		WHERE thread.agent_id = ? AND thread.id IN (`+placeholders(len(threads))+`)`, args...)
 	if err != nil {
 		return nil, err
@@ -396,8 +397,8 @@ func (s *Store) Page(review string, offset, limit int64) (Page, error) {
 	}
 	totals := map[string]int64{}
 	countRows, err := s.query(`SELECT channel.review, COUNT(*)
-		FROM threads AS thread
-		JOIN channel_sessions AS channel ON channel.agent_id = ? AND channel.id = thread.channel_session_id
+		FROM `+s.t.Threads+` AS thread
+		JOIN `+s.t.ChannelSessions+` AS channel ON channel.agent_id = ? AND channel.id = thread.channel_session_id
 		WHERE thread.agent_id = ?
 		GROUP BY channel.review`, s.agent, s.agent)
 	if err != nil {
@@ -490,7 +491,7 @@ func (s *Store) Detail(threadID string) (Detail, error) {
 	rows.Close()
 
 	var msgCount int64
-	if err := s.row(`SELECT COUNT(*) FROM messages AS message WHERE `+historyFilter+` AND message.thread_id = ?`,
+	if err := s.row(`SELECT COUNT(*) FROM `+s.t.Messages+` AS message WHERE `+historyFilter+` AND message.thread_id = ?`,
 		s.agent, threadID).Scan(&msgCount); err != nil {
 		return Detail{}, err
 	}
@@ -542,7 +543,7 @@ func (s *Store) window(threadID string, around *string, limit int64, chronologic
 	scopeArgs := []any{s.agent, threadID}
 
 	var total int64
-	if err := s.row(`SELECT COUNT(*) FROM messages AS message WHERE `+scopeWhere, scopeArgs...).Scan(&total); err != nil {
+	if err := s.row(`SELECT COUNT(*) FROM `+s.t.Messages+` AS message WHERE `+scopeWhere, scopeArgs...).Scan(&total); err != nil {
 		return History{}, err
 	}
 
@@ -568,7 +569,7 @@ func (s *Store) window(threadID string, around *string, limit int64, chronologic
 		if chronological {
 			var o0 sql.NullInt64
 			var o1, o2 sql.NullString
-			err := s.row(`SELECT `+strings.Join(orderExprs, ", ")+` FROM messages AS message WHERE `+scopeWhere+` AND message.message_id = ?`,
+			err := s.row(`SELECT `+strings.Join(orderExprs, ", ")+` FROM `+s.t.Messages+` AS message WHERE `+scopeWhere+` AND message.message_id = ?`,
 				append(slices.Clone(scopeArgs), *around)...).Scan(&o0, &o1, &o2)
 			if errors.Is(err, sql.ErrNoRows) {
 				return History{}, fmt.Errorf("message not found in this conversation: %s", *around)
@@ -579,7 +580,7 @@ func (s *Store) window(threadID string, around *string, limit int64, chronologic
 			anchorVals = []any{o0.Int64, o1.String, o2.String}
 		} else {
 			var seq int64
-			err := s.row(`SELECT message.seq FROM messages AS message WHERE `+scopeWhere+` AND message.message_id = ?`,
+			err := s.row(`SELECT message.seq FROM `+s.t.Messages+` AS message WHERE `+scopeWhere+` AND message.message_id = ?`,
 				append(slices.Clone(scopeArgs), *around)...).Scan(&seq)
 			if errors.Is(err, sql.ErrNoRows) {
 				return History{}, fmt.Errorf("message not found in this conversation: %s", *around)
@@ -611,7 +612,7 @@ func (s *Store) window(threadID string, around *string, limit int64, chronologic
 			beforePreds = append(beforePreds, "("+strings.Join(conj, " AND ")+")")
 		}
 		var count int64
-		if err := s.row(`SELECT COUNT(*) FROM messages AS message WHERE `+scopeWhere+` AND (`+strings.Join(beforePreds, " OR ")+`)`,
+		if err := s.row(`SELECT COUNT(*) FROM `+s.t.Messages+` AS message WHERE `+scopeWhere+` AND (`+strings.Join(beforePreds, " OR ")+`)`,
 			beforeArgs...).Scan(&count); err != nil {
 			return History{}, err
 		}
@@ -627,7 +628,7 @@ func (s *Store) window(threadID string, around *string, limit int64, chronologic
 				eqArgs = append(eqArgs, anchorVals[i])
 			}
 			var equal int64
-			if err := s.row(`SELECT COUNT(*) FROM messages AS message WHERE `+scopeWhere+` AND `+strings.Join(eqPreds, " AND "),
+			if err := s.row(`SELECT COUNT(*) FROM `+s.t.Messages+` AS message WHERE `+scopeWhere+` AND `+strings.Join(eqPreds, " AND "),
 				eqArgs...).Scan(&equal); err != nil {
 				return History{}, err
 			}
@@ -643,7 +644,7 @@ func (s *Store) window(threadID string, around *string, limit int64, chronologic
 		for i, expr := range orderExprs {
 			orderBy[i] = expr + " ASC"
 		}
-		rows, err := s.query(`SELECT `+saidColumns+` FROM messages AS message WHERE `+scopeWhere+
+		rows, err := s.query(`SELECT `+saidColumns+` FROM `+s.t.Messages+` AS message WHERE `+scopeWhere+
 			` ORDER BY `+strings.Join(orderBy, ", ")+` LIMIT ? OFFSET ?`,
 			append(slices.Clone(scopeArgs), taken, offset)...)
 		if err != nil {
@@ -726,7 +727,7 @@ func (s *Store) inboundAttachments(messageIDs []string) (map[string][]Attachment
 		args[i] = id
 	}
 	rows, err := s.query(`SELECT message_id, attachment_id, name, kind, state, media_type, size_bytes
-		FROM inbound_attachments
+		FROM `+s.t.InboundAttachments+`
 		WHERE message_id IN (`+placeholders(len(messageIDs))+`)
 		ORDER BY message_id ASC, ordinal ASC`, args...)
 	if err != nil {
@@ -809,7 +810,7 @@ func (s *Store) Search(p SearchParams) (Found, error) {
 	whereClause := strings.Join(conds, " AND ")
 
 	var total int64
-	if err := s.row(`SELECT COUNT(*) FROM messages AS message WHERE `+whereClause, whereArgs...).Scan(&total); err != nil {
+	if err := s.row(`SELECT COUNT(*) FROM `+s.t.Messages+` AS message WHERE `+whereClause, whereArgs...).Scan(&total); err != nil {
 		return Found{}, err
 	}
 
@@ -828,7 +829,7 @@ func (s *Store) Search(p SearchParams) (Found, error) {
 		}
 		scoreExpr := "((" + strings.Join(coverage, " + ") + ") / (CASE WHEN " + bodyLen + " > 0 THEN 1.0 * " + bodyLen + " ELSE 1.0 END))"
 		selectSQL = `SELECT ` + saidColumns + `, ` + scoreExpr + ` AS score
-			FROM messages AS message
+			FROM ` + s.t.Messages + ` AS message
 			WHERE ` + whereClause + `
 			ORDER BY score DESC, ` + saidAtExpr + ` DESC, message.seq DESC
 			LIMIT ? OFFSET ?`
@@ -836,7 +837,7 @@ func (s *Store) Search(p SearchParams) (Found, error) {
 		selectArgs = append(selectArgs, p.Limit+1, p.Offset)
 	} else {
 		selectSQL = `SELECT ` + saidColumns + `
-			FROM messages AS message
+			FROM ` + s.t.Messages + ` AS message
 			WHERE ` + whereClause + `
 			ORDER BY ` + saidAtExpr + ` DESC, message.seq DESC
 			LIMIT ? OFFSET ?`
@@ -1005,8 +1006,8 @@ func (s *Store) Attachment(attachmentID string) (relativePath string, mediaType 
 	var path sql.NullString
 	var media sql.NullString
 	err = s.row(`SELECT attachment.relative_path, attachment.media_type
-		FROM inbound_attachments AS attachment
-		JOIN messages AS message ON message.message_id = attachment.message_id
+		FROM `+s.t.InboundAttachments+` AS attachment
+		JOIN `+s.t.Messages+` AS message ON message.message_id = attachment.message_id
 		WHERE message.agent_id = ?
 			AND message.direction = 'inbound'
 			AND attachment.attachment_id = ?
@@ -1032,7 +1033,7 @@ func (s *Store) Reminders(threadID *string) ([]Reminder, error) {
 		args = append(args, *threadID)
 	}
 	rows, err := s.query(`SELECT reminder_id, owner_thread_id, title, next_fire_at_ms, repeat_rule, timezone
-		FROM reminders
+		FROM `+s.t.Reminders+`
 		WHERE `+strings.Join(conds, " AND ")+`
 		ORDER BY next_fire_at_ms ASC, reminder_id ASC`, args...)
 	if err != nil {

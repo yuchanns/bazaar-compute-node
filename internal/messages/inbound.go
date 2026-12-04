@@ -129,7 +129,7 @@ func (s *Store) ActivatePendingInbound(actor actor.Thread) error {
 	if err != nil {
 		return err
 	}
-	msgs, err := s.messagesFromRows(s.query(`SELECT `+messageColumns+` FROM messages
+	msgs, err := s.messagesFromRows(s.query(`SELECT `+messageColumns+` FROM `+s.t.Messages+`
 		WHERE agent_id = ? AND thread_id = ? AND direction = 'inbound' AND notifies_runtime = 0 AND seq > ?`,
 		s.agent, actor, cursor.DeliveredThroughSeq))
 	if err != nil {
@@ -137,7 +137,7 @@ func (s *Store) ActivatePendingInbound(actor actor.Thread) error {
 	}
 	for _, m := range msgs {
 		if m.Metadata["notification_requested"] == true && (session.TargetKind == KindDM || session.Following || m.MentionsAgent) {
-			if err := s.exec(`UPDATE messages SET notifies_runtime = 1 WHERE agent_id = ? AND message_id = ?`, s.agent, m.MessageID); err != nil {
+			if err := s.exec(`UPDATE `+s.t.Messages+` SET notifies_runtime = 1 WHERE agent_id = ? AND message_id = ?`, s.agent, m.MessageID); err != nil {
 				return err
 			}
 		}

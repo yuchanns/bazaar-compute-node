@@ -19,6 +19,7 @@ import (
 	"uuid"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/actor"
+	"github.com/yuchanns/bazaar-compute-node/internal/db"
 	"github.com/yuchanns/bazaar-compute-node/internal/dbtest"
 	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
 	"github.com/yuchanns/bazaar-compute-node/internal/messages"
@@ -1752,7 +1753,7 @@ func TestStartupUnreadRecoveryRetriesAfterTransientDBError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st := messages.NewStore(t.Context(), tx, dialect, actor.Agent(agentID), "RecoverBot")
+	st := messages.NewStore(t.Context(), tx, dialect, db.DefaultTables(), actor.Agent(agentID), "RecoverBot")
 	now := time.Now().UnixMilli()
 	if _, err := st.RecordInbound(messages.Message{
 		Direction: messages.Inbound, MessageID: uuid.NewV7().String(), ThreadID: "th-recover",
@@ -1839,7 +1840,7 @@ func TestStartupUnreadRecoveryWakeDBErrorDoesNotPoisonNotified(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st := messages.NewStore(t.Context(), tx, baseDialect, actor.Agent(agentID), "RecoverWakeBot")
+	st := messages.NewStore(t.Context(), tx, baseDialect, db.DefaultTables(), actor.Agent(agentID), "RecoverWakeBot")
 	now := time.Now().UnixMilli()
 	if _, err := st.RecordInbound(messages.Message{
 		Direction: messages.Inbound, MessageID: uuid.NewV7().String(), ThreadID: "th-recover-wake",

@@ -43,7 +43,9 @@ func unreadWhere(agent *actor.Agent) (string, []any) {
 	return where + ` AND message.agent_id = ?`, []any{*agent}
 }
 
-const unreadFrom = `FROM messages AS message LEFT JOIN consumer_cursors AS consumer ON consumer.thread_id = message.thread_id`
+func (s *Store) unreadFrom() string {
+	return `FROM ` + s.t.Messages + ` AS message LEFT JOIN ` + s.t.ConsumerCursors + ` AS consumer ON consumer.thread_id = message.thread_id`
+}
 
 // ListInboxTargets lists inbox targets ordered by latest activity. A nil limit lists every target.
 func (s *Store) ListInboxTargets(limit *int64, offset int64, review string, thread *actor.Thread, pendingOnly bool) (InboxPage, error) {
@@ -71,11 +73,11 @@ func (s *Store) ListInboxTargets(limit *int64, offset int64, review string, thre
 			SELECT thread_id, message_id, target, sender, sender_id, sender_display_name, provider_time_ms,
 				COALESCE(received_at_ms, created_at_ms) AS activity_at_ms,
 				ROW_NUMBER() OVER (PARTITION BY thread_id ORDER BY seq DESC, message_id DESC) AS message_rank
-			FROM messages WHERE ` + historyWhere + `
+			FROM ` + s.t.Messages + ` WHERE ` + historyWhere + `
 		), latest_message AS (
 			SELECT * FROM latest_message_ranked WHERE message_rank = 1
 		), pending_message AS (
-			SELECT message.thread_id AS thread_id, COUNT(*) AS pending_count ` + unreadFrom + ` WHERE ` + unread + `
+			SELECT message.thread_id AS thread_id, COUNT(*) AS pending_count ` + s.unreadFrom() + ` WHERE ` + unread + `
 			GROUP BY message.thread_id
 		), target_catalog AS (
 			SELECT thread.id AS thread_id,
@@ -86,8 +88,8 @@ func (s *Store) ListInboxTargets(limit *int64, offset int64, review string, thre
 				latest.message_id AS latest_message_id, latest.sender AS latest_sender,
 				latest.sender_id AS latest_sender_id, latest.sender_display_name AS latest_sender_display_name,
 				latest.provider_time_ms AS latest_provider_time_ms, latest.activity_at_ms AS latest_received_at_ms
-			FROM threads AS thread
-			JOIN channel_sessions AS channel ON channel.agent_id = ? AND channel.id = thread.channel_session_id
+			FROM ` + s.t.Threads + ` AS thread
+			JOIN ` + s.t.ChannelSessions + ` AS channel ON channel.agent_id = ? AND channel.id = thread.channel_session_id
 			LEFT JOIN latest_message AS latest ON latest.thread_id = thread.id
 			LEFT JOIN pending_message AS pending ON pending.thread_id = thread.id
 			WHERE ` + catalogWhere + `
@@ -189,14 +191,14 @@ func (s *Store) ResolveTargets(raw string) ([]ResolvedTarget, error) {
 	}
 	rows, err := s.query(`SELECT `+prefixed(threadColumns, "thread")+`, `+prefixed(channelSessionColumns, "channel")+`,
 		CASE WHEN channel.target_handle_key IS NULL THEN 1 ELSE (
-			SELECT COUNT(*) FROM threads AS matched_thread
-			JOIN channel_sessions AS matched_channel
+			SELECT COUNT(*) FROM `+s.t.Threads+` AS matched_thread
+			JOIN `+s.t.ChannelSessions+` AS matched_channel
 				ON matched_channel.agent_id = ? AND matched_channel.id = matched_thread.channel_session_id
 			WHERE matched_thread.agent_id = ? AND matched_channel.target_kind = 'dm'
 				AND matched_channel.target_handle_key = channel.target_handle_key
 		) END
-		FROM threads AS thread
-		JOIN channel_sessions AS channel ON channel.agent_id = ? AND channel.id = thread.channel_session_id
+		FROM `+s.t.Threads+` AS thread
+		JOIN `+s.t.ChannelSessions+` AS channel ON channel.agent_id = ? AND channel.id = thread.channel_session_id
 		WHERE thread.agent_id = ? AND `+cond+` ORDER BY thread.id`,
 		append([]any{s.agent, s.agent, s.agent, s.agent}, args...)...)
 	targets, err := all(rows, err, func(r scanner) (ResolvedTarget, error) {

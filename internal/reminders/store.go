@@ -24,12 +24,14 @@ type Store struct {
 	ctx   context.Context
 	q     db.Querier
 	d     db.Dialect
+	t     db.Tables
 	agent actor.Agent
 }
 
-// NewStore returns a reminder store on q; pass an empty agent for node-wide queries.
-func NewStore(ctx context.Context, q db.Querier, d db.Dialect, agent actor.Agent) *Store {
-	return &Store{ctx: ctx, q: q, d: d, agent: agent}
+// NewStore returns a reminder store on q using tables; pass an empty agent for
+// node-wide queries.
+func NewStore(ctx context.Context, q db.Querier, d db.Dialect, tables db.Tables, agent actor.Agent) *Store {
+	return &Store{ctx: ctx, q: q, d: d, t: tables, agent: agent}
 }
 
 func (s *Store) query(query string, args ...any) (*sql.Rows, error) {
@@ -56,7 +58,7 @@ func (s *Store) GetReminder(thread actor.Thread, reminderID string) (Reminder, b
 		return Reminder{}, false, err
 	}
 	where, args := s.scopeWhere([]string{"owner_thread_id = ?", "reminder_id = ?"}, []any{thread, ref})
-	rows, err := s.query(`SELECT `+reminderColumns+` FROM reminders WHERE `+where, args...)
+	rows, err := s.query(`SELECT `+reminderColumns+` FROM `+s.t.Reminders+` WHERE `+where, args...)
 	owned, ok, err := oneOwned(rows, err)
 	return owned.Reminder, ok, err
 }
@@ -87,7 +89,7 @@ func (s *Store) ListReminders(thread actor.Thread, statuses []string) ([]Reminde
 		args = append(args, st)
 	}
 	where, args := s.scopeWhere(conds, args)
-	rows, err := s.query(`SELECT `+reminderColumns+` FROM reminders WHERE `+where+
+	rows, err := s.query(`SELECT `+reminderColumns+` FROM `+s.t.Reminders+` WHERE `+where+
 		` ORDER BY updated_at_ms DESC, reminder_id ASC`, args...)
 	owned, err := allOwned(rows, err)
 	if err != nil {
@@ -126,7 +128,7 @@ func (s *Store) SaveNewReminder(r Reminder) (Reminder, error) {
 	if err := r.Validate(); err != nil {
 		return Reminder{}, err
 	}
-	msgStore := messages.NewStore(s.ctx, s.q, s.d, s.agent, "")
+	msgStore := messages.NewStore(s.ctx, s.q, s.d, s.t, s.agent, "")
 	thread := actor.Thread(r.OwnerThreadID)
 	if _, ok, err := msgStore.GetThread(thread); err != nil {
 		return Reminder{}, err
@@ -139,7 +141,7 @@ func (s *Store) SaveNewReminder(r Reminder) (Reminder, error) {
 		return Reminder{}, errors.New("anchor message does not belong to the reminder owner")
 	}
 	r.ReminderID = uuid.NewV7().String()
-	err = s.exec(`INSERT INTO reminders (agent_id, reminder_id, owner_thread_id, anchor_message_id, title, state,
+	err = s.exec(`INSERT INTO `+s.t.Reminders+` (agent_id, reminder_id, owner_thread_id, anchor_message_id, title, state,
 		next_fire_at_ms, repeat_rule, timezone, revision, last_occurrence_no, created_at_ms, updated_at_ms,
 		last_fired_at_ms, canceled_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		s.agent, r.ReminderID, r.OwnerThreadID, r.AnchorMessageID, r.Title, r.State,
@@ -206,7 +208,7 @@ func (s *Store) GetOwnedReminder(owner actor.Agent, thread actor.Thread, reminde
 	if !slices.Contains([]actor.Agent{"", owner}, s.agent) {
 		return OwnedReminder{}, false, nil
 	}
-	rows, err := s.query(`SELECT `+reminderColumns+` FROM reminders
+	rows, err := s.query(`SELECT `+reminderColumns+` FROM `+s.t.Reminders+`
 		WHERE agent_id = ? AND owner_thread_id = ? AND reminder_id = ?`, owner, thread, reminderID)
 	return oneOwned(rows, err)
 }
@@ -223,7 +225,7 @@ func (s *Store) GetNextScheduledOwnedReminder(excludeAgents []string) (OwnedRemi
 		}
 	}
 	where, args := s.scopeWhere(conds, args)
-	rows, err := s.query(`SELECT `+reminderColumns+` FROM reminders WHERE `+where+
+	rows, err := s.query(`SELECT `+reminderColumns+` FROM `+s.t.Reminders+` WHERE `+where+
 		` ORDER BY next_fire_at_ms ASC, agent_id ASC, reminder_id ASC LIMIT 1`, args...)
 	return oneOwned(rows, err)
 }
@@ -246,7 +248,7 @@ func (s *Store) ListDueOwnedReminders(nowMs, limit int64, excludeAgents []string
 	}
 	where, args := s.scopeWhere(conds, args)
 	args = append(args, limit)
-	rows, err := s.query(`SELECT `+reminderColumns+` FROM reminders WHERE `+where+
+	rows, err := s.query(`SELECT `+reminderColumns+` FROM `+s.t.Reminders+` WHERE `+where+
 		` ORDER BY next_fire_at_ms ASC, agent_id ASC, reminder_id ASC LIMIT ?`, args...)
 	return allOwned(rows, err)
 }
@@ -310,7 +312,7 @@ func (s *Store) MaterializeOwnedReminderMessage(expectedRevision int64, owned Ow
 	if incoming.LastOccurrenceNo != existing.LastOccurrenceNo+1 {
 		return messages.Message{}, false, errors.New("reminder fire must advance occurrence count by one")
 	}
-	msgStore := messages.NewStore(s.ctx, s.q, s.d, owned.Agent, "")
+	msgStore := messages.NewStore(s.ctx, s.q, s.d, s.t, owned.Agent, "")
 	if _, ok, err := msgStore.ResolveMessage(&thread, incoming.AnchorMessageID, messages.Inbound, nil); err != nil {
 		return messages.Message{}, false, err
 	} else if !ok {
@@ -344,12 +346,12 @@ func (s *Store) ResolveReminderAnchor(owner actor.Agent, msg messages.Message) (
 		return messages.Message{}, false, err
 	}
 	thread := owned.OwnerThread()
-	msgStore := messages.NewStore(s.ctx, s.q, s.d, owner, "")
+	msgStore := messages.NewStore(s.ctx, s.q, s.d, s.t, owner, "")
 	return msgStore.ResolveMessage(&thread, owned.Reminder.AnchorMessageID, messages.Inbound, nil)
 }
 
 func (s *Store) updateReminder(owner actor.Agent, r Reminder) error {
-	return s.exec(`UPDATE reminders SET title = ?, state = ?, next_fire_at_ms = ?, repeat_rule = ?,
+	return s.exec(`UPDATE `+s.t.Reminders+` SET title = ?, state = ?, next_fire_at_ms = ?, repeat_rule = ?,
 		timezone = ?, revision = ?, last_occurrence_no = ?, updated_at_ms = ?, last_fired_at_ms = ?,
 		canceled_at_ms = ? WHERE agent_id = ? AND reminder_id = ? AND owner_thread_id = ?`,
 		r.Title, r.State, r.NextFireAtMs, r.RepeatRule, r.Timezone, r.Revision,

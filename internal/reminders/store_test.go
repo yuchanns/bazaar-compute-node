@@ -10,6 +10,7 @@ import (
 	"uuid"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/actor"
+	"github.com/yuchanns/bazaar-compute-node/internal/db"
 	"github.com/yuchanns/bazaar-compute-node/internal/dbtest"
 	"github.com/yuchanns/bazaar-compute-node/internal/messages"
 )
@@ -18,6 +19,7 @@ type storeFixture struct {
 	t       *testing.T
 	db      *sql.DB
 	dialect dbtest.Dialect
+	tables  db.Tables
 }
 
 func readSchema(t *testing.T, name string) string {
@@ -29,14 +31,19 @@ func readSchema(t *testing.T, name string) string {
 	return string(raw)
 }
 
-func newStoreFixture(t *testing.T) *storeFixture {
+func newStoreFixture(t *testing.T, prefix string) *storeFixture {
 	t.Helper()
+	tables, err := db.NewTables(prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
 	d, dialect := dbtest.Open(t, dbtest.Schemas{
 		SQLite:   readSchema(t, "v03_schema.sql"),
 		Postgres: readSchema(t, "v03_schema_postgres.sql"),
 		MySQL:    readSchema(t, "v03_schema_mysql.sql"),
+		Prefix:   prefix,
 	})
-	return &storeFixture{t: t, db: d, dialect: dialect}
+	return &storeFixture{t: t, db: d, dialect: dialect, tables: tables}
 }
 
 func (f *storeFixture) tx(agent actor.Agent, fn func(*Store, *messages.Store) error) {
@@ -46,7 +53,7 @@ func (f *storeFixture) tx(agent actor.Agent, fn func(*Store, *messages.Store) er
 		f.t.Fatal(err)
 	}
 	ctx := context.Background()
-	if err := fn(NewStore(ctx, tx, f.dialect, agent), messages.NewStore(ctx, tx, f.dialect, agent, "Agent")); err != nil {
+	if err := fn(NewStore(ctx, tx, f.dialect, f.tables, agent), messages.NewStore(ctx, tx, f.dialect, f.tables, agent, "Agent")); err != nil {
 		_ = tx.Rollback()
 		f.t.Fatal(err)
 	}
@@ -86,7 +93,15 @@ func (f *storeFixture) seedInbound(agentID, threadID, sessionID string, atMs int
 }
 
 func TestStoreLifecycleAndMultiAgentFrontier(t *testing.T) {
-	f := newStoreFixture(t)
+	for _, prefix := range []string{"", "app_"} {
+		t.Run("prefix="+prefix, func(t *testing.T) {
+			testStoreLifecycleAndMultiAgentFrontier(t, prefix)
+		})
+	}
+}
+
+func testStoreLifecycleAndMultiAgentFrontier(t *testing.T, prefix string) {
+	f := newStoreFixture(t, prefix)
 	anchorA := f.seedInbound("agent-a", "thread-a", "sess-a", 1000)
 	anchorB := f.seedInbound("agent-b", "thread-b", "sess-b", 1000)
 

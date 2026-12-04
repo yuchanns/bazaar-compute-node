@@ -24,6 +24,7 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/actor"
 	"github.com/yuchanns/bazaar-compute-node/internal/audit"
 	"github.com/yuchanns/bazaar-compute-node/internal/conversation"
+	"github.com/yuchanns/bazaar-compute-node/internal/db"
 	"github.com/yuchanns/bazaar-compute-node/internal/dbtest"
 	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
 	"github.com/yuchanns/bazaar-compute-node/internal/messages"
@@ -529,8 +530,8 @@ bcn.start({
 	if err != nil {
 		t.Fatal(err)
 	}
-	ms := messages.NewStore(context.Background(), tx, dialect, actor.Agent(agentID), "Kana")
-	rs := reminders.NewStore(context.Background(), tx, dialect, actor.Agent(agentID))
+	ms := messages.NewStore(context.Background(), tx, dialect, db.DefaultTables(), actor.Agent(agentID), "Kana")
+	rs := reminders.NewStore(context.Background(), tx, dialect, db.DefaultTables(), actor.Agent(agentID))
 	ch, bot, provThread, provMsg, media, relPath := "dummy-ch", "bot-1", "p-chat-1", "p-msg-1", "application/octet-stream", "attachments/"+attID+".bin"
 	hName, hID, hDisp := "hanchin", "u-hanchin", "Hanchin"
 	atMs := int64(10_000)
@@ -743,7 +744,7 @@ func TestConversationRemoteMetadataRouting(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer tx.Rollback()
-		st := messages.NewStore(t.Context(), tx, dialect, actor.Agent(agentID), "MultiTenantBot")
+		st := messages.NewStore(t.Context(), tx, dialect, db.DefaultTables(), actor.Agent(agentID), "MultiTenantBot")
 		now := time.Now().UnixMilli()
 		msgID := uuid.NewV7().String()
 		res, err := st.RecordInbound(messages.Message{
@@ -762,7 +763,7 @@ func TestConversationRemoteMetadataRouting(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		rs := reminders.NewStore(t.Context(), tx, dialect, actor.Agent(agentID))
+		rs := reminders.NewStore(t.Context(), tx, dialect, db.DefaultTables(), actor.Agent(agentID))
 		if _, err := rs.SaveNewReminder(reminders.Reminder{
 			OwnerThreadID: res.Thread.ID, AnchorMessageID: msgID,
 			Title: "rem-" + tag, State: reminders.StateScheduled, NextFireAtMs: intp(now + 60_000),

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/actor"
+	"github.com/yuchanns/bazaar-compute-node/internal/db"
 	"github.com/yuchanns/bazaar-compute-node/internal/dbtest"
 	"github.com/yuchanns/bazaar-compute-node/internal/lualib"
 )
@@ -45,7 +46,7 @@ func (f *fixture) tx(fn func(*Store) error) {
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	if err := fn(NewStore(context.Background(), tx, f.dialect, agent, "有马佳奈")); err != nil {
+	if err := fn(NewStore(context.Background(), tx, f.dialect, db.DefaultTables(), agent, "有马佳奈")); err != nil {
 		tx.Rollback()
 		f.t.Fatal(err)
 	}
@@ -611,7 +612,7 @@ func TestMetadataPrecisionNullAndCorruptionErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := NewStore(context.Background(), tx, f.dialect, agent, "Ada")
+	s := NewStore(context.Background(), tx, f.dialect, db.DefaultTables(), agent, "Ada")
 	if _, _, err := s.GetMessage("msg-meta-1", Inbound); err == nil {
 		_ = tx.Rollback()
 		t.Fatal("expected error reading corrupted metadata_json, got nil")
@@ -644,10 +645,104 @@ func TestMetadataPrecisionNullAndCorruptionErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s = NewStore(context.Background(), tx, f.dialect, agent, "Ada")
+	s = NewStore(context.Background(), tx, f.dialect, db.DefaultTables(), agent, "Ada")
 	if _, _, err := s.GetMessage(outID, Outbound); err == nil {
 		_ = tx.Rollback()
 		t.Fatal("expected error reading corrupted attachments_json, got nil")
 	}
 	_ = tx.Rollback()
+}
+
+func TestStorePrefixedTables(t *testing.T) {
+	conn, dialect := dbtest.Open(t, dbtest.Schemas{
+		SQLite:   v03SQLite,
+		Postgres: v03Postgres,
+		MySQL:    v03MySQL,
+		Prefix:   "app_",
+	})
+	tables, err := db.NewTables("app_")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(`SELECT 1 FROM messages LIMIT 1`); err == nil {
+		t.Fatal("expected unprefixed messages table to be absent")
+	}
+
+	runTx := func(fn func(*Store) error) {
+		t.Helper()
+		tx, err := conn.BeginTx(t.Context(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := fn(NewStore(t.Context(), tx, dialect, tables, agent, "Ada")); err != nil {
+			_ = tx.Rollback()
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ch, pt := "telegram", "chat-prefixed"
+	literalBody := "check messages reminders settings consumer_cursors threads deployment"
+	runTx(func(s *Store) error {
+		attID := "att-prefixed-1"
+		res, err := s.RecordInbound(Message{
+			Direction: Inbound, MessageID: "msg-pref-1", ThreadID: "thread-pref-1", ChannelSessionID: "cs-pref-1",
+			Target: "dm:cs-pref-1", Body: literalBody, Sender: &Sender{ID: ptr("u1"), Name: ptr("alice")},
+			MessageType: "text", TargetKind: KindDM, TargetPresentation: &TargetPresentation{Handle: ptr("Alice")},
+			Channel: &ch, ProviderThreadID: &pt, ProviderMessageID: ptr("pm-pref-1"), ReceivedAtMs: ptr(int64(100)),
+			NotifiesRuntime: true, Metadata: map[string]any{"sender_kind": SenderHuman},
+			Attachments: []Attachment{{AttachmentID: &attID, Name: "doc.txt", Kind: "file", State: "downloading"}},
+		}, 100, ReviewApproved)
+		if err != nil {
+			return err
+		}
+		thread := actor.Thread(res.Thread.ID)
+		firstMsgID, firstSeq := res.Message.MessageID, res.Message.Seq
+		if err := s.UpdateInboundAttachments(firstMsgID, []Attachment{{
+			AttachmentID: &attID, Name: "doc.txt", Kind: "file", State: "ready", RelativePath: ptr("attachments/doc.txt"),
+		}}); err != nil {
+			return err
+		}
+		if paths, err := s.ListReadyAttachmentPaths(); err != nil || len(paths) != 1 || paths[0] != "attachments/doc.txt" {
+			return fmt.Errorf("ready paths = %v, %v", paths, err)
+		}
+		if err := s.SetSetting("review.reply", "please wait", 101); err != nil {
+			return err
+		}
+		if val, err := s.GetSetting("review.reply"); err != nil || val == nil || *val != "please wait" {
+			return fmt.Errorf("setting = %v, %v", val, err)
+		}
+		if err := s.RecordRuntimeAttempt("turn-pref-1", "sess-1", firstMsgID, 102); err != nil {
+			return err
+		}
+		if ok, err := s.HasRuntimeAttempt("turn-pref-1"); err != nil || !ok {
+			return fmt.Errorf("runtime attempt = %v, %v", ok, err)
+		}
+		if owners, err := ListUnreadOwners(s, nil); err != nil || len(owners) != 1 || owners[0].Trigger.MessageID != firstMsgID {
+			return fmt.Errorf("unread owners = %+v, %v", owners, err)
+		}
+		if page, err := s.ReadInboxCatalog(nil, 0, ReviewApproved, nil, false); err != nil || page.Total != 1 || page.Targets[0].PendingCount != 1 {
+			return fmt.Errorf("catalog = %+v, %v", page, err)
+		}
+		if searchRes, err := s.SearchMessages(SearchRequest{Query: "deployment", Sort: "relevance", Limit: 10}, nil, ReviewApproved); err != nil || len(searchRes.Hits) != 1 || searchRes.Hits[0].Body != literalBody {
+			return fmt.Errorf("search = %+v, %v", searchRes, err)
+		}
+		checked, err := s.CheckMessages([]actor.Thread{thread}, 110)
+		if err != nil || len(checked[0].Messages) != 1 || checked[0].DeliveredThroughSeq != firstSeq || checked[0].Messages[0].Body != literalBody {
+			return fmt.Errorf("check = %+v, %v", checked, err)
+		}
+		mat, err := s.MaterializeOutbound(thread, firstSeq, Draft{
+			Target: "dm:cs-pref-1", Thread: thread, Body: "ack", CreatedAtMs: 120, ReplyTo: &firstMsgID,
+		}, 120)
+		if err != nil || mat.Outbound == nil {
+			return fmt.Errorf("materialize = %+v, %v", mat, err)
+		}
+		savedOut, err := s.SaveMessage(*mat.Outbound)
+		if err != nil || savedOut.Seq <= firstSeq {
+			return fmt.Errorf("save outbound = %+v, %v", savedOut, err)
+		}
+		return nil
+	})
 }

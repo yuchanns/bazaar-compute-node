@@ -39,6 +39,12 @@ func WithInternalRemote(service string, build func(Invoke) Handler) ServerOption
 	}
 }
 
+// WithDirectCall receives an in-process caller backed by the .ipc router without
+// traversing the socket transport.
+func WithDirectCall(bind func(func(context.Context, Request) (any, error))) ServerOption {
+	return func(s *server) { s.bindCall = bind }
+}
+
 // Contrib serves endpoint: a call to one of remotes is answered by it in Go, any
 // other is sent to the Lua service route names.
 func Contrib(endpoint string, route Route, remotes map[string]Handler, opts ...ServerOption) *contrib.Contrib {
@@ -76,6 +82,7 @@ type server struct {
 	httpListener    *connListener
 	httpServer      *http.Server
 	internalRemotes map[string]func(Invoke) Handler
+	bindCall        func(func(context.Context, Request) (any, error))
 	listener        net.Listener
 	node            *runtime.Node
 	handle          uint32
@@ -97,23 +104,26 @@ func (s *server) Init(actor *runtime.Actor, _ string) error {
 	s.conns = map[net.Conn]struct{}{}
 	s.luaCalls = map[uint32]map[uint64]*luaCall{}
 	s.node.Command(actor, "REG", ".ipc")
-	if s.endpoint == "" {
-		return nil
-	}
-	l, err := listen(s.endpoint)
-	if err != nil {
-		return fmt.Errorf("ipc: %w", err)
-	}
-	s.listener = l
-	if s.httpHandler != nil {
-		s.httpListener = newConnListener(l.Addr())
-		s.httpServer = &http.Server{
-			Handler:     s.httpHandler,
-			BaseContext: func(net.Listener) context.Context { return s.ctx },
+	if s.endpoint != "" {
+		l, err := listen(s.endpoint)
+		if err != nil {
+			s.cancel()
+			return fmt.Errorf("ipc: %w", err)
 		}
-		go func() { _ = s.httpServer.Serve(s.httpListener) }()
+		s.listener = l
+		if s.httpHandler != nil {
+			s.httpListener = newConnListener(l.Addr())
+			s.httpServer = &http.Server{
+				Handler:     s.httpHandler,
+				BaseContext: func(net.Listener) context.Context { return s.ctx },
+			}
+			go func() { _ = s.httpServer.Serve(s.httpListener) }()
+		}
+		go s.accept()
 	}
-	go s.accept()
+	if s.bindCall != nil {
+		s.bindCall(s.callDirect)
+	}
 	return nil
 }
 
@@ -236,6 +246,32 @@ func (s *server) serve(conn net.Conn) {
 func (s *server) invoke(ctx context.Context, service, method string, args ...any) (any, error) {
 	resp := s.handleRequest(ctx, Request{Service: service, Method: method, Args: args})
 	if resp.Kind == "error" {
+		return nil, &RemoteError{Type: resp.Type, Message: resp.Message}
+	}
+	return resp.Value, nil
+}
+
+func (s *server) callDirect(ctx context.Context, r Request) (any, error) {
+	if s.ctx.Err() != nil {
+		return nil, ErrUnavailable
+	}
+	if r.Args == nil {
+		r.Args = []any{}
+	}
+	callCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(s.ctx, cancel)
+	defer func() {
+		stop()
+		cancel()
+	}()
+	resp := s.handleRequest(callCtx, r)
+	if resp.Kind == "error" {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if s.ctx.Err() != nil {
+			return nil, ErrUnavailable
+		}
 		return nil, &RemoteError{Type: resp.Type, Message: resp.Message}
 	}
 	return resp.Value, nil

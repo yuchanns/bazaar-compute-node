@@ -844,12 +844,12 @@ func TestReminderUnusableAutoRetirement(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	ms := messages.NewStore(context.Background(), tx, dialect, actor.Agent(agentID), "RetireAgent")
+	ms := messages.NewStore(context.Background(), tx, dialect, db.DefaultTables(), actor.Agent(agentID), "RetireAgent")
 	sysMsg, ok, err := ms.GetMessage(firedMsgID, messages.Inbound)
 	if err != nil || !ok {
 		t.Fatalf("GetMessage(%s): ok=%v err=%v", firedMsgID, ok, err)
 	}
-	rs := reminders.NewStore(context.Background(), tx, dialect, actor.Agent(agentID))
+	rs := reminders.NewStore(context.Background(), tx, dialect, db.DefaultTables(), actor.Agent(agentID))
 	resolved, ok, err := rs.ResolveReminderAnchor(actor.Agent(agentID), sysMsg)
 	if err != nil || !ok || resolved.MessageID != anchorID {
 		t.Fatalf("ResolveReminderAnchor = %+v, ok=%v, err=%v (want %s)", resolved, ok, err, anchorID)
@@ -875,7 +875,7 @@ func TestReminderRecoveryPreservesAgentReadyDuringInflightSelect(t *testing.T) {
 	}
 	now := time.Now().UnixMilli()
 	seed := func(agentID, name, threadID, csID, pmsgID string) {
-		st := messages.NewStore(t.Context(), tx, dialect, actor.Agent(agentID), name)
+		st := messages.NewStore(t.Context(), tx, dialect, db.DefaultTables(), actor.Agent(agentID), name)
 		if _, err := st.RecordInbound(messages.Message{
 			Direction: messages.Inbound, MessageID: uuid.NewV7().String(), ThreadID: threadID,
 			ChannelSessionID: csID, Target: "dm:" + csID, Body: "unread for " + name,
@@ -970,7 +970,7 @@ end)
 
 	contribs, _ := services(slog.Default(), nil)
 	contribs = append(contribs,
-		db.Contrib(&flakyResolver{db: storeDB}, dialect, slices.Concat(messages.Ops, reminders.Ops)),
+		db.Contrib(&flakyResolver{db: storeDB}, dialect, slices.Concat(messages.Ops(db.DefaultTables()), reminders.Ops(db.DefaultTables()))),
 		contrib.New("rem_ready_test", contrib.WithFS(fstest.MapFS{
 			"service/rem_ready_boot.lua": {Data: []byte(bootLua)},
 			"service/rem_fake_agent.lua": {Data: []byte(fakeAgentLua)},

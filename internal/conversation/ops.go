@@ -20,10 +20,10 @@ import (
 // segmentBytes keeps a base64-encoded chunk safely under the 1 MiB response limit.
 const segmentBytes = 512 * 1024
 
-// Ops returns the read-only conversation query operations registered on .db.
-// Each operation returns a single Go-marshaled JSON string so empty lists, null
+// Ops returns the read-only conversation query operations registered on .db, bound to
+// tables. Each operation returns a single Go-marshaled JSON string so empty lists, null
 // fields, and 2-element highlight tuples survive the Lua boundary verbatim.
-func Ops(workspacesDir string) []db.Op {
+func Ops(workspacesDir string, tables db.Tables) []db.Op {
 	return []db.Op{
 		{
 			Name: "conversation.page",
@@ -44,7 +44,7 @@ func Ops(workspacesDir string) []db.Op {
 				if err != nil {
 					return nil, err
 				}
-				page, err := NewStore(ctx, q, d, agentID).Page(review, offset, limit)
+				page, err := NewStore(ctx, q, d, tables, agentID).Page(review, offset, limit)
 				if err != nil {
 					return nil, err
 				}
@@ -62,7 +62,7 @@ func Ops(workspacesDir string) []db.Op {
 				if err != nil {
 					return nil, err
 				}
-				detail, err := NewStore(ctx, q, d, agentID).Detail(threadID)
+				detail, err := NewStore(ctx, q, d, tables, agentID).Detail(threadID)
 				if err != nil {
 					return nil, err
 				}
@@ -88,7 +88,7 @@ func Ops(workspacesDir string) []db.Op {
 				if err != nil {
 					return nil, err
 				}
-				hist, err := NewStore(ctx, q, d, agentID).History(threadID, around, limit)
+				hist, err := NewStore(ctx, q, d, tables, agentID).History(threadID, around, limit)
 				if err != nil {
 					return nil, err
 				}
@@ -124,7 +124,7 @@ func Ops(workspacesDir string) []db.Op {
 				if err != nil {
 					return nil, err
 				}
-				hist, err := NewStore(ctx, q, d, agentID).Timeline(threadID, pos, side, limit, around)
+				hist, err := NewStore(ctx, q, d, tables, agentID).Timeline(threadID, pos, side, limit, around)
 				if err != nil {
 					return nil, err
 				}
@@ -170,7 +170,7 @@ func Ops(workspacesDir string) []db.Op {
 				if err != nil {
 					return nil, err
 				}
-				found, err := NewStore(ctx, q, d, agentID).Search(SearchParams{
+				found, err := NewStore(ctx, q, d, tables, agentID).Search(SearchParams{
 					Query:    query,
 					Sort:     sort,
 					ThreadID: threadID,
@@ -204,7 +204,7 @@ func Ops(workspacesDir string) []db.Op {
 				if offset < 0 {
 					return nil, errors.New("conversation: offset must be non-negative")
 				}
-				relPath, mediaType, found, err := NewStore(ctx, q, d, agentID).Attachment(attachmentID)
+				relPath, mediaType, found, err := NewStore(ctx, q, d, tables, agentID).Attachment(attachmentID)
 				if err != nil {
 					return nil, err
 				}
@@ -233,7 +233,7 @@ func Ops(workspacesDir string) []db.Op {
 				if err != nil {
 					return nil, err
 				}
-				list, err := NewStore(ctx, q, d, agentID).Reminders(threadID)
+				list, err := NewStore(ctx, q, d, tables, agentID).Reminders(threadID)
 				if err != nil {
 					return nil, err
 				}

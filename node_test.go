@@ -13,6 +13,7 @@ import (
 
 	"github.com/yuchanns/bazaar-compute-node/internal/actor"
 	nodeconfig "github.com/yuchanns/bazaar-compute-node/internal/config"
+	"github.com/yuchanns/bazaar-compute-node/internal/db"
 	"github.com/yuchanns/bazaar-compute-node/internal/dbtest"
 	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
 	"github.com/yuchanns/bazaar-compute-node/internal/messages"
@@ -106,7 +107,7 @@ func startNodeDB(t *testing.T, source *memory, options ...Option) (string, *Node
 		if err != nil {
 			t.Fatal(err)
 		}
-		fn(messages.NewStore(context.Background(), tx, dialect, actor.Agent(agentIDFor(t, socket)), "agent"))
+		fn(messages.NewStore(context.Background(), tx, dialect, db.DefaultTables(), actor.Agent(agentIDFor(t, socket)), "agent"))
 		if err := tx.Commit(); err != nil {
 			t.Fatal(err)
 		}

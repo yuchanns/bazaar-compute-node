@@ -25,6 +25,7 @@ import (
 	"github.com/yuchanns/spacenet/runtime/contrib"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/actor"
+	"github.com/yuchanns/bazaar-compute-node/internal/db"
 	"github.com/yuchanns/bazaar-compute-node/internal/dbtest"
 	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
 	"github.com/yuchanns/bazaar-compute-node/internal/messages"
@@ -889,7 +890,7 @@ func TestScopedInboundContactListAndReview(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	store := messages.NewStore(t.Context(), tx, dialect, actor.Agent(id), "kana")
+	store := messages.NewStore(t.Context(), tx, dialect, db.DefaultTables(), actor.Agent(id), "kana")
 	m, ok, err := store.FindMessage("telegram", "dm:erin", "m-scoped", nil, messages.Inbound)
 	if err != nil || !ok {
 		t.Fatalf("FindMessage = %+v %v %v", m, ok, err)
@@ -938,7 +939,7 @@ func TestStartupAttachmentReconciliationMultiScope(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer tx.Rollback()
-		st := messages.NewStore(t.Context(), tx, dialect, actor.Agent(agentID), "ReconcileBot")
+		st := messages.NewStore(t.Context(), tx, dialect, db.DefaultTables(), actor.Agent(agentID), "ReconcileBot")
 		now := time.Now().UnixMilli()
 		relPath := "attachments/" + filename
 		size := int64(4)
@@ -1137,7 +1138,7 @@ func TestMultiScopeAmbiguousContactReviewRequiresMetadata(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer tx.Rollback()
-		st := messages.NewStore(t.Context(), tx, dialect, actor.Agent(id), "kana")
+		st := messages.NewStore(t.Context(), tx, dialect, db.DefaultTables(), actor.Agent(id), "kana")
 		m, ok, err := st.FindMessage("telegram", "dm:erin", msgID, nil, messages.Inbound)
 		if err != nil || !ok {
 			t.Fatalf("FindMessage(%s) = %+v %v %v", msgID, m, ok, err)

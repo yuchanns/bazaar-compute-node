@@ -77,6 +77,37 @@ func TestAddEditRemoveKeepIDs(t *testing.T) {
 	}
 }
 
+func TestAddCustomAndDuplicateAgentID(t *testing.T) {
+	c, _ := Parse([]byte(sample))
+	c, added, err := c.Add(Agent{
+		ID:      "conv-42",
+		Name:    "arima",
+		Channel: []Provider{{"kind": "lark"}},
+		Harness: []Provider{{"kind": "codex"}},
+	})
+	if err != nil || added.ID != "conv-42" || added.Mode != "session" {
+		t.Fatalf("add custom id = %+v, %v", added, err)
+	}
+	if _, _, err := c.Add(Agent{
+		ID:      "conv-42",
+		Name:    "other",
+		Channel: []Provider{{"kind": "lark"}},
+		Harness: []Provider{{"kind": "codex"}},
+	}); err == nil || !strings.Contains(err.Error(), "unique") {
+		t.Fatalf("duplicate custom id = %v, want unique error", err)
+	}
+	for _, bad := range []string{"../escape", "bad id", "-leading"} {
+		if _, _, err := c.Add(Agent{
+			ID:      bad,
+			Name:    "bad-" + bad,
+			Channel: []Provider{{"kind": "lark"}},
+			Harness: []Provider{{"kind": "codex"}},
+		}); err == nil {
+			t.Errorf("Add accepted invalid custom id %q", bad)
+		}
+	}
+}
+
 func TestAgentFromMapAndLuaRejectNonNumericIdleTimeout(t *testing.T) {
 	baseMap := map[string]any{
 		"name":         "kana",
