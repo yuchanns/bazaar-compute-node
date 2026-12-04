@@ -10,6 +10,7 @@ import (
 	"uuid"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/actor"
+	"github.com/yuchanns/bazaar-compute-node/internal/db"
 	"github.com/yuchanns/bazaar-compute-node/internal/dbtest"
 	"github.com/yuchanns/bazaar-compute-node/internal/messages"
 )
@@ -18,6 +19,7 @@ type storeFixture struct {
 	t       *testing.T
 	db      *sql.DB
 	dialect dbtest.Dialect
+	tables  db.Tables
 }
 
 func readSchema(t *testing.T, name string) string {
@@ -29,14 +31,18 @@ func readSchema(t *testing.T, name string) string {
 	return string(raw)
 }
 
-func newStoreFixture(t *testing.T) *storeFixture {
+func newStoreFixtureWithPrefix(t *testing.T, prefix string) *storeFixture {
 	t.Helper()
-	d, dialect := dbtest.Open(t, dbtest.Schemas{
+	tables, err := db.NewTables(prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, dialect := dbtest.OpenWithPrefix(t, dbtest.Schemas{
 		SQLite:   readSchema(t, "v03_schema.sql"),
 		Postgres: readSchema(t, "v03_schema_postgres.sql"),
 		MySQL:    readSchema(t, "v03_schema_mysql.sql"),
-	})
-	return &storeFixture{t: t, db: d, dialect: dialect}
+	}, prefix)
+	return &storeFixture{t: t, db: d, dialect: dialect, tables: tables}
 }
 
 func (f *storeFixture) tx(agent actor.Agent, fn func(*Store, *messages.Store) error) {
@@ -46,7 +52,7 @@ func (f *storeFixture) tx(agent actor.Agent, fn func(*Store, *messages.Store) er
 		f.t.Fatal(err)
 	}
 	ctx := context.Background()
-	if err := fn(NewStore(ctx, tx, f.dialect, agent), messages.NewStore(ctx, tx, f.dialect, agent, "Agent")); err != nil {
+	if err := fn(NewStoreWithTables(ctx, tx, f.dialect, f.tables, agent), messages.NewStoreWithTables(ctx, tx, f.dialect, f.tables, agent, "Agent")); err != nil {
 		_ = tx.Rollback()
 		f.t.Fatal(err)
 	}
@@ -86,7 +92,19 @@ func (f *storeFixture) seedInbound(agentID, threadID, sessionID string, atMs int
 }
 
 func TestStoreLifecycleAndMultiAgentFrontier(t *testing.T) {
-	f := newStoreFixture(t)
+	for _, prefix := range []string{"", "app_"} {
+		name := "unprefixed"
+		if prefix != "" {
+			name = "prefixed_" + prefix
+		}
+		t.Run(name, func(t *testing.T) {
+			runStoreLifecycleAndMultiAgentFrontier(t, prefix)
+		})
+	}
+}
+
+func runStoreLifecycleAndMultiAgentFrontier(t *testing.T, prefix string) {
+	f := newStoreFixtureWithPrefix(t, prefix)
 	anchorA := f.seedInbound("agent-a", "thread-a", "sess-a", 1000)
 	anchorB := f.seedInbound("agent-b", "thread-b", "sess-b", 1000)
 
@@ -192,7 +210,7 @@ func TestStoreLifecycleAndMultiAgentFrontier(t *testing.T) {
 		var ok bool
 		var err error
 		materialized, ok, err = s.MaterializeOwnedReminderMessage(remA.Revision, OwnedReminder{Agent: "agent-a", Reminder: firedA}, sysMsg)
-		if err != nil || !ok || materialized.Seq <= 0 {
+		if err != nil || !ok || materialized.Seq == "" {
 			t.Fatalf("materialize = %+v, ok=%v, err=%v", materialized, ok, err)
 		}
 		// ResolveReminderAnchor maps the fired system message back to anchorA.

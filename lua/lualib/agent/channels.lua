@@ -48,6 +48,7 @@ function channels.new(agent, db)
 		addresses = {}, -- instance address → connection
 		turns = {}, -- session_id → { turn_id → { thread_id → { key, target } } }
 		ingress = setmetatable({}, { __mode = "v" }), -- scoped thread_id → ingress queue
+		post_ingress = {}, -- scoped thread_id → post-commit FIFO buffer
 		thread_scopes = {}, -- actor thread → { [scope_key] = canonical scope table or false }
 		scopes = {}, -- canonical key → scope table
 		pending = 0,
@@ -625,16 +626,67 @@ local function basename(name)
 	return name:match("([^/\\]*)$")
 end
 
+local function validate_inbound(inbound)
+	if type(inbound) ~= "table" then
+		return "inbound message must be a table"
+	end
+	if type(inbound.id) ~= "string" or inbound.id == "" then
+		return "inbound message requires id"
+	end
+	if type(inbound.channel_session_id) ~= "string" or inbound.channel_session_id == "" then
+		return "inbound message requires channel_session_id"
+	end
+	if type(inbound.thread_id) ~= "string" or inbound.thread_id == "" then
+		return "inbound message requires thread_id"
+	end
+	if type(inbound.provider_message_id) ~= "string" or inbound.provider_message_id == "" then
+		return "inbound message requires provider_message_id"
+	end
+	if type(inbound.target) ~= "table" or type(inbound.target.kind) ~= "string" or inbound.target.kind == ""
+		or type(inbound.target.thread_id) ~= "string" or inbound.target.thread_id == "" then
+		return "inbound message requires target kind and thread_id"
+	end
+	if type(inbound.sender) ~= "table" then
+		return "inbound message requires sender"
+	end
+	if inbound.body ~= nil and type(inbound.body) ~= "string" then
+		return "inbound message body must be a string"
+	end
+	return nil
+end
+
+local function error_parts(err)
+	if type(err) == "table" and err.message ~= nil then
+		local code = type(err.code) == "string" and err.code ~= "" and err.code or "INBOUND_FAILED"
+		return tostring(err.message), code
+	end
+	return tostring(err), "INBOUND_FAILED"
+end
+
 -- inbound is a message a channel instance brought in: its ids are scoped to the agent
 -- and it is accepted on its conversation's queue, as loop.py's receive and dispatch.
--- Messages arriving while connect is still resolving identity are buffered in arrival
--- order until the connection is ready.
-function Channels:inbound(address, inbound)
+-- One-way sends arriving while connect is still resolving identity are buffered in
+-- arrival order until the connection is ready. Synchronous calls (sync == true) never
+-- silently buffer or drop: they return ("ok", receipt) only after storage commits, or
+-- ("error", message, code).
+function Channels:inbound(address, inbound, sync)
 	local connection = self.addresses[handle(address)]
 	if connection == nil then
+		if sync then
+			return "error", "channel connection is not registered", "CHANNEL_NOT_READY"
+		end
+		return
+	end
+	if self.stopped or connection.state == "stopped" or connection.state == "drained" then
+		if sync then
+			return "error", "channel is stopping", "CHANNEL_STOPPING"
+		end
 		return
 	end
 	if connection.state == "starting" then
+		if sync then
+			return "error", "channel is not ready", "CHANNEL_NOT_READY"
+		end
 		local buffered = connection.buffered
 		if buffered ~= nil then
 			push_buffer(buffered, inbound)
@@ -642,13 +694,26 @@ function Channels:inbound(address, inbound)
 		return
 	end
 	if connection.state ~= "running" then
+		if sync then
+			return "error", "channel is not ready", "CHANNEL_NOT_READY"
+		end
 		return
 	end
 	if connection.buffered ~= nil then
+		if sync then
+			return "error", "channel is not ready", "CHANNEL_NOT_READY"
+		end
 		push_buffer(connection.buffered, inbound)
 		return
 	end
-	self:dispatch_inbound(connection, inbound)
+	if sync then
+		local problem = validate_inbound(inbound)
+		if problem ~= nil then
+			return "error", problem, "INVALID_INBOUND"
+		end
+		return self:dispatch_inbound(connection, inbound, true)
+	end
+	self:dispatch_inbound(connection, inbound, false)
 end
 
 function Channels:flush_buffered(connection)
@@ -663,7 +728,7 @@ function Channels:flush_buffered(connection)
 			local msg = buffered[head]
 			buffered[head] = nil
 			buffered.head = head + 1
-			self:dispatch_inbound(connection, msg)
+			self:dispatch_inbound(connection, msg, false)
 		end
 		if connection.buffered == buffered then
 			connection.buffered = nil
@@ -671,15 +736,13 @@ function Channels:flush_buffered(connection)
 	end)
 end
 
-local function accept_inbound(self, inbound, connection, sk)
-	local ok, err = pcall(self.accept, self, inbound, connection, sk)
+local function run_commit(self, inbound, connection, sk, ik)
+	local ok, result = pcall(self.commit_inbound, self, inbound, connection, sk, ik)
 	self.pending = self.pending - 1
-	if not ok then
-		bcn.log.error("agent could not accept inbound message: %s", tostring(err))
-	end
+	return ok, result
 end
 
-function Channels:dispatch_inbound(connection, inbound)
+function Channels:dispatch_inbound(connection, inbound, sync)
 	inbound.channel_session_id = self:local_id("channel-session", inbound.channel_session_id)
 	inbound.thread_id = self:local_id("bcn-session", inbound.thread_id)
 	self.pending = self.pending + 1
@@ -690,16 +753,62 @@ function Channels:dispatch_inbound(connection, inbound)
 		q = bcn.newqueue()
 		self.ingress[ik] = q
 	end
-	q(accept_inbound, self, inbound, connection, sk)
+	local ok, result = q(run_commit, self, inbound, connection, sk, ik)
+	if not ok then
+		if sync then
+			local msg, code = error_parts(result)
+			return "error", msg, code
+		end
+		bcn.log.error("agent could not accept inbound message: %s", tostring(result))
+		return
+	end
+	if sync then
+		return "ok", result
+	end
+end
+
+function Channels:enqueue_post_accept(ik, item)
+	local q = self.post_ingress[ik]
+	if q == nil then
+		q = new_buffer()
+		self.post_ingress[ik] = q
+		push_buffer(q, item)
+		self.pending = self.pending + 1
+		bcn.fork(function()
+			while q.head <= q.tail do
+				local head = q.head
+				local cur = q[head]
+				q[head] = nil
+				q.head = head + 1
+				local ok, err = pcall(self.post_accept, self, cur.inbound, cur.connection, cur.scope, cur.sk, cur.recorded)
+				if not ok then
+					bcn.log.error("agent could not finish post-commit inbound work: %s", tostring(err))
+				end
+			end
+			if self.post_ingress[ik] == q then
+				self.post_ingress[ik] = nil
+			end
+			self.pending = self.pending - 1
+		end)
+		return
+	end
+	push_buffer(q, item)
 end
 
 local function delivered(message)
 	return message ~= nil and (message.delivery_state == "queued" or message.delivery_state == "sent")
 end
 
--- accept is loop.py's: record the message, keep a conversation not let in from
--- reaching the runtime, fetch the attachments of one let in, then wake.
-function Channels:accept(inbound, connection, sk)
+-- commit_inbound persists inbound inside the thread's serialized write queue, schedules
+-- detached post-commit work (attachments, unreviewed reply, runtime wake) when a new
+-- message was inserted, and returns the committed receipt.
+function Channels:commit_inbound(inbound, connection, sk, ik)
+	if self.stopped or connection.state == "stopped" or connection.state == "drained" then
+		bcn.error("CHANNEL_STOPPING", "channel is stopping")
+	end
+	if connection.state ~= "running" or connection.identity == nil then
+		bcn.error("CHANNEL_NOT_READY", "channel is not ready")
+	end
 	local identity = connection.identity
 	local scope
 	scope, sk = self:intern_scope(inbound.channel_metadata, sk)
@@ -736,12 +845,12 @@ function Channels:accept(inbound, connection, sk)
 	end
 	local message = {
 		direction = "inbound",
-		seq = 0,
+		seq = "",
 		message_id = inbound.id,
 		thread_id = inbound.thread_id,
 		channel_session_id = inbound.channel_session_id,
 		target = inbound.target.kind .. ":" .. inbound.channel_session_id,
-		body = inbound.body,
+		body = inbound.body or "",
 		sender = { id = inbound.sender.id, name = inbound.sender.name, display_name = inbound.sender.display_name },
 		message_type = inbound.message_type or "text",
 		reply_to_message_id = inbound.reply_to_message_id,
@@ -763,13 +872,34 @@ function Channels:accept(inbound, connection, sk)
 	connection.received_at_ms = message.received_at_ms
 	local thread = bcn.actor.thread(message.thread_id)
 	local recorded = bcn.queue(scope_mod.scoped(sk, thread))(self.record, self, scope, message)
-	if recorded ~= nil then
-		self:remember_scope(thread, scope, sk)
+	if recorded == nil or recorded.message == nil then
+		bcn.error("INBOUND_FAILED", "inbound message was not persisted")
 	end
-	if recorded == nil or not recorded.message_created then
-		return
+	self:remember_scope(thread, scope, sk)
+	if recorded.message_created then
+		self:enqueue_post_accept(ik, {
+			inbound = inbound,
+			connection = connection,
+			scope = scope,
+			sk = sk,
+			recorded = recorded,
+		})
 	end
-	message = recorded.message
+	local persisted = recorded.message
+	return {
+		message_id = persisted.message_id,
+		seq = persisted.seq,
+		thread_id = persisted.thread_id,
+		channel_session_id = persisted.channel_session_id,
+		created = recorded.message_created == true,
+	}
+end
+
+-- post_accept runs detached from the inbound commit receipt: fail attachments or send
+-- the unreviewed reply for unapproved conversations, otherwise download attachments and
+-- wake the runtime.
+function Channels:post_accept(inbound, connection, scope, sk, recorded)
+	local message = recorded.message
 	if recorded.channel_session.review ~= "approved" then
 		local msg_atts = message.attachments
 		if msg_atts ~= nil and #msg_atts > 0 then
@@ -799,9 +929,10 @@ end
 function Channels:record(scope, message)
 	local channel, thread, id = message.channel, message.provider_thread_id, message.provider_message_id
 	if not message.notifies_runtime then
-		if delivered(self.db(scope, "find_message", channel, thread, id, nil, "outbound")) then
+		local existing = self.db(scope, "find_message", channel, thread, id, nil, "outbound")
+		if delivered(existing) then
 			-- quiet context can refer to a message already in readable history
-			return nil
+			return { message = existing, message_created = false, skipped_echo = true }
 		end
 	end
 	local reference = message.metadata.provider_reply_to_message_id

@@ -38,8 +38,9 @@ CREATE TABLE IF NOT EXISTS threads (
 CREATE INDEX IF NOT EXISTS idx_threads_channel ON threads (agent_id, channel_session_id);
 
 CREATE TABLE IF NOT EXISTS messages (
-    message_id TEXT PRIMARY KEY,
-    seq INTEGER NOT NULL UNIQUE CHECK (seq > 0),
+    search_id INTEGER PRIMARY KEY,
+    message_id TEXT NOT NULL UNIQUE,
+    seq TEXT NOT NULL UNIQUE CHECK (seq <> ''),
     direction TEXT NOT NULL CHECK (direction IN ('inbound', 'outbound')),
     agent_id TEXT NOT NULL,
     thread_id TEXT NOT NULL,
@@ -101,6 +102,8 @@ CREATE TABLE IF NOT EXISTS messages (
 
 CREATE INDEX IF NOT EXISTS idx_messages_agent_direction_seq ON messages (agent_id, direction, seq);
 
+CREATE INDEX IF NOT EXISTS idx_messages_agent_thread_seq ON messages (agent_id, thread_id, seq);
+
 CREATE INDEX IF NOT EXISTS idx_messages_outbound_state_created
     ON messages (agent_id, delivery_state, created_at_ms)
     WHERE direction = 'outbound';
@@ -119,21 +122,21 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_inbound_provider_identity
 CREATE VIRTUAL TABLE IF NOT EXISTS message_search USING fts5(
     body,
     content = 'messages',
-    content_rowid = 'seq',
+    content_rowid = 'search_id',
     tokenize = 'trigram'
 );
 
 CREATE TRIGGER IF NOT EXISTS message_search_insert AFTER INSERT ON messages BEGIN
-    INSERT INTO message_search(rowid, body) VALUES (new.seq, new.body);
+    INSERT INTO message_search(rowid, body) VALUES (new.search_id, new.body);
 END;
 
 CREATE TRIGGER IF NOT EXISTS message_search_delete AFTER DELETE ON messages BEGIN
-    INSERT INTO message_search(message_search, rowid, body) VALUES ('delete', old.seq, old.body);
+    INSERT INTO message_search(message_search, rowid, body) VALUES ('delete', old.search_id, old.body);
 END;
 
-CREATE TRIGGER IF NOT EXISTS message_search_update AFTER UPDATE OF body, seq ON messages BEGIN
-    INSERT INTO message_search(message_search, rowid, body) VALUES ('delete', old.seq, old.body);
-    INSERT INTO message_search(rowid, body) VALUES (new.seq, new.body);
+CREATE TRIGGER IF NOT EXISTS message_search_update AFTER UPDATE OF body, search_id ON messages BEGIN
+    INSERT INTO message_search(message_search, rowid, body) VALUES ('delete', old.search_id, old.body);
+    INSERT INTO message_search(rowid, body) VALUES (new.search_id, new.body);
 END;
 
 CREATE TABLE IF NOT EXISTS inbound_attachments (
@@ -151,7 +154,7 @@ CREATE TABLE IF NOT EXISTS inbound_attachments (
 
 CREATE TABLE IF NOT EXISTS consumer_cursors (
     thread_id TEXT PRIMARY KEY,
-    delivered_through_seq INTEGER NOT NULL,
+    delivered_through_seq TEXT NOT NULL DEFAULT '',
     last_check_at_ms INTEGER,
     last_read_at_ms INTEGER,
     updated_at_ms INTEGER NOT NULL

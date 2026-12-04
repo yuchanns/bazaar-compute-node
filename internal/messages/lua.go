@@ -180,9 +180,7 @@ func MessageFromLua(t table) Message {
 		ProviderReceiptRef: strPtr(t, "provider_receipt_ref"), CompletedAtMs: intPtr(t, "completed_at_ms"),
 		ErrorKind: strPtr(t, "error_kind"), ErrorMessage: strPtr(t, "error_message"), Metadata: metadataOf(t, "metadata"),
 	}
-	if seq := intPtr(t, "seq"); seq != nil {
-		m.Seq = *seq
-	}
+	m.Seq = str(t, "seq")
 	if m.MessageType == "" {
 		m.MessageType = "text"
 	}

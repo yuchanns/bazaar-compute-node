@@ -283,9 +283,18 @@ bcn.start({
 	unbind_session = function(actor, session_id, scope)
 		msg_service:unbind_session(actor, session_id, scope)
 	end,
-	-- inbound(message) comes from a channel instance of this agent
+	-- inbound(message) comes from a channel instance of this agent; a call
+	-- waits for the storage transaction to commit and returns ("ok", receipt)
+	-- or ("error", message, code), while a one-way send stays asynchronous.
 	inbound = function(message)
-		agent:inbound(bcn.caller(), message)
+		local sync = bcn.has_session()
+		if agent == nil then
+			if sync then
+				return "error", "agent is not configured", "CHANNEL_NOT_READY"
+			end
+			return
+		end
+		return agent:inbound(bcn.caller(), message, sync)
 	end,
 	-- turn_event(stream_id, event) comes from a harness instance of this agent
 	turn_event = function(stream_id, event)

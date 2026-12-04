@@ -50,7 +50,7 @@ type checkMessageView struct {
 type readMessageView struct {
 	Index            int
 	Count            int
-	Seq              int64
+	Seq              string
 	MessageID        string
 	Timestamp        string
 	SenderKind       string
@@ -79,8 +79,8 @@ type checkView struct {
 
 type readView struct {
 	Shown           int
-	FirstSeq        int64
-	LastSeq         int64
+	FirstSeq        string
+	LastSeq         string
 	ReferencedLines []string
 	MessageLines    []string
 }
@@ -124,8 +124,8 @@ type unfollowView struct {
 type freshnessHoldView struct {
 	Total           int64
 	Shown           int64
-	FirstSeq        int64
-	LastSeq         int64
+	FirstSeq        string
+	LastSeq         string
 	ReferencedLines []string
 	MessageLines    []string
 	Target          string
@@ -245,11 +245,10 @@ func FormatCheckMessage(msg map[string]any, loc *time.Location) string {
 // FormatReadMessage renders read_message.tpl.
 func FormatReadMessage(msg map[string]any, index, count int, loc *time.Location) string {
 	ts, _ := messageTimestamp(msg)
-	seq, _ := int64Val(msg["seq"])
 	return renderTemplate("read_message.tpl", readMessageView{
 		Index:            index,
 		Count:            count,
-		Seq:              seq,
+		Seq:              strVal(msg["seq"]),
 		MessageID:        strVal(msg["message_id"]),
 		Timestamp:        FormatMessageTime(ts, loc),
 		SenderKind:       strVal(msg["sender_kind"]),
@@ -304,8 +303,8 @@ func FormatCheck(result map[string]any, loc *time.Location) string {
 func FormatRead(result map[string]any, loc *time.Location) string {
 	msgs := listVal(result["messages"])
 	refs := listVal(result["referenced_messages"])
-	first, _ := int64Val(result["first_seq"])
-	last, _ := int64Val(result["last_seq"])
+	first := strVal(result["first_seq"])
+	last := strVal(result["last_seq"])
 	refLines := make([]string, 0, len(refs))
 	for i, raw := range refs {
 		refLines = append(refLines, FormatReadMessage(mapVal(raw), i+1, len(refs), loc))
@@ -435,10 +434,10 @@ func FormatFreshnessHold(hold map[string]any, loc *time.Location) string {
 	refs := listVal(hold["referenced_messages"])
 	total, _ := int64Val(hold["newer_message_total"])
 	quotedTarget, _ := json.Marshal(strVal(hold["target"]))
-	var first, last int64
+	var first, last string
 	if len(msgs) > 0 {
-		first, _ = int64Val(mapVal(msgs[0])["seq"])
-		last, _ = int64Val(mapVal(msgs[len(msgs)-1])["seq"])
+		first = strVal(mapVal(msgs[0])["seq"])
+		last = strVal(mapVal(msgs[len(msgs)-1])["seq"])
 	}
 	refLines := make([]string, 0, len(refs))
 	for i, raw := range refs {

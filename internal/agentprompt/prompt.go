@@ -115,7 +115,7 @@ func RenderDeveloperInstructions(in DeveloperInstructionInput) (string, error) {
 // NoticeMessage is the subset of a message needed to build an inbox notice.
 type NoticeMessage struct {
 	Target        string
-	Seq           int64
+	Seq           string
 	MessageID     string
 	TargetKind    string
 	MentionsAgent bool
@@ -132,7 +132,7 @@ type noticeRow struct {
 	LatestSender    string
 	LatestID        string
 	Flags           []string
-	latestSeq       int64
+	latestSeq       string
 }
 
 type inboxNoticeView struct {

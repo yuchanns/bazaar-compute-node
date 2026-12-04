@@ -88,8 +88,8 @@ func TestRecordInboundOpensConversationsAndDeduplicates(t *testing.T) {
 	if !dm.SessionCreated || !dm.ThreadCreated || !dm.MessageCreated || !dm.Session.Following || !dm.Message.NotifiesRuntime {
 		t.Fatalf("first DM %+v", dm)
 	}
-	if dm.Message.Target != "dm:session-100" || *dm.Session.TargetHandleKey != "alice" || dm.Message.Seq != 1 {
-		t.Fatalf("dm target %q key %v seq %d", dm.Message.Target, *dm.Session.TargetHandleKey, dm.Message.Seq)
+	if dm.Message.Target != "dm:session-100" || *dm.Session.TargetHandleKey != "alice" || dm.Message.Seq == "" {
+		t.Fatalf("dm target %q key %v seq %q", dm.Message.Target, *dm.Session.TargetHandleKey, dm.Message.Seq)
 	}
 	again := f.record(inbound{kind: KindDM, chat: "100", id: "1", body: "hello", sender: "alice", at: 11}, ReviewApproved)
 	if again.MessageCreated || again.Message.MessageID != dm.Message.MessageID {
@@ -152,17 +152,22 @@ func TestPendingConversationsStayQuietUntilApproved(t *testing.T) {
 func TestCheckAdvancesTheCursorAndHistoryReadsAround(t *testing.T) {
 	f := newFixture(t)
 	var thread actor.Thread
+	var lastSeq string
 	for i := range 5 {
 		r := f.record(inbound{kind: KindDM, chat: "400", id: fmt.Sprint(i), body: fmt.Sprintf("m%d", i), sender: "erin", at: int64(50 + i)}, ReviewApproved)
 		thread = actor.Thread(r.Thread.ID)
+		if r.Message.Seq <= lastSeq {
+			t.Fatalf("message %d seq %q did not advance past %q", i, r.Message.Seq, lastSeq)
+		}
+		lastSeq = r.Message.Seq
 	}
 	f.tx(func(s *Store) error {
 		results, err := s.CheckMessages([]actor.Thread{thread}, 100)
 		if err != nil {
 			return err
 		}
-		if len(results[0].Messages) != 5 || results[0].DeliveredThroughSeq != 5 {
-			return fmt.Errorf("check = %d messages through %d", len(results[0].Messages), results[0].DeliveredThroughSeq)
+		if len(results[0].Messages) != 5 || results[0].DeliveredThroughSeq != lastSeq {
+			return fmt.Errorf("check = %d messages through %q, want %q", len(results[0].Messages), results[0].DeliveredThroughSeq, lastSeq)
 		}
 		if again, err := s.CheckMessages([]actor.Thread{thread}, 101); err != nil || len(again[0].Messages) != 0 {
 			return fmt.Errorf("second check = %v, %v", again, err)
@@ -175,8 +180,8 @@ func TestCheckAdvancesTheCursorAndHistoryReadsAround(t *testing.T) {
 		for _, m := range history.Messages {
 			bodies = append(bodies, m.Body)
 		}
-		if strings.Join(bodies, ",") != "m1,m2,m3" || !history.HasBefore || history.SnapshotSeq != 5 {
-			return fmt.Errorf("history around m2 = %v before=%v snapshot=%d", bodies, history.HasBefore, history.SnapshotSeq)
+		if strings.Join(bodies, ",") != "m1,m2,m3" || !history.HasBefore || history.SnapshotSeq != lastSeq {
+			return fmt.Errorf("history around m2 = %v before=%v snapshot=%q", bodies, history.HasBefore, history.SnapshotSeq)
 		}
 		return nil
 	})
@@ -223,8 +228,8 @@ func TestOutboundHoldsWhenTheTargetMovedAndRecordsDelivery(t *testing.T) {
 	draft := Draft{Target: "dm:session-600", Thread: actor.Thread(r.Thread.ID), Body: "answer", CreatedAtMs: 80, ReplyTo: &r.Message.MessageID}
 	f.tx(func(s *Store) error {
 		current, hold, err := s.CheckOutboundFreshness(actor.Thread(r.Thread.ID), nil, draft, false)
-		if err != nil || hold == nil || current != 1 || hold.NewerTotal != 1 {
-			return fmt.Errorf("unseen message did not hold: %d %+v %v", current, hold, err)
+		if err != nil || hold == nil || current != r.Message.Seq || hold.NewerTotal != 1 {
+			return fmt.Errorf("unseen message did not hold: %q %+v %v", current, hold, err)
 		}
 		if _, hold, err := s.CheckOutboundFreshness(actor.Thread(r.Thread.ID), &current, draft, false); err != nil || hold != nil {
 			return fmt.Errorf("seen message held: %+v %v", hold, err)
@@ -243,14 +248,14 @@ func TestOutboundHoldsWhenTheTargetMovedAndRecordsDelivery(t *testing.T) {
 			return err
 		}
 		got, ok, err := s.GetMessage(saved.MessageID, Outbound)
-		if err != nil || !ok || *got.DeliveryState != DeliverySent || *got.Sender.Name != "有马佳奈" || got.Seq != 2 {
+		if err != nil || !ok || *got.DeliveryState != DeliverySent || *got.Sender.Name != "有马佳奈" || got.Seq <= r.Message.Seq {
 			return fmt.Errorf("stored outbound %+v %v", got, err)
 		}
 		return nil
 	})
 	f.record(inbound{kind: KindDM, chat: "600", id: "2", body: "wait", sender: "h", at: 90}, ReviewApproved)
 	f.tx(func(s *Store) error {
-		out, err := s.MaterializeOutbound(actor.Thread(r.Thread.ID), 1, draft, 91)
+		out, err := s.MaterializeOutbound(actor.Thread(r.Thread.ID), r.Message.Seq, draft, 91)
 		if err != nil || out.Hold == nil || out.Hold.Messages[0].Body != "wait" {
 			return fmt.Errorf("stale send did not hold: %+v %v", out, err)
 		}
@@ -570,7 +575,7 @@ func TestMetadataPrecisionNullAndCorruptionErrors(t *testing.T) {
 	if v, ok := msg.Metadata["explicit_null"]; !ok || v != nil {
 		t.Fatalf("MessageFromLua dropped explicit null: %#v", msg.Metadata)
 	}
-	var threadID, canonicalTarget string
+	var threadID, canonicalTarget, firstSeq string
 	f.tx(func(s *Store) error {
 		res, err := s.RecordInbound(msg, 100, ReviewApproved)
 		if err != nil {
@@ -578,6 +583,7 @@ func TestMetadataPrecisionNullAndCorruptionErrors(t *testing.T) {
 		}
 		threadID = res.Thread.ID
 		canonicalTarget = res.Session.CanonicalTarget()
+		firstSeq = res.Message.Seq
 		loaded, ok, err := s.GetMessage("msg-meta-1", Inbound)
 		if err != nil {
 			return err
@@ -624,7 +630,7 @@ func TestMetadataPrecisionNullAndCorruptionErrors(t *testing.T) {
 	}
 	var outID string
 	f.tx(func(s *Store) error {
-		mat, err := s.MaterializeOutbound(actor.Thread(threadID), 1, Draft{
+		mat, err := s.MaterializeOutbound(actor.Thread(threadID), firstSeq, Draft{
 			Target: canonicalTarget, Thread: actor.Thread(threadID), Body: "reply", CreatedAtMs: 102,
 		}, 102)
 		if err != nil {

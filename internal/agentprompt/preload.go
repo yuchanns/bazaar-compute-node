@@ -133,14 +133,7 @@ func noticeMessageFromLua(s *moelua.State, tbl *moelua.Table) (NoticeMessage, er
 		str, _ := s.ToString(v)
 		return str
 	}
-	var seq int64
-	if sv := tbl.GetString("seq"); !sv.IsNil() {
-		if sv.IsInt() {
-			seq = sv.Int()
-		} else if sv.IsFloat() {
-			seq = int64(sv.Float())
-		}
-	}
+	seq := getStr("seq")
 	threaded := false
 	if mv := tbl.GetString("metadata"); mv.IsTable() {
 		if tv := s.TableOf(mv).GetString("threaded"); tv.IsBool() && tv.IsTrue() {

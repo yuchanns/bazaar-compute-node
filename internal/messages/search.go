@@ -110,9 +110,9 @@ func (s *Store) SearchMessages(r SearchRequest, thread *actor.Thread, review str
 	if r.BeforeMs != nil {
 		conds, args = append(conds, searchTime+" <= ?"), append(args, *r.BeforeMs)
 	}
-	from := ` FROM messages AS message
-		JOIN threads AS thread ON thread.agent_id = message.agent_id AND thread.id = message.thread_id
-		JOIN channel_sessions AS channel ON channel.agent_id = ? AND channel.id = thread.channel_session_id `
+	from := ` FROM ` + s.t.Messages + ` AS message
+		JOIN ` + s.t.Threads + ` AS thread ON thread.agent_id = message.agent_id AND thread.id = message.thread_id
+		JOIN ` + s.t.ChannelSessions + ` AS channel ON channel.agent_id = ? AND channel.id = thread.channel_session_id `
 	fromArgs := []any{s.agent}
 
 	rank, rankArgs := "0", []any(nil)

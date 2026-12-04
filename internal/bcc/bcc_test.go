@@ -40,18 +40,20 @@ func TestFormatCheckReminderSuffix(t *testing.T) {
 
 func TestFormatFreshnessHoldOmittedAndRefs(t *testing.T) {
 	ts := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC).UnixMilli()
+	refSeq := "019a0000-0000-7005-8000-000000000001"
+	msgSeq := "019a0000-0000-700a-8000-000000000002"
 	out := FormatFreshnessHold(map[string]any{
 		"target":              "#dev:123",
 		"newer_message_total": int64(25),
 		"referenced_messages": []any{
 			map[string]any{
-				"seq": int64(5), "message_id": "ref-1", "received_at_ms": ts, "sender_kind": "human",
+				"seq": refSeq, "message_id": "ref-1", "received_at_ms": ts, "sender_kind": "human",
 				"target": "#dev:123", "sender": map[string]any{"name": "bob"}, "body": "earlier", "attachments": []any{},
 			},
 		},
 		"messages": []any{
 			map[string]any{
-				"seq": int64(10), "message_id": "m-10", "received_at_ms": ts, "sender_kind": "human",
+				"seq": msgSeq, "message_id": "m-10", "received_at_ms": ts, "sender_kind": "human",
 				"target": "#dev:123", "reply_to_message_id": "ref-1", "sender": map[string]any{"name": "alice"},
 				"body": "latest", "attachments": []any{},
 			},
@@ -59,9 +61,9 @@ func TestFormatFreshnessHoldOmittedAndRefs(t *testing.T) {
 	}, time.UTC)
 	for _, want := range []string{
 		"Unreviewed synced context for this target: 25 messages.",
-		"Read window: 1 returned, seq 10-10, oldest to newest. Older unreviewed messages are omitted. No newer unreviewed messages.",
-		"Referenced messages: 1\n[1/1 seq=5 msg=ref-1",
-		"Window messages:\n[1/1 seq=10 msg=m-10",
+		"Read window: 1 returned, seq " + msgSeq + "-" + msgSeq + ", oldest to newest. Older unreviewed messages are omitted. No newer unreviewed messages.",
+		"Referenced messages: 1\n[1/1 seq=" + refSeq + " msg=ref-1",
+		"Window messages:\n[1/1 seq=" + msgSeq + " msg=m-10",
 		"End of window: 1/25 shown.",
 		`bcc message send --target "#dev:123" <<'BCCMSG'`,
 		`bcc message send --send-draft --target "#dev:123"`,

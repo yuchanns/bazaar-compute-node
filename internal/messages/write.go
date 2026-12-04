@@ -24,7 +24,7 @@ func (s *Store) FindKnownSender(token string) (KnownSender, bool, error) {
 	for _, cond := range []string{"LOWER(sender) = LOWER(?)", "sender_id = ?"} {
 		var channelSession string
 		var sender, senderID, display, metadata sql.NullString
-		err := s.row(`SELECT channel_session_id, sender, sender_id, sender_display_name, metadata_json FROM messages
+		err := s.row(`SELECT channel_session_id, sender, sender_id, sender_display_name, metadata_json FROM `+s.t.Messages+`
 			WHERE agent_id = ? AND direction = 'inbound' AND `+cond+` ORDER BY seq DESC LIMIT 1`, s.agent, token).
 			Scan(&channelSession, &sender, &senderID, &display, &metadata)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -61,10 +61,10 @@ func (s *Store) FindKnownSender(token string) (KnownSender, bool, error) {
 // UpdateInboundAttachments records what became of an inbound message's attachments.
 func (s *Store) UpdateInboundAttachments(messageID string, attachments []Attachment) error {
 	for _, a := range attachments {
-		if err := s.exec(`UPDATE inbound_attachments SET state = ?, relative_path = ?, size_bytes = ?, error = ?,
+		if err := s.exec(`UPDATE `+s.t.InboundAttachments+` SET state = ?, relative_path = ?, size_bytes = ?, error = ?,
 			name = COALESCE(NULLIF(?, ''), name), media_type = COALESCE(?, media_type)
 			WHERE attachment_id = ? AND message_id = (
-				SELECT message_id FROM messages WHERE agent_id = ? AND message_id = ? AND direction = 'inbound')`,
+				SELECT message_id FROM `+s.t.Messages+` WHERE agent_id = ? AND message_id = ? AND direction = 'inbound')`,
 			a.State, a.RelativePath, a.SizeBytes, a.Error, a.Name, a.MediaType, a.AttachmentID, s.agent, messageID); err != nil {
 			return err
 		}
@@ -73,8 +73,8 @@ func (s *Store) UpdateInboundAttachments(messageID string, attachments []Attachm
 }
 
 func (s *Store) ListReadyAttachmentPaths() ([]string, error) {
-	rows, err := s.query(`SELECT attachment.relative_path FROM inbound_attachments AS attachment
-		JOIN messages AS message ON message.message_id = attachment.message_id
+	rows, err := s.query(`SELECT attachment.relative_path FROM `+s.t.InboundAttachments+` AS attachment
+		JOIN `+s.t.Messages+` AS message ON message.message_id = attachment.message_id
 		WHERE message.agent_id = ? AND message.direction = 'inbound' AND attachment.state = 'ready'
 			AND attachment.relative_path IS NOT NULL
 		ORDER BY attachment.attachment_id`, s.agent)
@@ -99,7 +99,7 @@ func ListUnreadOwners(s *Store, agent *actor.Agent) ([]UnreadOwner, error) {
 			SELECT `+prefixed(messageColumns, "message")+`,
 				ROW_NUMBER() OVER (PARTITION BY message.agent_id, message.thread_id
 					ORDER BY message.seq DESC, message.message_id DESC) AS unread_rank
-			`+unreadFrom+` WHERE `+where+`
+			`+s.unreadFrom()+` WHERE `+where+`
 		) SELECT `+messageColumns+`, agent_id FROM unread_ranked WHERE unread_rank = 1 ORDER BY agent_id, thread_id`, args...)
 	owners, err := all(rows, err, func(r scanner) (UnreadOwner, error) {
 		var o UnreadOwner
@@ -128,7 +128,7 @@ func (s *Store) ListUnreadMessages(limit int64) ([]Message, error) {
 		return nil, codedf("INVALID_COMMAND", "unread limit must be non-negative")
 	}
 	where, args := unreadWhere(&s.agent)
-	msgs, err := s.messagesFromRows(s.query(`SELECT `+prefixed(messageColumns, "message")+` `+unreadFrom+
+	msgs, err := s.messagesFromRows(s.query(`SELECT `+prefixed(messageColumns, "message")+` `+s.unreadFrom()+
 		` WHERE `+where+` ORDER BY message.seq DESC LIMIT ?`, append(args, limit)...))
 	for i, j := 0, len(msgs)-1; i < j; i, j = i+1, j-1 {
 		msgs[i], msgs[j] = msgs[j], msgs[i]
@@ -139,14 +139,8 @@ func (s *Store) ListUnreadMessages(limit int64) ([]Message, error) {
 func (s *Store) CountUnreadMessages() (int64, error) {
 	where, args := unreadWhere(&s.agent)
 	var n int64
-	err := s.row(`SELECT COUNT(*) `+unreadFrom+` WHERE `+where, args...).Scan(&n)
+	err := s.row(`SELECT COUNT(*) `+s.unreadFrom()+` WHERE `+where, args...).Scan(&n)
 	return n, err
-}
-
-func (s *Store) nextSeq() (int64, error) {
-	var seq int64
-	err := s.row(`SELECT COALESCE(MAX(seq), 0) + 1 FROM messages`).Scan(&seq)
-	return seq, err
 }
 
 // SaveMessage persists an inbound, system, or outbound message.
@@ -167,7 +161,7 @@ func (s *Store) SaveMessage(m Message) (Message, error) {
 // availableMessageID keeps id, or scopes it to this agent when another agent owns it.
 func (s *Store) availableMessageID(id string) (string, error) {
 	var owner string
-	err := s.row(`SELECT agent_id FROM messages WHERE message_id = ?`, id).Scan(&owner)
+	err := s.row(`SELECT agent_id FROM `+s.t.Messages+` WHERE message_id = ?`, id).Scan(&owner)
 	if errors.Is(err, sql.ErrNoRows) {
 		return id, nil
 	}
@@ -178,7 +172,7 @@ func (s *Store) availableMessageID(id string) (string, error) {
 		return "", errorf("message id is already bound to another message")
 	}
 	id = s.localID("message", id)
-	if err := s.row(`SELECT agent_id FROM messages WHERE message_id = ?`, id).Scan(&owner); err == nil {
+	if err := s.row(`SELECT agent_id FROM `+s.t.Messages+` WHERE message_id = ?`, id).Scan(&owner); err == nil {
 		return "", errorf("Agent-scoped message id is already in use")
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return "", err
@@ -192,10 +186,9 @@ func (s *Store) resolveReply(m Message) (Message, error) {
 	if m.ReplyToMessageID == nil {
 		return m, nil
 	}
-	find := func(id string) (string, string, int64, error) {
-		var mid, thread string
-		var seq int64
-		err := s.row(`SELECT message_id, thread_id, seq FROM messages WHERE agent_id = ? AND message_id = ?`, s.agent, id).Scan(&mid, &thread, &seq)
+	find := func(id string) (string, string, string, error) {
+		var mid, thread, seq string
+		err := s.row(`SELECT message_id, thread_id, seq FROM `+s.t.Messages+` WHERE agent_id = ? AND message_id = ?`, s.agent, id).Scan(&mid, &thread, &seq)
 		return mid, thread, seq, err
 	}
 	mid, thread, seq, err := find(*m.ReplyToMessageID)
@@ -228,8 +221,8 @@ func (s *Store) scopedAttachments(m Message) ([]Attachment, error) {
 		}
 		id := *a.AttachmentID
 		var owner string
-		err := s.row(`SELECT message.agent_id FROM inbound_attachments AS attachment
-			JOIN messages AS message ON message.message_id = attachment.message_id
+		err := s.row(`SELECT message.agent_id FROM `+s.t.InboundAttachments+` AS attachment
+			JOIN `+s.t.Messages+` AS message ON message.message_id = attachment.message_id
 			WHERE attachment.attachment_id = ?`, id).Scan(&owner)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
@@ -240,7 +233,7 @@ func (s *Store) scopedAttachments(m Message) ([]Attachment, error) {
 		default:
 			id = s.localID("attachment", id)
 			var taken string
-			if err := s.row(`SELECT attachment_id FROM inbound_attachments WHERE attachment_id = ?`, id).Scan(&taken); err == nil {
+			if err := s.row(`SELECT attachment_id FROM `+s.t.InboundAttachments+` WHERE attachment_id = ?`, id).Scan(&taken); err == nil {
 				return nil, errorf("Agent-scoped attachment id is already in use")
 			} else if !errors.Is(err, sql.ErrNoRows) {
 				return nil, err
@@ -291,7 +284,7 @@ func (s *Store) saveInbound(m Message) (Message, error) {
 	if m.MessageID, err = s.availableMessageID(id); err != nil {
 		return m, err
 	}
-	if m.Seq, err = s.nextSeq(); err != nil {
+	if m.Seq, err = s.nextSeq(actor.Thread(m.ThreadID)); err != nil {
 		return m, err
 	}
 	if m, err = s.resolveReply(m); err != nil {
@@ -316,12 +309,12 @@ func (s *Store) saveSystem(m Message) (Message, error) {
 		return m, errorf("system message binding does not match channel session")
 	}
 	var taken string
-	if err := s.row(`SELECT message_id FROM messages WHERE message_id = ?`, m.MessageID).Scan(&taken); err == nil {
+	if err := s.row(`SELECT message_id FROM `+s.t.Messages+` WHERE message_id = ?`, m.MessageID).Scan(&taken); err == nil {
 		return m, errorf("system message id is already in use")
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return m, err
 	}
-	if m.Seq, err = s.nextSeq(); err != nil {
+	if m.Seq, err = s.nextSeq(actor.Thread(m.ThreadID)); err != nil {
 		return m, err
 	}
 	return m, s.insertInbound(m)
@@ -329,8 +322,8 @@ func (s *Store) saveSystem(m Message) (Message, error) {
 
 // threadSession returns the channel session of one of this agent's threads.
 func (s *Store) threadSession(thread actor.Thread) (ChannelSession, bool, error) {
-	rows, err := s.query(`SELECT `+prefixed(channelSessionColumns, "channel")+` FROM threads AS thread
-		JOIN channel_sessions AS channel ON channel.agent_id = ? AND channel.id = thread.channel_session_id
+	rows, err := s.query(`SELECT `+prefixed(channelSessionColumns, "channel")+` FROM `+s.t.Threads+` AS thread
+		JOIN `+s.t.ChannelSessions+` AS channel ON channel.agent_id = ? AND channel.id = thread.channel_session_id
 		WHERE thread.agent_id = ? AND thread.id = ?`, s.agent, s.agent, thread)
 	return one(rows, err, scanSession, "")
 }
@@ -348,7 +341,7 @@ func (s *Store) insertInbound(m Message) error {
 	if err != nil {
 		return err
 	}
-	if err := s.exec(`INSERT INTO messages (message_id, seq, direction, agent_id, thread_id, channel_session_id, channel,
+	if err := s.exec(`INSERT INTO `+s.t.Messages+` (message_id, seq, direction, agent_id, thread_id, channel_session_id, channel,
 		provider_thread_id, provider_message_id, edit_version, edit_of_message_id, provider_time_ms, received_at_ms,
 		sender, sender_id, sender_display_name, message_type, target, target_kind, reply_to_message_id, body,
 		mentions_agent, notifies_runtime, provider_payload_ref, metadata_json)
@@ -360,7 +353,7 @@ func (s *Store) insertInbound(m Message) error {
 		return err
 	}
 	for ordinal, a := range m.Attachments {
-		if err := s.exec(`INSERT INTO inbound_attachments (attachment_id, message_id, ordinal, name, kind, state,
+		if err := s.exec(`INSERT INTO `+s.t.InboundAttachments+` (attachment_id, message_id, ordinal, name, kind, state,
 			media_type, relative_path, size_bytes, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			a.AttachmentID, m.MessageID, ordinal, a.Name, a.Kind, a.State, a.MediaType, a.RelativePath, a.SizeBytes, a.Error); err != nil {
 			return err
@@ -441,7 +434,7 @@ func (s *Store) insertOutbound(m Message, session ChannelSession) (Message, erro
 		m.MessageID = uuid.NewV7().String()
 	}
 	var err error
-	if m.Seq, err = s.nextSeq(); err != nil {
+	if m.Seq, err = s.nextSeq(actor.Thread(m.ThreadID)); err != nil {
 		return m, err
 	}
 	m.Channel, m.ProviderThreadID, m.TargetKind = &session.Channel, &session.ProviderThreadID, session.TargetKind
@@ -458,7 +451,7 @@ func (s *Store) insertOutbound(m Message, session ChannelSession) (Message, erro
 	if err != nil {
 		return m, err
 	}
-	return m, s.exec(`INSERT INTO messages (message_id, seq, direction, agent_id, thread_id, channel_session_id, channel,
+	return m, s.exec(`INSERT INTO `+s.t.Messages+` (message_id, seq, direction, agent_id, thread_id, channel_session_id, channel,
 		provider_thread_id, provider_message_id, sender, sender_id, sender_display_name, message_type, target,
 		target_kind, reply_to_message_id, body, delivery_state, provider_receipt_ref, created_at_ms,
 		provider_attempted_at_ms, completed_at_ms, error_kind, error_message, metadata_json, attachments_json)
@@ -538,7 +531,7 @@ func (s *Store) updateOutbound(existing, m Message) (Message, error) {
 	if err != nil {
 		return m, err
 	}
-	return next, s.exec(`UPDATE messages SET delivery_state = ?, provider_message_id = ?, provider_receipt_ref = ?,
+	return next, s.exec(`UPDATE `+s.t.Messages+` SET delivery_state = ?, provider_message_id = ?, provider_receipt_ref = ?,
 		provider_attempted_at_ms = ?, completed_at_ms = ?, error_kind = ?, error_message = ?, metadata_json = ?
 		WHERE agent_id = ? AND direction = 'outbound' AND message_id = ?`,
 		next.DeliveryState, next.ProviderMessageID, next.ProviderReceiptRef, next.AttemptedAtMs, next.CompletedAtMs,

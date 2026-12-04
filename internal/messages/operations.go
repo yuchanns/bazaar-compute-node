@@ -13,8 +13,8 @@ type Projection map[string]string
 // CheckResult is the result of draining unread messages for one or more threads.
 type CheckResult struct {
 	Messages            []Message
-	SnapshotSeq         int64
-	DeliveredThroughSeq int64
+	SnapshotSeq         string
+	DeliveredThroughSeq string
 	References          []Message
 	Projection          Projection
 }
@@ -23,9 +23,9 @@ type CheckResult struct {
 type ReadResult struct {
 	Thread      Thread
 	Messages    []Message
-	SnapshotSeq int64
-	FirstSeq    *int64
-	LastSeq     *int64
+	SnapshotSeq string
+	FirstSeq    *string
+	LastSeq     *string
 	HasBefore   bool
 	References  []Message
 	Projection  Projection
@@ -62,8 +62,8 @@ type Hold struct {
 	Messages      []Message
 	References    []Message
 	NewerTotal    int64
-	SnapshotSeq   *int64
-	CurrentSeq    int64
+	SnapshotSeq   *string
+	CurrentSeq    string
 	DraftReplaced bool
 	Projection    Projection
 }
@@ -109,7 +109,7 @@ func (s *Store) checkOne(thread actor.Thread, checkedAtMs int64) (CheckResult, e
 		return CheckResult{}, err
 	}
 	// A full page stops at its last message so the rest come in the next check.
-	var latest int64
+	var latest string
 	if len(msgs) == limit {
 		latest = msgs[len(msgs)-1].Seq
 	} else if latest, err = s.LatestSeq(thread, Inbound, nil); err != nil {
@@ -261,55 +261,55 @@ func (s *Store) ReadInboxCatalog(limit *int64, offset int64, review string, thre
 	return InboxList{page.Targets, page.Total, page.Offset, page.Offset+int64(len(page.Targets)) < page.Total, page.PendingReview}, nil
 }
 
-func (s *Store) latestNotifyingSeq(thread actor.Thread) (int64, error) {
+func (s *Store) latestNotifyingSeq(thread actor.Thread) (string, error) {
 	msgs, err := s.ListMessages(filter{thread: &thread, direction: Inbound, notifyingOnly: true}, listOptions{latest: true, limit: 1})
 	if err != nil || len(msgs) == 0 {
-		return 0, err
+		return "", err
 	}
 	return msgs[len(msgs)-1].Seq, nil
 }
 
 // CheckOutboundFreshness passes when no notifying message arrived after snapshot, and
 // holds with the newer messages otherwise.
-func (s *Store) CheckOutboundFreshness(thread actor.Thread, snapshot *int64, d Draft, replaced bool) (int64, *Hold, error) {
+func (s *Store) CheckOutboundFreshness(thread actor.Thread, snapshot *string, d Draft, replaced bool) (string, *Hold, error) {
 	if d.Thread != thread {
-		return 0, nil, codedf("INVALID_COMMAND", "outbound draft target binding cannot change")
+		return "", nil, codedf("INVALID_COMMAND", "outbound draft target binding cannot change")
 	}
 	if _, ok, err := s.GetThread(thread); err != nil {
-		return 0, nil, err
+		return "", nil, err
 	} else if !ok {
-		return 0, nil, codedf("SESSION_NOT_FOUND", "unknown thread: %s", thread)
+		return "", nil, codedf("SESSION_NOT_FOUND", "unknown thread: %s", thread)
 	}
 	current, err := s.latestNotifyingSeq(thread)
 	if err != nil {
-		return 0, nil, err
+		return "", nil, err
 	}
-	if current == 0 || (snapshot != nil && current <= *snapshot) {
+	if current == "" || (snapshot != nil && current <= *snapshot) {
 		return current, nil, nil
 	}
 	f := filter{thread: &thread, afterSeq: snapshot, direction: Inbound, notifyingOnly: true}
 	total, err := s.countMessages(f)
 	if err != nil {
-		return 0, nil, err
+		return "", nil, err
 	}
 	newer, err := s.ListMessages(f, listOptions{latest: true, limit: 20})
 	if err != nil {
-		return 0, nil, err
+		return "", nil, err
 	}
 	refs, err := s.references(thread, newer)
 	if err != nil {
-		return 0, nil, err
+		return "", nil, err
 	}
 	projection, err := s.project(newer, refs)
 	if err != nil {
-		return 0, nil, err
+		return "", nil, err
 	}
 	return current, &Hold{d.Target, newer, refs, total, snapshot, current, replaced, projection}, nil
 }
 
 // MaterializeOutbound returns a freshness hold when the target moved past expected,
 // otherwise persists and returns the pending outbound message to send.
-func (s *Store) MaterializeOutbound(thread actor.Thread, expected int64, d Draft, attemptedAtMs int64) (Materialized, error) {
+func (s *Store) MaterializeOutbound(thread actor.Thread, expected string, d Draft, attemptedAtMs int64) (Materialized, error) {
 	if d.Thread != thread {
 		return Materialized{}, codedf("INVALID_COMMAND", "outbound draft target binding cannot change")
 	}

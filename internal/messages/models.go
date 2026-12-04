@@ -106,7 +106,7 @@ type Thread struct {
 // ConsumerCursor is how far a thread's runtime has been delivered.
 type ConsumerCursor struct {
 	ThreadID            string
-	DeliveredThroughSeq int64
+	DeliveredThroughSeq string
 	LastCheckAtMs       *int64
 	LastReadAtMs        *int64
 	UpdatedAtMs         int64
@@ -135,7 +135,7 @@ type Sender struct {
 // Message is one inbound or outbound message.
 type Message struct {
 	Direction          string
-	Seq                int64
+	Seq                string
 	MessageID          string
 	ThreadID           string
 	ChannelSessionID   string

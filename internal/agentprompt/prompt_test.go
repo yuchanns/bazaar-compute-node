@@ -64,16 +64,16 @@ func TestDeveloperInstructionsParity(t *testing.T) {
 func TestInboxNoticeParity(t *testing.T) {
 	msgs := []NoticeMessage{
 		{
-			Target:        "dm:cs-1",
-			Seq:           10,
-			MessageID:     "019a0000-0000-7000-8000-000000000001",
-			TargetKind:    "dm",
-			HasSender:     true,
-			SenderLabel:   "erin",
+			Target:      "dm:cs-1",
+			Seq:         "019a0000-0000-7001-8000-000000000001",
+			MessageID:   "019a0000-0000-7000-8000-000000000001",
+			TargetKind:  "dm",
+			HasSender:   true,
+			SenderLabel: "erin",
 		},
 		{
 			Target:        "group:cs-2",
-			Seq:           20,
+			Seq:           "019a0000-0000-7003-8000-000000000002",
 			MessageID:     "019a0000-0000-7000-8000-000000000002",
 			TargetKind:    "group",
 			MentionsAgent: true,
@@ -83,7 +83,7 @@ func TestInboxNoticeParity(t *testing.T) {
 		},
 		{
 			Target:      "dm:cs-1",
-			Seq:         15,
+			Seq:         "019a0000-0000-7002-8000-000000000003",
 			MessageID:   "019a0000-0000-7000-8000-000000000003",
 			TargetKind:  "dm",
 			HasSender:   true,

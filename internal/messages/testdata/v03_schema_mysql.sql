@@ -12,7 +12,7 @@ CREATE TABLE threads (
 );
 CREATE INDEX idx_threads_channel ON threads (agent_id, channel_session_id);
 CREATE TABLE messages (
-    message_id VARCHAR(191) PRIMARY KEY, seq BIGINT NOT NULL UNIQUE CHECK (seq > 0),
+    message_id VARCHAR(191) PRIMARY KEY, seq VARCHAR(36) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL UNIQUE CHECK (seq <> ''),
     direction VARCHAR(191) NOT NULL CHECK (direction IN ('inbound', 'outbound')), agent_id VARCHAR(191) NOT NULL,
     thread_id VARCHAR(191) NOT NULL, channel_session_id VARCHAR(191) NOT NULL, channel VARCHAR(191) NOT NULL, provider_thread_id VARCHAR(191) NOT NULL,
     provider_message_id VARCHAR(191), provider_time_ms BIGINT, received_at_ms BIGINT, sender TEXT, message_type TEXT NOT NULL,
@@ -25,13 +25,14 @@ CREATE TABLE messages (
     sender_display_name TEXT, edit_version VARCHAR(191) NOT NULL DEFAULT '', edit_of_message_id TEXT
 );
 CREATE INDEX idx_messages_agent_direction_seq ON messages (agent_id, direction, seq);
+CREATE INDEX idx_messages_agent_thread_seq ON messages (agent_id, thread_id, seq);
 CREATE INDEX idx_messages_agent_thread_target_seq ON messages (agent_id, thread_id, target, seq);
 CREATE TABLE inbound_attachments (
     attachment_id VARCHAR(191) PRIMARY KEY, message_id TEXT, ordinal INTEGER, name TEXT, kind TEXT, state TEXT,
     media_type TEXT, relative_path TEXT, size_bytes BIGINT, error TEXT
 );
 CREATE TABLE consumer_cursors (
-    thread_id VARCHAR(191) PRIMARY KEY, delivered_through_seq BIGINT NOT NULL, last_check_at_ms BIGINT,
+    thread_id VARCHAR(191) PRIMARY KEY, delivered_through_seq VARCHAR(36) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT '', last_check_at_ms BIGINT,
     last_read_at_ms BIGINT, updated_at_ms BIGINT NOT NULL
 );
 CREATE TABLE reminders (

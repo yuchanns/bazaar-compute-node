@@ -640,7 +640,7 @@ bcn.start({
 		t.Fatal(err)
 	}
 	waitFor(t, func() bool {
-		var seq1, seq2, seq3 int64
+		var seq1, seq2, seq3 string
 		var identity string
 		seed(func(s *messages.Store) {
 			if m1, ok, _ := s.FindMessage("telegram", "dm:erin", "m-early-1", nil, messages.Inbound); ok {
@@ -656,7 +656,7 @@ bcn.start({
 				seq3 = m3.Seq
 			}
 		})
-		return seq1 > 0 && seq2 > seq1 && seq3 > seq2 && identity == "bot-early"
+		return seq1 != "" && seq2 > seq1 && seq3 > seq2 && identity == "bot-early"
 	})
 }
 

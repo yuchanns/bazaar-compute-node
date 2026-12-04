@@ -83,7 +83,7 @@ type Entry struct {
 	MessageID         string       `json:"message_id"`
 	ProviderMessageID *string      `json:"provider_message_id"`
 	EditVersion       *string      `json:"edit_version"`
-	Seq               int64        `json:"seq"`
+	Seq               string       `json:"seq"`
 	Direction         string       `json:"direction"`
 	Sender            *Sender      `json:"sender"`
 	SenderKind        string       `json:"sender_kind"`

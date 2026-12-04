@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"uuid"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/config"
 )
@@ -198,8 +199,34 @@ func TestHistoricalDatabases(t *testing.T) {
 			if err := db.QueryRow(`SELECT COUNT(*) FROM messages WHERE agent_id='agent-old' AND thread_id='thread-old'`).Scan(&count); err != nil || count != 2 {
 				t.Fatalf("messages=%d err=%v", count, err)
 			}
+			var seq1, seq2, cursor string
+			var searchID1, searchID2 int64
+			if err := db.QueryRow(`SELECT search_id, seq FROM messages WHERE message_id='message-1'`).Scan(&searchID1, &seq1); err != nil {
+				t.Fatalf("message-1: %v", err)
+			}
+			if err := db.QueryRow(`SELECT search_id, seq FROM messages WHERE message_id='message-2'`).Scan(&searchID2, &seq2); err != nil {
+				t.Fatalf("message-2: %v", err)
+			}
+			if err := db.QueryRow(`SELECT delivered_through_seq FROM consumer_cursors WHERE thread_id='thread-old'`).Scan(&cursor); err != nil {
+				t.Fatalf("cursor: %v", err)
+			}
+			for _, s := range []string{seq1, seq2, cursor} {
+				u, err := uuid.Parse(s)
+				if err != nil || u[6]>>4 != 7 || u[8]>>6 != 2 {
+					t.Fatalf("migrated seq %q is not a valid UUIDv7 (err=%v)", s, err)
+				}
+			}
+			if !(seq1 < seq2) || cursor != seq1 || !(seq2 > cursor) || searchID1 <= 0 || searchID2 <= searchID1 {
+				t.Fatalf("migrated order/cursor/search_id invalid: seq1=%q seq2=%q cursor=%q ids=(%d,%d)", seq1, seq2, cursor, searchID1, searchID2)
+			}
 			if err := db.QueryRow(`SELECT COUNT(*) FROM message_search WHERE message_search MATCH '"historical"'`).Scan(&count); err != nil || count != 2 {
 				t.Fatalf("search=%d err=%v", count, err)
+			}
+			if _, err := db.Exec(`VACUUM`); err != nil {
+				t.Fatalf("VACUUM: %v", err)
+			}
+			if err := db.QueryRow(`SELECT COUNT(*) FROM messages WHERE search_id IN (SELECT rowid FROM message_search WHERE message_search MATCH '"historical"')`).Scan(&count); err != nil || count != 2 {
+				t.Fatalf("search after VACUUM=%d err=%v", count, err)
 			}
 			if err := db.QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE checksum='original-checksum'`).Scan(&count); err != nil || count != version {
 				t.Fatalf("ledger=%d err=%v", count, err)
@@ -332,5 +359,43 @@ func TestCurrentDatabase(t *testing.T) {
 	}
 	if err := migrateDatabase(t.Context(), path); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestLedgerlessIntegerSeqDatabaseUpgrades(t *testing.T) {
+	path, db := legacyDatabase(t, 32)
+	// Strip legacy migration tables to simulate a v0.5 alpha database created directly
+	// with integer message sequences and no migration ledger.
+	if _, err := db.Exec(`DROP TABLE schema_migrations`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateDatabase(t.Context(), path); err != nil {
+		t.Fatal(err)
+	}
+	var seq1, seq2, cursor string
+	if err := db.QueryRow(`SELECT seq FROM messages WHERE message_id='message-1'`).Scan(&seq1); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT seq FROM messages WHERE message_id='message-2'`).Scan(&seq2); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT delivered_through_seq FROM consumer_cursors WHERE thread_id='thread-old'`).Scan(&cursor); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{seq1, seq2, cursor} {
+		u, err := uuid.Parse(s)
+		if err != nil || u[6]>>4 != 7 || u[8]>>6 != 2 {
+			t.Fatalf("upgraded seq %q is not valid UUIDv7 (err=%v)", s, err)
+		}
+	}
+	if !(seq1 < seq2) || cursor != seq1 || !(seq2 > cursor) {
+		t.Fatalf("order/cursor mismatch: seq1=%q seq2=%q cursor=%q", seq1, seq2, cursor)
+	}
+	var count int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM messages WHERE search_id IN (SELECT rowid FROM message_search WHERE message_search MATCH '"historical"')`).Scan(&count); err != nil || count != 2 {
+		t.Fatalf("search=%d err=%v", count, err)
+	}
+	if err := migrateDatabase(t.Context(), path); err != nil {
+		t.Fatalf("repeat: %v", err)
 	}
 }

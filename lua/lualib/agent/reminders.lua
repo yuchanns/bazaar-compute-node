@@ -60,7 +60,7 @@ local function compare_wake(a, b)
 	if a.thread_id ~= b.thread_id then
 		return a.thread_id < b.thread_id
 	end
-	return (a.seq or 0) < (b.seq or 0)
+	return (a.seq or "") < (b.seq or "")
 end
 
 local function serialize_reminder(r)
@@ -530,7 +530,7 @@ local function fire_due_item(self, scope, thread, snap, to_wake)
 	end
 	local system_message = {
 		direction = "inbound",
-		seq = 0,
+		seq = "",
 		message_id = bcn.uuid.v7(),
 		thread_id = current.owner_thread_id,
 		channel_session_id = anchor.channel_session_id,

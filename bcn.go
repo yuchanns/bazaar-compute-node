@@ -44,16 +44,17 @@ var luaFS embed.FS
 type Option func(*config)
 
 type config struct {
-	logger     *slog.Logger
-	resolver   Resolver
-	dialect    Dialect
-	background func(job string) []map[string]string
-	source     ConfigSource
-	home       string
-	language   string
-	modules    map[string]moelua.GoFunc
-	plugins    []Plugin
-	remotes    map[string]Remote
+	logger      *slog.Logger
+	resolver    Resolver
+	dialect     Dialect
+	tablePrefix string
+	background  func(job string) []map[string]string
+	source      ConfigSource
+	home        string
+	language    string
+	modules     map[string]moelua.GoFunc
+	plugins     []Plugin
+	remotes     map[string]Remote
 }
 
 // ConfigSource is where the node's configuration lives; the embedder decides.
@@ -84,10 +85,31 @@ type Resolver = db.Resolver
 // database.
 type Dialect = db.Dialect
 
+// PrefixedDialect is optionally implemented by a Dialect whose Search predicate
+// references physical Core table or full-text index names. When WithTablePrefix is
+// configured, New calls WithTablePrefix so search queries target the prefixed tables.
+type PrefixedDialect = db.PrefixedDialect
+
+// Tables holds the physical SQL table names for Core storage derived from a table prefix.
+type Tables = db.Tables
+
+// CoreTables validates prefix and returns the physical table names Core storage uses.
+func CoreTables(prefix string) (Tables, error) {
+	return db.NewTables(prefix)
+}
+
 // WithDatabase stores data in the databases resolver picks. Creating tables is the
 // embedder's job; the node expects the standard BCN table schema.
 func WithDatabase(resolver Resolver, dialect Dialect) Option {
 	return func(c *config) { c.resolver, c.dialect = resolver, dialect }
+}
+
+// WithTablePrefix prefixes every Core storage table name with prefix (for example,
+// "app_" maps "messages" to "app_messages"). An empty prefix keeps the default table
+// names. A non-empty prefix must match ^[A-Za-z_][A-Za-z0-9_]*$. Creating tables with
+// the matching prefix remains the embedder's responsibility.
+func WithTablePrefix(prefix string) Option {
+	return func(c *config) { c.tablePrefix = prefix }
 }
 
 // WithLogger sends service logs and audit events to logger; slog.Default() otherwise.
@@ -220,6 +242,10 @@ func New(opts ...Option) (*Node, error) {
 	for _, opt := range opts {
 		opt(&cfg)
 	}
+	tables, err := db.NewTables(cfg.tablePrefix)
+	if err != nil {
+		return nil, err
+	}
 	contribs, native := services(cfg.logger, cfg.background)
 	home := strings.TrimSpace(cfg.home)
 	if home == "" {
@@ -235,8 +261,18 @@ func New(opts ...Option) (*Node, error) {
 	native = append(native, plugin.ServiceName, hostio.ServiceName, bcc.ServiceName)
 	dbEnabled := "off"
 	if cfg.resolver != nil {
-		ops := slices.Concat(messages.Ops, reminders.Ops, conversation.Ops(workspaces))
-		contribs = append(contribs, db.Contrib(cfg.resolver, cfg.dialect, ops))
+		dialect := cfg.dialect
+		if tables.Prefix != "" {
+			if pd, ok := dialect.(db.PrefixedDialect); ok {
+				dialect = pd.WithTablePrefix(tables.Prefix)
+			}
+		}
+		ops := slices.Concat(
+			messages.OpsWithTables(tables),
+			reminders.OpsWithTables(tables),
+			conversation.OpsWithTables(workspaces, tables),
+		)
+		contribs = append(contribs, db.Contrib(cfg.resolver, dialect, ops))
 		native = append(native, db.ServiceName)
 		dbEnabled = "on"
 	}

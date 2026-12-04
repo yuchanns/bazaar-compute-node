@@ -294,10 +294,17 @@ local background = require "bcn.background"
 bcn.background = background.sets
 
 local callers = setmetatable({}, { __mode = "k" })
+local sessions = setmetatable({}, { __mode = "k" })
 
 -- bcn.caller() is the address that sent the command being handled.
 function bcn.caller()
 	return callers[coroutine.running()]
+end
+
+-- bcn.has_session() reports whether the current command was invoked as a call
+-- expecting a reply rather than a one-way send.
+function bcn.has_session()
+	return sessions[coroutine.running()] == true
 end
 
 local quitting = false
@@ -359,7 +366,9 @@ function bcn.start(commands, init)
 			if not fn then
 				error("unknown command " .. tostring(name))
 			end
-			callers[coroutine.running()] = source
+			local co = coroutine.running()
+			callers[co] = source
+			sessions[co] = session ~= 0
 			if session == 0 then
 				fn(...)
 			else

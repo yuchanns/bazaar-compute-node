@@ -415,7 +415,7 @@ function AgentLoop:wake(message, connection, runtime, scope, sk)
 		scope = self:thread_scope(message.thread_id)
 	end
 	scope, sk = self.channels:intern_scope(scope, sk)
-	local seq = tonumber(message.seq) or 0
+	local seq = type(message.seq) == "string" and message.seq or ""
 	local thread_id = message.thread_id
 	local notified_key = scope_mod.scoped(sk, thread_id)
 	local is_recovery = connection == nil
@@ -517,7 +517,8 @@ function AgentLoop:recover_message(message, scope)
 	local sc, sk = self.channels:intern_scope(scope)
 	local notified_key = scope_mod.scoped(sk, message.thread_id)
 	local prev = self.notified[notified_key]
-	if prev ~= nil and (tonumber(message.seq) or 0) <= prev then
+	local seq = type(message.seq) == "string" and message.seq or ""
+	if prev ~= nil and seq <= prev then
 		return true
 	end
 	self.channels:remember_scope(bcn.actor.thread(message.thread_id), sc, sk)
@@ -548,8 +549,9 @@ local function recover_scope(self, sc, sk, thread_id, runtime)
 		if owner.agent == self.self_actor and type(msg) == "table" and type(msg.thread_id) == "string" then
 			if thread_id == nil or msg.thread_id == thread_id then
 				local notified_key = scope_mod.scoped(sk, msg.thread_id)
-				local prev = self.notified[notified_key] or -1
-				if (msg.seq or 0) > prev then
+				local prev = self.notified[notified_key]
+				local seq = type(msg.seq) == "string" and msg.seq or ""
+				if prev == nil or seq > prev then
 					self.channels:remember_scope(bcn.actor.thread(msg.thread_id), sc, sk)
 					local wake_ok, woken = pcall(self.wake, self, msg, nil, runtime, sc, sk)
 					if not wake_ok then
@@ -1121,7 +1123,9 @@ function AgentLoop:steer(loop, pending)
 	local fresh = {}
 	for _, item in ipairs(pending) do
 		local cursor = self.db(item.scope, "get_consumer_cursor", bcn.actor.thread(item.message.thread_id))
-		if cursor == nil or (item.message.seq or 0) > (cursor.delivered_through_seq or 0) then
+		local msg_seq = type(item.message.seq) == "string" and item.message.seq or ""
+		local cursor_seq = cursor ~= nil and type(cursor.delivered_through_seq) == "string" and cursor.delivered_through_seq or ""
+		if cursor == nil or msg_seq > cursor_seq then
 			fresh[#fresh + 1] = item
 		end
 	end

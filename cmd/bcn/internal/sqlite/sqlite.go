@@ -11,6 +11,8 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite"
+
+	bcn "github.com/yuchanns/bazaar-compute-node"
 )
 
 //go:embed schema.sql
@@ -31,6 +33,10 @@ func Open(ctx context.Context, path string) (*sql.DB, error) {
 	}
 	db.SetMaxIdleConns(3)
 	db.SetConnMaxIdleTime(60 * time.Second)
+	if err := migrateSchema(ctx, db); err != nil {
+		db.Close()
+		return nil, err
+	}
 	if _, err := db.ExecContext(ctx, schema); err != nil {
 		db.Close()
 		return nil, err
@@ -52,7 +58,14 @@ func fileURI(path string, query url.Values) string {
 
 // Database is the single-file resolver and dialect bcn hands to the node.
 type Database struct {
-	DB *sql.DB
+	DB          *sql.DB
+	TablePrefix string
+}
+
+// WithTablePrefix returns a copy of d configured for Core tables with prefix.
+func (d Database) WithTablePrefix(prefix string) bcn.Dialect {
+	d.TablePrefix = prefix
+	return d
 }
 
 // Resolve ignores metadata: every tenant shares the one file.
@@ -71,8 +84,17 @@ func (Database) Contains(expr string) string {
 }
 
 // Search matches the trigram message_search index with a { body } : "term" FTS5 query.
-func (Database) Search(rowKey string) (string, func(string) any) {
-	return rowKey + " IN (SELECT rowid FROM message_search WHERE message_search MATCH ?)", func(term string) any {
+// SQLite separates its integer FTS5 rowid (search_id) from the UUIDv7 ordering column
+// (seq), so a "<alias>.seq" rowKey maps to "<alias>.search_id".
+func (d Database) Search(rowKey string) (string, func(string) any) {
+	key := rowKey
+	if key == "seq" {
+		key = "search_id"
+	} else if strings.HasSuffix(key, ".seq") {
+		key = strings.TrimSuffix(key, ".seq") + ".search_id"
+	}
+	searchTable := d.TablePrefix + "message_search"
+	return key + " IN (SELECT rowid FROM " + searchTable + " WHERE " + searchTable + " MATCH ?)", func(term string) any {
 		return `{ body } : "` + strings.ReplaceAll(term, `"`, `""`) + `"`
 	}
 }

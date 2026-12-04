@@ -43,6 +43,15 @@ type Dialect interface {
 	Search(rowKey string) (predicate string, arg func(term string) any)
 }
 
+// PrefixedDialect is optionally implemented by a Dialect whose Search predicate
+// references physical Core table or index names (such as messages or message_search).
+// When a table prefix is configured, the node binds the dialect with WithTablePrefix
+// before running storage operations.
+type PrefixedDialect interface {
+	Dialect
+	WithTablePrefix(prefix string) Dialect
+}
+
 // Resolver picks the database for one operation from the channel metadata it carries.
 type Resolver interface {
 	Resolve(ctx context.Context, metadata map[string]string) (*sql.DB, error)

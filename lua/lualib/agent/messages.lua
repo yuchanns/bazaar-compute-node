@@ -100,7 +100,7 @@ local function compare_messages(a, b)
 	local tb = b.received_at_ms ~= nil and b.received_at_ms or (b.created_at_ms or 0)
 	if ta ~= tb then return ta < tb end
 	if a.thread_id ~= b.thread_id then return a.thread_id < b.thread_id end
-	return a.seq < b.seq
+	return (a.seq or "") < (b.seq or "")
 end
 
 local function copy_table(t)
@@ -192,6 +192,9 @@ function Messages:stop()
 end
 
 function Messages:observe_freshness(scope, thread_id, seq, sk)
+	if type(seq) ~= "string" then
+		return
+	end
 	local key = scope_mod.scoped(sk or scope_mod.key(scope), thread_id)
 	local prev = self.freshness[key]
 	if prev == nil or seq > prev then
@@ -691,7 +694,7 @@ function Messages:open_dm(scope, raw_target, opening, body, attachments, created
 	}
 	local outbound = {
 		direction = "outbound",
-		seq = 0,
+		seq = "",
 		message_id = bcn.uuid.v7(),
 		thread_id = address.thread_id,
 		channel_session_id = channel_session.id,
