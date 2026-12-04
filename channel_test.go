@@ -1151,3 +1151,331 @@ func TestMultiScopeAmbiguousContactReviewRequiresMetadata(t *testing.T) {
 	checkReview(dbAlpha, "m-alpha", "denied")
 	checkReview(dbBeta, "m-beta", "approved")
 }
+
+type auditSubChannel struct {
+	mu        sync.Mutex
+	peer      Peer
+	instance  Instance
+	connected bool
+	waiters   map[string]chan map[any]any
+	events    []map[any]any
+	downloads int
+}
+
+func newAuditSubChannel() *auditSubChannel {
+	return &auditSubChannel{waiters: map[string]chan map[any]any{}}
+}
+
+func (c *auditSubChannel) plugin(name string) Plugin {
+	return &GoPlugin{
+		Name: name, Kind: KindChannel, Revision: "1",
+		New: func(ctx context.Context, instance Instance, peer Peer) (Handler, error) {
+			c.mu.Lock()
+			c.peer, c.instance = peer, instance
+			c.mu.Unlock()
+			return c, nil
+		},
+	}
+}
+
+func (c *auditSubChannel) Close() error { return nil }
+
+func (c *auditSubChannel) ready() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.peer != nil && c.connected
+}
+
+func (c *auditSubChannel) Call(ctx context.Context, command string, args []any) ([]any, error) {
+	switch command {
+	case "connect":
+		c.mu.Lock()
+		peer, agentID := c.peer, c.instance.Agent
+		c.mu.Unlock()
+		if _, err := peer.Call(ctx, ".audit", "subscribe", "record", agentID); err != nil {
+			return nil, err
+		}
+		c.mu.Lock()
+		c.connected = true
+		c.mu.Unlock()
+		return []any{map[string]any{"id": "bot-audit", "name": "AuditBot"}}, nil
+	case "attachment":
+		c.mu.Lock()
+		c.downloads++
+		c.mu.Unlock()
+		return []any{map[string]any{
+			"relative_path": "attachments/sample.txt",
+			"size_bytes":    int64(5),
+			"name":          "sample.txt",
+			"media_type":    "text/plain",
+		}}, nil
+	case "audit":
+		if len(args) == 0 {
+			return nil, nil
+		}
+		rec, ok := args[0].(map[any]any)
+		if !ok {
+			return nil, nil
+		}
+		name, _ := rec["event_name"].(string)
+		if name != "channel.inbound.persisted" && name != "channel.inbound.failed" {
+			return nil, nil
+		}
+		payload, _ := rec["payload"].(map[any]any)
+		corr, _ := payload["correlation"].(map[any]any)
+		inboundID, _ := corr["inbound_id"].(string)
+		c.mu.Lock()
+		c.events = append(c.events, rec)
+		ch := c.waiters[inboundID]
+		delete(c.waiters, inboundID)
+		c.mu.Unlock()
+		if ch != nil {
+			ch <- rec
+		}
+		return nil, nil
+	default:
+		return nil, nil
+	}
+}
+
+func (c *auditSubChannel) submitAndWait(t *testing.T, inbound map[string]any) map[any]any {
+	t.Helper()
+	inboundID, _ := inbound["id"].(string)
+	waitCh := make(chan map[any]any, 1)
+	c.mu.Lock()
+	c.waiters[inboundID] = waitCh
+	peer, agentID := c.peer, c.instance.Agent
+	c.mu.Unlock()
+
+	if err := peer.Send(".agent."+agentID, "inbound", inbound); err != nil {
+		t.Fatalf("peer.Send inbound(%s): %v", inboundID, err)
+	}
+	select {
+	case rec := <-waitCh:
+		return rec
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for inbound audit event for %s", inboundID)
+		return nil
+	}
+}
+
+type conditionalFailResolver struct {
+	db *sql.DB
+}
+
+func (r *conditionalFailResolver) Resolve(_ context.Context, metadata map[string]string) (*sql.DB, error) {
+	if metadata["fail"] == "yes" {
+		return nil, errors.New("db unavailable for tenant")
+	}
+	return r.db, nil
+}
+
+func TestGoChannelInboundAuditEventsSuccessDuplicateAndFailure(t *testing.T) {
+	storeDB, dialect := dbtest.Open(t, dbtest.Schemas{
+		SQLite:   v03SQLite,
+		Postgres: v03Postgres,
+		MySQL:    v03MySQL,
+	})
+	home := testHome(t)
+	ch := newAuditSubChannel()
+	h := newTestHarness()
+	node, err := New(
+		WithHome(home),
+		WithConfigSource(&memory{data: []byte(`version = 6
+lang = "en"
+
+[[agents]]
+id = "agent-inbound-audit"
+name = "AuditAgent"
+mode = "session"
+
+[[agents.channel]]
+kind = "telegram"
+
+[[agents.harness]]
+kind = "codex"
+`)}),
+		WithDatabase(&conditionalFailResolver{db: storeDB}, dialect),
+		WithPlugin(ch.plugin("telegram")),
+		WithPlugin(h.plugin("codex")),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() { _ = node.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		_ = node.Close()
+	})
+	waitFor(t, ch.ready)
+
+	now := time.Now().UnixMilli()
+
+	// 1. Success path: new approved message with attachment persists, notifies subscriber with
+	//    stored message_id + correlation, downloads attachment once, and wakes runtime once.
+	msgID1 := uuid.NewV7().String()
+	rec1 := ch.submitAndWait(t, map[string]any{
+		"id": msgID1, "provider_message_id": "pm-audit-1",
+		"channel_session_id": "cs-audit-1", "thread_id": "th-audit-1",
+		"target":              map[string]any{"kind": "dm", "thread_id": "dm:audit-1"},
+		"target_presentation": map[string]any{"handle": "alice"},
+		"sender":              map[string]any{"id": "u-alice", "name": "alice", "kind": "human"},
+		"body":                "hello audit", "occurred_at_ms": now, "received_at_ms": now,
+		"attachments": []any{map[string]any{
+			"name": "sample.txt", "kind": "file", "state": "ready", "media_type": "text/plain", "ref": "att-ref-1",
+		}},
+		"metadata": map[string]any{"review": "approved"},
+	})
+	if rec1["event_name"] != "channel.inbound.persisted" || rec1["level"] != "info" {
+		t.Fatalf("new inbound audit = %#v", rec1)
+	}
+	ctx1 := rec1["context"].(map[any]any)
+	pay1 := rec1["payload"].(map[any]any)
+	corr1 := pay1["correlation"].(map[any]any)
+	meta1 := pay1["metadata"].(map[any]any)
+	if ctx1["message_id"] != msgID1 || corr1["inbound_id"] != msgID1 || corr1["provider_message_id"] != "pm-audit-1" {
+		t.Fatalf("new inbound correlation/context mismatch: ctx=%#v corr=%#v", ctx1, corr1)
+	}
+	if pay1["state"] != "completed" || meta1["message_mapping"] != "created" {
+		t.Fatalf("new inbound state/mapping = %v / %v", pay1["state"], meta1["message_mapping"])
+	}
+	seq1, _ := corr1["inbound_seq"].(int64)
+	if seq1 <= 0 {
+		t.Fatalf("new inbound_seq = %#v, want > 0", corr1["inbound_seq"])
+	}
+	waitForTimeout(t, 10*time.Second, func() bool { return h.turnsFinished() == 1 })
+	ch.mu.Lock()
+	dlAfterFirst := ch.downloads
+	ch.mu.Unlock()
+	if dlAfterFirst != 1 {
+		t.Fatalf("downloads after first message = %d, want 1", dlAfterFirst)
+	}
+
+	// 2. Duplicate path: different submitted inbound.id with same provider_message_id emits
+	//    channel.inbound.persisted referencing the original stored message_id, correlated by
+	//    the new inbound_id, without re-downloading attachments or re-waking the harness.
+	msgID2 := uuid.NewV7().String()
+	rec2 := ch.submitAndWait(t, map[string]any{
+		"id": msgID2, "provider_message_id": "pm-audit-1",
+		"channel_session_id": "cs-audit-1", "thread_id": "th-audit-1",
+		"target":              map[string]any{"kind": "dm", "thread_id": "dm:audit-1"},
+		"target_presentation": map[string]any{"handle": "alice"},
+		"sender":              map[string]any{"id": "u-alice", "name": "alice", "kind": "human"},
+		"body":                "hello audit", "occurred_at_ms": now, "received_at_ms": now,
+		"attachments": []any{map[string]any{
+			"name": "sample.txt", "kind": "file", "state": "ready", "media_type": "text/plain", "ref": "att-ref-1",
+		}},
+		"metadata": map[string]any{"review": "approved"},
+	})
+	if rec2["event_name"] != "channel.inbound.persisted" || rec2["level"] != "info" {
+		t.Fatalf("duplicate inbound audit = %#v", rec2)
+	}
+	ctx2 := rec2["context"].(map[any]any)
+	pay2 := rec2["payload"].(map[any]any)
+	corr2 := pay2["correlation"].(map[any]any)
+	meta2 := pay2["metadata"].(map[any]any)
+	if ctx2["message_id"] != msgID1 {
+		t.Fatalf("duplicate context.message_id = %v, want original stored id %s", ctx2["message_id"], msgID1)
+	}
+	if corr2["inbound_id"] != msgID2 || corr2["provider_message_id"] != "pm-audit-1" || corr2["inbound_seq"] != seq1 {
+		t.Fatalf("duplicate correlation mismatch: %#v", corr2)
+	}
+	if pay2["state"] != "completed" || meta2["message_mapping"] != "reused" {
+		t.Fatalf("duplicate state/mapping = %v / %v", pay2["state"], meta2["message_mapping"])
+	}
+	ch.mu.Lock()
+	dlAfterDup := ch.downloads
+	ch.mu.Unlock()
+	if dlAfterDup != 1 || h.turnsFinished() != 1 {
+		t.Fatalf("duplicate re-triggered side effects: downloads=%d turns=%d", dlAfterDup, h.turnsFinished())
+	}
+
+	// 3a. Failure path (DB resolver error): emits channel.inbound.failed with error and correlation.
+	msgIDFailDB := uuid.NewV7().String()
+	recFailDB := ch.submitAndWait(t, map[string]any{
+		"id": msgIDFailDB, "provider_message_id": "pm-fail-db",
+		"channel_session_id": "cs-fail-db", "thread_id": "th-fail-db",
+		"target":           map[string]any{"kind": "dm", "thread_id": "dm:fail-db"},
+		"sender":           map[string]any{"id": "u-bob", "name": "bob", "kind": "human"},
+		"body":             "should fail db", "occurred_at_ms": now, "received_at_ms": now,
+		"attachments":      []any{},
+		"metadata":         map[string]any{"review": "approved"},
+		"channel_metadata": map[string]any{"fail": "yes"},
+	})
+	if recFailDB["event_name"] != "channel.inbound.failed" || recFailDB["level"] != "error" {
+		t.Fatalf("db failure audit = %#v", recFailDB)
+	}
+	ctxFailDB := recFailDB["context"].(map[any]any)
+	payFailDB := recFailDB["payload"].(map[any]any)
+	corrFailDB := payFailDB["correlation"].(map[any]any)
+	errFailDB := recFailDB["error"].(map[any]any)
+	if ctxFailDB["message_id"] != msgIDFailDB || corrFailDB["inbound_id"] != msgIDFailDB || corrFailDB["provider_message_id"] != "pm-fail-db" {
+		t.Fatalf("db failure correlation mismatch: ctx=%#v corr=%#v", ctxFailDB, corrFailDB)
+	}
+	if payFailDB["state"] != "failed" || errFailDB["message"] != "db unavailable for tenant" {
+		t.Fatalf("db failure state/error = %v / %#v", payFailDB["state"], errFailDB)
+	}
+
+	// 3b. Failure path (incomplete provider identity inside record_inbound): emits channel.inbound.failed.
+	msgIDFailIdentity := uuid.NewV7().String()
+	recFailID := ch.submitAndWait(t, map[string]any{
+		"id": msgIDFailIdentity,
+		"channel_session_id": "cs-fail-id", "thread_id": "th-fail-id",
+		"target":      map[string]any{"kind": "dm", "thread_id": "dm:fail-id"},
+		"sender":      map[string]any{"id": "u-carol", "name": "carol", "kind": "human"},
+		"body":        "missing provider_message_id", "occurred_at_ms": now, "received_at_ms": now,
+		"attachments": []any{},
+		"metadata":    map[string]any{"review": "approved"},
+	})
+	if recFailID["event_name"] != "channel.inbound.failed" || recFailID["level"] != "error" {
+		t.Fatalf("identity failure audit = %#v", recFailID)
+	}
+	errFailID := recFailID["error"].(map[any]any)
+	if errFailID["message"] != "messages: inbound message identity is incomplete" {
+		t.Fatalf("identity failure error = %#v", errFailID)
+	}
+
+	// 3c. Failure path (missing thread_id at dispatch_inbound): emits channel.inbound.failed.
+	msgIDFailDispatch := uuid.NewV7().String()
+	recFailDisp := ch.submitAndWait(t, map[string]any{
+		"id": msgIDFailDispatch, "provider_message_id": "pm-fail-disp",
+		"channel_session_id": "cs-fail-disp",
+		"target":             map[string]any{"kind": "dm", "thread_id": "dm:fail-disp"},
+		"sender":             map[string]any{"id": "u-dave", "name": "dave", "kind": "human"},
+		"body":               "missing thread_id",
+	})
+	if recFailDisp["event_name"] != "channel.inbound.failed" || recFailDisp["level"] != "error" {
+		t.Fatalf("dispatch failure audit = %#v", recFailDisp)
+	}
+	corrFailDisp := recFailDisp["payload"].(map[any]any)["correlation"].(map[any]any)
+	if corrFailDisp["inbound_id"] != msgIDFailDispatch || corrFailDisp["provider_message_id"] != "pm-fail-disp" {
+		t.Fatalf("dispatch failure correlation = %#v", corrFailDisp)
+	}
+
+	// 4. Unreviewed conversation still persists and notifies without downloading attachments or waking runtime.
+	msgIDPending := uuid.NewV7().String()
+	recPending := ch.submitAndWait(t, map[string]any{
+		"id": msgIDPending, "provider_message_id": "pm-pending-1",
+		"channel_session_id": "cs-pending-1", "thread_id": "th-pending-1",
+		"target":      map[string]any{"kind": "dm", "thread_id": "dm:pending-1"},
+		"sender":      map[string]any{"id": "u-eve", "name": "eve", "kind": "human"},
+		"body":        "pending contact", "occurred_at_ms": now, "received_at_ms": now,
+		"attachments": []any{map[string]any{"name": "blocked.txt", "kind": "file", "state": "ready", "ref": "att-ref-2"}},
+		"metadata":    map[string]any{"review": "pending"},
+	})
+	if recPending["event_name"] != "channel.inbound.persisted" {
+		t.Fatalf("pending inbound audit = %#v", recPending)
+	}
+	metaPending := recPending["payload"].(map[any]any)["metadata"].(map[any]any)
+	if metaPending["review"] != "pending" || metaPending["message_mapping"] != "created" {
+		t.Fatalf("pending metadata = %#v", metaPending)
+	}
+	ch.mu.Lock()
+	finalDownloads := ch.downloads
+	ch.mu.Unlock()
+	if finalDownloads != 1 || h.turnsFinished() != 1 {
+		t.Fatalf("unreviewed message unexpectedly downloaded or woke runtime: downloads=%d turns=%d", finalDownloads, h.turnsFinished())
+	}
+}
