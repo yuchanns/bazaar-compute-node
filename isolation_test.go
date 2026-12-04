@@ -245,6 +245,73 @@ func TestFailedAgentIsolatedAndRetried(t *testing.T) {
 		default:
 		}
 	})
+
+	t.Run("revert_cancels_stale_agent_retry", func(t *testing.T) {
+		home := testHome(t)
+		h := newTestHarness()
+		ws, data := isolationAgent(t, home, "RevertBot", "[[agents.channel]]\nkind=\"ch-r\"\n[[agents.harness]]\nkind=\"rt-r\"\n")
+		n, done := runIsolationNode(t, home, data,
+			h.plugin("rt-r"), newBCCTestChannel("bot-r").plugin("ch-r"))
+		waitForTimeout(t, 10*time.Second, func() bool {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			return h.startCount > 0
+		})
+		socket := ipc.Endpoint(home)
+		waitForTimeout(t, 5*time.Second, func() bool {
+			_, err := remote(socket, "agent-configuration", "list")
+			return err == nil
+		})
+		// Replace .bcn with a file so switching mode (which reinstalls wrapper) fails configure.
+		dotBCN := filepath.Join(ws, ".bcn")
+		if err := os.RemoveAll(dotBCN); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dotBCN, []byte("not a dir"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		// Edit A (mode=session) -> B (mode=dangerous_individual): fails and schedules retry for B.
+		_, err := remote(socket, "agent-configuration", "edit", "RevertBot", map[string]any{
+			"name":    "RevertBot",
+			"mode":    "dangerous_individual",
+			"channel": []any{map[string]any{"kind": "ch-r"}},
+			"harness": []any{map[string]any{"kind": "rt-r"}},
+		})
+		var remErr *ipc.RemoteError
+		if !errors.As(err, &remErr) || remErr.Type != "CONFIG_APPLY_FAILED" {
+			t.Fatalf("edit to B err = %v, want CONFIG_APPLY_FAILED", err)
+		}
+		// Unblock .bcn and revert back to A (mode=session): must cancel stale retry B.
+		if err := os.Remove(dotBCN); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := remote(socket, "agent-configuration", "edit", "RevertBot", map[string]any{
+			"name":    "RevertBot",
+			"mode":    "session",
+			"channel": []any{map[string]any{"kind": "ch-r"}},
+			"harness": []any{map[string]any{"kind": "rt-r"}},
+		}); err != nil {
+			t.Fatalf("revert to A failed: %v", err)
+		}
+		// Wait past the 1s retry timer and confirm agent stayed on mode=session (not stale B).
+		time.Sleep(1300 * time.Millisecond)
+		list, err := remote(socket, "agent-configuration", "list")
+		if err != nil {
+			t.Fatal(err)
+		}
+		items := list.([]any)
+		if len(items) != 1 || items[0].(map[string]any)["mode"] != "session" {
+			t.Fatalf("agent after revert = %v, want mode=session", list)
+		}
+		if !supervising(n) {
+			t.Fatal("supervisor stopped")
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("Run returned: %v", err)
+		default:
+		}
+	})
 }
 
 // A harness restored after an initial startup failure or a post-startup outage

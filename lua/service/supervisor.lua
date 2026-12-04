@@ -105,8 +105,9 @@ local function apply(list, json_by_id)
 	for id, agent in pairs(wanted) do
 		local running = agents[id]
 		local pending = agent_retries[id]
-		if (running == nil or not provider.same(running.config, agent))
-			and (pending == nil or not provider.same(pending.config, agent)) then
+		local unchanged = (pending ~= nil and provider.same(pending.config, agent))
+			or (pending == nil and running ~= nil and provider.same(running.config, agent))
+		if not unchanged then
 			if pending ~= nil then
 				cancel_agent_retry(id)
 			end
