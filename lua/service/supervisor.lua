@@ -428,20 +428,11 @@ local function hydrate_conversations(agent_id, items)
 	local changed = false
 	for k = 1, #kinds do
 		local channel_kind = kinds[k]
-		local configs = {}
-		if type(all_channels) == "table" then
-			for i = 1, #all_channels do
-				local entry = all_channels[i]
-				if type(entry) == "table" and entry.kind == channel_kind then
-					configs[#configs + 1] = provider.options(entry)
-				end
-			end
-		end
-		local addr, ephemeral_id
+		local addr, instance_id, ephemeral_id
 		if running ~= nil then
-			local ok_addr, live_addr = pcall(bcn.call, running.address, "channel_address", channel_kind)
+			local ok_addr, live_addr, live_id = pcall(bcn.call, running.address, "channel_address", channel_kind)
 			if ok_addr and live_addr ~= nil then
-				addr = live_addr
+				addr, instance_id = live_addr, live_id
 			end
 		end
 		if addr == nil and not stopped then
@@ -449,10 +440,26 @@ local function hydrate_conversations(agent_id, items)
 			local eid = "node/conversation-key:" .. tostring(ephemeral_seq) .. ":" .. channel_kind
 			local ok_start, started_addr = pcall(bcn.native, ".plugins", "start_ephemeral", eid, channel_kind, "channel", agent_id, "")
 			if ok_start and started_addr ~= nil then
-				addr, ephemeral_id = started_addr, eid
+				addr, instance_id, ephemeral_id = started_addr, eid, eid
 			end
 		end
 		if addr ~= nil then
+			local configs = {}
+			if type(all_channels) == "table" then
+				for i = 1, #all_channels do
+					local entry = all_channels[i]
+					if type(entry) == "table" and entry.kind == channel_kind then
+						local raw_opts = provider.options(entry)
+						if instance_id ~= nil then
+							local ok_opts, resolved_opts = pcall(bcn.native, ".plugins", "options", instance_id, raw_opts, true)
+							if ok_opts and type(resolved_opts) == "table" then
+								raw_opts = resolved_opts
+							end
+						end
+						configs[#configs + 1] = raw_opts
+					end
+				end
+			end
 			local bucket = groups[channel_kind]
 			for i = 1, #bucket do
 				local conv = bucket[i]

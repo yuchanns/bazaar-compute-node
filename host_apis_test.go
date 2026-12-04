@@ -222,6 +222,9 @@ bcn.start({
 		local endpoints = {}
 		local count = 0
 		for _, cfg in ipairs(configs or {}) do
+			if cfg.endpoint_env ~= nil then
+				return nil
+			end
 			local ep = cfg.endpoint or "default"
 			if not endpoints[ep] then
 				endpoints[ep] = true
@@ -245,6 +248,7 @@ bcn.start({
 	end,
 })
 `
+	t.Setenv("BCN_TEST_KEYCHAN_ENDPOINT", "ep-from-env")
 	storeDB, dialect := dbtest.Open(t, dbtest.Schemas{
 		SQLite:   v03SQLite,
 		Postgres: v03Postgres,
@@ -275,6 +279,20 @@ mode = "session"
 [[agents.channel]]
 kind = "keychan"
 endpoint = "ep-offline"
+fail_connect = true
+
+[[agents.harness]]
+kind = "codex"
+
+[[agents]]
+id = "agent-env"
+name = "EnvBacked"
+mode = "session"
+
+[[agents.channel]]
+kind = "keychan"
+endpoint_env = "BCN_TEST_KEYCHAN_ENDPOINT"
+secret_env = "BCN_TEST_KEYCHAN_UNSET_SECRET"
 fail_connect = true
 
 [[agents.harness]]
@@ -374,6 +392,7 @@ kind = "codex"
 	runDMTh := seedThread("agent-running", "keychan", "dm", "dm-100")
 	runNoKeyTh := seedThread("agent-running", "nokeychan", "group", "g-nokey")
 	offGroupTh := seedThread("agent-offline", "keychan", "group", "g-200")
+	envGroupTh := seedThread("agent-env", "keychan", "group", "g-250")
 	ambGroupTh := seedThread("agent-ambiguous", "keychan", "group", "g-300")
 
 	getKeyFromPage := func(agentID, threadID string) any {
@@ -426,6 +445,16 @@ kind = "codex"
 	}
 	if got := getKeyFromDetail("agent-offline", offGroupTh); got != string(wantOff) {
 		t.Fatalf("offline detail group key = %#v, want %s", got, wantOff)
+	}
+
+	// Offline channel with env-backed scope option + unset secret_env resolves the set
+	// endpoint_env without failing on the unset secret_env.
+	wantEnv, _ := json.Marshal([]string{"ep-from-env", "g-250"})
+	if got := getKeyFromPage("agent-env", envGroupTh); got != string(wantEnv) {
+		t.Fatalf("env-backed page group key = %#v, want %s", got, wantEnv)
+	}
+	if got := getKeyFromDetail("agent-env", envGroupTh); got != string(wantEnv) {
+		t.Fatalf("env-backed detail group key = %#v, want %s", got, wantEnv)
 	}
 
 	// Conflicting endpoints across agent's configs -> returns nil cleanly.

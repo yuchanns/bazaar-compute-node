@@ -213,7 +213,7 @@ func (s *service) Dispatch(actor *runtime.Actor, msg *runtime.Message) error {
 			},
 		)
 	case "options":
-		out, err := s.options(argAt[string](args, 1), args[2])
+		out, err := s.options(argAt[string](args, 1), args[2], argAt[bool](args, 3))
 		s.reply(msg, []any{out}, err)
 	case "stop":
 		// answered once the instance has exited
@@ -543,9 +543,11 @@ func argAt[T any](args []any, i int) T {
 
 // options fills, for instance id, each option field the user configured as field_env
 // from the environment variable it names, before the options reach the instance: the
-// instance itself has no way to read the environment. A field its grant does not
-// allow, a variable that is not set, or both field and field_env is an error.
-func (s *service) options(id string, options any) (any, error) {
+// instance itself has no way to read the environment. When bestEffort is false, a field
+// its grant does not allow, a variable that is not set, or both field and field_env is
+// an error; when bestEffort is true (used for offline inspection such as conversation_key),
+// only approved set variables are substituted and unresolvable entries are left intact.
+func (s *service) options(id string, options any, bestEffort bool) (any, error) {
 	i, ok := s.running[id]
 	if !ok {
 		return nil, fmt.Errorf("plugins: instance %s is not running", id)
@@ -562,18 +564,30 @@ func (s *service) options(id string, options any) (any, error) {
 		}
 		name, ok := value.(string)
 		if !ok || name == "" {
+			if bestEffort {
+				continue
+			}
 			return nil, fmt.Errorf("%s: %s must name an environment variable", i.Plugin, key)
 		}
 		if _, both := out[field]; both {
+			if bestEffort {
+				continue
+			}
 			return nil, fmt.Errorf("%s: configure %s or %s, not both", i.Plugin, field, key)
 		}
 		if i.grant != nil {
 			if err := i.grant.Env(field); err != nil {
+				if bestEffort {
+					continue
+				}
 				return nil, err
 			}
 		}
 		v, set := os.LookupEnv(name)
 		if !set {
+			if bestEffort {
+				continue
+			}
 			return nil, fmt.Errorf("%s: environment variable %s for %s is not set", i.Plugin, name, field)
 		}
 		delete(out, key)
