@@ -672,14 +672,24 @@ function Channels:flush_buffered(connection)
 end
 
 local function accept_inbound(self, inbound, connection, sk)
-	local ok, err = pcall(self.accept, self, inbound, connection, sk)
+	local state = { settled = false }
+	local ok, err = pcall(self.accept, self, inbound, connection, sk, state)
 	self.pending = self.pending - 1
 	if not ok then
+		if not state.settled then
+			self:publish_inbound_failed(inbound, connection, err)
+		end
 		bcn.log.error("agent could not accept inbound message: %s", tostring(err))
 	end
 end
 
 function Channels:dispatch_inbound(connection, inbound)
+	if type(inbound) ~= "table" or type(inbound.channel_session_id) ~= "string" or inbound.channel_session_id == ""
+		or type(inbound.thread_id) ~= "string" or inbound.thread_id == "" then
+		self:publish_inbound_failed(inbound, connection, "inbound message identity is incomplete")
+		bcn.log.error("agent could not accept inbound message: inbound message identity is incomplete")
+		return
+	end
 	inbound.channel_session_id = self:local_id("channel-session", inbound.channel_session_id)
 	inbound.thread_id = self:local_id("bcn-session", inbound.thread_id)
 	self.pending = self.pending + 1
@@ -699,7 +709,7 @@ end
 
 -- accept is loop.py's: record the message, keep a conversation not let in from
 -- reaching the runtime, fetch the attachments of one let in, then wake.
-function Channels:accept(inbound, connection, sk)
+function Channels:accept(inbound, connection, sk, state)
 	local identity = connection.identity
 	local scope
 	scope, sk = self:intern_scope(inbound.channel_metadata, sk)
@@ -762,7 +772,11 @@ function Channels:accept(inbound, connection, sk)
 	}
 	connection.received_at_ms = message.received_at_ms
 	local thread = bcn.actor.thread(message.thread_id)
-	local recorded = bcn.queue(scope_mod.scoped(sk, thread))(self.record, self, scope, message)
+	local rec_ok, recorded = bcn.queue(scope_mod.scoped(sk, thread))(pcall, self.record, self, scope, message)
+	if not rec_ok then
+		error(recorded, 0)
+	end
+	state.settled = true
 	if recorded ~= nil then
 		self:remember_scope(thread, scope, sk)
 	end
@@ -797,6 +811,7 @@ end
 -- record is collaboration's record_inbound: skip quiet context already in readable
 -- history, resolve the provider's reply reference, and store.
 function Channels:record(scope, message)
+	local submitted_id = message.message_id
 	local channel, thread, id = message.channel, message.provider_thread_id, message.provider_message_id
 	if not message.notifies_runtime then
 		if delivered(self.db(scope, "find_message", channel, thread, id, nil, "outbound")) then
@@ -816,43 +831,68 @@ function Channels:record(scope, message)
 	end
 	local recorded = self.db(scope, "record_inbound", message, bcn.now(),
 		message.metadata.review == "approved" and "approved" or "pending")
-	if recorded.message_created then
-		local m, session = recorded.message, recorded.channel_session
-		local attachments
-		if m.attachments ~= nil then
-			local n = #m.attachments
-			attachments = table.create(n)
-			for i = 1, n do
-				local a = m.attachments[i]
-				attachments[i] = { name = a.name, media_type = a.media_type, size_bytes = a.size_bytes }
-			end
-		else
-			attachments = {}
+	local m, session = recorded.message, recorded.channel_session
+	local attachments
+	if m.attachments ~= nil then
+		local n = #m.attachments
+		attachments = table.create(n)
+		for i = 1, n do
+			local a = m.attachments[i]
+			attachments[i] = { name = a.name, media_type = a.media_type, size_bytes = a.size_bytes }
 		end
-		self:publish("channel.inbound.persisted", "completed", {
-			channel = m.channel, channel_session_id = m.channel_session_id, thread_id = m.thread_id,
-			provider_thread_id = m.provider_thread_id, inbound_seq = m.seq,
-		}, {
-			notifies_runtime = m.notifies_runtime,
-			review = session.review,
-			channel_session_mapping = recorded.channel_session_created and "created" or "reused",
-			thread_mapping = recorded.thread_created and "created" or "reused",
-			-- the sanitizer drops any key called body, and rightly so for provider
-			-- payloads; the message text goes by its own name
-			text = m.body,
-			target = m.target,
-			target_kind = m.target_kind,
-			target_name = session.target_display_name,
-			message_type = m.message_type,
-			sender = m.sender and {
-				id = m.sender.id, name = m.sender.name, display_name = m.sender.display_name,
-				kind = m.metadata.sender_kind,
-			},
-			reply_to_message_id = m.reply_to_message_id,
-			attachments = bcn.json.array(attachments),
-		}, nil, nil, m.message_id)
+	else
+		attachments = {}
 	end
+	local edit_version = m.edit_version
+	if edit_version == "" then
+		edit_version = nil
+	end
+	self:publish("channel.inbound.persisted", "completed", {
+		channel = m.channel, channel_session_id = m.channel_session_id, thread_id = m.thread_id,
+		provider_thread_id = m.provider_thread_id, provider_message_id = m.provider_message_id,
+		inbound_id = submitted_id, edit_version = edit_version, inbound_seq = m.seq,
+	}, {
+		notifies_runtime = m.notifies_runtime,
+		review = session.review,
+		channel_session_mapping = recorded.channel_session_created and "created" or "reused",
+		thread_mapping = recorded.thread_created and "created" or "reused",
+		message_mapping = recorded.message_created and "created" or "reused",
+		-- the sanitizer drops any key called body, and rightly so for provider
+		-- payloads; the message text goes by its own name
+		text = m.body,
+		target = m.target,
+		target_kind = m.target_kind,
+		target_name = session.target_display_name,
+		message_type = m.message_type,
+		sender = m.sender and {
+			id = m.sender.id, name = m.sender.name, display_name = m.sender.display_name,
+			kind = m.metadata and m.metadata.sender_kind or nil,
+		},
+		reply_to_message_id = m.reply_to_message_id,
+		attachments = bcn.json.array(attachments),
+	}, nil, nil, m.message_id)
 	return recorded
+end
+
+function Channels:publish_inbound_failed(inbound, connection, err)
+	local err_kind = type(err) == "table" and err.code or "internal"
+	local err_msg = type(err) == "table" and err.message or tostring(err)
+	local is_tbl = type(inbound) == "table"
+	local submitted_id = is_tbl and inbound.id or nil
+	local target = is_tbl and type(inbound.target) == "table" and inbound.target or nil
+	local edit_version = is_tbl and inbound.edit_version or nil
+	if edit_version == "" then
+		edit_version = nil
+	end
+	self:publish("channel.inbound.failed", "failed", {
+		channel = connection and connection.kind or nil,
+		channel_session_id = is_tbl and inbound.channel_session_id or nil,
+		thread_id = is_tbl and inbound.thread_id or nil,
+		provider_thread_id = target and target.thread_id or nil,
+		provider_message_id = is_tbl and inbound.provider_message_id or nil,
+		inbound_id = submitted_id,
+		edit_version = edit_version,
+	}, EMPTY, err_kind, err_msg, submitted_id)
 end
 
 -- publish is collaboration's _publish: a runtime event in the shared audit shape.
