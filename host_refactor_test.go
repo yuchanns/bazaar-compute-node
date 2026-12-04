@@ -116,7 +116,7 @@ kind = "codex"
 		OccurredAtMs: now,
 	})
 	aud.Publish(audit.Event{
-		Name:         "channel.connected",
+		Name:         "channel.connection.connected",
 		Context:      map[string]any{"agent_id": agentA, "connection": "telegram:0"},
 		OccurredAtMs: now + 1,
 	})
@@ -160,7 +160,7 @@ kind = "codex"
 		all := readAllActivity()
 		a, okA := all[agentA].(map[string]any)
 		b, okB := all[agentB].(map[string]any)
-		return okA && okB && a["event"] == "channel.connected" && b["event"] == "harness.content.delta"
+		return okA && okB && a["event"] == "channel.connection.connected" && b["event"] == "harness.content.delta"
 	})
 
 	all := readAllActivity()
@@ -170,12 +170,12 @@ kind = "codex"
 		usageA["cached"].(int64) != 30 || usageA["cost"].(float64) != 0.25 {
 		t.Fatalf("agentA usage = %#v, want input=250 output=75 cached=30 cost=0.25", usageA)
 	}
-	if actA["event"] != "channel.connected" {
-		t.Fatalf("agentA event = %v, want channel.connected (must not see agentB events)", actA["event"])
+	if actA["event"] != "channel.connection.connected" {
+		t.Fatalf("agentA event = %v, want channel.connection.connected (must not see agentB events)", actA["event"])
 	}
 	chA := actA["channels"].([]any)[0].(map[string]any)
-	if chA["state"] != "running" || chA["failures"].(int64) != 0 {
-		t.Fatalf("agentA channel status = %#v", chA)
+	if chA["state"] != "running" || chA["failures"].(int64) != 0 || chA["connected_at_ms"].(int64) != now+1 {
+		t.Fatalf("agentA channel status = %#v, want running failures=0 connected_at_ms=%d", chA, now+1)
 	}
 
 	actB := all[agentB].(map[string]any)

@@ -1400,9 +1400,9 @@ kind = "codex"
 	recFailDB := ch.submitAndWait(t, map[string]any{
 		"id": msgIDFailDB, "provider_message_id": "pm-fail-db",
 		"channel_session_id": "cs-fail-db", "thread_id": "th-fail-db",
-		"target":           map[string]any{"kind": "dm", "thread_id": "dm:fail-db"},
-		"sender":           map[string]any{"id": "u-bob", "name": "bob", "kind": "human"},
-		"body":             "should fail db", "occurred_at_ms": now, "received_at_ms": now,
+		"target": map[string]any{"kind": "dm", "thread_id": "dm:fail-db"},
+		"sender": map[string]any{"id": "u-bob", "name": "bob", "kind": "human"},
+		"body":   "should fail db", "occurred_at_ms": now, "received_at_ms": now,
 		"attachments":      []any{},
 		"metadata":         map[string]any{"review": "approved"},
 		"channel_metadata": map[string]any{"fail": "yes"},
@@ -1424,11 +1424,11 @@ kind = "codex"
 	// 3b. Failure path (incomplete provider identity inside record_inbound): emits channel.inbound.failed.
 	msgIDFailIdentity := uuid.NewV7().String()
 	recFailID := ch.submitAndWait(t, map[string]any{
-		"id": msgIDFailIdentity,
+		"id":                 msgIDFailIdentity,
 		"channel_session_id": "cs-fail-id", "thread_id": "th-fail-id",
-		"target":      map[string]any{"kind": "dm", "thread_id": "dm:fail-id"},
-		"sender":      map[string]any{"id": "u-carol", "name": "carol", "kind": "human"},
-		"body":        "missing provider_message_id", "occurred_at_ms": now, "received_at_ms": now,
+		"target": map[string]any{"kind": "dm", "thread_id": "dm:fail-id"},
+		"sender": map[string]any{"id": "u-carol", "name": "carol", "kind": "human"},
+		"body":   "missing provider_message_id", "occurred_at_ms": now, "received_at_ms": now,
 		"attachments": []any{},
 		"metadata":    map[string]any{"review": "approved"},
 	})
@@ -1462,9 +1462,9 @@ kind = "codex"
 	recPending := ch.submitAndWait(t, map[string]any{
 		"id": msgIDPending, "provider_message_id": "pm-pending-1",
 		"channel_session_id": "cs-pending-1", "thread_id": "th-pending-1",
-		"target":      map[string]any{"kind": "dm", "thread_id": "dm:pending-1"},
-		"sender":      map[string]any{"id": "u-eve", "name": "eve", "kind": "human"},
-		"body":        "pending contact", "occurred_at_ms": now, "received_at_ms": now,
+		"target": map[string]any{"kind": "dm", "thread_id": "dm:pending-1"},
+		"sender": map[string]any{"id": "u-eve", "name": "eve", "kind": "human"},
+		"body":   "pending contact", "occurred_at_ms": now, "received_at_ms": now,
 		"attachments": []any{map[string]any{"name": "blocked.txt", "kind": "file", "state": "ready", "ref": "att-ref-2"}},
 		"metadata":    map[string]any{"review": "pending"},
 	})
@@ -1487,9 +1487,9 @@ kind = "codex"
 	recPostFail := ch.submitAndWait(t, map[string]any{
 		"id": postFailID, "provider_message_id": "pm-post-fail-1",
 		"channel_session_id": "cs-audit-1", "thread_id": "th-audit-1",
-		"target":      map[string]any{"kind": "dm", "thread_id": "dm:audit-1"},
-		"sender":      map[string]any{"id": "u-alice", "name": "alice", "kind": "human"},
-		"body":        "attachment fails after persist", "occurred_at_ms": now, "received_at_ms": now,
+		"target": map[string]any{"kind": "dm", "thread_id": "dm:audit-1"},
+		"sender": map[string]any{"id": "u-alice", "name": "alice", "kind": "human"},
+		"body":   "attachment fails after persist", "occurred_at_ms": now, "received_at_ms": now,
 		"attachments": []any{map[string]any{"name": "bad.txt", "kind": "file", "state": "ready", "ref": "att-fail-post"}},
 		"metadata":    map[string]any{"review": "approved"},
 	})
@@ -1511,4 +1511,304 @@ kind = "codex"
 		}
 	}
 	ch.mu.Unlock()
+}
+
+func TestLuaChannelConnectionAuditPopulatesActivity(t *testing.T) {
+	const connLua = `
+local bcn = require "bcn"
+local http = require "bcn.http"
+
+local shared_ctx = { channel = "telegram" }
+
+local function check_unmutated()
+	return shared_ctx.connection == nil and shared_ctx.agent_id == nil
+end
+
+local function post(server, path, body)
+	pcall(http.request, { method = "POST", url = server .. path, body = body, timeout_ms = 2000 })
+end
+
+bcn.start({
+	connect = function(_, options)
+		local server = options.server
+		bcn.audit.publish("channel.connection.connected", shared_ctx, {})
+		post(server, "/ack", check_unmutated() and "connected:ok" or "connected:mutated")
+		bcn.fork(function()
+			while true do
+				local ok, res = pcall(http.request, { url = server .. "/next", timeout_ms = 5000 })
+				if not ok or res.status ~= 200 or res.body == "stop" then
+					return
+				end
+				if res.body == "fail_retry" then
+					bcn.audit.publish("channel.connection.failed", shared_ctx, { retry_in_ms = 500 }, nil, {
+						kind = "network", message = "dial reset",
+					})
+					post(server, "/ack", check_unmutated() and "fail_retry:ok" or "fail_retry:mutated")
+				elseif res.body == "fail_fatal" then
+					bcn.audit.publish("channel.connection.failed", shared_ctx, { retry_in_ms = bcn.json.null }, nil, {
+						kind = "auth", message = "invalid token",
+					})
+					post(server, "/ack", check_unmutated() and "fail_fatal:ok" or "fail_fatal:mutated")
+				elseif res.body == "reconnect" then
+					bcn.audit.publish("channel.connection.connected", shared_ctx, {})
+					post(server, "/ack", check_unmutated() and "reconnect:ok" or "reconnect:mutated")
+				end
+			end
+		end)
+		return { id = "bot-lua", name = "LuaConnBot" }
+	end,
+})
+`
+	steps := make(chan string, 4)
+	acks := make(chan string, 8)
+	done := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/next":
+			select {
+			case step := <-steps:
+				io.WriteString(w, step)
+			case <-done:
+				io.WriteString(w, "stop")
+			case <-r.Context().Done():
+			}
+		case "/ack":
+			body, _ := io.ReadAll(r.Body)
+			acks <- string(body)
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	t.Cleanup(func() {
+		close(done)
+		srv.Close()
+	})
+
+	auditLog := &auditEventCollector{}
+	luaPlug := &LuaPlugin{
+		Manifest: Manifest{Name: "telegram", Version: "1.0.0", Kind: KindChannel, Main: "main.lua"},
+		Files:    fstest.MapFS{"main.lua": {Data: []byte(connLua)}},
+		Revision: "1",
+	}
+	socket, node, _ := startNode(t, &memory{},
+		WithLogger(slog.New(auditLog)),
+		WithPlugin(luaPlug),
+		WithPlugin(newTestHarness().plugin("codex")),
+	)
+	values := map[string]any{
+		"name":    "ConnAgent",
+		"mode":    "session",
+		"channel": []any{map[string]any{"kind": "telegram", "server": srv.URL}},
+		"harness": []any{map[string]any{"kind": "codex"}},
+	}
+	if _, err := remote(socket, "agent-configuration", "add", values); err != nil {
+		t.Fatal(err)
+	}
+	id := agentIDFor(t, socket)
+
+	waitAck := func(want string) {
+		t.Helper()
+		select {
+		case got := <-acks:
+			if got != want {
+				t.Fatalf("ack = %q, want %q", got, want)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("timed out waiting for ack %q", want)
+		}
+	}
+	readChan := func() map[string]any {
+		t.Helper()
+		raw, err := remote(socket, "agent-activity", "agents")
+		if err != nil {
+			t.Fatalf("agent-activity.agents: %v", err)
+		}
+		act, ok := raw.(map[string]any)[id].(map[string]any)
+		if !ok {
+			return nil
+		}
+		chs, _ := act["channels"].([]any)
+		if len(chs) == 0 {
+			return nil
+		}
+		ch, _ := chs[0].(map[string]any)
+		return ch
+	}
+
+	// 1. Initial connect: plugin.lua injects agent_id + connection without mutating shared_ctx.
+	waitAck("connected:ok")
+	if _, err := node.sn.Call(t.Context(), ".audit", "flush"); err != nil {
+		t.Fatal(err)
+	}
+	waitForTimeout(t, 5*time.Second, func() bool {
+		ch := readChan()
+		return ch != nil && ch["state"] == "running" && ch["connected_at_ms"] != nil
+	})
+	ch := readChan()
+	if ch["connection"] != "telegram:0" || ch["failures"].(int64) != 0 || ch["error"] != nil {
+		t.Fatalf("after connect channel = %#v", ch)
+	}
+	connectedEvents := auditLog.byName("channel.connection.connected")
+	if len(connectedEvents) == 0 {
+		t.Fatal("missing channel.connection.connected audit record")
+	}
+	connCtx, _ := connectedEvents[0]["context"].(map[string]any)
+	if connCtx["agent_id"] != id || connCtx["channel"] != "telegram" || connCtx["connection"] != "telegram:0" {
+		t.Fatalf("connected audit context = %#v, want agent_id=%s channel=telegram connection=telegram:0", connCtx, id)
+	}
+
+	// 2. Retryable failure -> state transitions to reconnecting.
+	steps <- "fail_retry"
+	waitAck("fail_retry:ok")
+	if _, err := node.sn.Call(t.Context(), ".audit", "flush"); err != nil {
+		t.Fatal(err)
+	}
+	waitForTimeout(t, 5*time.Second, func() bool {
+		ch := readChan()
+		return ch != nil && ch["state"] == "reconnecting" && ch["failures"].(int64) == 1
+	})
+	if ch := readChan(); ch["error"] != "dial reset" {
+		t.Fatalf("after retryable failure channel = %#v", ch)
+	}
+
+	// 3. Non-retryable failure (retry_in_ms = bcn.json.null) -> state transitions to disconnected.
+	steps <- "fail_fatal"
+	waitAck("fail_fatal:ok")
+	if _, err := node.sn.Call(t.Context(), ".audit", "flush"); err != nil {
+		t.Fatal(err)
+	}
+	waitForTimeout(t, 5*time.Second, func() bool {
+		ch := readChan()
+		return ch != nil && ch["state"] == "disconnected" && ch["failures"].(int64) == 2
+	})
+	if ch := readChan(); ch["error"] != "invalid token" {
+		t.Fatalf("after fatal failure channel = %#v", ch)
+	}
+
+	// 4. Reconnect -> state returns to running and clears failures/error.
+	steps <- "reconnect"
+	waitAck("reconnect:ok")
+	if _, err := node.sn.Call(t.Context(), ".audit", "flush"); err != nil {
+		t.Fatal(err)
+	}
+	waitForTimeout(t, 5*time.Second, func() bool {
+		ch := readChan()
+		return ch != nil && ch["state"] == "running" && ch["failures"].(int64) == 0 && ch["error"] == nil
+	})
+}
+
+func TestChannelOutboundAuditCarriesSessionTurnAndMessageContext(t *testing.T) {
+	auditLog := &auditEventCollector{}
+	ch := newBCCTestChannel("bot-1")
+	h := newTestHarness()
+	var (
+		turnWG        sync.WaitGroup
+		mu            sync.Mutex
+		wantSessionID string
+		wantTurnID    string
+	)
+	t.Cleanup(turnWG.Wait)
+
+	h.onStartTurn = func(h *testHarness, inst Instance, peer Peer, session, turn map[any]any, streamID string) (map[string]any, error) {
+		sid, _ := session["id"].(string)
+		tid, _ := turn["id"].(string)
+		pt, _ := session["provider_thread_id"].(string)
+		mu.Lock()
+		wantSessionID, wantTurnID = sid, tid
+		mu.Unlock()
+		h.mu.Lock()
+		var env map[string]string
+		for _, s := range h.sessions {
+			if s.ID == sid {
+				env = s.Environment
+				break
+			}
+		}
+		h.mu.Unlock()
+		turnWG.Add(1)
+		go func() {
+			defer turnWG.Done()
+			target := ".agent." + inst.Agent
+			_ = peer.Send(target, "turn_event", streamID, map[string]any{
+				"session_id": sid, "turn_id": tid, "provider": "codex",
+				"provider_session_id": pt, "provider_turn_id": "pturn-" + tid,
+				"payload": map[string]any{"type": "started", "event_name": "codex.turn.started"},
+			})
+			if _, errOut, code := runShim(t, inst.Workspace, env, "", "message", "check"); code != 0 || errOut != "" {
+				t.Errorf("bcc message check failed: code=%d err=%q", code, errOut)
+			}
+			if _, errOut, code := runShim(t, inst.Workspace, env, "hello outbound audit", "message", "send", "--target", "dm:@erin"); code != 0 || errOut != "" {
+				t.Errorf("bcc message send failed: code=%d err=%q", code, errOut)
+			}
+			_ = peer.Send(target, "turn_event", streamID, map[string]any{
+				"session_id": sid, "turn_id": tid, "provider": "codex",
+				"provider_session_id": pt, "provider_turn_id": "pturn-" + tid,
+				"payload": map[string]any{"type": "completed", "event_name": "codex.turn.completed"},
+			})
+			_ = peer.Send(target, "turn_event", streamID, nil)
+			h.mu.Lock()
+			h.turnsDone++
+			h.mu.Unlock()
+		}()
+		return map[string]any{"ok": true}, nil
+	}
+
+	socket, node, _ := startNode(t, &memory{},
+		WithLogger(slog.New(auditLog)),
+		WithPlugin(ch.plugin("telegram")),
+		WithPlugin(h.plugin("codex")),
+	)
+	values := map[string]any{
+		"name":    "OutboundAuditAgent",
+		"mode":    "session",
+		"channel": []any{map[string]any{"kind": "telegram"}},
+		"harness": []any{map[string]any{"kind": "codex"}},
+	}
+	if _, err := remote(socket, "agent-configuration", "add", values); err != nil {
+		t.Fatal(err)
+	}
+	id := agentIDFor(t, socket)
+	waitFor(t, ch.ready)
+
+	now := time.Now().UnixMilli()
+	ch.bring(t, map[string]any{
+		"id": uuid.NewV7().String(), "provider_message_id": "pm-out-1",
+		"channel_session_id": "dm-erin", "thread_id": "dm-erin",
+		"target":              map[string]any{"kind": "dm", "thread_id": "dm:erin"},
+		"target_presentation": map[string]any{"handle": "erin"},
+		"sender":              map[string]any{"id": "u-erin", "name": "erin", "kind": "human"},
+		"body":                "ping", "occurred_at_ms": now, "received_at_ms": now,
+		"attachments": []any{}, "metadata": map[string]any{"review": "approved"},
+	})
+	waitForTimeout(t, 10*time.Second, func() bool { return h.turnsFinished() == 1 })
+	if _, err := node.sn.Call(t.Context(), ".audit", "flush"); err != nil {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+	sid, tid := wantSessionID, wantTurnID
+	mu.Unlock()
+	if sid == "" || tid == "" {
+		t.Fatalf("captured session/turn empty: sid=%q tid=%q", sid, tid)
+	}
+
+	for _, eventName := range []string{"channel.outbound.pending", "channel.outbound.sent"} {
+		recs := auditLog.byName(eventName)
+		if len(recs) != 1 {
+			t.Fatalf("%s count = %d, want 1", eventName, len(recs))
+		}
+		ctxMap, _ := recs[0]["context"].(map[string]any)
+		payMap, _ := recs[0]["payload"].(map[string]any)
+		corr, _ := payMap["correlation"].(map[string]any)
+		outMsgID, _ := corr["outbound_message_id"].(string)
+		threadID, _ := corr["thread_id"].(string)
+		if outMsgID == "" || threadID == "" {
+			t.Fatalf("%s missing correlation ids: %#v", eventName, corr)
+		}
+		if ctxMap["agent_id"] != id || ctxMap["channel"] != "telegram" ||
+			ctxMap["thread_id"] != threadID || ctxMap["message_id"] != outMsgID ||
+			ctxMap["session_id"] != sid || ctxMap["turn_id"] != tid {
+			t.Fatalf("%s context = %#v, want agent_id=%s channel=telegram thread_id=%s message_id=%s session_id=%s turn_id=%s",
+				eventName, ctxMap, id, threadID, outMsgID, sid, tid)
+		}
+	}
 }

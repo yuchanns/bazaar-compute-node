@@ -8,7 +8,38 @@ local sandbox = require "bcn.sandbox"
 local id = ...
 local spec = sandbox.spec(id)
 
-local audit_api = { publish = bcn.audit.publish }
+local default_connection
+if spec.kind == "channel" then
+	default_connection = spec.id:match("/channel:(.+)$")
+elseif spec.kind == "harness" then
+	default_connection = spec.id:match("/harness:(.+)$")
+end
+
+local function publish_audit(event_name, ctx, payload, occurred_at_ms, err)
+	if spec.kind == "channel" or spec.kind == "harness" then
+		local merged = {}
+		if type(ctx) == "table" then
+			for k, v in pairs(ctx) do
+				merged[k] = v
+			end
+		end
+		if merged.agent_id == nil and spec.agent ~= "" then
+			merged.agent_id = spec.agent
+		end
+		if spec.kind == "channel" and merged.channel == nil and spec.plugin ~= "" then
+			merged.channel = spec.plugin
+		elseif spec.kind == "harness" and merged.harness == nil and spec.plugin ~= "" then
+			merged.harness = spec.plugin
+		end
+		if merged.connection == nil and default_connection ~= nil then
+			merged.connection = default_connection
+		end
+		ctx = merged
+	end
+	return bcn.audit.publish(event_name, ctx, payload, occurred_at_ms, err)
+end
+
+local audit_api = { publish = publish_audit }
 if spec.kind == "starlink" then
 	audit_api.subscribe = bcn.audit.subscribe
 	audit_api.unsubscribe = bcn.audit.unsubscribe

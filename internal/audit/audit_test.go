@@ -163,7 +163,7 @@ func TestAuditActivitySubscriptionFilteringAndScalars(t *testing.T) {
 	})
 	// 3. Channel events for agent-b: agent-a must NOT receive them; agent-b receives flat scalars.
 	aud.Publish(Event{
-		Name:         "channel.connected",
+		Name:         "channel.connection.connected",
 		Context:      map[string]any{"agent_id": "agent-b", "connection": "telegram:0"},
 		Payload:      map[string]any{"extra": "ignored"},
 		OccurredAtMs: 1003,
@@ -217,13 +217,13 @@ func TestAuditActivitySubscriptionFilteringAndScalars(t *testing.T) {
 		t.Fatalf(".act_a[2] = %#v, unexpected usage scalars", r)
 	}
 
-	// Verify actB[1]: channel.connected flat scalars.
+	// Verify actB[1]: channel.connection.connected flat scalars.
 	r, err = node.Call(t.Context(), ".act_b", "get", int64(1))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r[0].(int64) != 3 || r[1] != "channel.connected" || r[2].(int64) != 1003 || r[3] != "telegram:0" {
-		t.Fatalf(".act_b[1] = %#v, want (3, channel.connected, 1003, telegram:0)", r)
+	if r[0].(int64) != 3 || r[1] != "channel.connection.connected" || r[2].(int64) != 1003 || r[3] != "telegram:0" {
+		t.Fatalf(".act_b[1] = %#v, want (3, channel.connection.connected, 1003, telegram:0)", r)
 	}
 
 	// Verify actB[2]: channel.connection.failed flat scalars.
