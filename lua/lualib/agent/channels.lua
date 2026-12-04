@@ -7,7 +7,7 @@ local provider_util = require "agent.provider"
 local sender = require "agent.sender"
 local scope_mod = require "agent.scope"
 
-local handle, same, options = provider_util.handle, provider_util.same, provider_util.options
+local handle = provider_util.handle
 
 local channels = {}
 local EMPTY = {}
@@ -44,6 +44,7 @@ function channels.new(agent, db)
 		db = db,
 		configured = {}, -- ordered list of { key, kind, priority }
 		connections = {}, -- key → connection
+		retries = {}, -- key → retry state of a channel that could not connect
 		addresses = {}, -- instance address → connection
 		turns = {}, -- session_id → { turn_id → { thread_id → { key, target } } }
 		ingress = setmetatable({}, { __mode = "v" }), -- scoped thread_id → ingress queue
@@ -109,62 +110,30 @@ function Channels:local_id(kind, id)
 	return bcn.uuid.v5(bcn.uuid.url, "bcn:" .. self.agent.id .. ":" .. kind .. ":" .. id)
 end
 
--- apply reconciles configured channel providers: each provider is keyed as
--- <kind>:<position among its kind>; changed providers are replaced and order
--- changes apply in place.
-function Channels:apply(providers)
-	local wanted, positions, ordered = {}, {}, table.create(#providers)
-	for priority, provider in ipairs(providers) do
-		local position = positions[provider.kind] or 0
-		positions[provider.kind] = position + 1
-		local key = provider.kind .. ":" .. position
-		local entry = { key = key, kind = provider.kind, options = options(provider), priority = priority - 1 }
-		wanted[key] = entry
-		ordered[priority] = entry
-	end
-	self.configured = ordered
-	for key, connection in pairs(self.connections) do
-		local entry = wanted[key]
-		if entry == nil or not same(entry.options, connection.options) then
-			self:retire(connection)
-		else
-			connection.priority = entry.priority
-		end
-	end
-	for i = 1, #ordered do
-		local entry = ordered[i]
-		if self.connections[entry.key] == nil then
-			self:connect(entry)
-		end
-	end
-end
-
-function Channels:instance(key)
-	return self.agent.id .. "/channel:" .. key
-end
-
-function Channels:connect(entry)
-	local connection = {
-		key = entry.key,
-		kind = entry.kind,
-		options = entry.options,
-		priority = entry.priority,
-		state = "starting",
-		buffered = new_buffer(),
-	}
-	connection.address = bcn.native(".plugins", "start", self:instance(entry.key), entry.kind, self.agent.id, self.agent.workspace)
-	self.addresses[handle(connection.address)] = connection
-	local ok, err = pcall(self.open, self, connection)
-	if not ok then
-		connection.state = "stopped"
+provider_util.manage(Channels, {
+	kind = "channel",
+	active = "connections",
+	create = function(entry)
+		return {
+			key = entry.key,
+			kind = entry.kind,
+			options = entry.options,
+			priority = entry.priority,
+			state = "starting",
+			buffered = new_buffer(),
+		}
+	end,
+	reset = function(connection)
+		connection.identity = nil
+		connection.buffered = new_buffer()
+	end,
+	published = function(self, connection)
+		self:flush_buffered(connection)
+	end,
+	cleanup = function(connection)
 		connection.buffered = nil
-		self.addresses[handle(connection.address)] = nil
-		pcall(bcn.native, ".plugins", "stop", self:instance(entry.key))
-		error(err, 0)
-	end
-	self.connections[entry.key] = connection
-	self:flush_buffered(connection)
-end
+	end,
+})
 
 -- open connects the instance and checks its bot is not configured twice.
 function Channels:open(connection)
@@ -188,57 +157,6 @@ function Channels:open(connection)
 		end
 	end
 	connection.state = "running"
-end
-
-function Channels:retire(connection)
-	connection.state = "stopped"
-	connection.buffered = nil
-	self.connections[connection.key] = nil
-	self.addresses[handle(connection.address)] = nil
-	pcall(bcn.native, ".plugins", "stop", self:instance(connection.key))
-end
-
--- plugin is .plugins telling that an instance was replaced, or stopped when address
--- is nil.
-function Channels:plugin(id, address)
-	for _, connection in pairs(self.connections) do
-		if self:instance(connection.key) == id then
-			self.addresses[handle(connection.address)] = nil
-			if address == nil then
-				connection.state = "stopped"
-				connection.buffered = nil
-				self.connections[connection.key] = nil
-				return
-			end
-			connection.address = address
-			connection.identity = nil
-			connection.state = "starting"
-			connection.buffered = new_buffer()
-			self.addresses[handle(address)] = connection
-			local ok, err = pcall(self.open, self, connection)
-			if not ok then
-				connection.state = "stopped"
-				connection.buffered = nil
-				self.connections[connection.key] = nil
-				self.addresses[handle(address)] = nil
-				pcall(bcn.native, ".plugins", "stop", id)
-				bcn.log.error("agent could not reopen channel %s: %s", id, tostring(err))
-				return
-			end
-			self:flush_buffered(connection)
-			return
-		end
-	end
-end
-
-function Channels:stop()
-	for _, connection in pairs(self.connections) do
-		self:retire(connection)
-	end
-end
-
-function Channels:sender_of(address)
-	return self.addresses[handle(address)]
 end
 
 -- running picks the connection of kind whose bot is identity, as routing.py's select.

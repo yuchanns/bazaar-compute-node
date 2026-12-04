@@ -404,6 +404,11 @@ function AgentLoop:wake(message, connection, runtime, scope, sk)
 		runtime = self.runtimes:select()
 	end
 	if runtime == nil then
+		if scope == nil and sk == nil then
+			scope = self:thread_scope(message.thread_id)
+		end
+		local _, miss_sk = self.channels:intern_scope(scope, sk)
+		self.recovered_scopes[miss_sk] = nil
 		return false
 	end
 	if scope == nil and sk == nil then
@@ -646,6 +651,7 @@ function AgentLoop:handle_expire(runtime, session_id)
 end
 
 function AgentLoop:on_runtime_replaced(runtime, _address)
+	self.recovered_scopes = {}
 	for _, stream in pairs(self.streams) do
 		if stream.runtime == runtime then
 			stream:close()
