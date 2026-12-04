@@ -12,7 +12,7 @@ require (
 	github.com/minio/selfupdate v0.6.0
 	github.com/phuslu/log v1.0.138
 	github.com/spf13/cobra v1.10.2
-	github.com/yuchanns/bazaar-compute-node v0.5.0-alpha.1
+	github.com/yuchanns/bazaar-compute-node v0.5.0-alpha.2
 	github.com/yuchanns/bazaar-compute-node/contrib/protobuf v0.5.0-alpha.1
 	golang.org/x/mod v0.43.0
 	modernc.org/sqlite v1.63.0
