@@ -121,7 +121,11 @@ func statNoFollow(c caller, path string) (map[string]any, error) {
 	}
 	candidate := full
 	if parent := filepath.Dir(full); parent != full {
-		parentResolved, err := evalExistingPath(parent)
+		parentResolved, err := evalExisting(parent)
+		if err != nil {
+			return nil, err
+		}
+		parentResolved, err = filepath.Abs(parentResolved)
 		if err != nil {
 			return nil, err
 		}
@@ -143,37 +147,6 @@ func statNoFollow(c caller, path string) (map[string]any, error) {
 		"modified_ms": info.ModTime().UnixMilli(),
 		"symlink":     symlink,
 	}, nil
-}
-
-// evalExistingPath resolves symlinks through the deepest existing ancestor of p and
-// rejoins any non-existent tail components so grant checks run before os.Lstat.
-func evalExistingPath(p string) (string, error) {
-	cur := filepath.Clean(p)
-	var tail []string
-	for {
-		if _, err := os.Lstat(cur); err == nil {
-			resolved, err := filepath.EvalSymlinks(cur)
-			if err != nil {
-				return "", err
-			}
-			resolved, err = filepath.Abs(resolved)
-			if err != nil {
-				return "", err
-			}
-			for i := len(tail) - 1; i >= 0; i-- {
-				resolved = filepath.Join(resolved, tail[i])
-			}
-			return resolved, nil
-		} else if !os.IsNotExist(err) {
-			return "", err
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return filepath.Abs(p)
-		}
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
-	}
 }
 
 // download({url, headers, attachment_id, name, media_type, timeout_ms, connect_timeout_ms,

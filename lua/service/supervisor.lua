@@ -395,10 +395,6 @@ local function agent_channel_configs(agent_id)
 	return nil
 end
 
-local function is_unknown_command(err)
-	return tostring(err):find("unknown command", 1, true) ~= nil
-end
-
 local function hydrate_conversations(agent_id, items)
 	if type(items) ~= "table" or #items == 0 then
 		return false
@@ -464,14 +460,15 @@ local function hydrate_conversations(agent_id, items)
 			for i = 1, #bucket do
 				local conv = bucket[i]
 				local target = { kind = conv.kind, thread_id = conv.provider_thread_id }
-				local ok_key, key = pcall(bcn.call, addr, "conversation_key", target, configs)
-				if not ok_key then
-					if is_unknown_command(key) then
+				local ok_key, key, supported = pcall(bcn.call, addr, "conversation_key", target, configs)
+				if ok_key then
+					if supported == false then
 						break
 					end
-				elseif type(key) == "string" and key ~= "" then
-					conv.conversation_key = key
-					changed = true
+					if type(key) == "string" and key ~= "" then
+						conv.conversation_key = key
+						changed = true
+					end
 				end
 			end
 			if ephemeral_id ~= nil then

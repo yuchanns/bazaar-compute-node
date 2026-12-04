@@ -36,6 +36,9 @@ func (g grant) Module(name string) error {
 	case "bcn.http", "bcn.websocket":
 		ok = len(g.approved.Network) > 0 || len(g.approved.PrivateHosts) > 0
 	case "bcn.fs":
+		// Harnesses may require bcn.fs to read their own agent workspace; every read
+		// still passes grant.Read, which restricts access to [g.workspace] + approved
+		// fs_read (and starlink has an empty workspace, so it can only read approved fs_read).
 		ok = g.kind == bcn.KindHarness || len(g.approved.FSRead) > 0
 	case "bcn.attachments":
 		ok = g.approved.Attachments

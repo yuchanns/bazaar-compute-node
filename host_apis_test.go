@@ -390,7 +390,8 @@ kind = "codex"
 
 	runGroupTh := seedThread("agent-running", "keychan", "group", "g-100")
 	runDMTh := seedThread("agent-running", "keychan", "dm", "dm-100")
-	runNoKeyTh := seedThread("agent-running", "nokeychan", "group", "g-nokey")
+	runNoKeyTh := seedThread("agent-running", "nokeychan", "group", "g-nokey-1")
+	runNoKeyTh2 := seedThread("agent-running", "nokeychan", "group", "g-nokey-2")
 	offGroupTh := seedThread("agent-offline", "keychan", "group", "g-200")
 	envGroupTh := seedThread("agent-env", "keychan", "group", "g-250")
 	ambGroupTh := seedThread("agent-ambiguous", "keychan", "group", "g-300")
@@ -435,7 +436,10 @@ kind = "codex"
 		t.Fatalf("running dm key = %#v, want nil", got)
 	}
 	if got := getKeyFromPage("agent-running", runNoKeyTh); got != nil {
-		t.Fatalf("nokeychan group key = %#v, want nil", got)
+		t.Fatalf("nokeychan group key 1 = %#v, want nil", got)
+	}
+	if got := getKeyFromPage("agent-running", runNoKeyTh2); got != nil {
+		t.Fatalf("nokeychan group key 2 = %#v, want nil", got)
 	}
 
 	// Offline channel (never connected -> uses ephemeral offline plugin instance).

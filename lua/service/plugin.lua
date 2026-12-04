@@ -71,6 +71,21 @@ for _, name in ipairs {
 } do
 	template[name] = bcn[name]
 end
+if spec.kind == "channel" then
+	template.start = function(commands, init)
+		if type(commands) == "table" and commands.conversation_key == nil then
+			local wrapped = {}
+			for k, v in pairs(commands) do
+				wrapped[k] = v
+			end
+			wrapped.conversation_key = function()
+				return nil, false
+			end
+			commands = wrapped
+		end
+		return bcn.start(commands, init)
+	end
+end
 
 local function check_message(address, ...)
 	local denied = sandbox.call(id, address, ...)
