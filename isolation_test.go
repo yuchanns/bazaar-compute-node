@@ -325,12 +325,13 @@ func TestRecoveredHarnessWakesPendingUnread(t *testing.T) {
 		WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
 		WithPlugin(ch.plugin("ok-ch"), flakyHarness("flaky-rt", 1, &startAttempts, h)),
 	)
-	_, err := remote(socket, "agent-configuration", "add", map[string]any{
+	cfg := map[string]any{
 		"name":    "RecoverAgent",
 		"mode":    "session",
 		"channel": []any{map[string]any{"kind": "ok-ch"}},
-		"harness": []any{map[string]any{"kind": "flaky-rt", "tag": "v1"}},
-	})
+		"harness": []any{map[string]any{"kind": "flaky-rt"}},
+	}
+	_, err := remote(socket, "agent-configuration", "add", cfg)
 	var remErr *ipc.RemoteError
 	if !errors.As(err, &remErr) || remErr.Type != "CONFIG_APPLY_FAILED" {
 		t.Fatalf("add err = %v, want CONFIG_APPLY_FAILED", err)
@@ -350,16 +351,11 @@ func TestRecoveredHarnessWakesPendingUnread(t *testing.T) {
 		})
 	}
 
-	// Phase 1: message arrives while no harness is up; editing config brings the
-	// harness up and wakes turn 1.
+	// Phase 1: message arrives while no harness is up; resaving the exact same
+	// config brings the harness up and wakes turn 1.
 	sendDM("erin", "wake after initial recovery")
-	if _, err := remote(socket, "agent-configuration", "edit", "RecoverAgent", map[string]any{
-		"name":    "RecoverAgent",
-		"mode":    "session",
-		"channel": []any{map[string]any{"kind": "ok-ch"}},
-		"harness": []any{map[string]any{"kind": "flaky-rt", "tag": "v2"}},
-	}); err != nil {
-		t.Fatalf("edit to bring up harness failed: %v", err)
+	if _, err := remote(socket, "agent-configuration", "edit", "RecoverAgent", cfg); err != nil {
+		t.Fatalf("resave to bring up harness failed: %v", err)
 	}
 	waitForTimeout(t, 10*time.Second, func() bool {
 		h.mu.Lock()
@@ -368,7 +364,7 @@ func TestRecoveredHarnessWakesPendingUnread(t *testing.T) {
 	})
 
 	// Phase 2: post-startup replacement fails (leaving no running harness); a new
-	// message arrives during the outage, then bringing the harness back wakes turn 2.
+	// message arrives during the outage, then resaving the same config restores it.
 	v2 := h.plugin("flaky-rt").(*GoPlugin)
 	v2.Revision = "2"
 	origNew := v2.New
@@ -383,13 +379,8 @@ func TestRecoveredHarnessWakesPendingUnread(t *testing.T) {
 	}
 	waitForTimeout(t, 5*time.Second, func() bool { return reloadNewCalls.Load() >= 1 })
 	sendDM("bob", "wake after post-startup outage")
-	if _, err := remote(socket, "agent-configuration", "edit", "RecoverAgent", map[string]any{
-		"name":    "RecoverAgent",
-		"mode":    "session",
-		"channel": []any{map[string]any{"kind": "ok-ch"}},
-		"harness": []any{map[string]any{"kind": "flaky-rt", "tag": "v3"}},
-	}); err != nil {
-		t.Fatalf("edit to restore harness failed: %v", err)
+	if _, err := remote(socket, "agent-configuration", "edit", "RecoverAgent", cfg); err != nil {
+		t.Fatalf("resave to restore harness failed: %v", err)
 	}
 	waitForTimeout(t, 10*time.Second, func() bool {
 		h.mu.Lock()

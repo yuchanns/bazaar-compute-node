@@ -85,7 +85,7 @@ local function retry_agent(id, name, config, agent_json, err)
 	end)
 end
 
-local function apply(list, json_by_id)
+local function apply(list, json_by_id, target_id)
 	local wanted = {}
 	for _, agent in ipairs(list) do
 		wanted[agent.id] = agent
@@ -105,8 +105,10 @@ local function apply(list, json_by_id)
 	for id, agent in pairs(wanted) do
 		local running = agents[id]
 		local pending = agent_retries[id]
-		local unchanged = (pending ~= nil and provider.same(pending.config, agent))
+		local unchanged = id ~= target_id and (
+			(pending ~= nil and provider.same(pending.config, agent))
 			or (pending == nil and running ~= nil and provider.same(running.config, agent))
+		)
 		if not unchanged then
 			if pending ~= nil then
 				cancel_agent_retry(id)
@@ -133,7 +135,7 @@ local function queued_update(...)
 		bcn.error("NODE_STOPPING", "node is stopping")
 	end
 	local agent, list, agent_json, list_json = bcn.native(".config", "update", ...)
-	local ok, failures = pcall(apply, list, list_json)
+	local ok, failures = pcall(apply, list, list_json, type(agent) == "table" and agent.id or nil)
 	if not ok then
 		bcn.error("CONFIG_APPLY_FAILED", "configuration saved but not applied: " .. tostring(failures))
 	end
