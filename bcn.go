@@ -201,12 +201,15 @@ type noticeEntry struct {
 // Node is a running Bazaar Compute Node.
 type Node struct {
 	sn            *spacenet.Node
+	native        []string
 	hasSupervisor bool
 	noticeMu      sync.Mutex
 	noticeReady   bool
 	noticeSeq     int64
 	notices       map[string]noticeEntry
 	started       atomic.Bool
+	closing       atomic.Bool
+	aborted       atomic.Bool
 	closeOnce     sync.Once
 	closeErr      error
 }
@@ -266,7 +269,6 @@ func New(opts ...Option) (*Node, error) {
 	native = append(native, ipc.ServiceName)
 	sn, err := spacenet.New(
 		spacenet.WithContrib(contribs...),
-		spacenet.WithEnv("bcn_native", strings.Join(native, " ")),
 		spacenet.WithEnv("bcn_db", dbEnabled),
 		spacenet.WithEnv("bcn_supervisor", supervisor),
 		spacenet.WithEnv("bcn_log_level", logLevel(cfg.logger)),
@@ -275,7 +277,7 @@ func New(opts ...Option) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Node{sn: sn, hasSupervisor: supervisor == "on"}, nil
+	return &Node{sn: sn, native: native, hasSupervisor: supervisor == "on"}, nil
 }
 
 // logLevel is the lowest level logger records, named as bcn.log names levels; Lua
@@ -343,12 +345,59 @@ func encodeAgentValues(r ipc.Request) ipc.Request {
 	return r
 }
 
-// Run starts the node and blocks until ctx is done.
+// ErrNodeStopped is wrapped by the error Run returns when the node stops on its own
+// because a required core service failed to start.
+var ErrNodeStopped = errors.New("bcn: node stopped")
+
+// Run starts the node and blocks until ctx is done or a core service fails to start.
 func (n *Node) Run(ctx context.Context) error {
 	if err := n.sn.Start(); err != nil {
-		return err
+		n.aborted.Store(true)
+		n.sn.Abort()
+		return fmt.Errorf("%w: %w", ErrNodeStopped, err)
+	}
+	waitCh := make(chan error, 1)
+	go func() { waitCh <- n.sn.Wait(ctx) }()
+	for n.sn.Runtime().Handles().FindName("boot") == 0 {
+		select {
+		case err := <-waitCh:
+			if err == nil && ctx.Err() == nil && !n.closing.Load() {
+				n.aborted.Store(true)
+				if reason, ok := n.sn.GetEnv("bcn_fatal"); ok && reason != "" {
+					return fmt.Errorf("%w: %s", ErrNodeStopped, reason)
+				}
+				return ErrNodeStopped
+			}
+			return nil
+		case <-time.After(time.Millisecond):
+		}
+		if n.closing.Load() || ctx.Err() != nil {
+			return nil
+		}
+	}
+	for _, name := range n.native {
+		if _, err := n.sn.Launch(name, ""); err != nil {
+			n.aborted.Store(true)
+			n.sn.Abort()
+			component := strings.TrimPrefix(name, "bcn_")
+			if strings.HasPrefix(err.Error(), component+":") {
+				return fmt.Errorf("%w: %w", ErrNodeStopped, err)
+			}
+			return fmt.Errorf("%w: %s: %w", ErrNodeStopped, component, err)
+		}
+	}
+	if n.closing.Load() || ctx.Err() != nil {
+		return nil
 	}
 	n.started.Store(true)
+	if _, err := n.sn.Call(ctx, ".boot", "boot"); err != nil {
+		if n.closing.Load() || ctx.Err() != nil {
+			return nil
+		}
+		n.aborted.Store(true)
+		n.sn.Abort()
+		return fmt.Errorf("%w: bcn: %w", ErrNodeStopped, err)
+	}
 	if n.hasSupervisor {
 		type queuedNotice struct {
 			key  string
@@ -368,7 +417,13 @@ func (n *Node) Run(ctx context.Context) error {
 			n.pushNotice(p.key, p.text, p.seq)
 		}
 	}
-	<-ctx.Done()
+	if err := <-waitCh; err == nil && ctx.Err() == nil && !n.closing.Load() {
+		n.aborted.Store(true)
+		if reason, ok := n.sn.GetEnv("bcn_fatal"); ok && reason != "" {
+			return fmt.Errorf("%w: %s", ErrNodeStopped, reason)
+		}
+		return ErrNodeStopped
+	}
 	return nil
 }
 
@@ -435,11 +490,12 @@ func (n *Node) Apply(ctx context.Context, plugins ...Plugin) error {
 // Any graceful-quit, audit-flush, or runtime-close error is returned.
 func (n *Node) Close() error {
 	n.closeOnce.Do(func() {
+		n.closing.Store(true)
 		n.noticeMu.Lock()
 		n.noticeReady = false
 		n.noticeMu.Unlock()
 		var errs []error
-		if n.started.Load() {
+		if n.started.Load() && !n.aborted.Load() {
 			quitCtx, cancelQuit := context.WithTimeout(context.Background(), shutdownTimeout)
 			if _, err := n.sn.Call(quitCtx, ".bcn", "quit"); err != nil {
 				if errors.Is(err, context.DeadlineExceeded) {

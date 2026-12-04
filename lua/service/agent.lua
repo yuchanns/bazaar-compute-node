@@ -245,14 +245,20 @@ bcn.start({
 			reconcile_attachments(values.workspace)
 			channels_started = true
 		end
-		agent:apply(values.channel or {})
-		runtimes:apply(values.harness or {}, function()
+		local function recover_unread()
 			bcn.fork(function()
 				actor_loop:recover()
 			end)
-		end, function(runtime)
+		end
+		local failures = agent:apply(values.channel or {}, recover_unread)
+		if agent.stopped then
+			return failures
+		end
+		local harness_failures = runtimes:apply(values.harness or {}, recover_unread, function(runtime)
 			actor_loop:retire_runtime(runtime)
 		end)
+		table.move(harness_failures, 1, #harness_failures, #failures + 1, failures)
+		return failures
 	end,
 	-- messages_request handles bcc message/inbox/thread commands routed via .supervisor
 	messages_request = function(payload)

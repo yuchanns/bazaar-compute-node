@@ -40,4 +40,19 @@ function provider.options(cfg)
 	return out
 end
 
+local RETRY_FIRST_MS <const> = 1000
+local RETRY_RESET_MS <const> = 60000
+
+-- retry_delay doubles from 1s and resets to 1s instead of exceeding 60s.
+function provider.retry_delay(delay)
+	if delay == nil then
+		return RETRY_FIRST_MS
+	end
+	local next_delay = delay * 2
+	if next_delay > RETRY_RESET_MS then
+		return RETRY_FIRST_MS
+	end
+	return next_delay
+end
+
 return provider

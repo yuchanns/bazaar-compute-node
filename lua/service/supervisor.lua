@@ -13,10 +13,87 @@ local stopped = false
 local ready = false
 local db_enabled = bcn.getenv("bcn_db") == "on"
 
-local function apply(list, json_by_id)
+local changes = bcn.queue("configuration")
+local agent_retries = {}
+
+local function cancel_agent_retry(id)
+	local slot = agent_retries[id]
+	if slot ~= nil then
+		agent_retries[id] = nil
+		if slot.timer ~= nil then
+			slot.timer()
+		end
+	end
+end
+
+local function apply_agent(id, agent, agent_json)
+	local running = agents[id]
+	local is_new = not running
+	if is_new then
+		running = {
+			address = bcn.newservice("agent", id),
+			config = agent,
+			json = agent_json,
+		}
+		for k, text in pairs(host_notices) do
+			pcall(bcn.send, running.address, "set_notice", k, text, host_notice_seqs[k] or 0)
+		end
+	end
+	-- an agent applies provider priority changes in place without restarting
+	local ok, providers = pcall(bcn.call, running.address, "configure", agent)
+	if not ok then
+		if is_new then
+			pcall(bcn.call, running.address, "quit")
+		end
+		error(providers, 0)
+	end
+	running.config = agent
+	running.json = agent_json
+	if is_new then
+		agents[id] = running
+		if reminder_addr ~= nil then
+			pcall(bcn.send, reminder_addr, "agent_ready", id)
+		end
+	end
+	return providers
+end
+
+local function retry_agent(id, name, config, agent_json, err)
+	if stopped then
+		return
+	end
+	local slot = agent_retries[id] or {}
+	if slot.timer ~= nil then
+		slot.timer()
+	end
+	slot.delay = provider.retry_delay(slot.delay)
+	slot.config, slot.json = config, agent_json
+	agent_retries[id] = slot
+	bcn.log.error("supervisor could not apply agent %s, retrying in %dms: %s", name, slot.delay, tostring(err))
+	slot.timer = bcn.timeout(slot.delay, function()
+		changes(function()
+			if stopped or agent_retries[id] ~= slot then
+				return
+			end
+			local ok, failure = pcall(apply_agent, id, slot.config, slot.json)
+			if ok then
+				agent_retries[id] = nil
+			else
+				retry_agent(id, slot.config.name or id, slot.config, slot.json, failure)
+			end
+		end)
+	end)
+end
+
+local function apply(list, json_by_id, target_id)
 	local wanted = {}
 	for _, agent in ipairs(list) do
 		wanted[agent.id] = agent
+	end
+	for id in pairs(agent_retries) do
+		if not wanted[id] then
+			cancel_agent_retry(id)
+		end
 	end
 	for id, running in pairs(agents) do
 		if not wanted[id] then
@@ -24,49 +101,46 @@ local function apply(list, json_by_id)
 			pcall(bcn.call, running.address, "quit")
 		end
 	end
+	local failures = {}
 	for id, agent in pairs(wanted) do
 		local running = agents[id]
-		local is_new = not running
-		local agent_json = json_by_id and json_by_id[id] or nil
-		if is_new then
-			running = {
-				address = bcn.newservice("agent", id),
-				config = agent,
-				json = agent_json,
-			}
-			for k, text in pairs(host_notices) do
-				pcall(bcn.send, running.address, "set_notice", k, text, host_notice_seqs[k] or 0)
+		local pending = agent_retries[id]
+		local unchanged = id ~= target_id and (
+			(pending ~= nil and provider.same(pending.config, agent))
+			or (pending == nil and running ~= nil and provider.same(running.config, agent))
+		)
+		if not unchanged then
+			if pending ~= nil then
+				cancel_agent_retry(id)
 			end
-		end
-		-- an agent applies provider priority changes in place without restarting
-		local ok, err = pcall(bcn.call, running.address, "configure", agent)
-		if not ok then
-			if is_new then
-				pcall(bcn.call, running.address, "quit")
-			end
-			error(err, 0)
-		end
-		running.config = agent
-		running.json = agent_json
-		if is_new then
-			agents[id] = running
-			if reminder_addr ~= nil then
-				pcall(bcn.send, reminder_addr, "agent_ready", id)
+			local name = agent.name or id
+			local agent_json = json_by_id and json_by_id[id] or nil
+			local ok, result = pcall(apply_agent, id, agent, agent_json)
+			if ok then
+				cancel_agent_retry(id)
+				for _, failure in ipairs(result) do
+					failures[#failures + 1] = name .. ": " .. tostring(failure)
+				end
+			else
+				failures[#failures + 1] = name .. ": " .. tostring(result)
+				retry_agent(id, name, agent, agent_json, result)
 			end
 		end
 	end
+	return failures
 end
-
-local changes = bcn.queue("configuration")
 
 local function queued_update(...)
 	if stopped then
 		bcn.error("NODE_STOPPING", "node is stopping")
 	end
 	local agent, list, agent_json, list_json = bcn.native(".config", "update", ...)
-	local ok, err = pcall(apply, list, list_json)
+	local ok, failures = pcall(apply, list, list_json, type(agent) == "table" and agent.id or nil)
 	if not ok then
-		bcn.error("CONFIG_APPLY_FAILED", "configuration saved but not applied: " .. tostring(err))
+		bcn.error("CONFIG_APPLY_FAILED", "configuration saved but not applied: " .. tostring(failures))
+	end
+	if #failures > 0 then
+		bcn.error("CONFIG_APPLY_FAILED", "configuration saved but not applied: " .. table.concat(failures, "; "))
 	end
 	return agent_json or bcn.json.encode(agent)
 end
@@ -443,6 +517,9 @@ bcn.quit = function()
 	changes(function()
 		stopped = true
 		ready = false
+		for id in pairs(agent_retries) do
+			cancel_agent_retry(id)
+		end
 		stop_starlink()
 		if reminder_addr ~= nil then
 			local addr = reminder_addr
