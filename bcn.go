@@ -44,16 +44,17 @@ var luaFS embed.FS
 type Option func(*config)
 
 type config struct {
-	logger     *slog.Logger
-	resolver   Resolver
-	dialect    Dialect
-	background func(job string) []map[string]string
-	source     ConfigSource
-	home       string
-	language   string
-	modules    map[string]moelua.GoFunc
-	plugins    []Plugin
-	remotes    map[string]Remote
+	logger      *slog.Logger
+	resolver    Resolver
+	dialect     Dialect
+	tablePrefix string
+	background  func(job string) []map[string]string
+	source      ConfigSource
+	home        string
+	language    string
+	modules     map[string]moelua.GoFunc
+	plugins     []Plugin
+	remotes     map[string]Remote
 }
 
 // ConfigSource is where the node's configuration lives; the embedder decides.
@@ -88,6 +89,14 @@ type Dialect = db.Dialect
 // embedder's job; the node expects the standard BCN table schema.
 func WithDatabase(resolver Resolver, dialect Dialect) Option {
 	return func(c *config) { c.resolver, c.dialect = resolver, dialect }
+}
+
+// WithTablePrefix prefixes every Core storage table name with prefix (for example,
+// "app_" maps "messages" to "app_messages"). An empty prefix keeps the default table
+// names. A non-empty prefix must match ^[A-Za-z_][A-Za-z0-9_]*$. Creating tables with
+// the matching prefix remains the embedder's responsibility.
+func WithTablePrefix(prefix string) Option {
+	return func(c *config) { c.tablePrefix = prefix }
 }
 
 // WithLogger sends service logs and audit events to logger; slog.Default() otherwise.
@@ -203,6 +212,7 @@ type Node struct {
 	sn            *spacenet.Node
 	native        []string
 	hasSupervisor bool
+	directCall    atomic.Pointer[func(context.Context, Request) (any, error)]
 	noticeMu      sync.Mutex
 	noticeReady   bool
 	noticeSeq     int64
@@ -220,6 +230,10 @@ func New(opts ...Option) (*Node, error) {
 	for _, opt := range opts {
 		opt(&cfg)
 	}
+	tables, err := db.NewTables(cfg.tablePrefix)
+	if err != nil {
+		return nil, err
+	}
 	contribs, native := services(cfg.logger, cfg.background)
 	home := strings.TrimSpace(cfg.home)
 	if home == "" {
@@ -235,7 +249,11 @@ func New(opts ...Option) (*Node, error) {
 	native = append(native, plugin.ServiceName, hostio.ServiceName, bcc.ServiceName)
 	dbEnabled := "off"
 	if cfg.resolver != nil {
-		ops := slices.Concat(messages.Ops, reminders.Ops, conversation.Ops(workspaces))
+		ops := slices.Concat(
+			messages.OpsWithTables(tables),
+			reminders.OpsWithTables(tables),
+			conversation.OpsWithTables(workspaces, tables),
+		)
 		contribs = append(contribs, db.Contrib(cfg.resolver, cfg.dialect, ops))
 		native = append(native, db.ServiceName)
 		dbEnabled = "on"
@@ -257,6 +275,7 @@ func New(opts ...Option) (*Node, error) {
 		native, supervisor = append(native, nodeconfig.ServiceName), "on"
 	}
 	contribs = append(contribs, plugin.Contrib(cfg.plugins, cfg.language, cfg.modules))
+	node := &Node{native: native, hasSupervisor: supervisor == "on"}
 	ipcOpts := []ipc.ServerOption{
 		ipc.WithHTTP(func(invoke ipc.Invoke) http.Handler { return bcc.HTTPHandler(bcc.Invoker(invoke), Version) }),
 		ipc.WithInternalRemote("bcc", func(invoke ipc.Invoke) ipc.Handler {
@@ -264,9 +283,13 @@ func New(opts ...Option) (*Node, error) {
 				return bcc.HandleRemote(ctx, r.Method, r.Args, bcc.Invoker(invoke), Version)
 			}
 		}),
+		ipc.WithDirectCall(func(fn func(context.Context, Request) (any, error)) {
+			node.directCall.Store(&fn)
+		}),
 	}
 	contribs = append(contribs, ipc.Contrib(endpoint, route, cfg.remotes, ipcOpts...))
 	native = append(native, ipc.ServiceName)
+	node.native = native
 	sn, err := spacenet.New(
 		spacenet.WithContrib(contribs...),
 		spacenet.WithEnv("bcn_db", dbEnabled),
@@ -277,7 +300,8 @@ func New(opts ...Option) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Node{sn: sn, native: native, hasSupervisor: supervisor == "on"}, nil
+	node.sn = sn
+	return node, nil
 }
 
 // logLevel is the lowest level logger records, named as bcn.log names levels; Lua
@@ -473,6 +497,27 @@ func (n *Node) pushNotice(key, text string, seq int64) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_, _ = n.sn.Call(ctx, ".supervisor", "set_notice", key, text, seq)
+}
+
+// Call invokes a remote service request directly in-process against the running node,
+// using the same routing and WithRemote handlers as IPC requests without traversing
+// the socket transport.
+func (n *Node) Call(ctx context.Context, r Request) (any, error) {
+	if n == nil || !n.started.Load() || n.closing.Load() || n.aborted.Load() {
+		return nil, errors.New("bcn: the node is not running")
+	}
+	fn := n.directCall.Load()
+	if fn == nil {
+		return nil, errors.New("bcn: the node is not running")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	val, err := (*fn)(ctx, r)
+	if errors.Is(err, ipc.ErrUnavailable) {
+		return nil, errors.New("bcn: the node is not running")
+	}
+	return val, err
 }
 
 // Apply replaces the node's plugins with plugins: instances of a plugin that is gone

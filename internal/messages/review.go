@@ -45,7 +45,7 @@ func (s *Store) ReviewContact(thread actor.Thread, decision string, nowMs int64)
 // GetSetting reads one of the agent's settings, such as review.reply.
 func (s *Store) GetSetting(key string) (*string, error) {
 	var value string
-	err := s.row(`SELECT value FROM settings WHERE agent_id = ? AND settings.key = ?`, s.agent, key).Scan(&value)
+	err := s.row(`SELECT value FROM `+s.t.Settings+` WHERE agent_id = ? AND `+s.t.Settings+`.key = ?`, s.agent, key).Scan(&value)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -59,10 +59,10 @@ func (s *Store) SetSetting(key, value string, nowMs int64) error {
 		return err
 	}
 	if existing != nil {
-		return s.exec(`UPDATE settings SET value = ?, updated_at_ms = ?
-			WHERE agent_id = ? AND settings.key = ?`, value, nowMs, s.agent, key)
+		return s.exec(`UPDATE `+s.t.Settings+` SET value = ?, updated_at_ms = ?
+			WHERE agent_id = ? AND `+s.t.Settings+`.key = ?`, value, nowMs, s.agent, key)
 	}
 	// the column list is omitted because "key" is reserved in MySQL; the settings
 	// columns are agent_id, key, value, updated_at_ms in that order
-	return s.exec(`INSERT INTO settings VALUES (?, ?, ?, ?)`, s.agent, key, value, nowMs)
+	return s.exec(`INSERT INTO `+s.t.Settings+` VALUES (?, ?, ?, ?)`, s.agent, key, value, nowMs)
 }

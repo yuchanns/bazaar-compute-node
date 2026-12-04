@@ -16,13 +16,20 @@ type Store struct {
 	ctx   context.Context
 	q     db.Querier
 	d     db.Dialect
+	t     db.Tables
 	agent actor.Agent
 	name  string
 }
 
-// NewStore scopes q to agent, whose outbound messages are sent as name.
+// NewStore scopes q to agent, whose outbound messages are sent as name, using default
+// Core table names.
 func NewStore(ctx context.Context, q db.Querier, d db.Dialect, agent actor.Agent, name string) *Store {
-	return &Store{ctx: ctx, q: q, d: d, agent: agent, name: name}
+	return NewStoreWithTables(ctx, q, d, db.DefaultTables(), agent, name)
+}
+
+// NewStoreWithTables scopes q to agent using tables.
+func NewStoreWithTables(ctx context.Context, q db.Querier, d db.Dialect, tables db.Tables, agent actor.Agent, name string) *Store {
+	return &Store{ctx: ctx, q: q, d: d, t: tables.Normalize(), agent: agent, name: name}
 }
 
 func (s *Store) query(query string, args ...any) (*sql.Rows, error) {
@@ -87,14 +94,14 @@ func eqNullable(column string, value *string) (string, []any) {
 
 func (s *Store) FindChannelSession(channel string, identity *string, providerThreadID string) (ChannelSession, bool, error) {
 	cond, args := eqNullable("channel_identity", identity)
-	rows, err := s.query(`SELECT `+channelSessionColumns+` FROM channel_sessions
+	rows, err := s.query(`SELECT `+channelSessionColumns+` FROM `+s.t.ChannelSessions+`
 		WHERE agent_id = ? AND channel = ? AND `+cond+` AND provider_thread_id = ?`,
 		append(append([]any{s.agent, channel}, args...), providerThreadID)...)
 	return one(rows, err, scanSession, "channel provider identity")
 }
 
 func (s *Store) ListChannelSessionsWithoutIdentity(channel string) ([]ChannelSession, error) {
-	rows, err := s.query(`SELECT `+channelSessionColumns+` FROM channel_sessions
+	rows, err := s.query(`SELECT `+channelSessionColumns+` FROM `+s.t.ChannelSessions+`
 		WHERE agent_id = ? AND channel = ? AND channel_identity IS NULL ORDER BY created_at_ms, id`, s.agent, channel)
 	return all(rows, err, scanSession)
 }
@@ -106,27 +113,27 @@ func (s *Store) BackfillChannelIdentity(channelSessionID, identity, providerThre
 	if err != nil || !ok || session.ChannelIdentity != nil {
 		return err
 	}
-	if err := s.exec(`UPDATE channel_sessions SET channel_identity = ?, provider_thread_id = ?
+	if err := s.exec(`UPDATE `+s.t.ChannelSessions+` SET channel_identity = ?, provider_thread_id = ?
 		WHERE agent_id = ? AND id = ?`, identity, providerThreadID, s.agent, channelSessionID); err != nil {
 		return err
 	}
-	return s.exec(`UPDATE messages SET provider_thread_id = ?
+	return s.exec(`UPDATE `+s.t.Messages+` SET provider_thread_id = ?
 		WHERE agent_id = ? AND channel_session_id = ? AND provider_thread_id = ?`,
 		providerThreadID, s.agent, channelSessionID, session.ProviderThreadID)
 }
 
 func (s *Store) GetChannelSession(id string) (ChannelSession, bool, error) {
-	rows, err := s.query(`SELECT `+channelSessionColumns+` FROM channel_sessions WHERE agent_id = ? AND id = ?`, s.agent, id)
+	rows, err := s.query(`SELECT `+channelSessionColumns+` FROM `+s.t.ChannelSessions+` WHERE agent_id = ? AND id = ?`, s.agent, id)
 	return one(rows, err, scanSession, "")
 }
 
 func (s *Store) GetThread(id actor.Thread) (Thread, bool, error) {
-	rows, err := s.query(`SELECT `+threadColumns+` FROM threads WHERE agent_id = ? AND id = ?`, s.agent, id)
+	rows, err := s.query(`SELECT `+threadColumns+` FROM `+s.t.Threads+` WHERE agent_id = ? AND id = ?`, s.agent, id)
 	return one(rows, err, scanThreadRow, "")
 }
 
 func (s *Store) FindThread(channelSessionID string) (Thread, bool, error) {
-	rows, err := s.query(`SELECT `+threadColumns+` FROM threads WHERE agent_id = ? AND channel_session_id = ?`, s.agent, channelSessionID)
+	rows, err := s.query(`SELECT `+threadColumns+` FROM `+s.t.Threads+` WHERE agent_id = ? AND channel_session_id = ?`, s.agent, channelSessionID)
 	return one(rows, err, scanThreadRow, "channel-to-thread binding")
 }
 
@@ -134,7 +141,7 @@ func (s *Store) GetConsumerCursor(thread actor.Thread) (ConsumerCursor, bool, er
 	if _, ok, err := s.GetThread(thread); err != nil || !ok {
 		return ConsumerCursor{}, false, err
 	}
-	rows, err := s.query(`SELECT `+cursorColumns+` FROM consumer_cursors WHERE thread_id = ?`, thread)
+	rows, err := s.query(`SELECT `+cursorColumns+` FROM `+s.t.ConsumerCursors+` WHERE thread_id = ?`, thread)
 	return one(rows, err, scanCursor, "")
 }
 
@@ -166,10 +173,10 @@ func (s *Store) SaveConsumerCursor(c ConsumerCursor) error {
 		case behind(c.LastReadAtMs, existing.LastReadAtMs):
 			return errorf("last_read_at_ms cannot move backwards")
 		}
-		return s.exec(`UPDATE consumer_cursors SET delivered_through_seq = ?, last_check_at_ms = ?, last_read_at_ms = ?,
+		return s.exec(`UPDATE `+s.t.ConsumerCursors+` SET delivered_through_seq = ?, last_check_at_ms = ?, last_read_at_ms = ?,
 			updated_at_ms = ? WHERE thread_id = ?`, c.DeliveredThroughSeq, c.LastCheckAtMs, c.LastReadAtMs, c.UpdatedAtMs, c.ThreadID)
 	}
-	return s.exec(`INSERT INTO consumer_cursors (thread_id, delivered_through_seq, last_check_at_ms, last_read_at_ms, updated_at_ms)
+	return s.exec(`INSERT INTO `+s.t.ConsumerCursors+` (thread_id, delivered_through_seq, last_check_at_ms, last_read_at_ms, updated_at_ms)
 		VALUES (?, ?, ?, ?, ?)`, c.ThreadID, c.DeliveredThroughSeq, c.LastCheckAtMs, c.LastReadAtMs, c.UpdatedAtMs)
 }
 
@@ -192,7 +199,7 @@ func (s *Store) SaveChannelSession(c ChannelSession) error {
 		} else if found {
 			return errorf("channel provider identity is already bound to %s", dup.ID)
 		}
-		return s.exec(`INSERT INTO channel_sessions (agent_id, id, channel, channel_identity, provider_thread_id, target_kind,
+		return s.exec(`INSERT INTO `+s.t.ChannelSessions+` (agent_id, id, channel, channel_identity, provider_thread_id, target_kind,
 			following, review, provider_identity_ref_json, target_display_name, target_handle, target_handle_key,
 			created_at_ms, updated_at_ms, last_inbound_at_ms, last_outbound_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			s.agent, c.ID, c.Channel, c.ChannelIdentity, c.ProviderThreadID, c.TargetKind, boolInt(c.Following), c.Review,
@@ -206,7 +213,7 @@ func (s *Store) SaveChannelSession(c ChannelSession) error {
 	if c.UpdatedAtMs < existing.UpdatedAtMs {
 		return errorf("session updated_at_ms cannot move backwards")
 	}
-	return s.exec(`UPDATE channel_sessions SET target_kind = ?, following = ?, review = ?, updated_at_ms = ?,
+	return s.exec(`UPDATE `+s.t.ChannelSessions+` SET target_kind = ?, following = ?, review = ?, updated_at_ms = ?,
 		last_inbound_at_ms = ?, last_outbound_at_ms = ?, provider_identity_ref_json = ?, target_display_name = ?,
 		target_handle = ?, target_handle_key = ? WHERE id = ?`,
 		c.TargetKind, boolInt(c.Following), c.Review, c.UpdatedAtMs, c.LastInboundAtMs, c.LastOutboundAtMs,
@@ -240,7 +247,7 @@ func (s *Store) SaveThread(t Thread) error {
 		} else if found {
 			return errorf("channel session is already bound to %s", dup.ID)
 		}
-		return s.exec(`INSERT INTO threads (agent_id, id, channel_session_id, workspace_id, created_at_ms, updated_at_ms,
+		return s.exec(`INSERT INTO `+s.t.Threads+` (agent_id, id, channel_session_id, workspace_id, created_at_ms, updated_at_ms,
 			last_activity_at_ms, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 			s.agent, t.ID, t.ChannelSessionID, t.WorkspaceID, t.CreatedAtMs, t.UpdatedAtMs, t.LastActivityAtMs, encodedMeta)
 	}
@@ -250,7 +257,7 @@ func (s *Store) SaveThread(t Thread) error {
 	if t.UpdatedAtMs < existing.UpdatedAtMs {
 		return errorf("session updated_at_ms cannot move backwards")
 	}
-	return s.exec(`UPDATE threads SET updated_at_ms = ?, last_activity_at_ms = ?, metadata_json = ? WHERE id = ?`,
+	return s.exec(`UPDATE `+s.t.Threads+` SET updated_at_ms = ?, last_activity_at_ms = ?, metadata_json = ? WHERE id = ?`,
 		t.UpdatedAtMs, t.LastActivityAtMs, encodedMeta, t.ID)
 }
 
@@ -304,20 +311,20 @@ func (f filter) where(agent actor.Agent, alias string) (string, []any) {
 func (s *Store) LatestSeq(thread actor.Thread, direction string, states []string) (int64, error) {
 	where, args := filter{thread: &thread, direction: direction, deliveryStates: states}.where(s.agent, "")
 	var seq int64
-	err := s.row(`SELECT COALESCE(MAX(seq), 0) FROM messages WHERE `+where, args...).Scan(&seq)
+	err := s.row(`SELECT COALESCE(MAX(seq), 0) FROM `+s.t.Messages+` WHERE `+where, args...).Scan(&seq)
 	return seq, err
 }
 
 func (s *Store) countMessages(f filter) (int64, error) {
 	where, args := f.where(s.agent, "")
 	var n int64
-	err := s.row(`SELECT COUNT(*) FROM messages WHERE `+where, args...).Scan(&n)
+	err := s.row(`SELECT COUNT(*) FROM `+s.t.Messages+` WHERE `+where, args...).Scan(&n)
 	return n, err
 }
 
 // ListThreadIDs lists the approved threads, or just thread when it is approved.
 func (s *Store) ListThreadIDs(thread *actor.Thread) ([]actor.Thread, error) {
-	query := `SELECT thread.id FROM threads AS thread JOIN channel_sessions AS channel
+	query := `SELECT thread.id FROM ` + s.t.Threads + ` AS thread JOIN ` + s.t.ChannelSessions + ` AS channel
 		ON channel.agent_id = ? AND channel.id = thread.channel_session_id
 		WHERE thread.agent_id = ? AND channel.review = 'approved'`
 	args := []any{s.agent, s.agent}
@@ -358,7 +365,7 @@ func (s *Store) attachInbound(msgs []Message) error {
 	}
 	marks := strings.TrimSuffix(strings.Repeat("?, ", len(ids)), ", ")
 	rows, err := s.query(`SELECT attachment_id, message_id, name, kind, state, media_type, relative_path, size_bytes, error
-		FROM inbound_attachments WHERE message_id IN (`+marks+`) ORDER BY message_id, ordinal`, ids...)
+		FROM `+s.t.InboundAttachments+` WHERE message_id IN (`+marks+`) ORDER BY message_id, ordinal`, ids...)
 	if err != nil {
 		return err
 	}
@@ -402,7 +409,7 @@ func (s *Store) ListMessages(f filter, o listOptions) ([]Message, error) {
 	var offset int64
 	if o.around != "" {
 		var anchor int64
-		err := s.row(`SELECT seq FROM messages WHERE `+where+` AND message_id = ?`, append(args, o.around)...).Scan(&anchor)
+		err := s.row(`SELECT seq FROM `+s.t.Messages+` WHERE `+where+` AND message_id = ?`, append(args, o.around)...).Scan(&anchor)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, codedf("INVALID_COMMAND", "message not found in requested history: %s", o.around)
 		}
@@ -414,7 +421,7 @@ func (s *Store) ListMessages(f filter, o listOptions) ([]Message, error) {
 			return nil, err
 		}
 		var position int64
-		if err := s.row(`SELECT COUNT(*) FROM messages WHERE `+where+` AND seq <= ?`, append(args, anchor)...).Scan(&position); err != nil {
+		if err := s.row(`SELECT COUNT(*) FROM `+s.t.Messages+` WHERE `+where+` AND seq <= ?`, append(args, anchor)...).Scan(&position); err != nil {
 			return nil, err
 		}
 		start := min(max(position-o.limit/2, 1), max(total-o.limit+1, 1))
@@ -424,7 +431,7 @@ func (s *Store) ListMessages(f filter, o listOptions) ([]Message, error) {
 	if o.latest && o.around == "" {
 		order = "DESC"
 	}
-	msgs, err := s.messagesFromRows(s.query(`SELECT `+messageColumns+` FROM messages WHERE `+where+
+	msgs, err := s.messagesFromRows(s.query(`SELECT `+messageColumns+` FROM `+s.t.Messages+` WHERE `+where+
 		` ORDER BY seq `+order+` LIMIT ? OFFSET ?`, append(args, o.limit, offset)...))
 	if err != nil {
 		return nil, err
@@ -439,12 +446,12 @@ func (s *Store) ListMessages(f filter, o listOptions) ([]Message, error) {
 
 func (s *Store) GetMessage(id, direction string) (Message, bool, error) {
 	where, args := filter{direction: direction}.where(s.agent, "")
-	return s.oneMessage(`SELECT `+messageColumns+` FROM messages WHERE `+where+` AND message_id = ?`, append(args, id)...)
+	return s.oneMessage(`SELECT `+messageColumns+` FROM `+s.t.Messages+` WHERE `+where+` AND message_id = ?`, append(args, id)...)
 }
 
 func (s *Store) ResolveMessage(thread *actor.Thread, id, direction string, states []string) (Message, bool, error) {
 	where, args := filter{thread: thread, direction: direction, deliveryStates: states}.where(s.agent, "")
-	return s.oneMessage(`SELECT `+messageColumns+` FROM messages WHERE `+where+` AND message_id = ?`, append(args, id)...)
+	return s.oneMessage(`SELECT `+messageColumns+` FROM `+s.t.Messages+` WHERE `+where+` AND message_id = ?`, append(args, id)...)
 }
 
 func (s *Store) FindMessage(channel, providerThreadID, providerMessageID string, editVersion *string, direction string) (Message, bool, error) {
@@ -453,7 +460,7 @@ func (s *Store) FindMessage(channel, providerThreadID, providerMessageID string,
 	if editVersion != nil {
 		version = *editVersion
 	}
-	msgs, err := s.messagesFromRows(s.query(`SELECT `+messageColumns+` FROM messages WHERE `+where+
+	msgs, err := s.messagesFromRows(s.query(`SELECT `+messageColumns+` FROM `+s.t.Messages+` WHERE `+where+
 		` AND channel = ? AND provider_thread_id = ? AND provider_message_id = ? AND edit_version = ? ORDER BY seq`,
 		append(args, channel, providerThreadID, providerMessageID, version)...))
 	if err != nil || len(msgs) == 0 {
@@ -474,7 +481,7 @@ func (s *Store) HasInbound(thread actor.Thread, target string) (bool, error) {
 // HasRuntimeAttempt reports whether turnID was already recorded in runtime_attempts.
 func (s *Store) HasRuntimeAttempt(turnID string) (bool, error) {
 	var found int
-	err := s.row(`SELECT 1 FROM runtime_attempts WHERE turn_id = ? LIMIT 1`, turnID).Scan(&found)
+	err := s.row(`SELECT 1 FROM `+s.t.RuntimeAttempts+` WHERE turn_id = ? LIMIT 1`, turnID).Scan(&found)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -486,7 +493,7 @@ func (s *Store) HasRuntimeAttempt(turnID string) (bool, error) {
 
 // RecordRuntimeAttempt persists one turn attempt in runtime_attempts for this agent.
 func (s *Store) RecordRuntimeAttempt(turnID, sessionID, clientUserMessageID string, startedAtMs int64) error {
-	return s.exec(`INSERT INTO runtime_attempts (turn_id, session_id, client_user_message_id, started_at_ms, agent_id)
+	return s.exec(`INSERT INTO `+s.t.RuntimeAttempts+` (turn_id, session_id, client_user_message_id, started_at_ms, agent_id)
 		VALUES (?, ?, ?, ?, ?)`, turnID, sessionID, clientUserMessageID, startedAtMs, s.agent)
 }
 

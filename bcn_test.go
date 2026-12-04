@@ -3,6 +3,7 @@ package bcn
 import (
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -387,5 +388,230 @@ kind = "codex"
 	out, errOut, code := runShim(t, wantWS, sessEnv, "", "message", "check")
 	if code != 0 || errOut != "" || !strings.Contains(out, "hello default home") {
 		t.Fatalf("bcc message check via default home failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+}
+
+func TestWithTablePrefixValidation(t *testing.T) {
+	if _, err := New(WithHome(testHome(t)), WithTablePrefix("bad-prefix")); err == nil {
+		t.Fatal("expected invalid table prefix to fail New")
+	}
+	if _, err := New(WithHome(testHome(t)), WithTablePrefix("123_")); err == nil {
+		t.Fatal("expected digit-leading table prefix to fail New")
+	}
+}
+
+func TestNodeCallCustomAgentIDAndTablePrefixEndToEnd(t *testing.T) {
+	const prefix = "app_"
+	storeDB, dialect := dbtest.OpenWithPrefix(t, dbtest.Schemas{
+		SQLite:   v03SQLite,
+		Postgres: v03Postgres,
+		MySQL:    v03MySQL,
+	}, prefix)
+	if _, err := storeDB.Exec(`SELECT 1 FROM messages LIMIT 1`); err == nil {
+		t.Fatal("expected unprefixed messages table to be absent")
+	}
+
+	home := testHome(t)
+	ch := newBCCTestChannel("bot-pref")
+	h := newTestHarness()
+	node, err := New(
+		WithHome(home),
+		WithConfigSource(&memory{}),
+		WithDatabase(&flakyResolver{db: storeDB}, dialect),
+		WithTablePrefix(prefix),
+		WithPlugin(ch.plugin("telegram")),
+		WithPlugin(h.plugin("codex")),
+		WithRemote("echo", func(_ context.Context, r Request) (any, error) {
+			if r.Method == "fail" {
+				return nil, &RemoteError{Type: "CustomError", Message: "boom"}
+			}
+			return map[string]any{"method": r.Method, "args": r.Args}, nil
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Node.Call before Run fails cleanly without panicking.
+	if _, err := node.Call(t.Context(), Request{Service: "echo", Method: "ping"}); err == nil {
+		t.Fatal("Node.Call before Run succeeded, want error")
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() { _ = node.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		_ = node.Close()
+	})
+
+	// Wait until supervisor is up using Node.Call (in-process, not bcn.sock).
+	waitFor(t, func() bool {
+		_, err := node.Call(t.Context(), Request{Service: "agent-configuration", Method: "list"})
+		return err == nil
+	})
+
+	// 1. WithRemote handler and RemoteError work through Node.Call in-process.
+	echoVal, err := node.Call(t.Context(), Request{Service: "echo", Method: "hi", Args: []any{"world"}})
+	if err != nil {
+		t.Fatalf("Node.Call echo: %v", err)
+	}
+	if m, ok := echoVal.(map[string]any); !ok || m["method"] != "hi" {
+		t.Fatalf("Node.Call echo = %#v", echoVal)
+	}
+	if _, err := node.Call(t.Context(), Request{Service: "echo", Method: "fail"}); err == nil {
+		t.Fatal("Node.Call echo fail succeeded")
+	} else {
+		var re *RemoteError
+		if !errors.As(err, &re) || re.Type != "CustomError" || re.Message != "boom" {
+			t.Fatalf("Node.Call RemoteError = %T %v", err, err)
+		}
+	}
+
+	// 2. Omitting ID still auto-generates a UUIDv7, while custom AgentID is preserved
+	//    and duplicate/invalid IDs fail. Test auto-ID first and remove it before adding
+	//    customID so the test channel's single active peer belongs to customID.
+	autoAdded, err := node.Call(t.Context(), Request{
+		Service: "agent-configuration",
+		Method:  "add",
+		Args: []any{map[string]any{
+			"name":    "AutoIDAgent",
+			"mode":    "session",
+			"channel": []any{map[string]any{"kind": "telegram"}},
+			"harness": []any{map[string]any{"kind": "codex"}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Node.Call add auto id: %v", err)
+	}
+	autoID, _ := autoAdded.(map[string]any)["id"].(string)
+	if _, err := uuid.Parse(autoID); err != nil {
+		t.Fatalf("auto-generated id %q is not a UUID: %v", autoID, err)
+	}
+	if _, err := node.Call(t.Context(), Request{
+		Service: "agent-configuration",
+		Method:  "remove",
+		Args:    []any{autoID},
+	}); err != nil {
+		t.Fatalf("Node.Call remove auto agent: %v", err)
+	}
+
+	const customID = "conv-42"
+	added, err := node.Call(t.Context(), Request{
+		Service: "agent-configuration",
+		Method:  "add",
+		Args: []any{map[string]any{
+			"id":      customID,
+			"name":    "CustomAgent",
+			"mode":    "session",
+			"channel": []any{map[string]any{"kind": "telegram"}},
+			"harness": []any{map[string]any{"kind": "codex"}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Node.Call add custom id: %v", err)
+	}
+	addedMap, ok := added.(map[string]any)
+	if !ok || addedMap["id"] != customID {
+		t.Fatalf("added agent = %#v, want id %q", added, customID)
+	}
+	if _, err := node.Call(t.Context(), Request{
+		Service: "agent-configuration",
+		Method:  "add",
+		Args: []any{map[string]any{
+			"id":      customID,
+			"name":    "DuplicateIDAgent",
+			"mode":    "session",
+			"channel": []any{map[string]any{"kind": "telegram"}},
+			"harness": []any{map[string]any{"kind": "codex"}},
+		}},
+	}); err == nil {
+		t.Fatal("duplicate custom id was accepted")
+	}
+	if _, err := node.Call(t.Context(), Request{
+		Service: "agent-configuration",
+		Method:  "add",
+		Args: []any{map[string]any{
+			"id":      "../invalid",
+			"name":    "InvalidIDAgent",
+			"mode":    "session",
+			"channel": []any{map[string]any{"kind": "telegram"}},
+			"harness": []any{map[string]any{"kind": "codex"}},
+		}},
+	}); err == nil {
+		t.Fatal("invalid custom id was accepted")
+	}
+
+	// 3. End-to-end prefixed Core storage (messages, search, send, reminders, conversations)
+	//    for the custom-ID agent.
+	waitFor(t, func() bool {
+		ch.mu.Lock()
+		defer ch.mu.Unlock()
+		return ch.peer != nil && ch.instance.Agent == customID
+	})
+	msgID := uuid.NewV7().String()
+	literalBody := "deploy messages reminders settings consumer_cursors"
+	now := time.Now().UnixMilli()
+	ch.bring(t, map[string]any{
+		"id": msgID, "provider_message_id": "pm-pref-1",
+		"channel_session_id": "cs-pref", "thread_id": "cs-pref",
+		"target":              map[string]any{"kind": "dm", "thread_id": "dm:pref"},
+		"target_presentation": map[string]any{"handle": "alice"},
+		"sender":              map[string]any{"id": "u-alice", "name": "alice", "kind": "human"},
+		"body":                literalBody, "occurred_at_ms": now, "received_at_ms": now,
+		"attachments":         []any{}, "metadata": map[string]any{"review": "approved"},
+	})
+	waitForTimeout(t, 15*time.Second, func() bool { return h.turnsFinished() >= 1 })
+
+	h.mu.Lock()
+	sessEnv := h.sessions[0].Environment
+	h.mu.Unlock()
+	workspace := filepath.Join(home, "workspaces", customID)
+
+	out, errOut, code := runShim(t, workspace, sessEnv, "", "message", "check")
+	if code != 0 || errOut != "" || !strings.Contains(out, literalBody) {
+		t.Fatalf("prefixed message check: code=%d out=%q err=%q", code, out, errOut)
+	}
+	out, errOut, code = runShim(t, workspace, sessEnv, "", "message", "read", "--target", "dm:@alice")
+	if code != 0 || errOut != "" || !strings.Contains(out, literalBody) {
+		t.Fatalf("prefixed message read: code=%d out=%q err=%q", code, out, errOut)
+	}
+	out, errOut, code = runShim(t, workspace, sessEnv, "", "message", "search", "--query", "deploy")
+	if code != 0 || errOut != "" || !strings.Contains(out, msgID) {
+		t.Fatalf("prefixed message search: code=%d out=%q err=%q", code, out, errOut)
+	}
+	out, errOut, code = runShim(t, workspace, sessEnv, "acknowledged\n", "message", "send", "--target", "dm:@alice")
+	if code != 0 || errOut != "" || !strings.HasPrefix(out, "Message sent to dm:@alice.") {
+		t.Fatalf("prefixed message send: code=%d out=%q err=%q", code, out, errOut)
+	}
+	out, errOut, code = runShim(t, workspace, sessEnv, "", "reminder", "schedule",
+		"--message-id", msgID, "--delay-seconds", "1", "--title", "prefixed ping")
+	if code != 0 || errOut != "" {
+		t.Fatalf("prefixed reminder schedule: code=%d out=%q err=%q", code, out, errOut)
+	}
+	waitForTimeout(t, 8*time.Second, func() bool {
+		var count int
+		_ = storeDB.QueryRow(dialect.Rebind(`SELECT COUNT(*) FROM app_messages WHERE agent_id = ? AND body LIKE '%prefixed ping%'`), customID).Scan(&count)
+		return count >= 1
+	})
+	rawConv, err := nodeCall(t, node, ".db", "conversation.page", map[string]any{}, customID, "approved", int64(0), int64(10))
+	if err != nil || len(rawConv) < 2 || rawConv[0] != "ok" {
+		t.Fatalf("prefixed conversation.page = %v, %v", rawConv, err)
+	}
+	var page map[string]any
+	if err := json.Unmarshal([]byte(rawConv[1].(string)), &page); err != nil {
+		t.Fatal(err)
+	}
+	if total, ok := page["total"].(float64); !ok || total != 1 {
+		t.Fatalf("prefixed conversation page total = %v", page["total"])
+	}
+
+	// 4. Node.Call after Close fails cleanly.
+	cancel()
+	if err := node.Close(); err != nil {
+		t.Fatalf("node.Close: %v", err)
+	}
+	if _, err := node.Call(t.Context(), Request{Service: "echo", Method: "after-close"}); err == nil {
+		t.Fatal("Node.Call after Close succeeded, want error")
 	}
 }

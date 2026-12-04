@@ -204,9 +204,11 @@ func (c Config) Select(selector string) (Agent, error) {
 	return Agent{}, fmt.Errorf("Agent selector is ambiguous: %s", selector)
 }
 
-// Add appends a with a newly generated stable id.
+// Add appends a, generating a new stable id when a.ID is empty.
 func (c Config) Add(a Agent) (Config, Agent, error) {
-	a.ID = uuid.NewV7().String()
+	if a.ID == "" {
+		a.ID = uuid.NewV7().String()
+	}
 	if a.Mode == "" {
 		a.Mode = "session"
 	}
