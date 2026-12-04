@@ -38,9 +38,10 @@ const (
 type RecurrenceKind string
 
 const (
-	RecurrenceEvery  RecurrenceKind = "every"
-	RecurrenceDaily  RecurrenceKind = "daily"
-	RecurrenceWeekly RecurrenceKind = "weekly"
+	RecurrenceEvery   RecurrenceKind = "every"
+	RecurrenceDaily   RecurrenceKind = "daily"
+	RecurrenceWeekly  RecurrenceKind = "weekly"
+	RecurrenceMonthly RecurrenceKind = "monthly"
 )
 
 var (
@@ -48,6 +49,7 @@ var (
 	everyRE    = regexp.MustCompile(`^every:([0-9]+)([mhd])$`)
 	dailyRE    = regexp.MustCompile(`^daily@([0-9]{2}):([0-9]{2})$`)
 	weeklyRE   = regexp.MustCompile(`^weekly:([a-z]+(?:,[a-z]+)*)@([0-9]{2}):([0-9]{2})$`)
+	monthlyRE  = regexp.MustCompile(`^monthly:([0-9]+(?:,[0-9]+)*)@([0-9]{2}):([0-9]{2})$`)
 )
 
 // ISO-style weekday numbering (Mon=0..Sun=6) for canonical weekday ordering.
@@ -76,7 +78,7 @@ type Duration struct {
 	Canonical    string
 }
 
-// Recurrence is a parsed repeat rule (every / daily / weekly).
+// Recurrence is a parsed repeat rule (every / daily / weekly / monthly).
 type Recurrence struct {
 	Kind       RecurrenceKind
 	Canonical  string
@@ -84,6 +86,7 @@ type Recurrence struct {
 	Hour       int
 	Minute     int
 	Weekdays   []int // sorted unique Mon=0..Sun=6
+	MonthDays  []int // sorted unique 1..31
 }
 
 // Schedule is a resolved first fire instant, optional canonical repeat rule, and canonical IANA timezone.
@@ -107,6 +110,9 @@ func (r Recurrence) FirstAfter(timestampMs int64, timezoneName string) (int64, e
 			return 0, errCoded("REMINDER_TIME_REQUIRED", "reminder fire time overflows timestamp range")
 		}
 		return timestampMs + *r.IntervalMs, nil
+	}
+	if r.Kind == RecurrenceMonthly {
+		return nextMonthlySlot(r, timestampMs, loc)
 	}
 	return nextCalendarSlot(r, timestampMs, loc)
 }
@@ -139,7 +145,7 @@ func ParseDuration(value string) (Duration, error) {
 	}, nil
 }
 
-// ParseRepeatRule parses every:<n><m|h|d>, daily@HH:MM, or weekly:<days>@HH:MM.
+// ParseRepeatRule parses every:<n><m|h|d>, daily@HH:MM, weekly:<days>@HH:MM, or monthly:<days>@HH:MM.
 func ParseRepeatRule(value string) (Recurrence, error) {
 	if m := everyRE.FindStringSubmatch(value); m != nil {
 		count, err := strconv.ParseInt(m[1], 10, 64)
@@ -204,6 +210,37 @@ func ParseRepeatRule(value string) (Recurrence, error) {
 			Hour:      hour,
 			Minute:    minute,
 			Weekdays:  weekdays,
+		}, nil
+	}
+	if m := monthlyRE.FindStringSubmatch(value); m != nil {
+		hour, minute, err := parseLocalTime(m[2], m[3])
+		if err != nil {
+			return Recurrence{}, err
+		}
+		parts := strings.Split(m[1], ",")
+		seen := make(map[int]struct{}, len(parts))
+		monthDays := make([]int, 0, len(parts))
+		for _, part := range parts {
+			day, err := strconv.Atoi(part)
+			if err != nil || day < 1 || day > 31 {
+				return Recurrence{}, errCoded("REMINDER_REPEAT_INVALID", "monthly repeat rule contains an invalid day of month")
+			}
+			if _, dup := seen[day]; !dup {
+				seen[day] = struct{}{}
+				monthDays = append(monthDays, day)
+			}
+		}
+		slices.Sort(monthDays)
+		dayTexts := make([]string, len(monthDays))
+		for i, day := range monthDays {
+			dayTexts[i] = strconv.Itoa(day)
+		}
+		return Recurrence{
+			Kind:      RecurrenceMonthly,
+			Canonical: fmt.Sprintf("monthly:%s@%02d:%02d", strings.Join(dayTexts, ","), hour, minute),
+			Hour:      hour,
+			Minute:    minute,
+			MonthDays: monthDays,
 		}, nil
 	}
 	return Recurrence{}, errCoded("REMINDER_REPEAT_INVALID", "repeat rule is invalid")
@@ -452,6 +489,32 @@ func nextCalendarSlot(rec Recurrence, timestampMs int64, loc *time.Location) (in
 		candMs := candidate.UTC().UnixMilli()
 		if candMs > timestampMs {
 			return candMs, nil
+		}
+	}
+	return 0, errCoded("REMINDER_TIME_REQUIRED", "calendar recurrence could not find a next slot")
+}
+
+func nextMonthlySlot(rec Recurrence, timestampMs int64, loc *time.Location) (int64, error) {
+	current := time.UnixMilli(timestampMs).In(loc)
+	y, m := current.Year(), current.Month()
+	for monthOffset := 0; monthOffset < 3; monthOffset++ {
+		first := time.Date(y, m+time.Month(monthOffset), 1, 0, 0, 0, 0, time.UTC)
+		candYear, candMonth := first.Year(), first.Month()
+		lastDay := time.Date(candYear, candMonth+1, 0, 0, 0, 0, 0, time.UTC).Day()
+		prevDay := 0
+		for _, rawDay := range rec.MonthDays {
+			day := min(rawDay, lastDay)
+			if day == prevDay {
+				continue
+			}
+			prevDay = day
+			candidate, err := resolveLocalDatetime(candYear, candMonth, day, rec.Hour, rec.Minute, loc)
+			if err != nil {
+				return 0, err
+			}
+			if candMs := candidate.UTC().UnixMilli(); candMs > timestampMs {
+				return candMs, nil
+			}
 		}
 	}
 	return 0, errCoded("REMINDER_TIME_REQUIRED", "calendar recurrence could not find a next slot")

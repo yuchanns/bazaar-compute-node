@@ -521,8 +521,8 @@ func TestReminderNodeRestartFrontierRecovery(t *testing.T) {
 		t.Fatalf("drain before restart: code=%d err=%q", code, errOut)
 	}
 
-	scheduleRPC := func(title string, delaySec int64) string {
-		resp, err := remote(socket1, "reminder", "request", map[string]any{
+	scheduleRPC := func(title string, delaySec int64, repeatRule, tz string) string {
+		req := map[string]any{
 			"kind":               "command",
 			"resource":           "reminder",
 			"command":            "schedule",
@@ -533,26 +533,38 @@ func TestReminderNodeRestartFrontierRecovery(t *testing.T) {
 			"title":              title,
 			"message_id":         anchorID,
 			"delay_seconds":      delaySec,
-		})
+		}
+		if repeatRule != "" {
+			req["repeat_rule"] = repeatRule
+		}
+		if tz != "" {
+			req["timezone"] = tz
+		}
+		resp, err := remote(socket1, "reminder", "request", req)
 		if err != nil || resp.(map[string]any)["ok"] != true {
 			t.Fatalf("schedule %s: resp=%v err=%v", title, resp, err)
 		}
 		return resp.(map[string]any)["result"].(map[string]any)["reminder"].(map[string]any)["reminder_id"].(string)
 	}
-	overdueID := scheduleRPC("offline overdue", 1)
-	futureID := scheduleRPC("recovered future", 3)
+	overdueID := scheduleRPC("offline overdue", 1, "", "")
+	monthlyID := scheduleRPC("offline monthly", 1, "monthly:31,1,15@09:00", "Asia/Shanghai")
+	futureID := scheduleRPC("recovered future", 3, "", "")
 
-	var overdueAt int64
+	var overdueAt, monthlyAt int64
 	if err := store.QueryRow(dialect.Rebind(`SELECT next_fire_at_ms FROM reminders WHERE reminder_id = ?`), overdueID).Scan(&overdueAt); err != nil {
 		t.Fatal(err)
 	}
+	if err := store.QueryRow(dialect.Rebind(`SELECT next_fire_at_ms FROM reminders WHERE reminder_id = ?`), monthlyID).Scan(&monthlyAt); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil := max(overdueAt, monthlyAt)
 
-	// Stop Node 1 before either reminder fires, then sleep past overdueAt.
+	// Stop Node 1 before any reminder fires, then sleep past overdueAt/monthlyAt.
 	stop1()
-	if len(audit1.find("reminder.fired", overdueID)) != 0 || len(audit1.find("reminder.fired", futureID)) != 0 {
+	if len(audit1.find("reminder.fired", overdueID)) != 0 || len(audit1.find("reminder.fired", monthlyID)) != 0 || len(audit1.find("reminder.fired", futureID)) != 0 {
 		t.Fatal("reminders should not have fired before node 1 stopped")
 	}
-	if sleepFor := time.Until(time.UnixMilli(overdueAt + 200)); sleepFor > 0 {
+	if sleepFor := time.Until(time.UnixMilli(waitUntil + 200)); sleepFor > 0 {
 		time.Sleep(sleepFor)
 	}
 
@@ -570,9 +582,22 @@ func TestReminderNodeRestartFrontierRecovery(t *testing.T) {
 
 	waitFor(t, func() bool {
 		return len(audit2.find("reminder.fired", overdueID)) >= 1 &&
+			len(audit2.find("reminder.fired", monthlyID)) >= 1 &&
 			len(audit2.find("reminder.fired", futureID)) >= 1 &&
 			h2.sessionEnv(agentID) != nil
 	})
+	var monthlyState, monthlyRule string
+	var monthlyNext int64
+	if err := store.QueryRow(dialect.Rebind(`SELECT state, repeat_rule, next_fire_at_ms FROM reminders WHERE reminder_id = ?`), monthlyID).Scan(&monthlyState, &monthlyRule, &monthlyNext); err != nil {
+		t.Fatal(err)
+	}
+	wantMonthlyNext, err := reminders.NextRecurrenceMs(monthlyAt, "monthly:1,15,31@09:00", "Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if monthlyState != "scheduled" || monthlyRule != "monthly:1,15,31@09:00" || monthlyNext != wantMonthlyNext {
+		t.Fatalf("recovered monthly = state=%q rule=%q next=%d, want scheduled / monthly:1,15,31@09:00 / %d", monthlyState, monthlyRule, monthlyNext, wantMonthlyNext)
+	}
 	env2Sess := h2.sessionEnv(agentID)
 	env2 := map[string]string{
 		"BCN_ENDPOINT": socket2, "BCN_ACTOR_ID": agentID,
@@ -580,7 +605,7 @@ func TestReminderNodeRestartFrontierRecovery(t *testing.T) {
 		"BCN_COMMAND_CAPABILITY": env2Sess["BCN_COMMAND_CAPABILITY"], "TZ": "UTC",
 	}
 	out, errOut, code := runShim(t, ws, env2, "", "message", "check")
-	if code != 0 || errOut != "" || !strings.Contains(out, `"offline overdue"`) || !strings.Contains(out, `"recovered future"`) {
+	if code != 0 || errOut != "" || !strings.Contains(out, `"offline overdue"`) || !strings.Contains(out, `"offline monthly"`) || !strings.Contains(out, `"recovered future"`) {
 		t.Fatalf("post-restart message check: code=%d out=%q err=%q", code, out, errOut)
 	}
 }
