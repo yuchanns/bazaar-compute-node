@@ -223,7 +223,7 @@ local function parse_listed_statuses(all_flag, status_text)
 	return out
 end
 
-function Reminders:handle_schedule(scope, actor, req, now_ms, sk)
+function Reminders:handle_schedule(scope, actor, req, sk)
 	if req.delay_seconds ~= nil and req.fire_at ~= nil then
 		fail("REMINDER_TIME_CONFLICT", "--delay-seconds and --fire-at are mutually exclusive.")
 	end
@@ -238,7 +238,7 @@ function Reminders:handle_schedule(scope, actor, req, now_ms, sk)
 	if canonical_msg_id == nil then
 		fail("REMINDER_ANCHOR_NOT_FOUND", id_err)
 	end
-	local sched, sched_err, sched_code = core.resolve_schedule(now_ms, req.delay_seconds, req.fire_at, req.repeat_rule, req.timezone)
+	local sched, sched_err, sched_code = core.resolve_schedule(bcn.now(), req.delay_seconds, req.fire_at, req.repeat_rule, req.timezone)
 	if sched == nil then
 		fail(sched_code or "REMINDER_TIME_REQUIRED", sched_err)
 	end
@@ -279,7 +279,7 @@ function Reminders:handle_list(scope, actor, req)
 	return { ok = true, result = { reminders = bcn.json.array(listed) } }
 end
 
-function Reminders:handle_snooze(scope, actor, req, now_ms, sk)
+function Reminders:handle_snooze(scope, actor, req, sk)
 	local canonical_id, id_err = core.canonical_id(req.reminder_id)
 	if canonical_id == nil then
 		fail("REMINDER_NOT_FOUND", id_err)
@@ -291,6 +291,7 @@ function Reminders:handle_snooze(scope, actor, req, now_ms, sk)
 	local owner_thread = self:resolve_reminder(scope, actor, canonical_id)
 	local updated, anchor = thread_queue(scope, owner_thread, sk)(function()
 		local current = self:held_reminder(scope, owner_thread, canonical_id)
+		local now_ms = bcn.now()
 		if now_ms < current.updated_at_ms then
 			fail("REMINDER_NOT_SCHEDULED", "reminder transition time cannot move backwards", {
 				next_action = "Create a new Reminder if this Reminder is no longer reusable.",
@@ -326,7 +327,7 @@ function Reminders:handle_snooze(scope, actor, req, now_ms, sk)
 	return reminder_payload(updated)
 end
 
-function Reminders:handle_update(scope, actor, req, now_ms, sk)
+function Reminders:handle_update(scope, actor, req, sk)
 	local canonical_id, id_err = core.canonical_id(req.reminder_id)
 	if canonical_id == nil then
 		fail("REMINDER_NOT_FOUND", id_err)
@@ -339,13 +340,13 @@ function Reminders:handle_update(scope, actor, req, now_ms, sk)
 	if provided ~= 1 then
 		fail("REMINDER_UPDATE_FAILED", "exactly one reminder update option must be provided")
 	end
-	local next_fire_at_ms, repeat_rule, new_title
+	local next_fire_at_ms, in_dur_ms, repeat_rule, new_title
 	if req.fire_at ~= nil then
 		local ms, err = core.parse_fire_at(req.fire_at)
 		if ms == nil then
 			fail("REMINDER_UPDATE_FAILED", err)
 		end
-		if ms <= now_ms then
+		if ms <= bcn.now() then
 			fail("REMINDER_UPDATE_FAILED", "next_fire_at_ms must be in the future")
 		end
 		next_fire_at_ms = ms
@@ -354,13 +355,7 @@ function Reminders:handle_update(scope, actor, req, now_ms, sk)
 		if dur == nil then
 			fail("REMINDER_UPDATE_FAILED", err)
 		end
-		if now_ms > math.maxinteger - dur.milliseconds then
-			fail("REMINDER_UPDATE_FAILED", "reminder fire time overflows timestamp range")
-		end
-		next_fire_at_ms = now_ms + dur.milliseconds
-		if next_fire_at_ms <= now_ms then
-			fail("REMINDER_UPDATE_FAILED", "next_fire_at_ms must be in the future")
-		end
+		in_dur_ms = dur.milliseconds
 	elseif req.cadence ~= nil then
 		local rec, err = core.parse_repeat_rule(req.cadence)
 		if rec == nil then
@@ -377,6 +372,7 @@ function Reminders:handle_update(scope, actor, req, now_ms, sk)
 	local owner_thread = self:resolve_reminder(scope, actor, canonical_id)
 	local updated, anchor = thread_queue(scope, owner_thread, sk)(function()
 		local current = self:held_reminder(scope, owner_thread, canonical_id)
+		local now_ms = bcn.now()
 		if current.state ~= "scheduled" then
 			local next_action = current.state == "fired"
 				and "Run `bcc reminder snooze` first, or create a new Reminder."
@@ -388,14 +384,21 @@ function Reminders:handle_update(scope, actor, req, now_ms, sk)
 		if now_ms < current.updated_at_ms then
 			fail("REMINDER_UPDATE_FAILED", "reminder transition time cannot move backwards")
 		end
+		local target_fire_at_ms = next_fire_at_ms
+		if in_dur_ms ~= nil then
+			if now_ms > math.maxinteger - in_dur_ms then
+				fail("REMINDER_UPDATE_FAILED", "reminder fire time overflows timestamp range")
+			end
+			target_fire_at_ms = now_ms + in_dur_ms
+		end
 		local next_state = copy_table(current)
 		if new_title ~= nil then
 			next_state.title = new_title
-		elseif next_fire_at_ms ~= nil then
-			if next_fire_at_ms <= now_ms then
+		elseif target_fire_at_ms ~= nil then
+			if target_fire_at_ms <= now_ms then
 				fail("REMINDER_UPDATE_FAILED", "next_fire_at_ms must be in the future")
 			end
-			next_state.next_fire_at_ms = next_fire_at_ms
+			next_state.next_fire_at_ms = target_fire_at_ms
 		elseif repeat_rule ~= nil then
 			next_state.repeat_rule = repeat_rule
 		end
@@ -410,7 +413,7 @@ function Reminders:handle_update(scope, actor, req, now_ms, sk)
 	return reminder_payload(updated)
 end
 
-function Reminders:handle_cancel(scope, actor, req, now_ms, sk)
+function Reminders:handle_cancel(scope, actor, req, sk)
 	local canonical_id, id_err = core.canonical_id(req.reminder_id)
 	if canonical_id == nil then
 		fail("REMINDER_NOT_FOUND", id_err)
@@ -418,6 +421,7 @@ function Reminders:handle_cancel(scope, actor, req, now_ms, sk)
 	local owner_thread = self:resolve_reminder(scope, actor, canonical_id)
 	local updated, anchor = thread_queue(scope, owner_thread, sk)(function()
 		local current = self:held_reminder(scope, owner_thread, canonical_id)
+		local now_ms = bcn.now()
 		if current.state ~= "scheduled" then
 			fail("REMINDER_NOT_SCHEDULED",
 				"Only a scheduled Reminder can be canceled; current state is " .. current.state .. ".")
@@ -560,6 +564,10 @@ local function fire_due_item(self, scope, thread, snap, to_wake)
 	return 1
 end
 
+local function wake_due_message(channels, message, scope, sk)
+	return channels.wake(message, nil, nil, scope, sk)
+end
+
 function Reminders:handle_due_inner(snapshots, scope)
 	local sk
 	scope, sk = self.channels:intern_scope(scope)
@@ -585,7 +593,8 @@ function Reminders:handle_due_inner(snapshots, scope)
 		table.sort(to_wake, compare_wake)
 	end
 	for _, message in ipairs(to_wake) do
-		local ok, err = pcall(self.channels.wake, message, nil, nil, scope, sk)
+		local q = self.channels:ingress_queue(sk, message.thread_id)
+		local ok, err = pcall(q, wake_due_message, self.channels, message, scope, sk)
 		if not ok then
 			bcn.log.error("reminder wake publish failed (agent=%s thread=%s): %s",
 				self.agent.id, tostring(message.thread_id), tostring(err))
@@ -737,18 +746,17 @@ function Reminders:dispatch_inner(raw)
 	local actor = self.msg_service:resolve_actor(req.actor_id)
 	local session = self.msg_service:validate_binding(actor, raw)
 	local scope, sk = session.scope, session.scope_key
-	local now_ms = bcn.now()
 
 	if raw.command == "schedule" then
-		return self:handle_schedule(scope, actor, req, now_ms, sk)
+		return self:handle_schedule(scope, actor, req, sk)
 	elseif raw.command == "list" then
 		return self:handle_list(scope, actor, req)
 	elseif raw.command == "snooze" then
-		return self:handle_snooze(scope, actor, req, now_ms, sk)
+		return self:handle_snooze(scope, actor, req, sk)
 	elseif raw.command == "update" then
-		return self:handle_update(scope, actor, req, now_ms, sk)
+		return self:handle_update(scope, actor, req, sk)
 	elseif raw.command == "cancel" then
-		return self:handle_cancel(scope, actor, req, now_ms, sk)
+		return self:handle_cancel(scope, actor, req, sk)
 	end
 	fail("UNKNOWN_COMMAND", "unsupported reminder command: " .. raw.command)
 end

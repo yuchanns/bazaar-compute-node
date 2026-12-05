@@ -272,10 +272,6 @@ bcn.start({
 	reminder_due = function(snapshots, scope)
 		return rem_service:handle_due(snapshots, scope)
 	end,
-	-- recover_unread is dispatched at startup for threads with unread notifying messages
-	recover_unread = function(message, scope)
-		return actor_loop ~= nil and actor_loop:recover_message(message, scope) or false
-	end,
 	-- bind_session / unbind_session track active runtime sessions for bcc verification
 	bind_session = function(actor, binding)
 		msg_service:bind_session(actor, binding)

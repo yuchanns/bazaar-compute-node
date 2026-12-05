@@ -133,7 +133,11 @@ func Ops(tables db.Tables) []db.Op {
 			return nil, c.store.ActivatePendingInbound(c.thread(0))
 		}),
 		op("check", true, func(c call) ([]any, error) {
-			results, err := c.store.CheckMessages(threadList(c.table(0)), c.int(1))
+			checkedAt := time.Now().UnixMilli()
+			if v := c.intPtr(1); v != nil {
+				checkedAt = *v
+			}
+			results, err := c.store.CheckMessages(threadList(c.table(0)), checkedAt)
 			if err != nil {
 				return nil, err
 			}

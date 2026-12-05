@@ -389,18 +389,29 @@ function Channels:stop()
 	end
 end
 
--- running picks the connection of kind whose bot is identity, as routing.py's select.
-function Channels:select(kind, identity, allow_draining)
+-- find returns the unique connection of kind whose bot is identity, or nil when
+-- none match or more than one matches (second return is true when ambiguous).
+function Channels:find(kind, identity, allow_draining)
+	if kind == nil or identity == nil then
+		return nil, false
+	end
 	local match = nil
 	for _, connection in pairs(self.connections) do
-		if (connection.state == "running" or allow_draining) and connection.kind == kind
-			and connection.identity and connection.identity.id == identity then
+		if (connection.state == "running" or (allow_draining and connection.state ~= "stopped" and connection.state ~= "starting"))
+			and connection.kind == kind
+			and connection.identity ~= nil and connection.identity.id == identity then
 			if match ~= nil then
-				bcn.error("CHANNEL_UNAVAILABLE", "Channel is unavailable or ambiguous: " .. tostring(kind))
+				return nil, true
 			end
 			match = connection
 		end
 	end
+	return match, false
+end
+
+-- select picks the unique connection of kind whose bot is identity.
+function Channels:select(kind, identity, allow_draining)
+	local match = self:find(kind, identity, allow_draining)
 	if match == nil then
 		bcn.error("CHANNEL_UNAVAILABLE", "Channel is unavailable or ambiguous: " .. tostring(kind))
 	end
@@ -515,13 +526,7 @@ end
 -- route is the channel handle sender.send attempts the operations of request through:
 -- the connection speaking for the request's bot.
 function Channels:route(request)
-	local connection
-	for _, member in pairs(self.connections) do
-		if request.channel_identity ~= nil and member.state ~= "stopped" and member.kind == request.channel
-			and member.identity and member.identity.id == request.channel_identity then
-			connection = member
-		end
-	end
+	local connection = self:find(request.channel, request.channel_identity, true)
 	return setmetatable({ connection = connection }, Route)
 end
 
@@ -531,11 +536,9 @@ function Channels:send(request, policy, on_message)
 end
 
 function Channels:request_approval(request, timeout_ms)
-	for _, connection in pairs(self.connections) do
-		if connection.state == "running" and connection.kind == request.channel
-			and connection.identity.id == request.channel_identity then
-			return bcn.call(connection.address, "request_approval", request, timeout_ms)
-		end
+	local connection = self:find(request.channel, request.channel_identity, false)
+	if connection ~= nil then
+		return bcn.call(connection.address, "request_approval", request, timeout_ms)
 	end
 	return { request_id = request.approval.request_id, decision = "rejected", reason = "channel_unavailable" }
 end

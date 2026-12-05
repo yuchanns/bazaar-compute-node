@@ -24,6 +24,7 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/ids"
 	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
 	"github.com/yuchanns/bazaar-compute-node/internal/messages"
+	"github.com/yuchanns/bazaar-compute-node/internal/reminders"
 )
 
 func waitForTimeout(t *testing.T, timeout time.Duration, check func() bool) {
@@ -68,6 +69,7 @@ type testHarness struct {
 	stopped        []string
 	reconciles     int
 	bgBusy         bool
+	allowStart     chan struct{}
 	quotaFn        func() map[string]any
 	onStartSession func(h *testHarness, inst Instance, peer Peer, req map[any]any, scope map[string]string) (map[string]any, error)
 	onStartTurn    func(h *testHarness, inst Instance, peer Peer, session, turn map[any]any, streamID string) (map[string]any, error)
@@ -141,6 +143,16 @@ func (hi *harnessInstanceHandler) Call(ctx context.Context, command string, args
 	h := hi.h
 	switch command {
 	case "start":
+		h.mu.Lock()
+		allow := h.allowStart
+		h.mu.Unlock()
+		if allow != nil {
+			select {
+			case <-allow:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
 		h.mu.Lock()
 		h.startCount++
 		hasQuota := h.quotaFn != nil
@@ -1875,8 +1887,8 @@ kind = "codex"
 `, agentID, ws)
 
 	// Allow unread_owners to succeed immediately, but fail get_channel_session inside wake
-	// on the first two attempts (covering both initial agent recovery and .reminder recovery).
-	// Neither self.notified nor .reminder's recovered_scopes may be poisoned by the error.
+	// on the first two attempts. Transient wake errors must not poison self.notified so
+	// backoff retries still recover the unread message.
 	faultDialect := &failOnceDialect{
 		Dialect: baseDialect,
 		match:   "FROM channel_sessions WHERE agent_id = ? AND id = ?",
@@ -2004,6 +2016,7 @@ kind = "codex"
 
 	ch := newGatedAttachmentChannel("bot-dl-race")
 	h := newTestHarness()
+	h.allowStart = make(chan struct{})
 	node, err := New(
 		WithHome(home),
 		WithConfigSource(&memory{data: []byte(cfgTOML)}),
@@ -2018,12 +2031,9 @@ kind = "codex"
 	t.Cleanup(func() { cancel(); _ = node.Close() })
 	go func() { _ = node.Run(ctx) }()
 
-	waitForTimeout(t, 10*time.Second, func() bool {
-		h.mu.Lock()
-		started := h.startCount >= 1
-		h.mu.Unlock()
-		return ch.ready() && started
-	})
+	// Channel connects before harness starts so we can hold an inbound message inside
+	// attachment download when harness startup triggers AgentLoop:recover().
+	waitForTimeout(t, 10*time.Second, ch.ready)
 
 	now := time.Now().UnixMilli()
 	msgID := uuid.NewV7().String()
@@ -2046,34 +2056,16 @@ kind = "codex"
 	}
 
 	// Message is committed in DB while Channels:accept is suspended in download.
-	// Trigger unread recovery concurrently; it must serialize behind the in-flight accept.
-	tx, err := storeDB.Begin()
-	if err != nil {
-		t.Fatal(err)
-	}
-	st := messages.NewStore(t.Context(), tx, dialect, db.DefaultTables(), actor.Agent(agentID), "DownloadRaceBot")
-	agentActor := actor.Agent(agentID)
-	owners, err := messages.ListUnreadOwners(st, &agentActor)
-	_ = tx.Rollback()
-	if err != nil || len(owners) != 1 || owners[0].Trigger.MessageID != msgID {
-		t.Fatalf("unread owners = %#v, err = %v", owners, err)
-	}
-
-	type callResult struct {
-		res []any
-		err error
-	}
-	recoverDone := make(chan callResult, 1)
-	go func() {
-		res, err := node.sn.Call(ctx, ".agent."+agentID, "recover_unread", messages.MessageToLua(owners[0].Trigger), nil)
-		recoverDone <- callResult{res: res, err: err}
-	}()
-
-	select {
-	case got := <-recoverDone:
-		t.Fatalf("recover_unread returned while attachment download was still blocked: res=%#v err=%v", got.res, got.err)
-	case <-time.After(150 * time.Millisecond):
-	}
+	// Release harness startup so AgentLoop:recover() scans unread_owners concurrently;
+	// recovery must serialize behind the in-flight accept on self.ingress[ik].
+	close(h.allowStart)
+	waitForTimeout(t, 10*time.Second, func() bool {
+		h.mu.Lock()
+		started := h.startCount >= 1
+		h.mu.Unlock()
+		return started
+	})
+	time.Sleep(150 * time.Millisecond)
 
 	h.mu.Lock()
 	turnsWhileDownloading := len(h.turns)
@@ -2083,15 +2075,6 @@ kind = "codex"
 	}
 
 	close(ch.releaseDownload)
-
-	select {
-	case got := <-recoverDone:
-		if got.err != nil || len(got.res) == 0 || got.res[0] != true {
-			t.Fatalf("recover_unread = (%#v, %v), want (true, nil)", got.res, got.err)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for recover_unread after download release")
-	}
 
 	waitForTimeout(t, 10*time.Second, func() bool { return h.turnsFinished() == 1 })
 	if _, err := node.sn.Call(ctx, ".audit", "flush"); err != nil {
@@ -2112,11 +2095,11 @@ kind = "codex"
 		t.Fatalf("turn_id = %q, want live wake turn-%s", turns[0].TurnID, msgID)
 	}
 
-	tx, err = storeDB.Begin()
+	tx, err := storeDB.Begin()
 	if err != nil {
 		t.Fatal(err)
 	}
-	st = messages.NewStore(t.Context(), tx, dialect, db.DefaultTables(), actor.Agent(agentID), "DownloadRaceBot")
+	st := messages.NewStore(t.Context(), tx, dialect, db.DefaultTables(), actor.Agent(agentID), "DownloadRaceBot")
 	unread, err := st.ListUnreadMessages(10)
 	_ = tx.Rollback()
 	if err != nil || len(unread) != 1 || len(unread[0].Attachments) != 1 || unread[0].Attachments[0].State != "ready" {
@@ -2145,30 +2128,7 @@ kind = "telegram"
 kind = "codex"
 `, agentID, ws)
 
-	ch := newGatedAttachmentChannel("bot-quiet-race")
-	h := newTestHarness()
-	node, err := New(
-		WithHome(home),
-		WithConfigSource(&memory{data: []byte(cfgTOML)}),
-		WithDatabase(&flakyResolver{db: storeDB}, dialect),
-		WithPlugin(ch.plugin("telegram")),
-		WithPlugin(h.plugin("codex")),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	t.Cleanup(func() { cancel(); _ = node.Close() })
-	go func() { _ = node.Run(ctx) }()
-
-	waitForTimeout(t, 10*time.Second, func() bool {
-		h.mu.Lock()
-		started := h.startCount >= 1
-		h.mu.Unlock()
-		return ch.ready() && started
-	})
-
-	// Seed a pre-existing approved unread notifying message on the exact scoped thread
+	// Pre-seed an approved unread notifying message on the exact scoped thread
 	// that the upcoming quiet (notifies_runtime=false) inbound message targets.
 	rawCS, rawTH := "cs-quiet-race", "th-quiet-race"
 	localCS := ids.V5(ids.URL, "bcn:"+agentID+":channel-session:"+rawCS)
@@ -2196,6 +2156,25 @@ kind = "codex"
 		t.Fatal(err)
 	}
 
+	ch := newGatedAttachmentChannel("bot-quiet-race")
+	h := newTestHarness()
+	h.allowStart = make(chan struct{})
+	node, err := New(
+		WithHome(home),
+		WithConfigSource(&memory{data: []byte(cfgTOML)}),
+		WithDatabase(&flakyResolver{db: storeDB}, dialect),
+		WithPlugin(ch.plugin("telegram")),
+		WithPlugin(h.plugin("codex")),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(func() { cancel(); _ = node.Close() })
+	go func() { _ = node.Run(ctx) }()
+
+	waitForTimeout(t, 10*time.Second, ch.ready)
+
 	// Send a quiet (notifies_runtime=false) inbound message on the same thread whose
 	// attachment download blocks while holding the thread's ingress queue.
 	ch.bring(t, map[string]any{
@@ -2217,45 +2196,156 @@ kind = "codex"
 		t.Fatal("timed out waiting for quiet inbound download to start")
 	}
 
-	tx, err = storeDB.Begin()
-	if err != nil {
-		t.Fatal(err)
-	}
-	st = messages.NewStore(t.Context(), tx, dialect, db.DefaultTables(), actor.Agent(agentID), "QuietRaceBot")
-	agentActor := actor.Agent(agentID)
-	owners, err := messages.ListUnreadOwners(st, &agentActor)
-	_ = tx.Rollback()
-	if err != nil || len(owners) != 1 || owners[0].Trigger.MessageID != priorMsgID {
-		t.Fatalf("unread owners = %#v, err = %v", owners, err)
-	}
+	// Release harness startup so AgentLoop:recover() queues behind the quiet inbound.
+	close(h.allowStart)
+	waitForTimeout(t, 10*time.Second, func() bool {
+		h.mu.Lock()
+		started := h.startCount >= 1
+		h.mu.Unlock()
+		return started
+	})
+	time.Sleep(150 * time.Millisecond)
 
-	type callResult struct {
-		res []any
-		err error
-	}
-	recoverDone := make(chan callResult, 1)
-	go func() {
-		res, err := node.sn.Call(ctx, ".agent."+agentID, "recover_unread", messages.MessageToLua(owners[0].Trigger), nil)
-		recoverDone <- callResult{res: res, err: err}
-	}()
-
-	select {
-	case got := <-recoverDone:
-		t.Fatalf("recover_unread returned while quiet inbound was still accepting: res=%#v err=%v", got.res, got.err)
-	case <-time.After(150 * time.Millisecond):
+	h.mu.Lock()
+	turnsWhileBlocked := len(h.turns)
+	h.mu.Unlock()
+	if turnsWhileBlocked != 0 {
+		t.Fatalf("recovery woke while quiet inbound still held ingress queue: turns=%d", turnsWhileBlocked)
 	}
 
 	close(ch.releaseDownload)
 
 	// Quiet inbound exits without calling wake; queued recovery must still wake priorMsgID.
+	waitForTimeout(t, 10*time.Second, func() bool { return h.turnsFinished() == 1 })
+}
+
+func TestDueReminderWakeSerializesWithInboundAttachmentDownload(t *testing.T) {
+	storeDB, dialect := dbtest.Open(t, dbtest.Schemas{SQLite: v03SQLite, Postgres: v03Postgres, MySQL: v03MySQL})
+	home := testHome(t)
+	agentID := uuid.NewV7().String()
+	ws := filepath.Join(home, "workspaces", agentID)
+	if err := os.MkdirAll(ws, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfgTOML := fmt.Sprintf(`[[agents]]
+id = %q
+name = "DueRemRaceBot"
+mode = "session"
+workspace = %q
+
+[[agents.channel]]
+kind = "telegram"
+
+[[agents.harness]]
+kind = "codex"
+`, agentID, ws)
+
+	ch := newGatedAttachmentChannel("bot-rem-race")
+	h := newTestHarness()
+	node, err := New(
+		WithHome(home),
+		WithConfigSource(&memory{data: []byte(cfgTOML)}),
+		WithDatabase(&flakyResolver{db: storeDB}, dialect),
+		WithPlugin(ch.plugin("telegram")),
+		WithPlugin(h.plugin("codex")),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(func() { cancel(); _ = node.Close() })
+	go func() { _ = node.Run(ctx) }()
+
+	waitForTimeout(t, 10*time.Second, func() bool {
+		h.mu.Lock()
+		started := h.startCount >= 1
+		h.mu.Unlock()
+		return ch.ready() && started
+	})
+
+	now := time.Now().UnixMilli()
+	rawCS, rawTH := "cs-rem-race", "th-rem-race"
+	localTH := ids.V5(ids.URL, "bcn:"+agentID+":bcn-session:"+rawTH)
+	msgID := uuid.NewV7().String()
+	ch.bring(t, map[string]any{
+		"id": msgID, "provider_message_id": "pm-rem-race-1",
+		"channel_session_id": rawCS, "thread_id": rawTH,
+		"target": map[string]any{"kind": "dm", "thread_id": "dm:rem-race"},
+		"sender": map[string]any{"id": "u1", "name": "alice", "kind": "human"},
+		"body":   "attachment before due reminder", "occurred_at_ms": now, "received_at_ms": now,
+		"attachments": []any{map[string]any{
+			"name": "sample.txt", "kind": "file", "state": "ready", "media_type": "text/plain", "ref": "att-rem-race",
+		}},
+		"metadata": map[string]any{"review": "approved"},
+	})
+
 	select {
-	case got := <-recoverDone:
-		if got.err != nil || len(got.res) == 0 || got.res[0] != true {
-			t.Fatalf("recover_unread = (%#v, %v), want (true, nil)", got.res, got.err)
-		}
+	case <-ch.downloadStarted:
 	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for queued recover_unread")
+		t.Fatal("timed out waiting for inbound download to start")
 	}
 
-	waitForTimeout(t, 10*time.Second, func() bool { return h.turnsFinished() == 1 })
+	// Schedule an already-due reminder anchored to msgID on the exact same thread,
+	// then poke .reminder while Channels:accept is still blocked inside download.
+	dueAt := now - 1000
+	tx, err := storeDB.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs := reminders.NewStore(t.Context(), tx, dialect, db.DefaultTables(), actor.Agent(agentID))
+	savedRem, err := rs.SaveNewReminder(reminders.Reminder{
+		ReminderID:      "pending",
+		OwnerThreadID:   localTH,
+		AnchorMessageID: msgID,
+		Title:           "due during download",
+		State:           reminders.StateScheduled,
+		NextFireAtMs:    &dueAt,
+		Timezone:        "UTC",
+		Revision:        1,
+		CreatedAtMs:     dueAt - 1000,
+		UpdatedAtMs:     dueAt - 1000,
+	})
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := node.sn.Call(ctx, ".reminder", "poke", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait until fire_due_item has materialized the reminder in DB (state == fired).
+	waitForTimeout(t, 10*time.Second, func() bool {
+		var state string
+		err := storeDB.QueryRow(dialect.Rebind(`SELECT state FROM reminders WHERE reminder_id = ?`), savedRem.ReminderID).Scan(&state)
+		return err == nil && state == reminders.StateFired
+	})
+	time.Sleep(150 * time.Millisecond)
+
+	// Reminder wake must wait on Channels:ingress_queue until attachment download finishes.
+	h.mu.Lock()
+	turnsWhileDownloading := len(h.turns)
+	h.mu.Unlock()
+	if turnsWhileDownloading != 0 {
+		t.Fatalf("due reminder woke runtime before attachment download completed: turns=%d", turnsWhileDownloading)
+	}
+
+	close(ch.releaseDownload)
+
+	waitForTimeout(t, 10*time.Second, func() bool { return h.turnsFinished() >= 1 })
+	if !ch.downloadDone.Load() {
+		t.Fatal("expected attachment download to have completed before turn")
+	}
+	tx, err = storeDB.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := messages.NewStore(t.Context(), tx, dialect, db.DefaultTables(), actor.Agent(agentID), "DueRemRaceBot")
+	msg, ok, err := st.GetMessage(msgID, messages.Inbound)
+	_ = tx.Rollback()
+	if err != nil || !ok || len(msg.Attachments) != 1 || msg.Attachments[0].State != "ready" {
+		t.Fatalf("stored inbound attachment state = %+v, ok=%v, err=%v", msg, ok, err)
+	}
 }
