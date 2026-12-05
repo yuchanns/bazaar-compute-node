@@ -24,8 +24,8 @@ local function remember_scope(scope)
 	end
 end
 
--- scopes_for returns the scopes to scan for the reminder frontier (false represents the default nil scope).
-local function scopes_for()
+-- frontier_scopes returns the scopes to scan for the reminder frontier (false represents the default nil scope).
+local function frontier_scopes()
 	local sets = bcn.background("reminder.frontier")
 	if sets == nil and next(observed_scopes) == nil then
 		return DEFAULT_ONLY
@@ -236,7 +236,7 @@ local function next_frontier_delay_ms(scopes, had_error, made_no_progress)
 end
 
 local function run_cycle()
-	local scopes = scopes_for()
+	local scopes = frontier_scopes()
 	local had_error, made_no_progress = materialize_due_batches(scopes)
 	if stopping then
 		return
