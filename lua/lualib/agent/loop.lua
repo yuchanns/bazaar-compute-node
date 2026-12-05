@@ -507,6 +507,32 @@ function AgentLoop:wake(message, connection, runtime, scope, sk)
 	return true
 end
 
+local function recover_thread_queued(self, msg, sc, sk, runtime, notified_key, seq)
+	if self.stopping then
+		return false
+	end
+	local cur = self.notified[notified_key]
+	if cur ~= nil and seq <= cur then
+		return true
+	end
+	if runtime ~= nil and runtime.state ~= "running" then
+		runtime = nil
+	end
+	self.channels:remember_scope(bcn.actor.thread(msg.thread_id), sc, sk)
+	return self:wake(msg, nil, runtime, sc, sk)
+end
+
+local function recover_thread(self, msg, sc, sk, runtime)
+	local notified_key = scope_mod.scoped(sk, msg.thread_id)
+	local seq = tonumber(msg.seq) or 0
+	local prev = self.notified[notified_key]
+	if prev ~= nil and seq <= prev then
+		return true
+	end
+	local q = self.channels:ingress_queue(sk, msg.thread_id)
+	return q(recover_thread_queued, self, msg, sc, sk, runtime, notified_key, seq)
+end
+
 function AgentLoop:recover_message(message, scope)
 	if self.stopping or not self.channels:has_running() then
 		return false
@@ -515,13 +541,7 @@ function AgentLoop:recover_message(message, scope)
 		return false
 	end
 	local sc, sk = self.channels:intern_scope(scope)
-	local notified_key = scope_mod.scoped(sk, message.thread_id)
-	local prev = self.notified[notified_key]
-	if prev ~= nil and (tonumber(message.seq) or 0) <= prev then
-		return true
-	end
-	self.channels:remember_scope(bcn.actor.thread(message.thread_id), sc, sk)
-	local ok, woken = pcall(self.wake, self, message, nil, nil, sc, sk)
+	local ok, woken = pcall(recover_thread, self, message, sc, sk, nil)
 	if not ok then
 		bcn.log.error("recover_unread wake failed (agent=%s thread=%s): %s",
 			self.agent.id, message.thread_id, tostring(woken))
@@ -547,18 +567,13 @@ local function recover_scope(self, sc, sk, thread_id, runtime)
 		local msg = owner.trigger_message
 		if owner.agent == self.self_actor and type(msg) == "table" and type(msg.thread_id) == "string" then
 			if thread_id == nil or msg.thread_id == thread_id then
-				local notified_key = scope_mod.scoped(sk, msg.thread_id)
-				local prev = self.notified[notified_key] or -1
-				if (msg.seq or 0) > prev then
-					self.channels:remember_scope(bcn.actor.thread(msg.thread_id), sc, sk)
-					local wake_ok, woken = pcall(self.wake, self, msg, nil, runtime, sc, sk)
-					if not wake_ok then
-						all_ok = false
-						bcn.log.error("agent unread recovery wake failed (agent=%s thread=%s): %s",
-							self.agent.id, msg.thread_id, tostring(woken))
-					elseif not woken then
-						all_ok = false
-					end
+				local wake_ok, woken = pcall(recover_thread, self, msg, sc, sk, runtime)
+				if not wake_ok then
+					all_ok = false
+					bcn.log.error("agent unread recovery wake failed (agent=%s thread=%s): %s",
+						self.agent.id, msg.thread_id, tostring(woken))
+				elseif not woken then
+					all_ok = false
 				end
 			end
 		end
