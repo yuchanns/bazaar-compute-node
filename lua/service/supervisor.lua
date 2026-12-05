@@ -422,10 +422,11 @@ local function inspect_harness(kind, agent_id, timeout_ms)
 end
 
 local function agent_channel_configs(agent_id)
-	local slot = agent_retries[agent_id]
-	local running = agents[agent_id]
-	local cfg = (slot ~= nil and slot.config) or (running ~= nil and running.config)
-	return cfg ~= nil and cfg.channel or nil
+	local entry = agent_retries[agent_id] or agents[agent_id]
+	if entry == nil then
+		return nil
+	end
+	return entry.config.channel
 end
 
 local function hydrate_conversations(agent_id, items)
