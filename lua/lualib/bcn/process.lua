@@ -58,7 +58,7 @@ function Process:write(data)
 end
 
 function Process:write_line(data)
-	io.call("process.write_line", self.id, data)
+	io.call("process.write", self.id, data, true)
 end
 
 function Process:close_stdin()

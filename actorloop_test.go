@@ -2312,7 +2312,7 @@ kind = "codex"
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := node.sn.Call(ctx, ".reminder", "poke", nil); err != nil {
+	if _, err := node.sn.Call(ctx, ".reminder", "report", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 

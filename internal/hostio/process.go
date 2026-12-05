@@ -333,7 +333,8 @@ func (s *service) proc(c caller, args []any) (*proc, error) {
 	return p, nil
 }
 
-// write(id, data) writes data to the process's stdin.
+// write(id, data[, newline]) writes data (plus '\n' when newline is true) to the
+// process's stdin, serialized against other writes.
 func (s *service) write(c caller, session int32, args []any) {
 	p, err := s.proc(c, args)
 	if err != nil {
@@ -341,26 +342,13 @@ func (s *service) write(c caller, session int32, args []any) {
 		return
 	}
 	data := arg[string](args, 1)
-	go func() {
-		p.writeMu.Lock()
-		_, err := io.WriteString(p.stdin, data)
-		p.writeMu.Unlock()
-		s.reply(c.source, session, nil, err)
-	}()
-}
-
-// writeLine(id, data) writes data + '\n' to stdin serialized against other writes.
-func (s *service) writeLine(c caller, session int32, args []any) {
-	p, err := s.proc(c, args)
-	if err != nil {
-		s.reply(c.source, session, nil, err)
-		return
-	}
-	data := arg[string](args, 1)
+	newline := arg[bool](args, 2)
 	go func() {
 		p.writeMu.Lock()
 		var err error
 		switch {
+		case !newline:
+			_, err = io.WriteString(p.stdin, data)
 		case len(data) == 0:
 			_, err = p.stdin.Write(newlineBytes)
 		case len(data) <= 4096:

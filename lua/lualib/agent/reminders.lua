@@ -455,7 +455,7 @@ function Reminders:cancel_unusable(scope, current, reason, at_ms)
 	canceled.revision = current.revision + 1
 	canceled.updated_at_ms = cancel_ms
 	canceled.canceled_at_ms = cancel_ms
-	local retired = self.rem_db(scope, "save_owned_transition", current.revision, self.actor, canceled)
+	local retired = self.rem_db(scope, "save_transition", self.actor, current.revision, canceled, true)
 	if retired == nil then
 		return
 	end
@@ -487,11 +487,10 @@ function Reminders:handle_due(snapshots, scope)
 end
 
 local function fire_due_item(self, scope, thread, snap, to_wake)
-	local owned = self.rem_db(scope, "get_owned", self.actor, thread, snap.reminder_id)
-	if owned == nil then
+	local current = self.rem_db(scope, "get", self.actor, thread, snap.reminder_id, false)
+	if current == nil then
 		return 1
 	end
-	local current = owned.reminder
 	if current.state ~= "scheduled"
 		or current.revision ~= snap.revision
 		or current.next_fire_at_ms ~= snap.next_fire_at_ms then

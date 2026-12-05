@@ -67,7 +67,7 @@ local function apply_agent(id, agent, agent_json)
 	if is_new then
 		agents[id] = running
 		if reminder_addr ~= nil then
-			pcall(bcn.send, reminder_addr, "agent_ready", id)
+			pcall(bcn.send, reminder_addr, "report", id)
 		end
 	end
 	return providers
@@ -419,7 +419,7 @@ local function inspect_harness(kind, agent_id)
 	end
 	ephemeral_seq = ephemeral_seq + 1
 	local id <const> = "node/inspect:" .. tostring(ephemeral_seq) .. ":" .. kind
-	local addr, effective_ws = bcn.native(".plugins", "start", id, kind, target_agent_id, workspace, { kind = "harness", ephemeral = true })
+	local addr, effective_ws = bcn.native(".plugins", "start", id, kind, target_agent_id, workspace, "harness", true)
 	if stopped then
 		pcall(bcn.native, ".plugins", "stop", id)
 		bcn.error("NODE_STOPPING", "node is stopping")
@@ -456,7 +456,7 @@ local function ensure_key_worker(channel_kind)
 			return existing
 		end
 		local id <const> = KEY_WORKER_PREFIX .. channel_kind
-		local ok, addr = pcall(bcn.native, ".plugins", "start", id, channel_kind, "", "", { kind = "channel" })
+		local ok, addr = pcall(bcn.native, ".plugins", "start", id, channel_kind, "", "", "channel")
 		if not ok then
 			return nil
 		end
@@ -492,15 +492,15 @@ local function resolved_channel_configs(worker, agent_id, channel_kind)
 	return configs
 end
 
-local function resolve_channel_keys(agent_id, channel_kind, targets)
+local function resolve_channel_keys(agent_id, channel_kind, arg)
 	local worker <const> = ensure_key_worker(channel_kind)
 	if worker == nil or worker.unsupported then
 		return nil
 	end
 	local configs <const> = resolved_channel_configs(worker, agent_id, channel_kind)
-	local ok, keys, supported = call_with_timeout(worker.address, CONVERSATION_KEY_TIMEOUT_MS, "conversation_keys", targets, configs)
+	local ok, result, supported = call_with_timeout(worker.address, CONVERSATION_KEY_TIMEOUT_MS, "conversation_key", arg, configs)
 	if not ok then
-		if keys == "timeout" and key_workers[channel_kind] == worker then
+		if result == "timeout" and key_workers[channel_kind] == worker then
 			key_workers[channel_kind] = nil
 			pcall(bcn.native, ".plugins", "stop", worker.id)
 		end
@@ -510,7 +510,7 @@ local function resolve_channel_keys(agent_id, channel_kind, targets)
 		worker.unsupported = true
 		return nil
 	end
-	return keys
+	return result
 end
 
 local function hydrate_page(agent_id, raw)
@@ -576,11 +576,11 @@ local function hydrate_detail(agent_id, raw)
 	if conv.kind ~= "group" or conv.channel == "" or conv.provider_thread_id == "" then
 		return raw
 	end
-	local keys <const> = resolve_channel_keys(agent_id, conv.channel, { { kind = "group", thread_id = conv.provider_thread_id } })
-	if keys == nil or keys[1] == nil then
+	local key <const> = resolve_channel_keys(agent_id, conv.channel, { kind = "group", thread_id = conv.provider_thread_id })
+	if key == nil then
 		return raw
 	end
-	conv.conversation_key = keys[1]
+	conv.conversation_key = key
 	return bcn.json.encode(detail)
 end
 

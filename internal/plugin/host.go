@@ -195,21 +195,13 @@ func (s *service) Dispatch(actor *runtime.Actor, msg *runtime.Message) error {
 	case "start":
 		// answered once the instance is up
 		source, session := msg.Source, msg.Session
-		var expectedKind Kind
-		var ephemeral bool
-		if opts := argAt[map[any]any](args, 5); opts != nil {
-			if k, ok := opts["kind"].(string); ok {
-				expectedKind = Kind(k)
-			}
-			ephemeral, _ = opts["ephemeral"].(bool)
-		}
 		s.start(
 			argAt[string](args, 1),
 			argAt[string](args, 2),
-			expectedKind,
+			Kind(argAt[string](args, 5)),
 			argAt[string](args, 3),
 			argAt[string](args, 4),
-			ephemeral,
+			argAt[bool](args, 6),
 			source,
 			func(address, workspace string, err error) {
 				s.reply(&runtime.Message{Source: source, Session: session}, []any{address, workspace}, err)
