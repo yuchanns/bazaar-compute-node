@@ -336,15 +336,7 @@ bcn.start({
 		if agent == nil then
 			return nil
 		end
-		for _, entry in ipairs(agent.configured) do
-			if entry.kind == kind then
-				local conn = agent.connections[entry.key]
-				if conn ~= nil and conn.address ~= nil and conn.state == "running" then
-					return conn.address, agent:instance(entry.key)
-				end
-			end
-		end
-		return nil
+		return agent:running_address(kind)
 	end,
 	plugin = function(instance, address)
 		if runtimes and runtimes:plugin(instance, address, function(runtime, new_addr)
