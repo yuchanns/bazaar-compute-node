@@ -683,6 +683,16 @@ local function accept_inbound(self, inbound, connection, sk)
 	end
 end
 
+function Channels:ingress_queue(sk, thread_id)
+	local ik = scope_mod.scoped(sk, thread_id)
+	local q = self.ingress[ik]
+	if q == nil then
+		q = bcn.newqueue()
+		self.ingress[ik] = q
+	end
+	return q
+end
+
 function Channels:dispatch_inbound(connection, inbound)
 	if type(inbound) ~= "table" or type(inbound.channel_session_id) ~= "string" or inbound.channel_session_id == ""
 		or type(inbound.thread_id) ~= "string" or inbound.thread_id == "" then
@@ -694,12 +704,7 @@ function Channels:dispatch_inbound(connection, inbound)
 	inbound.thread_id = self:local_id("bcn-session", inbound.thread_id)
 	self.pending = self.pending + 1
 	local sk = scope_mod.key(inbound.channel_metadata)
-	local ik = scope_mod.scoped(sk, inbound.thread_id)
-	local q = self.ingress[ik]
-	if q == nil then
-		q = bcn.newqueue()
-		self.ingress[ik] = q
-	end
+	local q = self:ingress_queue(sk, inbound.thread_id)
 	q(accept_inbound, self, inbound, connection, sk)
 end
 

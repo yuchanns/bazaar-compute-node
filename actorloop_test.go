@@ -21,6 +21,7 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/actor"
 	"github.com/yuchanns/bazaar-compute-node/internal/db"
 	"github.com/yuchanns/bazaar-compute-node/internal/dbtest"
+	"github.com/yuchanns/bazaar-compute-node/internal/ids"
 	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
 	"github.com/yuchanns/bazaar-compute-node/internal/messages"
 )
@@ -481,7 +482,7 @@ func TestActorLoopMultiTurnRealBCCAndSessionReuse(t *testing.T) {
 		"target_presentation": map[string]any{"handle": "erin", "display_name": "Erin"},
 		"sender":              map[string]any{"id": "u-erin", "name": "erin", "kind": "human"},
 		"body":                "turn one hello", "occurred_at_ms": now, "received_at_ms": now,
-		"attachments":         []any{}, "metadata": map[string]any{"review": "approved"},
+		"attachments": []any{}, "metadata": map[string]any{"review": "approved"},
 	})
 	waitForTimeout(t, 30*time.Second, func() bool { return h.turnsFinished() >= 1 })
 
@@ -493,7 +494,7 @@ func TestActorLoopMultiTurnRealBCCAndSessionReuse(t *testing.T) {
 		"target_presentation": map[string]any{"handle": "erin", "display_name": "Erin"},
 		"sender":              map[string]any{"id": "u-erin", "name": "erin", "kind": "human"},
 		"body":                "turn two followup", "occurred_at_ms": now + 100, "received_at_ms": now + 100,
-		"attachments":         []any{}, "metadata": map[string]any{"review": "approved"},
+		"attachments": []any{}, "metadata": map[string]any{"review": "approved"},
 	})
 	waitForTimeout(t, 30*time.Second, func() bool { return h.turnsFinished() >= 2 })
 
@@ -1258,12 +1259,14 @@ func (p *strictHarnessPlugin) Grant(Instance) (Grant, error) { return denyAllGra
 
 type denyAllGrant struct{}
 
-func (denyAllGrant) Module(name string) error      { return fmt.Errorf("denied module %s", name) }
-func (denyAllGrant) Dial(Endpoint) error           { return fmt.Errorf("denied dial") }
-func (denyAllGrant) Exec(Command) error            { return fmt.Errorf("denied exec") }
-func (denyAllGrant) Read(path string) error        { return fmt.Errorf("denied read %s", path) }
-func (denyAllGrant) Call(svc, method string) error { return fmt.Errorf("denied call %s.%s", svc, method) }
-func (denyAllGrant) Env(field string) error        { return fmt.Errorf("denied env %s", field) }
+func (denyAllGrant) Module(name string) error { return fmt.Errorf("denied module %s", name) }
+func (denyAllGrant) Dial(Endpoint) error      { return fmt.Errorf("denied dial") }
+func (denyAllGrant) Exec(Command) error       { return fmt.Errorf("denied exec") }
+func (denyAllGrant) Read(path string) error   { return fmt.Errorf("denied read %s", path) }
+func (denyAllGrant) Call(svc, method string) error {
+	return fmt.Errorf("denied call %s.%s", svc, method)
+}
+func (denyAllGrant) Env(field string) error { return fmt.Errorf("denied env %s", field) }
 
 func TestActorLoopSandboxChangeCancelUnavailableRedactionAndScopePartition(t *testing.T) {
 	t.Run("sandbox_policy_change_recreates_session", func(t *testing.T) {
@@ -1681,8 +1684,8 @@ func TestMultiScopeSameThreadConcurrentSessionsAndBCC(t *testing.T) {
 			"target_presentation": map[string]any{"handle": "user"},
 			"sender":              map[string]any{"id": "u1", "name": "user", "kind": "human"},
 			"body":                "secret-for-" + tenant, "occurred_at_ms": now, "received_at_ms": now,
-			"attachments":         []any{}, "metadata": map[string]any{"review": "approved"},
-			"channel_metadata":    map[string]any{"tenant": tenant},
+			"attachments": []any{}, "metadata": map[string]any{"review": "approved"},
+			"channel_metadata": map[string]any{"tenant": tenant},
 		})
 	}
 
@@ -1761,7 +1764,7 @@ func TestStartupUnreadRecoveryRetriesAfterTransientDBError(t *testing.T) {
 		MessageType: "text", TargetKind: messages.KindDM, Channel: strp("telegram"),
 		ChannelIdentity: strp("bot-rec"), ProviderThreadID: strp("dm:rec"),
 		ProviderMessageID: strp("pm-rec"), ReceivedAtMs: intp(now),
-		Sender: &messages.Sender{ID: strp("u1"), Name: strp("alice")},
+		Sender:          &messages.Sender{ID: strp("u1"), Name: strp("alice")},
 		NotifiesRuntime: true, Metadata: map[string]any{"sender_kind": messages.SenderHuman},
 	}, now, messages.ReviewApproved); err != nil {
 		_ = tx.Rollback()
@@ -1848,7 +1851,7 @@ func TestStartupUnreadRecoveryWakeDBErrorDoesNotPoisonNotified(t *testing.T) {
 		MessageType: "text", TargetKind: messages.KindDM, Channel: strp("telegram"),
 		ChannelIdentity: strp("bot-rec-wake"), ProviderThreadID: strp("dm:rec-wake"),
 		ProviderMessageID: strp("pm-rec-wake"), ReceivedAtMs: intp(now),
-		Sender: &messages.Sender{ID: strp("u1"), Name: strp("alice")},
+		Sender:          &messages.Sender{ID: strp("u1"), Name: strp("alice")},
 		NotifiesRuntime: true, Metadata: map[string]any{"sender_kind": messages.SenderHuman},
 	}, now, messages.ReviewApproved); err != nil {
 		_ = tx.Rollback()
@@ -1900,4 +1903,359 @@ kind = "codex"
 	if got := faultDialect.failed.Load(); got < 3 {
 		t.Fatalf("expected at least 2 injected get_channel_session failures plus 1 success, got %d calls", got)
 	}
+}
+
+type gatedAttachmentChannel struct {
+	mu                  sync.Mutex
+	botID               string
+	peer                Peer
+	instance            Instance
+	connected           bool
+	downloadStarted     chan struct{}
+	releaseDownload     chan struct{}
+	downloadStartedOnce sync.Once
+	downloadDone        atomic.Bool
+}
+
+func newGatedAttachmentChannel(botID string) *gatedAttachmentChannel {
+	return &gatedAttachmentChannel{
+		botID:           botID,
+		downloadStarted: make(chan struct{}),
+		releaseDownload: make(chan struct{}),
+	}
+}
+
+func (c *gatedAttachmentChannel) plugin(name string) Plugin {
+	return &GoPlugin{
+		Name: name, Kind: KindChannel, Revision: "1",
+		New: func(_ context.Context, instance Instance, peer Peer) (Handler, error) {
+			c.mu.Lock()
+			c.peer, c.instance = peer, instance
+			c.mu.Unlock()
+			return c, nil
+		},
+	}
+}
+
+func (c *gatedAttachmentChannel) Close() error { return nil }
+
+func (c *gatedAttachmentChannel) ready() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.peer != nil && c.connected
+}
+
+func (c *gatedAttachmentChannel) bring(t *testing.T, msg map[string]any) {
+	t.Helper()
+	c.mu.Lock()
+	peer, agent := c.peer, c.instance.Agent
+	c.mu.Unlock()
+	if err := peer.Send(".agent."+agent, "inbound", msg); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (c *gatedAttachmentChannel) Call(ctx context.Context, command string, _ []any) ([]any, error) {
+	switch command {
+	case "connect":
+		c.mu.Lock()
+		c.connected = true
+		c.mu.Unlock()
+		return []any{map[string]any{"id": c.botID, "name": "Bot " + c.botID}}, nil
+	case "attachment":
+		c.downloadStartedOnce.Do(func() { close(c.downloadStarted) })
+		select {
+		case <-c.releaseDownload:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		c.downloadDone.Store(true)
+		return []any{map[string]any{
+			"relative_path": "attachments/sample.txt",
+			"size_bytes":    int64(5),
+			"name":          "sample.txt",
+			"media_type":    "text/plain",
+		}}, nil
+	default:
+		return nil, nil
+	}
+}
+
+func TestInboundAttachmentDownloadSerializesWithUnreadRecovery(t *testing.T) {
+	storeDB, dialect := dbtest.Open(t, dbtest.Schemas{SQLite: v03SQLite, Postgres: v03Postgres, MySQL: v03MySQL})
+	home := testHome(t)
+	agentID := uuid.NewV7().String()
+	ws := filepath.Join(home, "workspaces", agentID)
+	if err := os.MkdirAll(ws, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfgTOML := fmt.Sprintf(`[[agents]]
+id = %q
+name = "DownloadRaceBot"
+mode = "session"
+workspace = %q
+
+[[agents.channel]]
+kind = "telegram"
+
+[[agents.harness]]
+kind = "codex"
+`, agentID, ws)
+
+	ch := newGatedAttachmentChannel("bot-dl-race")
+	h := newTestHarness()
+	node, err := New(
+		WithHome(home),
+		WithConfigSource(&memory{data: []byte(cfgTOML)}),
+		WithDatabase(&flakyResolver{db: storeDB}, dialect),
+		WithPlugin(ch.plugin("telegram")),
+		WithPlugin(h.plugin("codex")),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(func() { cancel(); _ = node.Close() })
+	go func() { _ = node.Run(ctx) }()
+
+	waitForTimeout(t, 10*time.Second, func() bool {
+		h.mu.Lock()
+		started := h.startCount >= 1
+		h.mu.Unlock()
+		return ch.ready() && started
+	})
+
+	now := time.Now().UnixMilli()
+	msgID := uuid.NewV7().String()
+	ch.bring(t, map[string]any{
+		"id": msgID, "provider_message_id": "pm-dl-race-1",
+		"channel_session_id": "cs-dl-race", "thread_id": "th-dl-race",
+		"target": map[string]any{"kind": "dm", "thread_id": "dm:dl-race"},
+		"sender": map[string]any{"id": "u1", "name": "alice", "kind": "human"},
+		"body":   "message with attachment", "occurred_at_ms": now, "received_at_ms": now,
+		"attachments": []any{map[string]any{
+			"name": "sample.txt", "kind": "file", "state": "ready", "media_type": "text/plain", "ref": "att-dl-race",
+		}},
+		"metadata": map[string]any{"review": "approved"},
+	})
+
+	select {
+	case <-ch.downloadStarted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for attachment download to start")
+	}
+
+	// Message is committed in DB while Channels:accept is suspended in download.
+	// Trigger unread recovery concurrently; it must serialize behind the in-flight accept.
+	tx, err := storeDB.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := messages.NewStore(t.Context(), tx, dialect, db.DefaultTables(), actor.Agent(agentID), "DownloadRaceBot")
+	agentActor := actor.Agent(agentID)
+	owners, err := messages.ListUnreadOwners(st, &agentActor)
+	_ = tx.Rollback()
+	if err != nil || len(owners) != 1 || owners[0].Trigger.MessageID != msgID {
+		t.Fatalf("unread owners = %#v, err = %v", owners, err)
+	}
+
+	type callResult struct {
+		res []any
+		err error
+	}
+	recoverDone := make(chan callResult, 1)
+	go func() {
+		res, err := node.sn.Call(ctx, ".agent."+agentID, "recover_unread", messages.MessageToLua(owners[0].Trigger), nil)
+		recoverDone <- callResult{res: res, err: err}
+	}()
+
+	select {
+	case got := <-recoverDone:
+		t.Fatalf("recover_unread returned while attachment download was still blocked: res=%#v err=%v", got.res, got.err)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	h.mu.Lock()
+	turnsWhileDownloading := len(h.turns)
+	h.mu.Unlock()
+	if turnsWhileDownloading != 0 {
+		t.Fatalf("runtime woke before attachment download completed: turns=%d", turnsWhileDownloading)
+	}
+
+	close(ch.releaseDownload)
+
+	select {
+	case got := <-recoverDone:
+		if got.err != nil || len(got.res) == 0 || got.res[0] != true {
+			t.Fatalf("recover_unread = (%#v, %v), want (true, nil)", got.res, got.err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for recover_unread after download release")
+	}
+
+	waitForTimeout(t, 10*time.Second, func() bool { return h.turnsFinished() == 1 })
+	if _, err := node.sn.Call(ctx, ".audit", "flush"); err != nil {
+		t.Fatal(err)
+	}
+
+	h.mu.Lock()
+	turns := append([]recordedTurn(nil), h.turns...)
+	finished := h.turnsDone
+	h.mu.Unlock()
+	if !ch.downloadDone.Load() {
+		t.Fatal("expected attachment download to have completed")
+	}
+	if len(turns) != 1 || finished != 1 {
+		t.Fatalf("expected exactly 1 turn after serialized recovery, got started=%d finished=%d turns=%#v", len(turns), finished, turns)
+	}
+	if turns[0].TurnID != "turn-"+msgID {
+		t.Fatalf("turn_id = %q, want live wake turn-%s", turns[0].TurnID, msgID)
+	}
+
+	tx, err = storeDB.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st = messages.NewStore(t.Context(), tx, dialect, db.DefaultTables(), actor.Agent(agentID), "DownloadRaceBot")
+	unread, err := st.ListUnreadMessages(10)
+	_ = tx.Rollback()
+	if err != nil || len(unread) != 1 || len(unread[0].Attachments) != 1 || unread[0].Attachments[0].State != "ready" {
+		t.Fatalf("stored unread attachment state = %#v, err = %v", unread, err)
+	}
+}
+
+func TestUnreadRecoveryNotLostBehindNonWakingInbound(t *testing.T) {
+	storeDB, dialect := dbtest.Open(t, dbtest.Schemas{SQLite: v03SQLite, Postgres: v03Postgres, MySQL: v03MySQL})
+	home := testHome(t)
+	agentID := uuid.NewV7().String()
+	ws := filepath.Join(home, "workspaces", agentID)
+	if err := os.MkdirAll(ws, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfgTOML := fmt.Sprintf(`[[agents]]
+id = %q
+name = "QuietRaceBot"
+mode = "session"
+workspace = %q
+
+[[agents.channel]]
+kind = "telegram"
+
+[[agents.harness]]
+kind = "codex"
+`, agentID, ws)
+
+	ch := newGatedAttachmentChannel("bot-quiet-race")
+	h := newTestHarness()
+	node, err := New(
+		WithHome(home),
+		WithConfigSource(&memory{data: []byte(cfgTOML)}),
+		WithDatabase(&flakyResolver{db: storeDB}, dialect),
+		WithPlugin(ch.plugin("telegram")),
+		WithPlugin(h.plugin("codex")),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(func() { cancel(); _ = node.Close() })
+	go func() { _ = node.Run(ctx) }()
+
+	waitForTimeout(t, 10*time.Second, func() bool {
+		h.mu.Lock()
+		started := h.startCount >= 1
+		h.mu.Unlock()
+		return ch.ready() && started
+	})
+
+	// Seed a pre-existing approved unread notifying message on the exact scoped thread
+	// that the upcoming quiet (notifies_runtime=false) inbound message targets.
+	rawCS, rawTH := "cs-quiet-race", "th-quiet-race"
+	localCS := ids.V5(ids.URL, "bcn:"+agentID+":channel-session:"+rawCS)
+	localTH := ids.V5(ids.URL, "bcn:"+agentID+":bcn-session:"+rawTH)
+	now := time.Now().UnixMilli()
+	priorMsgID := uuid.NewV7().String()
+	tx, err := storeDB.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := messages.NewStore(t.Context(), tx, dialect, db.DefaultTables(), actor.Agent(agentID), "QuietRaceBot")
+	if _, err := st.RecordInbound(messages.Message{
+		Direction: messages.Inbound, MessageID: priorMsgID, ThreadID: localTH,
+		ChannelSessionID: localCS, Target: "dm:" + localCS, Body: "prior unread message",
+		MessageType: "text", TargetKind: messages.KindDM, Channel: strp("telegram"),
+		ChannelIdentity: strp("bot-quiet-race"), ProviderThreadID: strp("dm:quiet-race"),
+		ProviderMessageID: strp("pm-prior-1"), ReceivedAtMs: intp(now),
+		Sender:          &messages.Sender{ID: strp("u1"), Name: strp("alice")},
+		NotifiesRuntime: true, Metadata: map[string]any{"sender_kind": messages.SenderHuman},
+	}, now, messages.ReviewApproved); err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Send a quiet (notifies_runtime=false) inbound message on the same thread whose
+	// attachment download blocks while holding the thread's ingress queue.
+	ch.bring(t, map[string]any{
+		"id": uuid.NewV7().String(), "provider_message_id": "pm-quiet-2",
+		"channel_session_id": rawCS, "thread_id": rawTH,
+		"target": map[string]any{"kind": "dm", "thread_id": "dm:quiet-race"},
+		"sender": map[string]any{"id": "u1", "name": "alice", "kind": "human"},
+		"body":   "quiet context message", "occurred_at_ms": now + 1, "received_at_ms": now + 1,
+		"notifies_runtime": false,
+		"attachments": []any{map[string]any{
+			"name": "sample.txt", "kind": "file", "state": "ready", "media_type": "text/plain", "ref": "att-quiet",
+		}},
+		"metadata": map[string]any{"review": "approved"},
+	})
+
+	select {
+	case <-ch.downloadStarted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for quiet inbound download to start")
+	}
+
+	tx, err = storeDB.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st = messages.NewStore(t.Context(), tx, dialect, db.DefaultTables(), actor.Agent(agentID), "QuietRaceBot")
+	agentActor := actor.Agent(agentID)
+	owners, err := messages.ListUnreadOwners(st, &agentActor)
+	_ = tx.Rollback()
+	if err != nil || len(owners) != 1 || owners[0].Trigger.MessageID != priorMsgID {
+		t.Fatalf("unread owners = %#v, err = %v", owners, err)
+	}
+
+	type callResult struct {
+		res []any
+		err error
+	}
+	recoverDone := make(chan callResult, 1)
+	go func() {
+		res, err := node.sn.Call(ctx, ".agent."+agentID, "recover_unread", messages.MessageToLua(owners[0].Trigger), nil)
+		recoverDone <- callResult{res: res, err: err}
+	}()
+
+	select {
+	case got := <-recoverDone:
+		t.Fatalf("recover_unread returned while quiet inbound was still accepting: res=%#v err=%v", got.res, got.err)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	close(ch.releaseDownload)
+
+	// Quiet inbound exits without calling wake; queued recovery must still wake priorMsgID.
+	select {
+	case got := <-recoverDone:
+		if got.err != nil || len(got.res) == 0 || got.res[0] != true {
+			t.Fatalf("recover_unread = (%#v, %v), want (true, nil)", got.res, got.err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for queued recover_unread")
+	}
+
+	waitForTimeout(t, 10*time.Second, func() bool { return h.turnsFinished() == 1 })
 }
