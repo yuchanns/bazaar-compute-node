@@ -705,6 +705,16 @@ function Messages:open_dm(scope, raw_target, opening, body, attachments, created
 		provider_attempted_at_ms = now,
 		metadata = {},
 	}
+	local audit_context = self:correlation({
+		thread_id = address.thread_id,
+		channel = channel_session.channel,
+		channel_session_id = channel_session.id,
+		outbound_message_id = outbound.message_id,
+		session = session,
+	})
+	self:publish("channel.outbound.pending", "started", audit_context, {
+		reply_to_message_id = outbound.reply_to_message_id,
+	})
 	local delivery_result
 	outbound, delivery_result = self:transmit(scope, outbound, channel_session, {
 		delivery_handle = address.delivery_handle,
@@ -713,13 +723,6 @@ function Messages:open_dm(scope, raw_target, opening, body, attachments, created
 	if outbound.delivery_state == nil then
 		error("outbound message has no delivery state")
 	end
-	local audit_context = self:correlation({
-		thread_id = address.thread_id,
-		channel = channel_session.channel,
-		channel_session_id = channel_session.id,
-		outbound_message_id = outbound.message_id,
-		session = session,
-	})
 	if not reached_the_peer(delivery_result) then
 		self:record_delivery(audit_context, outbound, delivery_result, raw_target)
 		return { { message = outbound, target = raw_target } }
@@ -863,7 +866,7 @@ function Messages:handle_check(scope, actor, sk)
 	sk = sk or scope_mod.key(scope)
 	local scope_actor = bcn.actor.is_thread(actor) and actor or nil
 	local thread_ids = self.db(scope, "thread_ids", scope_actor)
-	local drained = self.db(scope, "check", thread_ids, bcn.now())
+	local drained = self.db(scope, "check", thread_ids)
 	local projections = {}
 	local all_messages = {}
 	local all_refs = {}
@@ -1061,12 +1064,18 @@ function Messages:handle_send(scope, actor, req, session, sk)
 		if opening == nil or req.send_draft then
 			fail("INVALID_COMMAND", "inbox target does not resolve to an owned session")
 		end
-		local held = self.db(scope, "find_channel_session", opening.channel, opening.address.channel_identity, opening.address.provider_thread_id)
-		if held ~= nil and self.db(scope, "find_thread", held.id) == nil then
-			held = nil
-		end
-		if held == nil then
-			local deliveries = self:open_dm(scope, req.target, opening, req.body, attachments, req.created_at_ms, session)
+		sk = sk or scope_mod.key(scope)
+		local deliveries, held = bcn.queue(scope_mod.scoped(sk, bcn.actor.thread(opening.address.thread_id)))(function()
+			local existing = self.db(scope, "find_channel_session", opening.channel, opening.address.channel_identity, opening.address.provider_thread_id)
+			if existing == nil then
+				existing = self.db(scope, "get_channel_session", opening.address.channel_session_id)
+			end
+			if existing ~= nil and self.db(scope, "find_thread", existing.id) ~= nil then
+				return nil, existing
+			end
+			return self:open_dm(scope, req.target, opening, req.body, attachments, req.created_at_ms, session), nil
+		end)
+		if deliveries ~= nil then
 			return finish_send_deliveries(deliveries)
 		end
 		targets = { self.db(scope, "resolve_target", held.canonical_target) }

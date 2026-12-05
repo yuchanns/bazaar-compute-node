@@ -225,7 +225,7 @@ func TestReminderRealShimEndToEnd(t *testing.T) {
 		"target_presentation": map[string]any{"handle": "aerith"},
 		"sender":              map[string]any{"id": "u-aerith", "name": "aerith", "kind": "human"},
 		"body":                "请到时提醒我确认讲师介绍。", "occurred_at_ms": t0, "received_at_ms": t0,
-		"attachments":         []any{}, "metadata": map[string]any{"review": "approved"},
+		"attachments": []any{}, "metadata": map[string]any{"review": "approved"},
 	})
 	ch.bring(t, cloudID, map[string]any{
 		"id": cloudAnchorB, "provider_message_id": "p-c-b",
@@ -234,7 +234,7 @@ func TestReminderRealShimEndToEnd(t *testing.T) {
 		"target_presentation": map[string]any{"handle": "barret"},
 		"sender":              map[string]any{"id": "u-barret", "name": "barret", "kind": "human"},
 		"body":                "展台物料明天到货，稍后记得确认。", "occurred_at_ms": t0 + 10, "received_at_ms": t0 + 10,
-		"attachments":         []any{}, "metadata": map[string]any{"review": "approved"},
+		"attachments": []any{}, "metadata": map[string]any{"review": "approved"},
 	})
 	ch.bring(t, tifaID, map[string]any{
 		"id": tifaGroupAnchor, "provider_message_id": "p-t-g",
@@ -243,8 +243,8 @@ func TestReminderRealShimEndToEnd(t *testing.T) {
 		"target_presentation": map[string]any{"display_name": "planning"},
 		"sender":              map[string]any{"id": "u-hanchin", "name": "hanchin", "kind": "human"},
 		"body":                "会议纪要需要持续跟进。", "mentions_agent": true,
-		"occurred_at_ms":      t0 + 20, "received_at_ms": t0 + 20,
-		"attachments":         []any{}, "metadata": map[string]any{"review": "approved"},
+		"occurred_at_ms": t0 + 20, "received_at_ms": t0 + 20,
+		"attachments": []any{}, "metadata": map[string]any{"review": "approved"},
 	})
 
 	queryThread := func(agentID, msgID string) string {
@@ -503,7 +503,7 @@ func TestReminderNodeRestartFrontierRecovery(t *testing.T) {
 		"target_presentation": map[string]any{"handle": "yuchanns"},
 		"sender":              map[string]any{"id": "u-y", "name": "yuchanns", "kind": "human"},
 		"body":                "restart anchor", "occurred_at_ms": now, "received_at_ms": now,
-		"attachments":         []any{}, "metadata": map[string]any{"review": "approved"},
+		"attachments": []any{}, "metadata": map[string]any{"review": "approved"},
 	})
 	waitFor(t, func() bool {
 		var found string
@@ -667,8 +667,8 @@ func TestReminderMultiTenantBackgroundFrontier(t *testing.T) {
 		"target_presentation": map[string]any{"handle": "alice"},
 		"sender":              map[string]any{"id": "u-a", "name": "alice", "kind": "human"},
 		"body":                "alpha msg", "occurred_at_ms": now, "received_at_ms": now,
-		"attachments":         []any{}, "metadata": map[string]any{"review": "approved"},
-		"channel_metadata":    map[string]any{"tenant": "alpha"},
+		"attachments": []any{}, "metadata": map[string]any{"review": "approved"},
+		"channel_metadata": map[string]any{"tenant": "alpha"},
 	})
 	waitFor(t, func() bool {
 		var a string
@@ -682,8 +682,8 @@ func TestReminderMultiTenantBackgroundFrontier(t *testing.T) {
 		"target_presentation": map[string]any{"handle": "bob"},
 		"sender":              map[string]any{"id": "u-b", "name": "bob", "kind": "human"},
 		"body":                "beta msg", "occurred_at_ms": now + 1, "received_at_ms": now + 1,
-		"attachments":         []any{}, "metadata": map[string]any{"review": "approved"},
-		"channel_metadata":    map[string]any{"tenant": "beta"},
+		"attachments": []any{}, "metadata": map[string]any{"review": "approved"},
+		"channel_metadata": map[string]any{"tenant": "beta"},
 	})
 	waitFor(t, func() bool {
 		var b string
@@ -790,7 +790,7 @@ func TestReminderUnusableAutoRetirement(t *testing.T) {
 		"target_presentation": map[string]any{"handle": "erin"},
 		"sender":              map[string]any{"id": "u-e", "name": "erin", "kind": "human"},
 		"body":                "healthy anchor", "occurred_at_ms": now, "received_at_ms": now,
-		"attachments":         []any{}, "metadata": map[string]any{"review": "approved"},
+		"attachments": []any{}, "metadata": map[string]any{"review": "approved"},
 	})
 	var threadID string
 	waitFor(t, func() bool {
@@ -856,71 +856,70 @@ func TestReminderUnusableAutoRetirement(t *testing.T) {
 	}
 }
 
-func TestReminderRecoveryPreservesAgentReadyDuringInflightSelect(t *testing.T) {
+func TestReminderAgentReadyClearsUnavailableBackoff(t *testing.T) {
 	storeDB, dialect := dbtest.Open(t, dbtest.Schemas{SQLite: v03SQLite, Postgres: v03Postgres, MySQL: v03MySQL})
 
-	slowID := uuid.NewV7().String()
 	lateID := uuid.NewV7().String()
-	laterID := uuid.NewV7().String()
+	now := time.Now().UnixMilli()
+	dueAt := now - 1000
+	anchorID := uuid.NewV7().String()
 
-	// Seed three approved unread messages in the same default scope for three distinct agents:
-	// - slowID: registered before .reminder boots; spawns lateID and sends agent_ready(lateID)
-	//   while its own recover_unread reply is still in flight (so .reminder is yielded in req:select()).
-	// - lateID: unregistered on wave 1, becomes ready mid-select; MUST NOT be lost to state overwrite.
-	// - laterID: remains unregistered until after waves 1 & 2 settle; scope must NOT be marked done
-	//   while waiting on laterID, and a later agent_ready(laterID) must recover it.
+	// Seed a thread, inbound anchor, and already-due scheduled reminder for lateID
+	// before .agent.<lateID> exists so .reminder places lateID on unavailable backoff.
 	tx, err := storeDB.Begin()
 	if err != nil {
 		t.Fatal(err)
 	}
-	now := time.Now().UnixMilli()
-	seed := func(agentID, name, threadID, csID, pmsgID string) {
-		st := messages.NewStore(t.Context(), tx, dialect, db.DefaultTables(), actor.Agent(agentID), name)
-		if _, err := st.RecordInbound(messages.Message{
-			Direction: messages.Inbound, MessageID: uuid.NewV7().String(), ThreadID: threadID,
-			ChannelSessionID: csID, Target: "dm:" + csID, Body: "unread for " + name,
-			MessageType: "text", TargetKind: messages.KindDM, Channel: strp("telegram"),
-			ChannelIdentity: strp("bot-" + name), ProviderThreadID: strp("dm:" + name),
-			ProviderMessageID: strp(pmsgID), ReceivedAtMs: intp(now),
-			Sender: &messages.Sender{ID: strp("u1"), Name: strp("alice")},
-			NotifiesRuntime: true, Metadata: map[string]any{"sender_kind": messages.SenderHuman},
-		}, now, messages.ReviewApproved); err != nil {
-			_ = tx.Rollback()
-			t.Fatal(err)
-		}
+	ms := messages.NewStore(t.Context(), tx, dialect, db.DefaultTables(), actor.Agent(lateID), "LateBot")
+	if _, err := ms.RecordInbound(messages.Message{
+		Direction: messages.Inbound, MessageID: anchorID, ThreadID: "th-late",
+		ChannelSessionID: "cs-late", Target: "dm:cs-late", Body: "anchor",
+		MessageType: "text", TargetKind: messages.KindDM, Channel: strp("telegram"),
+		ChannelIdentity: strp("bot-late"), ProviderThreadID: strp("dm:late"),
+		ProviderMessageID: strp("pm-late"), ReceivedAtMs: intp(now - 2000),
+		Sender:          &messages.Sender{ID: strp("u1"), Name: strp("alice")},
+		NotifiesRuntime: true, Metadata: map[string]any{"sender_kind": messages.SenderHuman},
+	}, now-2000, messages.ReviewApproved); err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
 	}
-	seed(slowID, "SlowBot", "th-slow", "cs-slow", "pm-slow")
-	seed(lateID, "LateBot", "th-late", "cs-late", "pm-late")
-	seed(laterID, "LaterBot", "th-later", "cs-later", "pm-later")
+	rs := reminders.NewStore(t.Context(), tx, dialect, db.DefaultTables(), actor.Agent(lateID))
+	saved, err := rs.SaveNewReminder(reminders.Reminder{
+		ReminderID:      "pending",
+		OwnerThreadID:   "th-late",
+		AnchorMessageID: anchorID,
+		Title:           "late agent due reminder",
+		State:           reminders.StateScheduled,
+		NextFireAtMs:    &dueAt,
+		Timezone:        "UTC",
+		Revision:        1,
+		CreatedAtMs:     dueAt - 1000,
+		UpdatedAtMs:     dueAt - 1000,
+	})
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
 
 	const fakeAgentLua = `
 local bcn = require "bcn"
-local aid, mode, late_id = ...
+local aid = ...
 local hits = 0
-local last_thread = ""
-local triggered = false
+local last_id = ""
 
 bcn.start({
-	recover_unread = function(msg, _scope)
+	reminder_due = function(snaps, _scope)
 		hits = hits + 1
-		if type(msg) == "table" and type(msg.thread_id) == "string" then
-			last_thread = msg.thread_id
+		if type(snaps) == "table" and snaps[1] and snaps[1].reminder then
+			last_id = snaps[1].reminder.reminder_id or ""
 		end
-		if mode == "slow" and not triggered then
-			triggered = true
-			-- Spawn & register late_id, then send agent_ready WHILE .reminder is yielded in req:select().
-			bcn.newservice("rem_fake_agent", late_id, "passive", "")
-			bcn.send(".reminder", "agent_ready", late_id)
-			-- Yield so .reminder processes agent_ready before this recover_unread call replies true.
-			bcn.sleep(40)
-		end
-		return true
+		return 1
 	end,
 	stats = function()
-		return hits, last_thread
+		return hits, last_id
 	end,
 }, function()
 	bcn.register(".agent." .. aid)
@@ -929,28 +928,20 @@ end)
 
 	const bootLua = `
 local bcn = require "bcn"
-local slow_id = bcn.getenv("test_slow_id")
 local late_id = bcn.getenv("test_late_id")
-local later_id = bcn.getenv("test_later_id")
 local rem_addr
 
 bcn.start({
-	stats = function()
-		local sh, st = bcn.call(".agent." .. slow_id, "stats")
-		local lh, lt = 0, ""
-		if bcn.localname(".agent." .. late_id) ~= nil then
-			lh, lt = bcn.call(".agent." .. late_id, "stats")
-		end
-		local ah, at = 0, ""
-		if bcn.localname(".agent." .. later_id) ~= nil then
-			ah, at = bcn.call(".agent." .. later_id, "stats")
-		end
-		return sh, st, lh, lt, ah, at
-	end,
-	start_later = function()
-		bcn.newservice("rem_fake_agent", later_id, "passive", "")
-		bcn.send(".reminder", "agent_ready", later_id)
+	start_late = function()
+		bcn.newservice("rem_fake_agent", late_id)
+		bcn.send(".reminder", "agent_ready", late_id)
 		return true
+	end,
+	stats = function()
+		if bcn.localname(".agent." .. late_id) == nil then
+			return 0, ""
+		end
+		return bcn.call(".agent." .. late_id, "stats")
 	end,
 	shutdown = function()
 		if rem_addr ~= nil then
@@ -962,7 +953,6 @@ bcn.start({
 }, function()
 	bcn.launch("bcn_audit")
 	bcn.launch("bcn_db")
-	bcn.newservice("rem_fake_agent", slow_id, "slow", late_id)
 	rem_addr = bcn.newservice("reminder")
 	bcn.register(".rem_harness")
 end)
@@ -980,9 +970,7 @@ end)
 		spacenet.WithContrib(contribs...),
 		spacenet.WithEnv("bcn_db", "on"),
 		spacenet.WithEnv("bcn_log_level", "error"),
-		spacenet.WithEnv("test_slow_id", slowID),
 		spacenet.WithEnv("test_late_id", lateID),
-		spacenet.WithEnv("test_later_id", laterID),
 		spacenet.WithStart("rem_ready_boot"),
 	)
 	if err != nil {
@@ -1004,31 +992,29 @@ end)
 		return sn.Call(ctx, ".rem_harness", args...)
 	}
 
-	// Wave 1->2: lateID became ready while .reminder was awaiting slowID's recover_unread reply.
-	// .reminder must preserve the ready signal and immediately recover lateID on the next pass.
+	// Wait for .rem_harness and .reminder to boot, then let .reminder run its initial
+	// due scan and record lateID in unavailable_agents (5s backoff).
 	waitForTimeout(t, 5*time.Second, func() bool {
-		res, err := callHarness("stats")
-		if err != nil || len(res) < 6 {
-			return false
-		}
-		sh, _ := res[0].(int64)
-		lh, _ := res[2].(int64)
-		lt, _ := res[3].(string)
-		return sh >= 1 && lh >= 1 && lt == "th-late"
+		_, err := callHarness("stats")
+		return err == nil
 	})
+	time.Sleep(150 * time.Millisecond)
 
-	// Wave 3: laterID starts only after wave 2 settled. Because the scope was still waiting on
-	// laterID, .reminder must not have marked it complete, and agent_ready(laterID) must recover it.
-	if _, err := callHarness("start_later"); err != nil {
-		t.Fatalf("start_later: %v", err)
+	// Register lateID and send agent_ready; due dispatch must happen promptly without waiting 5s.
+	started := time.Now()
+	if _, err := callHarness("start_late"); err != nil {
+		t.Fatalf("start_late: %v", err)
 	}
-	waitForTimeout(t, 5*time.Second, func() bool {
+	waitForTimeout(t, 2*time.Second, func() bool {
 		res, err := callHarness("stats")
-		if err != nil || len(res) < 6 {
+		if err != nil || len(res) < 2 {
 			return false
 		}
-		ah, _ := res[4].(int64)
-		at, _ := res[5].(string)
-		return ah >= 1 && at == "th-later"
+		hits, _ := res[0].(int64)
+		rid, _ := res[1].(string)
+		return hits >= 1 && rid == saved.ReminderID
 	})
+	if elapsed := time.Since(started); elapsed >= 2*time.Second {
+		t.Fatalf("agent_ready took %v to dispatch due reminder; expected immediate wakeup", elapsed)
+	}
 }

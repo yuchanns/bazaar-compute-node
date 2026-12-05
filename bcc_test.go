@@ -924,3 +924,131 @@ func TestBCCSendRechecksApprovalInsideQueue(t *testing.T) {
 		t.Fatalf("provider received unexpected sends after denial: %v", sent)
 	}
 }
+
+func TestBCCOpenDMSerializesWithConcurrentInboundAndCheck(t *testing.T) {
+	bot := newBCCTestChannel("bot-1")
+	bot.blockBody = "first dm"
+	bot.enteredBlock = make(chan struct{})
+	bot.releaseBlock = make(chan struct{})
+
+	h := newTestHarness()
+	socket, _, seed := startNode(t, &memory{}, WithPlugin(bot.plugin("telegram")), WithPlugin(h.plugin("codex")))
+	values := map[string]any{
+		"name":    "OpenDMAgent",
+		"mode":    "dangerous_individual",
+		"channel": []any{map[string]any{"kind": "telegram"}},
+		"harness": []any{map[string]any{"kind": "codex"}},
+	}
+	if _, err := remote(socket, "agent-configuration", "add", values); err != nil {
+		t.Fatal(err)
+	}
+	id := agentIDFor(t, socket)
+	list, _ := remote(socket, "agent-configuration", "list")
+	workspace := list.([]any)[0].(map[string]any)["workspace"].(string)
+	waitFor(t, bot.ready)
+
+	// Alice has only spoken in a group so far (known sender, no DM session yet).
+	ts := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC).UnixMilli()
+	bot.bring(t, map[string]any{
+		"id": "m-grp-alice", "provider_message_id": "p-grp-alice",
+		"channel_session_id": "grp-open", "thread_id": "grp-open",
+		"target":              map[string]any{"kind": "group", "thread_id": "grp:open"},
+		"target_presentation": map[string]any{"display_name": "Team"},
+		"sender":              map[string]any{"id": "u-alice", "name": "alice", "kind": "human"},
+		"body":                "hello group", "occurred_at_ms": ts, "received_at_ms": ts,
+		"mentions_agent": true,
+		"attachments":    []any{}, "metadata": map[string]any{"review": "approved"},
+	})
+	waitFor(t, func() bool {
+		return h.sessionEnv(id) != nil && h.turnsFinished() >= 1
+	})
+	sessEnv := h.sessionEnv(id)
+	env := map[string]string{
+		"BCN_ENDPOINT":           socket,
+		"BCN_ACTOR_ID":           id,
+		"BCN_RUNTIME_SESSION_ID": sessEnv["BCN_RUNTIME_SESSION_ID"],
+		"BCN_COMMAND_CAPABILITY": sessEnv["BCN_COMMAND_CAPABILITY"],
+		"TZ":                     "UTC",
+	}
+	if _, errOut, code := runShim(t, workspace, env, "", "message", "check"); code != 0 || errOut != "" {
+		t.Fatalf("initial check: code=%d err=%q", code, errOut)
+	}
+
+	// Start first-contact DM open to dm:@alice, blocking inside send_part while holding
+	// the DM thread's per-thread queue.
+	type shimRes struct {
+		out, errOut string
+		code        int
+	}
+	sendDone := make(chan shimRes, 1)
+	go func() {
+		o, e, c := runShim(t, workspace, env, "first dm", "message", "send", "--target", "dm:@alice")
+		sendDone <- shimRes{o, e, c}
+	}()
+	select {
+	case <-bot.enteredBlock:
+	case <-time.After(5 * time.Second):
+		t.Fatal("open_dm did not reach send_part")
+	}
+
+	// Deliver a concurrent inbound DM from alice targeting the exact DM address while
+	// open_dm is in flight; Channels:record must serialize behind open_dm without
+	// timestamp regressions or clobbered inbound metadata.
+	bot.bring(t, map[string]any{
+		"id": "m-dm-alice-1", "provider_message_id": "p-dm-alice-1",
+		"channel_session_id": "dm-opened-u-alice", "thread_id": "dm-opened-u-alice",
+		"target":              map[string]any{"kind": "dm", "thread_id": "dm:u-alice"},
+		"target_presentation": map[string]any{"handle": "alice_dm"},
+		"sender":              map[string]any{"id": "u-alice", "name": "alice", "kind": "human"},
+		"body":                "hi from alice", "occurred_at_ms": ts + 1000, "received_at_ms": ts + 1000,
+		"attachments": []any{}, "metadata": map[string]any{"review": "approved"},
+	})
+	time.Sleep(100 * time.Millisecond)
+
+	close(bot.releaseBlock)
+
+	res := <-sendDone
+	if res.code != 0 || res.errOut != "" {
+		t.Fatalf("open_dm failed under concurrent inbound: %+v", res)
+	}
+
+	var dmSessionID string
+	waitFor(t, func() bool {
+		found := false
+		seed(func(s *messages.Store) {
+			if m, ok, _ := s.FindMessage("telegram", "dm:u-alice", "p-dm-alice-1", nil, messages.Inbound); ok {
+				dmSessionID = m.ChannelSessionID
+				found = true
+			}
+		})
+		return found
+	})
+	seed(func(s *messages.Store) {
+		cs, ok, err := s.GetChannelSession(dmSessionID)
+		if err != nil || !ok {
+			t.Fatalf("GetChannelSession(%s) = %+v, %v, %v", dmSessionID, cs, ok, err)
+		}
+		if cs.LastInboundAtMs == nil || *cs.LastInboundAtMs != ts+1000 || cs.TargetHandle == nil || *cs.TargetHandle != "alice_dm" {
+			t.Fatalf("inbound metadata lost after serialized open_dm: %+v", cs)
+		}
+	})
+
+	// Concurrent message check calls must not fail with backwards cursor updated_at_ms.
+	const nChecks = 8
+	errs := make(chan string, nChecks)
+	var wg sync.WaitGroup
+	for range nChecks {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, errOut, code := runShim(t, workspace, env, "", "message", "check"); code != 0 || errOut != "" {
+				errs <- fmt.Sprintf("code=%d err=%q", code, errOut)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for msg := range errs {
+		t.Fatalf("concurrent message check failed: %s", msg)
+	}
+}

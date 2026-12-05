@@ -428,15 +428,7 @@ function AgentLoop:wake(message, connection, runtime, scope, sk)
 		if session == nil then
 			return false
 		end
-		for _, item in pairs(self.channels.connections) do
-			if item.state == "running"
-				and item.kind == session.channel
-				and item.identity ~= nil
-				and item.identity.id == session.channel_identity then
-				connection = item
-				break
-			end
-		end
+		connection = self.channels:find(session.channel, session.channel_identity, false)
 		if connection == nil then
 			return false
 		end
@@ -531,23 +523,6 @@ local function recover_thread(self, msg, sc, sk, runtime)
 	end
 	local q = self.channels:ingress_queue(sk, msg.thread_id)
 	return q(recover_thread_queued, self, msg, sc, sk, runtime, notified_key, seq)
-end
-
-function AgentLoop:recover_message(message, scope)
-	if self.stopping or not self.channels:has_running() then
-		return false
-	end
-	if type(message) ~= "table" or type(message.thread_id) ~= "string" then
-		return false
-	end
-	local sc, sk = self.channels:intern_scope(scope)
-	local ok, woken = pcall(recover_thread, self, message, sc, sk, nil)
-	if not ok then
-		bcn.log.error("recover_unread wake failed (agent=%s thread=%s): %s",
-			self.agent.id, message.thread_id, tostring(woken))
-		return false
-	end
-	return woken == true
 end
 
 local function recover_scope(self, sc, sk, thread_id, runtime)
