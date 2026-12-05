@@ -23,9 +23,6 @@ import (
 // reading the one it started from is not disturbed by an upgrade.
 type Store struct {
 	Dir string
-	// Home is the node home directory used to resolve $BCN_HOME in fs_read grants.
-	// When empty and Dir ends with "plugins", the parent of Dir is used.
-	Home string
 }
 
 // Receipt is what was installed from where, and what was approved.
@@ -449,19 +446,6 @@ func (a approved) Grant(i bcn.Instance) (bcn.Grant, error) {
 	return grant{name: i.Plugin, kind: i.Kind, approved: a.permissions, workspace: i.Workspace, bcnHome: a.bcnHome}, nil
 }
 
-func (s Store) bcnHome() string {
-	if s.Home != "" {
-		return s.Home
-	}
-	if s.Dir != "" {
-		clean := filepath.Clean(s.Dir)
-		if filepath.Base(clean) == "plugins" {
-			return filepath.Dir(clean)
-		}
-	}
-	return ""
-}
-
 // Provider describes one installed channel or harness plugin's configuration contract.
 type Provider struct {
 	Name        string            `json:"name"`
@@ -519,7 +503,10 @@ func (s Store) Plugins() ([]bcn.Plugin, error) {
 	if err != nil {
 		return nil, err
 	}
-	bcnHome := s.bcnHome()
+	var bcnHome string
+	if s.Dir != "" {
+		bcnHome = filepath.Dir(filepath.Clean(s.Dir))
+	}
 	out := make([]bcn.Plugin, len(installed))
 	for i, p := range installed {
 		m := p.Package.Manifest

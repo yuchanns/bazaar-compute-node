@@ -103,25 +103,18 @@ func (g grant) Env(field string) error {
 func (g grant) Read(path string) error {
 	roots := []string{g.workspace}
 	home, _ := os.UserHomeDir()
-	bcnHome := g.bcnHome
-	if bcnHome == "" {
-		bcnHome = strings.TrimSpace(os.Getenv("BCN_HOME"))
-		if bcnHome == "" && home != "" {
-			bcnHome = filepath.Join(home, ".bcn")
-		}
-	}
 	for _, root := range g.approved.FSRead {
 		switch {
 		case root == "$BCN_HOME":
-			if bcnHome == "" {
+			if g.bcnHome == "" {
 				continue
 			}
-			root = bcnHome
+			root = g.bcnHome
 		case strings.HasPrefix(root, "$BCN_HOME/"), strings.HasPrefix(root, `$BCN_HOME\`):
-			if bcnHome == "" {
+			if g.bcnHome == "" {
 				continue
 			}
-			root = filepath.Join(bcnHome, root[len("$BCN_HOME")+1:])
+			root = filepath.Join(g.bcnHome, root[len("$BCN_HOME")+1:])
 		case root == "~":
 			if home == "" {
 				continue

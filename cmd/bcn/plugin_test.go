@@ -187,6 +187,18 @@ description = "Bot token EN"
 	if tok["description"] != "机器人令牌" || tok["write_only"] != true {
 		t.Fatalf("token option = %#v", tok)
 	}
+	// Omitting lang reads the current config.toml lang dynamically instead of caching startup config.
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte("lang = \"zh-CN\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rawDefault, err := n.remote(t.Context(), "plugins", "providers")
+	if err != nil {
+		t.Fatalf("plugins.providers(): %v", err)
+	}
+	defaultChs := rawDefault.(map[string]any)["channel"].([]any)
+	if defaultChs[0].(map[string]any)["description"] != "Telegram 中文" {
+		t.Fatalf("default lang provider = %#v, want zh-CN", defaultChs[0])
+	}
 	if _, err := n.remote(t.Context(), "plugins", "providers", "en", "extra"); err == nil {
 		t.Fatal("plugins.providers accepted extra arg")
 	}

@@ -331,13 +331,6 @@ bcn.start({
 		end
 		return activity:snapshot(include_quota ~= false)
 	end,
-	-- channel_address returns the actor address and plugin instance id of a running channel of kind.
-	channel_address = function(kind)
-		if agent == nil then
-			return nil
-		end
-		return agent:running_address(kind)
-	end,
 	plugin = function(instance, address)
 		if runtimes and runtimes:plugin(instance, address, function(runtime, new_addr)
 			if actor_loop then

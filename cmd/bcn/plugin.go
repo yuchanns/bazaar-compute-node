@@ -19,9 +19,7 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
 )
 
-func (n node) plugins() plugins.Store {
-	return plugins.Store{Dir: filepath.Join(n.home, "plugins"), Home: n.home}
-}
+func (n node) plugins() plugins.Store { return plugins.Store{Dir: filepath.Join(n.home, "plugins")} }
 
 // applyPlugins tells a running node to run what is installed now; a node that is not
 // running reads it when it starts.

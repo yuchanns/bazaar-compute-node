@@ -418,23 +418,6 @@ function Channels:select(kind, identity, allow_draining)
 	return match
 end
 
--- running_address returns the actor address and plugin instance id of the
--- highest-priority running connection of kind, or nil when none is running.
-function Channels:running_address(kind)
-	if kind == nil then
-		return nil
-	end
-	for _, entry in ipairs(self.configured) do
-		if entry.kind == kind then
-			local connection = self.connections[entry.key]
-			if connection ~= nil and connection.address ~= nil and connection.state == "running" then
-				return connection.address, self:instance(entry.key)
-			end
-		end
-	end
-	return nil
-end
-
 function Channels:identity()
 	local best
 	for _, connection in pairs(self.connections) do

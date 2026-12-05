@@ -96,4 +96,15 @@ host_api = ["agent-configuration.*"]
 	if err := allowed.Read(filepath.Join(bcnHome, "config.toml")); err == nil {
 		t.Fatal("starlink with $BCN_HOME/workspaces allowed reading config.toml")
 	}
+
+	// Empty bcnHome does not fall back to process BCN_HOME env var.
+	t.Setenv("BCN_HOME", bcnHome)
+	noHome := grant{
+		name:     "sl",
+		kind:     bcn.KindStarlink,
+		approved: Permissions{FSRead: []string{"$BCN_HOME/workspaces"}},
+	}
+	if err := noHome.Read(wsFile); err == nil {
+		t.Fatal("starlink with empty bcnHome unexpectedly fell back to BCN_HOME env")
+	}
 }

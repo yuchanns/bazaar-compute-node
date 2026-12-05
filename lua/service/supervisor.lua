@@ -349,6 +349,46 @@ local function normalize_inspection(res)
 	return res
 end
 
+local function find_agent_config(selector)
+	local match
+	for id, slot in pairs(agent_retries) do
+		local cfg = slot.config
+		if id == selector or cfg.name == selector then
+			if match ~= nil then
+				bcn.error("AMBIGUOUS_AGENT", "Agent selector is ambiguous: " .. tostring(selector))
+			end
+			match = cfg
+		end
+	end
+	for id, running in pairs(agents) do
+		if agent_retries[id] == nil then
+			local cfg = running.config
+			if id == selector or cfg.name == selector then
+				if match ~= nil then
+					bcn.error("AMBIGUOUS_AGENT", "Agent selector is ambiguous: " .. tostring(selector))
+				end
+				match = cfg
+			end
+		end
+	end
+	return match
+end
+
+local function with_ephemeral(prefix, plugin_name, expected_kind, agent_id, workspace, fn)
+	if stopped then
+		bcn.error("NODE_STOPPING", "node is stopping")
+	end
+	ephemeral_seq = ephemeral_seq + 1
+	local id = "node/" .. prefix .. ":" .. tostring(ephemeral_seq) .. ":" .. plugin_name
+	local addr, effective_ws = bcn.native(".plugins", "start_ephemeral", id, plugin_name, expected_kind, agent_id or "", workspace or "")
+	local ok, r1, r2 = pcall(fn, addr, id, effective_ws)
+	pcall(bcn.native, ".plugins", "stop", id)
+	if not ok then
+		error(r1, 0)
+	end
+	return r1, r2
+end
+
 local function inspect_harness(kind, agent_id, timeout_ms)
 	if stopped then
 		bcn.error("NODE_STOPPING", "node is stopping")
@@ -368,31 +408,24 @@ local function inspect_harness(kind, agent_id, timeout_ms)
 		if type(agent_id) ~= "string" or agent_id == "" then
 			bcn.error("INVALID_ARGUMENTS", "agent_id must be a non-empty string")
 		end
-		local info = bcn.native(".config", "agent", agent_id, true)
+		local info = find_agent_config(agent_id)
+		if info == nil then
+			bcn.error("AGENT_NOT_FOUND", "Agent not found: " .. agent_id)
+		end
 		target_agent_id = info.id or agent_id
 		workspace = info.workspace or ""
 	end
-	ephemeral_seq = ephemeral_seq + 1
-	local id = "node/inspect:" .. tostring(ephemeral_seq) .. ":" .. kind
-	local addr, effective_ws = bcn.native(".plugins", "start_ephemeral", id, kind, "harness", target_agent_id, workspace)
-	local ok, res = pcall(bcn.call, addr, "inspect", effective_ws, timeout)
-	pcall(bcn.native, ".plugins", "stop", id)
-	if not ok then
-		error(res, 0)
-	end
+	local res = with_ephemeral("inspect", kind, "harness", target_agent_id, workspace, function(addr, _, effective_ws)
+		return bcn.call(addr, "inspect", effective_ws, timeout)
+	end)
 	return bcn.json.encode(normalize_inspection(res))
 end
 
 local function agent_channel_configs(agent_id)
+	local slot = agent_retries[agent_id]
 	local running = agents[agent_id]
-	if running ~= nil and type(running.config) == "table" and type(running.config.channel) == "table" then
-		return running.config.channel
-	end
-	local ok, cfg = pcall(bcn.native, ".config", "agent", agent_id, false)
-	if ok and type(cfg) == "table" and type(cfg.channel) == "table" then
-		return cfg.channel
-	end
-	return nil
+	local cfg = (slot ~= nil and slot.config) or (running ~= nil and running.config)
+	return cfg ~= nil and cfg.channel or nil
 end
 
 local function hydrate_conversations(agent_id, items)
@@ -420,46 +453,31 @@ local function hydrate_conversations(agent_id, items)
 		return false
 	end
 	local all_channels = agent_channel_configs(agent_id)
-	local running = agents[agent_id]
 	local changed = false
 	for k = 1, #kinds do
 		local channel_kind = kinds[k]
-		local addr, instance_id, ephemeral_id
-		if running ~= nil then
-			local ok_addr, live_addr, live_id = pcall(bcn.call, running.address, "channel_address", channel_kind)
-			if ok_addr and live_addr ~= nil then
-				addr, instance_id = live_addr, live_id
-			end
-		end
-		if addr == nil and not stopped then
-			ephemeral_seq = ephemeral_seq + 1
-			local eid = "node/conversation-key:" .. tostring(ephemeral_seq) .. ":" .. channel_kind
-			local ok_start, started_addr = pcall(bcn.native, ".plugins", "start_ephemeral", eid, channel_kind, "channel", agent_id, "")
-			if ok_start and started_addr ~= nil then
-				addr, instance_id, ephemeral_id = started_addr, eid, eid
-			end
-		end
-		if addr ~= nil then
+		local ok, hydrated = pcall(with_ephemeral, "conversation-key", channel_kind, "channel", agent_id, "", function(addr, eid)
 			local configs = {}
 			if type(all_channels) == "table" then
 				for i = 1, #all_channels do
 					local entry = all_channels[i]
 					if type(entry) == "table" and entry.kind == channel_kind then
 						local raw_opts = provider.options(entry)
-						if instance_id ~= nil then
-							local ok_opts, resolved_opts = pcall(bcn.native, ".plugins", "options", instance_id, raw_opts, true)
-							if ok_opts and type(resolved_opts) == "table" then
-								raw_opts = resolved_opts
-							end
+						local ok_opts, resolved_opts = pcall(bcn.native, ".plugins", "options", eid, raw_opts, true)
+						if ok_opts and type(resolved_opts) == "table" then
+							raw_opts = resolved_opts
 						end
 						configs[#configs + 1] = raw_opts
 					end
 				end
 			end
 			local bucket = groups[channel_kind]
+			local updated = false
+			local target = {}
 			for i = 1, #bucket do
 				local conv = bucket[i]
-				local target = { kind = conv.kind, thread_id = conv.provider_thread_id }
+				target.kind = conv.kind
+				target.thread_id = conv.provider_thread_id
 				local ok_key, key, supported = pcall(bcn.call, addr, "conversation_key", target, configs)
 				if ok_key then
 					if supported == false then
@@ -467,13 +485,14 @@ local function hydrate_conversations(agent_id, items)
 					end
 					if type(key) == "string" and key ~= "" then
 						conv.conversation_key = key
-						changed = true
+						updated = true
 					end
 				end
 			end
-			if ephemeral_id ~= nil then
-				pcall(bcn.native, ".plugins", "stop", ephemeral_id)
-			end
+			return updated
+		end)
+		if ok and hydrated then
+			changed = true
 		end
 	end
 	return changed

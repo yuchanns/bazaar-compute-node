@@ -76,29 +76,51 @@ func (s *service) list(c caller, session int32, args []any) {
 	})
 }
 
-// stat(path[, opts]) is {size, dir, modified_ms, symlink}. When opts.no_follow is
-// true, a final symbolic link is inspected with os.Lstat without following it, after
-// confirming its resolved parent + name stays within the caller's read grant.
+// stat(path[, opts]) is {size, dir, modified_ms, symlink}. The path's resolved
+// parent + name is checked against the read grant before lstat; when opts.no_follow
+// is false and the entry is a symbolic link, its target is checked and followed.
 func (s *service) stat(c caller, session int32, args []any) {
 	path := arg[string](args, 0)
-	opts := arg[table](args, 1)
+	noFollow := field[bool](arg[table](args, 1), "no_follow")
 	s.async(c, session, 0, func(context.Context) ([]any, error) {
-		if field[bool](opts, "no_follow") {
-			out, err := statNoFollow(c, path)
-			return []any{out}, err
-		}
-		resolved, err := readable(c, path)
+		full, err := within(c.Workspace, path)
 		if err != nil {
 			return nil, err
 		}
-		info, err := os.Stat(resolved)
+		full, err = filepath.Abs(full)
 		if err != nil {
 			return nil, err
 		}
-		symlink := false
-		if full, err := within(c.Workspace, path); err == nil {
-			if linfo, err := os.Lstat(full); err == nil {
-				symlink = linfo.Mode()&os.ModeSymlink != 0
+		candidate := full
+		if parent := filepath.Dir(full); parent != full {
+			parentResolved, err := evalExisting(parent)
+			if err != nil {
+				return nil, err
+			}
+			parentResolved, err = filepath.Abs(parentResolved)
+			if err != nil {
+				return nil, err
+			}
+			candidate = filepath.Join(parentResolved, filepath.Base(full))
+		}
+		if c.grant != nil {
+			if err := c.grant.Read(candidate); err != nil {
+				return nil, coded(CodeGrantDenied, err)
+			}
+		}
+		info, err := os.Lstat(candidate)
+		if err != nil {
+			return nil, err
+		}
+		symlink := info.Mode()&os.ModeSymlink != 0
+		if !noFollow && symlink {
+			resolved, err := readable(c, candidate)
+			if err != nil {
+				return nil, err
+			}
+			info, err = os.Stat(resolved)
+			if err != nil {
+				return nil, err
 			}
 		}
 		return []any{map[string]any{
@@ -108,45 +130,6 @@ func (s *service) stat(c caller, session int32, args []any) {
 			"symlink":     symlink,
 		}}, nil
 	})
-}
-
-func statNoFollow(c caller, path string) (map[string]any, error) {
-	full, err := within(c.Workspace, path)
-	if err != nil {
-		return nil, err
-	}
-	full, err = filepath.Abs(full)
-	if err != nil {
-		return nil, err
-	}
-	candidate := full
-	if parent := filepath.Dir(full); parent != full {
-		parentResolved, err := evalExisting(parent)
-		if err != nil {
-			return nil, err
-		}
-		parentResolved, err = filepath.Abs(parentResolved)
-		if err != nil {
-			return nil, err
-		}
-		candidate = filepath.Join(parentResolved, filepath.Base(full))
-	}
-	if c.grant != nil {
-		if err := c.grant.Read(candidate); err != nil {
-			return nil, coded(CodeGrantDenied, err)
-		}
-	}
-	info, err := os.Lstat(candidate)
-	if err != nil {
-		return nil, err
-	}
-	symlink := info.Mode()&os.ModeSymlink != 0
-	return map[string]any{
-		"size":        info.Size(),
-		"dir":         !symlink && info.IsDir(),
-		"modified_ms": info.ModTime().UnixMilli(),
-		"symlink":     symlink,
-	}, nil
 }
 
 // download({url, headers, attachment_id, name, media_type, timeout_ms, connect_timeout_ms,

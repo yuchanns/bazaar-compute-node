@@ -405,8 +405,12 @@ func (s *service) kill(c caller, session int32, args []any) {
 }
 
 // within resolves dir against workspace; an empty dir is the workspace itself.
+// Callers without a workspace must pass an explicit absolute or home-relative path.
 func within(workspace, dir string) (string, error) {
 	if dir == "" {
+		if workspace == "" {
+			return "", codef(CodeInvalidArgument, "io: path is required")
+		}
 		return workspace, nil
 	}
 	if dir == "~" || strings.HasPrefix(dir, "~/") || strings.HasPrefix(dir, `~\`) {
@@ -417,6 +421,9 @@ func within(workspace, dir string) (string, error) {
 		dir = filepath.Join(home, dir[1:])
 	}
 	if !filepath.IsAbs(dir) {
+		if workspace == "" {
+			return "", codef(CodeInvalidArgument, "io: relative path %q requires a workspace", dir)
+		}
 		dir = filepath.Join(workspace, dir)
 	}
 	return filepath.Clean(dir), nil

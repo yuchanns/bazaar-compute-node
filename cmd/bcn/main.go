@@ -67,7 +67,6 @@ func run(ctx context.Context, n *node) error {
 		return err
 	}
 	var doc struct {
-		Lang    string         `toml:"lang"`
 		Logging logging.Config `toml:"logging"`
 	}
 	if _, err := toml.Decode(string(data), &doc); err != nil {
@@ -104,23 +103,23 @@ func run(ctx context.Context, n *node) error {
 			}
 			return nil, node.Apply(ctx, installed...)
 		case "providers":
-			lang := doc.Lang
+			var lang string
 			if len(r.Args) > 1 {
 				return nil, &bcn.RemoteError{Type: "TypeError", Message: "plugins.providers takes at most one argument: lang"}
 			}
-			hasLang := false
-			if len(r.Args) == 1 && r.Args[0] != nil {
+			hasPositional := len(r.Args) == 1
+			if hasPositional && r.Args[0] != nil {
 				s, ok := r.Args[0].(string)
 				if !ok {
 					return nil, &bcn.RemoteError{Type: "TypeError", Message: "plugins.providers lang must be a string"}
 				}
-				lang, hasLang = s, true
+				lang = s
 			}
 			for k, v := range r.Kwargs {
 				if k != "lang" {
 					return nil, &bcn.RemoteError{Type: "TypeError", Message: fmt.Sprintf("plugins.providers unexpected keyword argument: %s", k)}
 				}
-				if hasLang {
+				if hasPositional {
 					return nil, &bcn.RemoteError{Type: "TypeError", Message: "plugins.providers received multiple values for lang"}
 				}
 				if v != nil {
@@ -129,6 +128,11 @@ func run(ctx context.Context, n *node) error {
 						return nil, &bcn.RemoteError{Type: "TypeError", Message: "plugins.providers lang must be a string"}
 					}
 					lang = s
+				}
+			}
+			if lang == "" {
+				if cfg, _, err := n.load(ctx); err == nil {
+					lang = cfg.Lang
 				}
 			}
 			return n.plugins().Providers(lang)

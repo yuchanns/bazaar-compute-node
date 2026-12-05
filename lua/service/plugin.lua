@@ -72,15 +72,16 @@ for _, name in ipairs {
 	template[name] = bcn[name]
 end
 if spec.kind == "channel" then
+	local function unsupported_conversation_key()
+		return nil, false
+	end
 	template.start = function(commands, init)
 		if type(commands) == "table" and commands.conversation_key == nil then
 			local wrapped = {}
 			for k, v in pairs(commands) do
 				wrapped[k] = v
 			end
-			wrapped.conversation_key = function()
-				return nil, false
-			end
+			wrapped.conversation_key = unsupported_conversation_key
 			commands = wrapped
 		end
 		return bcn.start(commands, init)

@@ -422,4 +422,12 @@ bcn.start({
 	if err != nil || res[0] != false || res[1] != CodeGrantDenied {
 		t.Fatalf("outside missing parent no_follow = %v %v, want grant_denied", res, err)
 	}
+
+	// Empty or relative paths for a caller without a workspace (starlink) are rejected rather than resolved against cwd
+	for _, bad := range []string{"", ".", "relative.txt"} {
+		res, err = call(addr, "stat", bad, nil)
+		if err != nil || res[0] != false || res[1] != CodeInvalidArgument {
+			t.Fatalf("stat(%q) = %v %v, want invalid_argument", bad, res, err)
+		}
+	}
 }

@@ -175,8 +175,15 @@ bcn.start({
 	ag := list.([]any)[0].(map[string]any)
 	agentID := ag["id"].(string)
 	ws := ag["workspace"].(string)
-	if err := os.MkdirAll(ws, 0o700); err != nil {
+	// Remove ws if created by agent startup to verify inspect ensures the workspace exists.
+	if err := os.RemoveAll(ws); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := remote(socket, "agent-configuration", "inspect", "mockharness", agentID); err != nil {
+		t.Fatalf("inspect(agent_id, missing ws): %v", err)
+	}
+	if info, err := os.Stat(ws); err != nil || !info.IsDir() {
+		t.Fatalf("workspace %q not created by inspect: err=%v", ws, err)
 	}
 	if err := os.WriteFile(filepath.Join(ws, "marker.txt"), []byte("ws-skill"), 0o600); err != nil {
 		t.Fatal(err)
@@ -548,8 +555,6 @@ bcn.start({
 		return err == nil
 	})
 
-	// Start an ephemeral starlink probe or call the running starlink via .plugins? Wait:
-	// the starlink instance is already started by .supervisor; verify via start_ephemeral too.
 	started, err := nodeCall(t, node, ".plugins", "start_ephemeral", "node/test:sl-fs", "sl-fs", "starlink", "", "")
 	if err != nil || started[0] != "ok" {
 		t.Fatalf("start_ephemeral starlink = %v %v", started, err)
