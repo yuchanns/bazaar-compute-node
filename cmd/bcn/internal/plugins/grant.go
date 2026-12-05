@@ -99,32 +99,29 @@ func (g grant) Env(field string) error {
 	return nil
 }
 
+func expandPrefix(root, prefix, target string) (string, bool) {
+	rest, ok := strings.CutPrefix(root, prefix)
+	if !ok || (rest != "" && rest[0] != '/' && rest[0] != '\\') {
+		return root, false
+	}
+	if target == "" {
+		return "", true
+	}
+	if rest == "" {
+		return target, true
+	}
+	return filepath.Join(target, rest[1:]), true
+}
+
 // Read lets a plugin read its workspace and the paths it was approved for.
 func (g grant) Read(path string) error {
 	roots := []string{g.workspace}
 	home, _ := os.UserHomeDir()
 	for _, root := range g.approved.FSRead {
-		switch {
-		case root == "$BCN_HOME":
-			if g.bcnHome == "" {
-				continue
-			}
-			root = g.bcnHome
-		case strings.HasPrefix(root, "$BCN_HOME/"), strings.HasPrefix(root, `$BCN_HOME\`):
-			if g.bcnHome == "" {
-				continue
-			}
-			root = filepath.Join(g.bcnHome, root[len("$BCN_HOME")+1:])
-		case root == "~":
-			if home == "" {
-				continue
-			}
-			root = home
-		case strings.HasPrefix(root, "~/"), strings.HasPrefix(root, `~\`):
-			if home == "" {
-				continue
-			}
-			root = filepath.Join(home, root[2:])
+		if expanded, ok := expandPrefix(root, "$BCN_HOME", g.bcnHome); ok {
+			root = expanded
+		} else if expanded, ok := expandPrefix(root, "~", home); ok {
+			root = expanded
 		}
 		roots = append(roots, root)
 	}

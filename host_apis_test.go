@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -476,11 +477,12 @@ kind = "codex"
 		t.Fatalf("ambiguous group key = %#v, want nil", got)
 	}
 
-	// Verify lazy-resident key worker caches configs and survives Node.Apply upgrades cleanly.
+	// Verify lazy-resident key worker caches configs and hot-reloads on Node.Apply upgrades.
+	keyChanLuaV2 := strings.Replace(keyChanLua, "{ only_ep, target.thread_id }", `{ "v2:" .. only_ep, target.thread_id }`, 1)
 	if err := node.Apply(t.Context(),
 		&LuaPlugin{
 			Manifest: Manifest{Name: "keychan", Version: "1.0.1", Kind: KindChannel, Main: "main.lua"},
-			Files:    fstest.MapFS{"main.lua": {Data: []byte(keyChanLua)}},
+			Files:    fstest.MapFS{"main.lua": {Data: []byte(keyChanLuaV2)}},
 			Revision: "2",
 		},
 		&LuaPlugin{
@@ -492,9 +494,10 @@ kind = "codex"
 	); err != nil {
 		t.Fatalf("Apply: %v", err)
 	}
-	if got := getKeyFromPage("agent-running", runGroupTh); got != string(wantRun) {
-		t.Fatalf("after Apply running page group key = %#v, want %s", got, wantRun)
-	}
+	wantRunV2, _ := json.Marshal([]string{"v2:ep-1", "g-100"})
+	waitForTimeout(t, 5*time.Second, func() bool {
+		return getKeyFromPage("agent-running", runGroupTh) == string(wantRunV2)
+	})
 }
 
 // Verify a supervisor-started starlink plugin with approved fs_read can list(stat=true)

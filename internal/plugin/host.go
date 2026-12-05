@@ -195,27 +195,21 @@ func (s *service) Dispatch(actor *runtime.Actor, msg *runtime.Message) error {
 	case "start":
 		// answered once the instance is up
 		source, session := msg.Source, msg.Session
-		s.startInstance(
+		var expectedKind Kind
+		var ephemeral bool
+		if opts := argAt[map[any]any](args, 5); opts != nil {
+			if k, ok := opts["kind"].(string); ok {
+				expectedKind = Kind(k)
+			}
+			ephemeral, _ = opts["ephemeral"].(bool)
+		}
+		s.start(
 			argAt[string](args, 1),
 			argAt[string](args, 2),
-			Kind(argAt[string](args, 5)),
+			expectedKind,
 			argAt[string](args, 3),
 			argAt[string](args, 4),
-			false,
-			source,
-			func(address, _ string, err error) {
-				s.reply(&runtime.Message{Source: source, Session: session}, []any{address}, err)
-			},
-		)
-	case "start_ephemeral":
-		source, session := msg.Source, msg.Session
-		s.startInstance(
-			argAt[string](args, 1),
-			argAt[string](args, 2),
-			Kind(argAt[string](args, 3)),
-			argAt[string](args, 4),
-			argAt[string](args, 5),
-			true,
+			ephemeral,
 			source,
 			func(address, workspace string, err error) {
 				s.reply(&runtime.Message{Source: source, Session: session}, []any{address, workspace}, err)
@@ -240,20 +234,11 @@ func (s *service) Dispatch(actor *runtime.Actor, msg *runtime.Message) error {
 	return nil
 }
 
-// start runs instance id of plugin name for agent, telling starter when apply replaces
-// or stops it; started is answered once the instance is up, with its address.
-func (s *service) start(id, name, agent, workspace string, starter uint32, started func(string, error)) {
-	s.startInstance(id, name, "", agent, workspace, false, starter, func(address, _ string, err error) {
-		started(address, err)
-	})
-}
-
-// startInstance runs instance id of plugin name (optionally requiring expectedKind).
-// Ephemeral instances are not restarted by Apply and do not emit exit notifications to
-// starter; for an ephemeral harness instance, an empty workspace gets a private
-// temporary directory cleaned up when the instance exits, and a given workspace is
-// created if missing.
-func (s *service) startInstance(id, name string, expectedKind Kind, agent, workspace string, ephemeral bool, starter uint32, started func(string, string, error)) {
+// start runs instance id of plugin name (optionally requiring expectedKind), telling
+// starter when apply replaces or stops it unless ephemeral is true. For an ephemeral
+// harness instance, an empty workspace gets a private temporary directory cleaned up
+// when the instance exits, and a given workspace is created if missing.
+func (s *service) start(id, name string, expectedKind Kind, agent, workspace string, ephemeral bool, starter uint32, started func(string, string, error)) {
 	if _, ok := s.running[id]; ok {
 		started("", "", fmt.Errorf("plugins: instance %s is running", id))
 		return
@@ -277,11 +262,6 @@ func (s *service) startInstance(id, name string, expectedKind Kind, agent, works
 		if workspace == "" {
 			dir, err := os.MkdirTemp("", "bcn-inspect-*")
 			if err != nil {
-				started("", "", err)
-				return
-			}
-			if err := os.Chmod(dir, 0o700); err != nil {
-				_ = os.RemoveAll(dir)
 				started("", "", err)
 				return
 			}
@@ -455,7 +435,7 @@ func (s *service) reconcileAfterExit(i *instance) {
 		s.notify(i.starter, i.ID, nil)
 		return
 	}
-	s.start(i.ID, i.Plugin, i.Agent, i.Workspace, i.starter, func(address string, err error) {
+	s.start(i.ID, i.Plugin, i.Kind, i.Agent, i.Workspace, false, i.starter, func(address, _ string, err error) {
 		if err != nil {
 			s.notify(i.starter, i.ID, nil)
 			return

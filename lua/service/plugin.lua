@@ -76,7 +76,7 @@ if spec.kind == "channel" then
 		return nil, false
 	end
 	template.start = function(commands, init)
-		if type(commands) == "table" and commands.conversation_keys == nil then
+		if commands.conversation_keys == nil then
 			local wrapped = {}
 			for k, v in pairs(commands) do
 				wrapped[k] = v
@@ -90,7 +90,7 @@ if spec.kind == "channel" then
 					local out = table.create(n)
 					for i = 1, n do
 						local ok, key = pcall(single, targets[i], configs)
-						if ok and type(key) == "string" and key ~= "" then
+						if ok and key ~= nil and key ~= "" then
 							out[i] = key
 						end
 					end

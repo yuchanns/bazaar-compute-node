@@ -21,9 +21,7 @@ import (
 // and its packages named by their sha256: the running one, and an upgrade waiting for
 // approval. A package is written once and never changed, so an instance still
 // reading the one it started from is not disturbed by an upgrade.
-type Store struct {
-	Dir string
-}
+type Store struct{ Dir string }
 
 // Receipt is what was installed from where, and what was approved.
 type Receipt struct {
@@ -503,10 +501,7 @@ func (s Store) Plugins() ([]bcn.Plugin, error) {
 	if err != nil {
 		return nil, err
 	}
-	var bcnHome string
-	if s.Dir != "" {
-		bcnHome = filepath.Dir(filepath.Clean(s.Dir))
-	}
+	bcnHome := filepath.Dir(filepath.Clean(s.Dir))
 	out := make([]bcn.Plugin, len(installed))
 	for i, p := range installed {
 		m := p.Package.Manifest

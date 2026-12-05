@@ -103,32 +103,16 @@ func run(ctx context.Context, n *node) error {
 			}
 			return nil, node.Apply(ctx, installed...)
 		case "providers":
-			var lang string
-			if len(r.Args) > 1 {
+			if len(r.Args) > 1 || len(r.Kwargs) > 0 {
 				return nil, &bcn.RemoteError{Type: "TypeError", Message: "plugins.providers takes at most one argument: lang"}
 			}
-			hasPositional := len(r.Args) == 1
-			if hasPositional && r.Args[0] != nil {
+			var lang string
+			if len(r.Args) == 1 && r.Args[0] != nil {
 				s, ok := r.Args[0].(string)
 				if !ok {
 					return nil, &bcn.RemoteError{Type: "TypeError", Message: "plugins.providers lang must be a string"}
 				}
 				lang = s
-			}
-			for k, v := range r.Kwargs {
-				if k != "lang" {
-					return nil, &bcn.RemoteError{Type: "TypeError", Message: fmt.Sprintf("plugins.providers unexpected keyword argument: %s", k)}
-				}
-				if hasPositional {
-					return nil, &bcn.RemoteError{Type: "TypeError", Message: "plugins.providers received multiple values for lang"}
-				}
-				if v != nil {
-					s, ok := v.(string)
-					if !ok {
-						return nil, &bcn.RemoteError{Type: "TypeError", Message: "plugins.providers lang must be a string"}
-					}
-					lang = s
-				}
 			}
 			if lang == "" {
 				cfg, _, err := n.load(ctx)

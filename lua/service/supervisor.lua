@@ -337,27 +337,24 @@ local function start_starlink(cfg)
 end
 
 local function normalize_inspection(res)
-	if type(res) ~= "table" then
-		return res
-	end
-	if type(res.models) == "table" then
+	if res.models ~= nil then
 		bcn.json.array(res.models)
 		for i = 1, #res.models do
-			local m = res.models[i]
-			if type(m) == "table" and type(m.efforts) == "table" then
-				bcn.json.array(m.efforts)
+			local efforts <const> = res.models[i].efforts
+			if efforts ~= nil then
+				bcn.json.array(efforts)
 			end
 		end
 	end
-	if type(res.skills) == "table" then
+	if res.skills ~= nil then
 		bcn.json.array(res.skills)
 	end
-	if type(res.mcp_servers) == "table" then
+	if res.mcp_servers ~= nil then
 		bcn.json.array(res.mcp_servers)
 		for i = 1, #res.mcp_servers do
-			local srv = res.mcp_servers[i]
-			if type(srv) == "table" and type(srv.tools) == "table" then
-				bcn.json.array(srv.tools)
+			local tools <const> = res.mcp_servers[i].tools
+			if tools ~= nil then
+				bcn.json.array(tools)
 			end
 		end
 	end
@@ -422,7 +419,7 @@ local function inspect_harness(kind, agent_id)
 	end
 	ephemeral_seq = ephemeral_seq + 1
 	local id <const> = "node/inspect:" .. tostring(ephemeral_seq) .. ":" .. kind
-	local addr, effective_ws = bcn.native(".plugins", "start_ephemeral", id, kind, "harness", target_agent_id, workspace)
+	local addr, effective_ws = bcn.native(".plugins", "start", id, kind, target_agent_id, workspace, { kind = "harness", ephemeral = true })
 	if stopped then
 		pcall(bcn.native, ".plugins", "stop", id)
 		bcn.error("NODE_STOPPING", "node is stopping")
@@ -453,16 +450,13 @@ local function ensure_key_worker(channel_kind)
 	if worker ~= nil then
 		return worker
 	end
-	if stopped then
-		return nil
-	end
 	return bcn.queue("key-worker:" .. channel_kind)(function()
 		local existing = key_workers[channel_kind]
 		if existing ~= nil or stopped then
 			return existing
 		end
 		local id <const> = KEY_WORKER_PREFIX .. channel_kind
-		local ok, addr = pcall(bcn.native, ".plugins", "start", id, channel_kind, "", "", "channel")
+		local ok, addr = pcall(bcn.native, ".plugins", "start", id, channel_kind, "", "", { kind = "channel" })
 		if not ok then
 			return nil
 		end
@@ -491,10 +485,7 @@ local function resolved_channel_configs(worker, agent_id, channel_kind)
 		if entry.kind == channel_kind then
 			local raw_opts = provider.options(entry)
 			local ok_opts, resolved_opts = pcall(bcn.native, ".plugins", "options", worker.id, raw_opts, true)
-			if ok_opts and type(resolved_opts) == "table" then
-				raw_opts = resolved_opts
-			end
-			configs[#configs + 1] = raw_opts
+			configs[#configs + 1] = ok_opts and resolved_opts or raw_opts
 		end
 	end
 	worker.configs[agent_id] = configs
@@ -519,7 +510,7 @@ local function resolve_channel_keys(agent_id, channel_kind, targets)
 		worker.unsupported = true
 		return nil
 	end
-	return type(keys) == "table" and keys or nil
+	return keys
 end
 
 local function hydrate_page(agent_id, raw)
@@ -528,15 +519,11 @@ local function hydrate_page(agent_id, raw)
 	end
 	local page <const> = bcn.json.decode(raw)
 	local items <const> = page.conversations
-	local n <const> = items ~= nil and #items or 0
-	if n == 0 then
-		return raw
-	end
 	local groups
 	local kinds
-	for i = 1, n do
+	for i = 1, #items do
 		local conv <const> = items[i]
-		if conv.kind == "group" and conv.channel ~= nil and conv.channel ~= "" and conv.provider_thread_id ~= nil and conv.provider_thread_id ~= "" then
+		if conv.kind == "group" and conv.channel ~= "" and conv.provider_thread_id ~= "" then
 			if groups == nil then
 				groups = {}
 				kinds = {}
@@ -586,7 +573,7 @@ local function hydrate_detail(agent_id, raw)
 	end
 	local detail <const> = bcn.json.decode(raw)
 	local conv <const> = detail.conversation
-	if conv == nil or conv.kind ~= "group" or conv.channel == nil or conv.channel == "" or conv.provider_thread_id == nil or conv.provider_thread_id == "" then
+	if conv.kind ~= "group" or conv.channel == "" or conv.provider_thread_id == "" then
 		return raw
 	end
 	local keys <const> = resolve_channel_keys(agent_id, conv.channel, { { kind = "group", thread_id = conv.provider_thread_id } })
