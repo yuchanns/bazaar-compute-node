@@ -238,3 +238,167 @@ bcn.start({
 		t.Fatalf("inner symlink facts = %#v", facts)
 	}
 }
+
+type wsOnlyGrant struct{ root string }
+
+func (g wsOnlyGrant) Module(name string) error {
+	if name == "bcn.fs" {
+		return nil
+	}
+	return os.ErrPermission
+}
+func (g wsOnlyGrant) Dial(plugin.Endpoint) error { return os.ErrPermission }
+func (g wsOnlyGrant) Exec(plugin.Command) error  { return os.ErrPermission }
+func (g wsOnlyGrant) Env(string) error           { return os.ErrPermission }
+func (g wsOnlyGrant) Call(string, string) error  { return os.ErrPermission }
+func (g wsOnlyGrant) Read(path string) error {
+	rel, err := filepath.Rel(g.root, path)
+	if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return nil
+	}
+	return os.ErrPermission
+}
+
+type grantedLua struct {
+	*plugin.Lua
+	grant plugin.Grant
+}
+
+func (g grantedLua) Grant(plugin.Instance) (plugin.Grant, error) { return g.grant, nil }
+
+func TestFSListStatSkipsSymlinks(t *testing.T) {
+	ws := t.TempDir()
+	outside := t.TempDir()
+	realWS, err := filepath.EvalSymlinks(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	regular := filepath.Join(ws, "regular.txt")
+	if err := os.WriteFile(regular, []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	subDir := filepath.Join(ws, "subdir")
+	if err := os.MkdirAll(subDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	secret := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(secret, []byte("nope"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(regular, filepath.Join(ws, "in-link.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, filepath.Join(ws, "escape-link.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(ws, "missing-target"), filepath.Join(ws, "broken-link.txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	const script = `
+local bcn = require "bcn"
+local fs = require "bcn.fs"
+
+bcn.start({
+	list = function(path, opts)
+		local ok, res = pcall(fs.list, path, opts)
+		if not ok then
+			return false, type(res) == "table" and res.code or tostring(res)
+		end
+		return true, res
+	end,
+})
+`
+	pkg := grantedLua{
+		Lua: &plugin.Lua{
+			Manifest: plugin.Manifest{Name: "fslist", Version: "1.0.0", Kind: plugin.Starlink, Main: "main.lua"},
+			Files:    fstest.MapFS{"main.lua": {Data: []byte(script)}},
+			Revision: "1",
+		},
+		grant: wsOnlyGrant{root: realWS},
+	}
+	native := strings.Join([]string{audit.ServiceName, plugin.ServiceName, ServiceName}, " ")
+	node, err := spacenet.New(
+		spacenet.WithContrib(
+			contrib.New("bcn", contrib.WithFS(os.DirFS("../../lua")), contrib.WithPreloads(map[string]moelua.GoFunc{
+				lualib.CoreModule:       lualib.Core,
+				lualib.BackgroundModule: lualib.Background(nil),
+			})),
+			audit.Contrib(slog.New(slog.NewJSONHandler(io.Discard, nil))),
+			plugin.Contrib([]plugin.Plugin{pkg}, "", nil),
+			Contrib(),
+		),
+		spacenet.WithEnv("bcn_native", native),
+		spacenet.WithEnv("bcn_supervisor", "off"),
+		spacenet.WithStart("bcn"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = node.Close() })
+	if err := node.Start(); err != nil {
+		t.Fatal(err)
+	}
+	call := func(addr string, args ...any) ([]any, error) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		return node.Call(ctx, addr, args...)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := call(".plugins", "stop", "none"); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal(".plugins did not start")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	started, err := call(".plugins", "start", "node/starlink:fslist", "fslist", "", "")
+	if err != nil || started[0] != "ok" {
+		t.Fatalf("start = %v %v", started, err)
+	}
+	addr := started[1].(string)
+
+	// Plain fs.list(ws) still returns all entry names.
+	res, err := call(addr, "list", ws, nil)
+	if err != nil || res[0] != true {
+		t.Fatalf("plain list = %v %v", res, err)
+	}
+	plain := res[1].(map[any]any)
+	if len(plain) != 5 {
+		t.Fatalf("plain list count = %d, want 5 (%#v)", len(plain), plain)
+	}
+
+	// fs.list(ws, { stat = true }) skips all symlinks (internal, escaping, broken) in one call.
+	res, err = call(addr, "list", ws, map[string]any{"stat": true})
+	if err != nil || res[0] != true {
+		t.Fatalf("stat list = %v %v", res, err)
+	}
+	items := res[1].(map[any]any)
+	if len(items) != 2 {
+		t.Fatalf("stat list count = %d, want 2 (%#v)", len(items), items)
+	}
+	first := items[int64(1)].(map[any]any)
+	second := items[int64(2)].(map[any]any)
+	if first["name"] != "regular.txt" || first["dir"] != false || first["size"] != int64(5) || first["modified_ms"].(int64) <= 0 {
+		t.Fatalf("first entry = %#v", first)
+	}
+	if second["name"] != "subdir" || second["dir"] != true || second["modified_ms"].(int64) <= 0 {
+		t.Fatalf("second entry = %#v", second)
+	}
+
+	// Outside grant is denied cleanly.
+	res, err = call(addr, "list", outside, map[string]any{"stat": true})
+	if err != nil || res[0] != false || res[1] != CodeGrantDenied {
+		t.Fatalf("outside list = %v %v, want grant_denied", res, err)
+	}
+
+	// Empty or relative paths for a caller without a workspace (starlink) are rejected rather than resolved against cwd.
+	for _, bad := range []string{"", ".", "relative.txt"} {
+		res, err = call(addr, "list", bad, nil)
+		if err != nil || res[0] != false || res[1] != CodeInvalidArgument {
+			t.Fatalf("list(%q) = %v %v, want invalid_argument", bad, res, err)
+		}
+	}
+}

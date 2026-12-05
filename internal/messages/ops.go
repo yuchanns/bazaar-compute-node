@@ -363,10 +363,6 @@ func Ops(tables db.Tables) []db.Op {
 		op("save_channel_session", true, func(c call) ([]any, error) {
 			return nil, c.store.SaveChannelSession(sessionFromLua(c.table(0)))
 		}),
-		op("get_message", false, func(c call) ([]any, error) {
-			m, ok, err := c.store.GetMessage(c.str(0), c.str(1))
-			return found(MessageToLua(m), ok, err)
-		}),
 		op("resolve_message", false, func(c call) ([]any, error) {
 			var states []string
 			if c.arg(3) == true {

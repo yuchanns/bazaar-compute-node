@@ -53,6 +53,11 @@ func (s *service) Dispatch(_ *runtime.Actor, msg *runtime.Message) error {
 	switch args[0] {
 	case "agents":
 		s.reply(msg.Source, msg.Session, []any{s.running(s.initial.Agents), s.runningJSON(s.initial.Agents)}, nil)
+	case "revision":
+		go func(source uint32, session int32) {
+			_, rev, err := s.source.Load(context.Background())
+			s.reply(source, session, []any{rev}, err)
+		}(msg.Source, msg.Session)
 	case "starlink":
 		var sl any
 		if len(s.initial.Starlink) > 0 {

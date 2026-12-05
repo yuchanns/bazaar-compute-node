@@ -48,6 +48,8 @@ type instance struct {
 	// reconcile restarts or notifies according to the latest s.plugins when it exits.
 	quitting  bool
 	reconcile bool
+	ephemeral bool
+	tempDir   string
 	after     []func()
 }
 
@@ -193,12 +195,20 @@ func (s *service) Dispatch(actor *runtime.Actor, msg *runtime.Message) error {
 	case "start":
 		// answered once the instance is up
 		source, session := msg.Source, msg.Session
-		s.start(argAt[string](args, 1), argAt[string](args, 2), argAt[string](args, 3), argAt[string](args, 4), source,
-			func(address string, err error) {
-				s.reply(&runtime.Message{Source: source, Session: session}, []any{address}, err)
-			})
+		s.start(
+			argAt[string](args, 1),
+			argAt[string](args, 2),
+			Kind(argAt[string](args, 5)),
+			argAt[string](args, 3),
+			argAt[string](args, 4),
+			argAt[bool](args, 6),
+			source,
+			func(address, workspace string, err error) {
+				s.reply(&runtime.Message{Source: source, Session: session}, []any{address, workspace}, err)
+			},
+		)
 	case "options":
-		out, err := s.options(argAt[string](args, 1), args[2])
+		out, err := s.options(argAt[string](args, 1), args[2], argAt[bool](args, 3))
 		s.reply(msg, []any{out}, err)
 	case "stop":
 		// answered once the instance has exited
@@ -216,29 +226,58 @@ func (s *service) Dispatch(actor *runtime.Actor, msg *runtime.Message) error {
 	return nil
 }
 
-// start runs instance id of plugin name for agent, telling starter when apply replaces
-// or stops it; started is answered once the instance is up, with its address.
-func (s *service) start(id, name, agent, workspace string, starter uint32, started func(string, error)) {
+// start runs instance id of plugin name (optionally requiring expectedKind), telling
+// starter when apply replaces or stops it unless ephemeral is true. For an ephemeral
+// harness instance, an empty workspace gets a private temporary directory cleaned up
+// when the instance exits, and a given workspace is created if missing.
+func (s *service) start(id, name string, expectedKind Kind, agent, workspace string, ephemeral bool, starter uint32, started func(string, string, error)) {
 	if _, ok := s.running[id]; ok {
-		started("", fmt.Errorf("plugins: instance %s is running", id))
+		started("", "", fmt.Errorf("plugins: instance %s is running", id))
 		return
 	}
 	p, ok := s.plugins[name]
 	if !ok {
-		started("", fmt.Errorf("plugins: %s is not installed", name))
+		started("", "", fmt.Errorf("plugins: %s is not installed", name))
 		return
 	}
 	b := p.base()
 	if b.kind == Locale {
-		started("", fmt.Errorf("plugins: %s is a data-only locale package", name))
+		started("", "", fmt.Errorf("plugins: %s is a data-only locale package", name))
 		return
 	}
-	i := &instance{Instance: Instance{Plugin: name, Kind: b.kind, ID: id, Agent: agent, Workspace: workspace},
-		plugin: p, starter: starter, started: started}
+	if expectedKind != "" && b.kind != expectedKind {
+		started("", "", fmt.Errorf("plugins: %s is a %s plugin, expected %s", name, b.kind, expectedKind))
+		return
+	}
+	tempDir := ""
+	if ephemeral && b.kind == Harness {
+		if workspace == "" {
+			dir, err := os.MkdirTemp("", "bcn-inspect-*")
+			if err != nil {
+				started("", "", err)
+				return
+			}
+			tempDir, workspace = dir, dir
+		} else if err := os.MkdirAll(workspace, 0o700); err != nil {
+			started("", "", err)
+			return
+		}
+	}
+	i := &instance{
+		Instance:  Instance{Plugin: name, Kind: b.kind, ID: id, Agent: agent, Workspace: workspace},
+		plugin:    p,
+		starter:   starter,
+		started:   func(address string, err error) { started(address, workspace, err) },
+		ephemeral: ephemeral,
+		tempDir:   tempDir,
+	}
 	if g, ok := p.(Granter); ok && b.lua != nil {
 		grant, err := g.Grant(i.Instance)
 		if err != nil {
-			started("", err)
+			if tempDir != "" {
+				_ = os.RemoveAll(tempDir)
+			}
+			started("", "", err)
 			return
 		}
 		i.grant = grant
@@ -290,6 +329,10 @@ func (s *service) failed(i *instance, err error) {
 	}
 	s.reg.instances.Delete(i.ID)
 	delete(s.running, i.ID)
+	if i.tempDir != "" {
+		_ = os.RemoveAll(i.tempDir)
+		i.tempDir = ""
+	}
 	if i.started != nil {
 		i.started("", err)
 		i.started = nil
@@ -360,11 +403,15 @@ func (s *service) exited(address uint32) {
 	}
 	s.reg.instances.Delete(i.ID)
 	delete(s.running, i.ID)
+	if i.tempDir != "" {
+		_ = os.RemoveAll(i.tempDir)
+		i.tempDir = ""
+	}
 	reconcile := i.reconcile
 	i.reconcile = false
 	after := i.after
 	i.after = nil
-	if !i.quitting {
+	if !i.quitting && !i.ephemeral {
 		s.notify(i.starter, i.ID, nil)
 	}
 	for _, fn := range after {
@@ -376,11 +423,11 @@ func (s *service) exited(address uint32) {
 }
 
 func (s *service) reconcileAfterExit(i *instance) {
-	if _, ok := s.plugins[i.Plugin]; !ok {
+	if p, ok := s.plugins[i.Plugin]; !ok || p.base().kind != i.Kind {
 		s.notify(i.starter, i.ID, nil)
 		return
 	}
-	s.start(i.ID, i.Plugin, i.Agent, i.Workspace, i.starter, func(address string, err error) {
+	s.start(i.ID, i.Plugin, i.Kind, i.Agent, i.Workspace, false, i.starter, func(address, _ string, err error) {
 		if err != nil {
 			s.notify(i.starter, i.ID, nil)
 			return
@@ -401,9 +448,9 @@ func (s *service) apply(list []Plugin) error {
 	s.reg.catalogs.Store(catalogs)
 	s.plugins = plugins
 	for id, i := range s.running {
-		if i.quitting {
-			// Already exiting from an earlier Apply (or stop); reconcileAfterExit will
-			// observe the updated s.plugins once exit completes.
+		if i.quitting || i.ephemeral {
+			// Already exiting from an earlier Apply (or stop), or a one-shot ephemeral
+			// instance that stops itself once its call returns.
 			continue
 		}
 		old, now := i.plugin.base(), plugins[i.Plugin]
@@ -438,7 +485,17 @@ func (s *service) reply(msg *runtime.Message, out []any, err error) {
 }
 
 func (s *service) Signal(*runtime.Actor, int) {}
-func (s *service) Close(*runtime.Actor)       {}
+func (s *service) Close(actor *runtime.Actor) {
+	for _, i := range s.running {
+		if h := i.handle.Load(); h != 0 {
+			s.node.Kill(actor, h)
+		}
+		if i.tempDir != "" {
+			_ = os.RemoveAll(i.tempDir)
+			i.tempDir = ""
+		}
+	}
+}
 
 func argAt[T any](args []any, i int) T {
 	var zero T
@@ -451,9 +508,11 @@ func argAt[T any](args []any, i int) T {
 
 // options fills, for instance id, each option field the user configured as field_env
 // from the environment variable it names, before the options reach the instance: the
-// instance itself has no way to read the environment. A field its grant does not
-// allow, a variable that is not set, or both field and field_env is an error.
-func (s *service) options(id string, options any) (any, error) {
+// instance itself has no way to read the environment. When bestEffort is false, a field
+// its grant does not allow, a variable that is not set, or both field and field_env is
+// an error; when bestEffort is true (used for offline inspection such as conversation_key),
+// only approved set variables are substituted and unresolvable entries are left intact.
+func (s *service) options(id string, options any, bestEffort bool) (any, error) {
 	i, ok := s.running[id]
 	if !ok {
 		return nil, fmt.Errorf("plugins: instance %s is not running", id)
@@ -470,18 +529,30 @@ func (s *service) options(id string, options any) (any, error) {
 		}
 		name, ok := value.(string)
 		if !ok || name == "" {
+			if bestEffort {
+				continue
+			}
 			return nil, fmt.Errorf("%s: %s must name an environment variable", i.Plugin, key)
 		}
 		if _, both := out[field]; both {
+			if bestEffort {
+				continue
+			}
 			return nil, fmt.Errorf("%s: configure %s or %s, not both", i.Plugin, field, key)
 		}
 		if i.grant != nil {
 			if err := i.grant.Env(field); err != nil {
+				if bestEffort {
+					continue
+				}
 				return nil, err
 			}
 		}
 		v, set := os.LookupEnv(name)
 		if !set {
+			if bestEffort {
+				continue
+			}
 			return nil, fmt.Errorf("%s: environment variable %s for %s is not set", i.Plugin, name, field)
 		}
 		delete(out, key)

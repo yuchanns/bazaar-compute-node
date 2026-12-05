@@ -6,6 +6,7 @@ import (
 	"crypto/md5"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"github.com/yuchanns/bazaar-compute-node/internal/lualib"
 	"io"
 	"mime"
@@ -56,9 +57,11 @@ func (s *service) read(c caller, session int32, args []any) {
 	})
 }
 
-// list(path) is the names in a directory, sorted.
+// list(path[, opts]) is the names in a directory, sorted. When opts.stat is true,
+// symbolic links are skipped and each entry is {name, dir, size, modified_ms}.
 func (s *service) list(c caller, session int32, args []any) {
 	path := arg[string](args, 0)
+	withStat := field[bool](arg[table](args, 1), "stat")
 	s.async(c, session, 0, func(context.Context) ([]any, error) {
 		resolved, err := readable(c, path)
 		if err != nil {
@@ -68,11 +71,36 @@ func (s *service) list(c caller, session int32, args []any) {
 		if err != nil {
 			return nil, err
 		}
-		names := make([]any, len(entries))
-		for i, e := range entries {
-			names[i] = e.Name()
+		if !withStat {
+			names := make([]any, len(entries))
+			for i, e := range entries {
+				names[i] = e.Name()
+			}
+			return []any{names}, nil
 		}
-		return []any{names}, nil
+		out := make([]any, 0, len(entries))
+		for _, e := range entries {
+			if e.Type()&os.ModeSymlink != 0 {
+				continue
+			}
+			info, err := e.Info()
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				return nil, err
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				continue
+			}
+			out = append(out, map[string]any{
+				"name":        e.Name(),
+				"dir":         info.IsDir(),
+				"size":        info.Size(),
+				"modified_ms": info.ModTime().UnixMilli(),
+			})
+		}
+		return []any{out}, nil
 	})
 }
 

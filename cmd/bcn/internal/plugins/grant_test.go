@@ -38,3 +38,73 @@ func TestGrantReadNonExistentRootUnderSymlink(t *testing.T) {
 		t.Fatal("expected ~/.ssh target refused")
 	}
 }
+
+func TestStarlinkFSReadManifestAndGrant(t *testing.T) {
+	m, err := ParseManifest([]byte(`
+name = "starlink-legacy"
+version = "1.0.0"
+kind = "starlink"
+main = "main.lua"
+
+[permissions]
+fs_read = ["$BCN_HOME/workspaces"]
+host_api = ["agent-configuration.*"]
+`))
+	if err != nil {
+		t.Fatalf("starlink fs_read manifest rejected: %v", err)
+	}
+	if len(m.Permissions.FSRead) != 1 || m.Permissions.FSRead[0] != "$BCN_HOME/workspaces" {
+		t.Fatalf("fs_read = %v", m.Permissions.FSRead)
+	}
+	// Channel still cannot request fs_read; starlink still cannot request exec.
+	if _, err := ParseManifest([]byte("name = \"ch\"\nversion = \"1.0.0\"\nkind = \"channel\"\nmain = \"main.lua\"\n[permissions]\nfs_read = [\"~/.bcn\"]\n")); err == nil {
+		t.Fatal("channel fs_read unexpectedly accepted")
+	}
+	if _, err := ParseManifest([]byte("name = \"sl\"\nversion = \"1.0.0\"\nkind = \"starlink\"\nmain = \"main.lua\"\n[permissions]\nexec = [\"sh\"]\n")); err == nil {
+		t.Fatal("starlink exec unexpectedly accepted")
+	}
+
+	bcnHome, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsFile := filepath.Join(bcnHome, "workspaces", "agent-1", "note.txt")
+	if err := os.MkdirAll(filepath.Dir(wsFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	denied := grant{name: "sl", kind: bcn.KindStarlink, bcnHome: bcnHome}
+	if err := denied.Module("bcn.fs"); err == nil {
+		t.Fatal("starlink without fs_read allowed bcn.fs")
+	}
+	if err := denied.Read(wsFile); err == nil {
+		t.Fatal("starlink without fs_read allowed Read")
+	}
+
+	allowed := grant{
+		name:     "sl",
+		kind:     bcn.KindStarlink,
+		bcnHome:  bcnHome,
+		approved: Permissions{FSRead: []string{"$BCN_HOME/workspaces"}},
+	}
+	if err := allowed.Module("bcn.fs"); err != nil {
+		t.Fatalf("starlink with fs_read refused bcn.fs: %v", err)
+	}
+	if err := allowed.Read(wsFile); err != nil {
+		t.Fatalf("starlink with $BCN_HOME/workspaces refused workspace file: %v", err)
+	}
+	if err := allowed.Read(filepath.Join(bcnHome, "config.toml")); err == nil {
+		t.Fatal("starlink with $BCN_HOME/workspaces allowed reading config.toml")
+	}
+
+	// Empty bcnHome does not fall back to process BCN_HOME env var.
+	t.Setenv("BCN_HOME", bcnHome)
+	noHome := grant{
+		name:     "sl",
+		kind:     bcn.KindStarlink,
+		approved: Permissions{FSRead: []string{"$BCN_HOME/workspaces"}},
+	}
+	if err := noHome.Read(wsFile); err == nil {
+		t.Fatal("starlink with empty bcnHome unexpectedly fell back to BCN_HOME env")
+	}
+}

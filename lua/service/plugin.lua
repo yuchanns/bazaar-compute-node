@@ -71,6 +71,38 @@ for _, name in ipairs {
 } do
 	template[name] = bcn[name]
 end
+if spec.kind == "channel" then
+	local function unsupported_conversation_key()
+		return nil, false
+	end
+	template.start = function(commands, init)
+		local wrapped = {}
+		for k, v in pairs(commands) do
+			wrapped[k] = v
+		end
+		local single <const> = commands.conversation_key
+		if single == nil then
+			wrapped.conversation_key = unsupported_conversation_key
+		else
+			wrapped.conversation_key = function(arg, configs)
+				if arg.kind ~= nil then
+					local ok, key = pcall(single, arg, configs)
+					return (ok and key ~= nil and key ~= "") and key or nil, true
+				end
+				local n <const> = #arg
+				local out = table.create(n)
+				for i = 1, n do
+					local ok, key = pcall(single, arg[i], configs)
+					if ok and key ~= nil and key ~= "" then
+						out[i] = key
+					end
+				end
+				return out, true
+			end
+		end
+		return bcn.start(wrapped, init)
+	end
+end
 
 local function check_message(address, ...)
 	local denied = sandbox.call(id, address, ...)

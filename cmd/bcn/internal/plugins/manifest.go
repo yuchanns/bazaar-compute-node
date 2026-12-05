@@ -49,7 +49,7 @@ type Permissions struct {
 	PrivateHosts []string `toml:"private_hosts" json:"private_hosts,omitempty"`
 	// Exec are bare executable names a harness may start.
 	Exec []string `toml:"exec" json:"exec,omitempty"`
-	// FSRead are paths outside the workspace a harness may read.
+	// FSRead are paths outside the workspace a harness or starlink plugin may read.
 	FSRead []string `toml:"fs_read" json:"fs_read,omitempty"`
 	// Env are option fields the user may configure as field_env, naming the
 	// environment variable the node reads the field's value from; the plugin itself
@@ -103,9 +103,9 @@ func ParseManifest(data []byte) (Manifest, error) {
 	return m, m.Permissions.allowedFor(m.Kind)
 }
 
-// allowedFor refuses what kind has no use for: only a harness starts processes and
-// reads outside its workspace, only a channel moves attachments, only starlink calls
-// node services.
+// allowedFor refuses what kind has no use for: only a harness starts processes, only
+// a harness or starlink plugin reads outside a workspace, only a channel moves
+// attachments, only starlink calls node services.
 func (p Permissions) allowedFor(kind bcn.Kind) error {
 	refuse := func(name string) error {
 		return fmt.Errorf("plugin.toml: a %s plugin cannot ask for %s", kind, name)
@@ -113,13 +113,11 @@ func (p Permissions) allowedFor(kind bcn.Kind) error {
 	if kind == bcn.KindLocale && p.Hash() != (Permissions{}).Hash() {
 		return refuse("permissions")
 	}
-	if kind != bcn.KindHarness {
-		switch {
-		case len(p.Exec) > 0:
-			return refuse("exec")
-		case len(p.FSRead) > 0:
-			return refuse("fs_read")
-		}
+	if kind != bcn.KindHarness && len(p.Exec) > 0 {
+		return refuse("exec")
+	}
+	if kind != bcn.KindHarness && kind != bcn.KindStarlink && len(p.FSRead) > 0 {
+		return refuse("fs_read")
 	}
 	if kind != bcn.KindChannel && p.Attachments {
 		return refuse("attachments")

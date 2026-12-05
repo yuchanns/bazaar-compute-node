@@ -19,6 +19,7 @@ type grant struct {
 	kind      bcn.Kind
 	approved  Permissions
 	workspace string
+	bcnHome   string
 }
 
 func (g grant) refuse(format string, args ...any) error {
@@ -35,7 +36,10 @@ func (g grant) Module(name string) error {
 	case "bcn.http", "bcn.websocket":
 		ok = len(g.approved.Network) > 0 || len(g.approved.PrivateHosts) > 0
 	case "bcn.fs":
-		ok = g.kind == bcn.KindHarness
+		// Harnesses may require bcn.fs to read their own agent workspace; every read
+		// still passes grant.Read, which restricts access to [g.workspace] + approved
+		// fs_read (and starlink has an empty workspace, so it can only read approved fs_read).
+		ok = g.kind == bcn.KindHarness || len(g.approved.FSRead) > 0
 	case "bcn.attachments":
 		ok = g.approved.Attachments
 	}
@@ -95,13 +99,29 @@ func (g grant) Env(field string) error {
 	return nil
 }
 
-// Read lets a harness read its workspace and the paths it was approved for.
+func expandPrefix(root, prefix, target string) (string, bool) {
+	rest, ok := strings.CutPrefix(root, prefix)
+	if !ok || (rest != "" && rest[0] != '/' && rest[0] != '\\') {
+		return root, false
+	}
+	if target == "" {
+		return "", true
+	}
+	if rest == "" {
+		return target, true
+	}
+	return filepath.Join(target, rest[1:]), true
+}
+
+// Read lets a plugin read its workspace and the paths it was approved for.
 func (g grant) Read(path string) error {
 	roots := []string{g.workspace}
 	home, _ := os.UserHomeDir()
 	for _, root := range g.approved.FSRead {
-		if rest, ok := strings.CutPrefix(root, "~"); ok && home != "" {
-			root = filepath.Join(home, rest)
+		if expanded, ok := expandPrefix(root, "$BCN_HOME", g.bcnHome); ok {
+			root = expanded
+		} else if expanded, ok := expandPrefix(root, "~", home); ok {
+			root = expanded
 		}
 		roots = append(roots, root)
 	}

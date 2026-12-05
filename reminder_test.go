@@ -934,7 +934,7 @@ local rem_addr
 bcn.start({
 	start_late = function()
 		bcn.newservice("rem_fake_agent", late_id)
-		bcn.send(".reminder", "agent_ready", late_id)
+		bcn.send(".reminder", "report", late_id)
 		return true
 	end,
 	stats = function()

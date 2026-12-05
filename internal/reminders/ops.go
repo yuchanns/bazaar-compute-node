@@ -20,7 +20,7 @@ func Ops(tables db.Tables) []db.Op {
 			Write: false,
 			Run: func(ctx context.Context, q db.Querier, d db.Dialect, args []any) ([]any, error) {
 				store := NewStore(ctx, q, d, tables, agentArg(args, 0))
-				r, ok, err := store.GetReminder(threadArg(args, 1), strArg(args, 2))
+				r, ok, err := store.getReminder(threadArg(args, 1), strArg(args, 2), argAt(args, 3) != false)
 				if err != nil || !ok {
 					return []any{nil}, err
 				}
@@ -60,24 +60,12 @@ func Ops(tables db.Tables) []db.Op {
 			Write: true,
 			Run: func(ctx context.Context, q db.Querier, d db.Dialect, args []any) ([]any, error) {
 				store := NewStore(ctx, q, d, tables, agentArg(args, 0))
-				saved, err := store.SaveReminderTransition(intArg(args, 1), ReminderFromLua(tableArg(args, 2)))
-				if err != nil {
-					return nil, err
-				}
-				return []any{ReminderToLua(saved)}, nil
-			},
-		},
-		{
-			Name:  "reminders.get_owned",
-			Write: false,
-			Run: func(ctx context.Context, q db.Querier, d db.Dialect, args []any) ([]any, error) {
-				owner := agentArg(args, 0)
-				store := NewStore(ctx, q, d, tables, "")
-				owned, ok, err := store.GetOwnedReminder(owner, threadArg(args, 1), strArg(args, 2))
+				allowNoop, _ := argAt(args, 3).(bool)
+				saved, ok, err := store.saveTransition(intArg(args, 1), ReminderFromLua(tableArg(args, 2)), allowNoop)
 				if err != nil || !ok {
 					return []any{nil}, err
 				}
-				return []any{ownedToLua(owned)}, nil
+				return []any{ReminderToLua(saved)}, nil
 			},
 		},
 		{
@@ -106,22 +94,6 @@ func Ops(tables db.Tables) []db.Op {
 					out[i] = ownedToLua(o)
 				}
 				return []any{out}, nil
-			},
-		},
-		{
-			Name:  "reminders.save_owned_transition",
-			Write: true,
-			Run: func(ctx context.Context, q db.Querier, d db.Dialect, args []any) ([]any, error) {
-				store := NewStore(ctx, q, d, tables, "")
-				owned := OwnedReminder{
-					Agent:    agentArg(args, 1),
-					Reminder: ReminderFromLua(tableArg(args, 2)),
-				}
-				saved, ok, err := store.SaveOwnedReminderTransition(intArg(args, 0), owned)
-				if err != nil || !ok {
-					return []any{nil}, err
-				}
-				return []any{ReminderToLua(saved)}, nil
 			},
 		},
 		{

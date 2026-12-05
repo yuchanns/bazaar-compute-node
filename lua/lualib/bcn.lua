@@ -68,6 +68,17 @@ function bcn.call(address, ...)
 	return spacenet.call(address, "lua", ...)
 end
 
+local function ms_to_cs(ms)
+	if type(ms) ~= "number" or ms ~= ms or ms < 0 or ms > MAX_DELAY_MS or ms ~= math.floor(ms) then
+		bcn.error("INVALID_DELAY", "timer delay out of range")
+	end
+	local delay = math.tointeger(ms)
+	if delay == 0 then
+		return 0
+	end
+	return (delay + 9) // 10 + 1
+end
+
 local Request = {}
 Request.__index = Request
 
@@ -78,7 +89,10 @@ function Request:add(address, ...)
 	return call
 end
 
-function Request:select()
+function Request:select(timeout_ms)
+	if timeout_ms ~= nil then
+		return self.req:select(ms_to_cs(timeout_ms))
+	end
 	return self.req:select()
 end
 
@@ -114,17 +128,6 @@ function bcn.queue(key)
 		queues[key] = q
 	end
 	return q
-end
-
-local function ms_to_cs(ms)
-	if type(ms) ~= "number" or ms ~= ms or ms < 0 or ms > MAX_DELAY_MS or ms ~= math.floor(ms) then
-		bcn.error("INVALID_DELAY", "timer delay out of range")
-	end
-	local delay = math.tointeger(ms)
-	if delay == 0 then
-		return 0
-	end
-	return (delay + 9) // 10 + 1
 end
 
 -- bcn.sleep(ms[, token]) yields on SpaceNet's timing wheel for at least ms milliseconds,

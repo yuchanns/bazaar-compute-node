@@ -53,11 +53,18 @@ func (s *Store) scopeWhere(conds []string, args []any) (string, []any) {
 
 // GetReminder loads one reminder owned by thread (and scoped to s.agent when set).
 func (s *Store) GetReminder(thread actor.Thread, reminderID string) (Reminder, bool, error) {
-	ref, err := CanonicalIDReference(reminderID)
-	if err != nil {
-		return Reminder{}, false, err
+	return s.getReminder(thread, reminderID, true)
+}
+
+func (s *Store) getReminder(thread actor.Thread, reminderID string, validateID bool) (Reminder, bool, error) {
+	if validateID {
+		ref, err := CanonicalIDReference(reminderID)
+		if err != nil {
+			return Reminder{}, false, err
+		}
+		reminderID = ref
 	}
-	where, args := s.scopeWhere([]string{"owner_thread_id = ?", "reminder_id = ?"}, []any{thread, ref})
+	where, args := s.scopeWhere([]string{"owner_thread_id = ?", "reminder_id = ?"}, []any{thread, reminderID})
 	rows, err := s.query(`SELECT `+reminderColumns+` FROM `+s.t.Reminders+` WHERE `+where, args...)
 	owned, ok, err := oneOwned(rows, err)
 	return owned.Reminder, ok, err
@@ -156,55 +163,68 @@ func (s *Store) SaveNewReminder(r Reminder) (Reminder, error) {
 // SaveReminderTransition applies an optimistic-concurrency non-fire state transition
 // (snooze, update, cancel) for an Agent-scoped reminder.
 func (s *Store) SaveReminderTransition(expectedRevision int64, r Reminder) (Reminder, error) {
+	saved, _, err := s.saveTransition(expectedRevision, r, false)
+	return saved, err
+}
+
+func (s *Store) saveTransition(expectedRevision int64, r Reminder, allowNoop bool) (Reminder, bool, error) {
 	if s.agent == "" {
-		return Reminder{}, errors.New("Agent-owned Reminder write requires an Agent scope")
+		return Reminder{}, false, errors.New("Agent-owned Reminder write requires an Agent scope")
 	}
 	if err := r.Validate(); err != nil {
-		return Reminder{}, err
+		return Reminder{}, false, err
 	}
-	existing, ok, err := s.GetReminder(actor.Thread(r.OwnerThreadID), r.ReminderID)
+	existing, ok, err := s.getReminder(actor.Thread(r.OwnerThreadID), r.ReminderID, !allowNoop)
 	if err != nil {
-		return Reminder{}, err
+		return Reminder{}, false, err
 	}
 	if !ok {
-		return Reminder{}, errors.New("reminder not found")
+		if allowNoop {
+			return Reminder{}, false, nil
+		}
+		return Reminder{}, false, errors.New("reminder not found")
 	}
 	if existing.Revision != expectedRevision {
-		return Reminder{}, fmt.Errorf("reminder revision conflict: expected %d, found %d", expectedRevision, existing.Revision)
-	}
-	if err := validateIdentityUnchanged(existing, r); err != nil {
-		return Reminder{}, err
-	}
-	if r.Revision != expectedRevision+1 {
-		return Reminder{}, errors.New("reminder revision must advance by exactly one")
-	}
-	if r.UpdatedAtMs < existing.UpdatedAtMs {
-		return Reminder{}, errors.New("reminder updated_at_ms cannot move backwards")
-	}
-	if r.LastOccurrenceNo != existing.LastOccurrenceNo || !sameIntPtr(r.LastFiredAtMs, existing.LastFiredAtMs) {
-		return Reminder{}, errors.New("non-fire transition cannot change occurrence history")
+		if allowNoop {
+			return Reminder{}, false, nil
+		}
+		return Reminder{}, false, fmt.Errorf("reminder revision conflict: expected %d, found %d", expectedRevision, existing.Revision)
 	}
 	if existing.State == StateCanceled {
-		return Reminder{}, errors.New("a canceled reminder cannot transition")
+		if allowNoop {
+			return Reminder{}, false, nil
+		}
+		return Reminder{}, false, errors.New("a canceled reminder cannot transition")
+	}
+	if err := validateIdentityUnchanged(existing, r); err != nil {
+		return Reminder{}, false, err
+	}
+	if r.Revision != expectedRevision+1 {
+		return Reminder{}, false, errors.New("reminder revision must advance by exactly one")
+	}
+	if r.UpdatedAtMs < existing.UpdatedAtMs {
+		return Reminder{}, false, errors.New("reminder updated_at_ms cannot move backwards")
+	}
+	if r.LastOccurrenceNo != existing.LastOccurrenceNo || !sameIntPtr(r.LastFiredAtMs, existing.LastFiredAtMs) {
+		return Reminder{}, false, errors.New("non-fire transition cannot change occurrence history")
 	}
 	if r.State == StateFired {
-		return Reminder{}, errors.New("reminder fire must materialize a system message")
+		return Reminder{}, false, errors.New("reminder fire must materialize a system message")
 	}
 	if existing.State == StateFired {
 		if r.State != StateScheduled {
-			return Reminder{}, errors.New("a fired reminder can only be snoozed to scheduled")
+			return Reminder{}, false, errors.New("a fired reminder can only be snoozed to scheduled")
 		}
 	} else if !slices.Contains([]string{StateScheduled, StateCanceled}, r.State) {
-		return Reminder{}, errors.New("scheduled reminder transition is invalid")
+		return Reminder{}, false, errors.New("scheduled reminder transition is invalid")
 	}
 	if err := s.updateReminder(s.agent, r); err != nil {
-		return Reminder{}, err
+		return Reminder{}, false, err
 	}
-	return r, nil
+	return r, true, nil
 }
 
-// GetOwnedReminder loads one reminder for an explicit agent and thread.
-func (s *Store) GetOwnedReminder(owner actor.Agent, thread actor.Thread, reminderID string) (OwnedReminder, bool, error) {
+func (s *Store) getOwnedRaw(owner actor.Agent, thread actor.Thread, reminderID string) (OwnedReminder, bool, error) {
 	if !slices.Contains([]actor.Agent{"", owner}, s.agent) {
 		return OwnedReminder{}, false, nil
 	}
@@ -253,36 +273,6 @@ func (s *Store) ListDueOwnedReminders(nowMs, limit int64, excludeAgents []string
 	return allOwned(rows, err)
 }
 
-// SaveOwnedReminderTransition applies a scheduler-driven retirement/transition if the
-// reminder still exists at expectedRevision and is not already canceled.
-func (s *Store) SaveOwnedReminderTransition(expectedRevision int64, owned OwnedReminder) (Reminder, bool, error) {
-	incoming := owned.Reminder
-	if err := incoming.Validate(); err != nil {
-		return Reminder{}, false, err
-	}
-	existingOwned, ok, err := s.GetOwnedReminder(owned.Agent, owned.OwnerThread(), incoming.ReminderID)
-	if err != nil || !ok {
-		return Reminder{}, false, err
-	}
-	existing := existingOwned.Reminder
-	if existing.Revision != expectedRevision || existing.State == StateCanceled {
-		return Reminder{}, false, nil
-	}
-	if err := validateIdentityUnchanged(existing, incoming); err != nil {
-		return Reminder{}, false, err
-	}
-	if incoming.Revision != expectedRevision+1 {
-		return Reminder{}, false, errors.New("reminder revision must advance by exactly one")
-	}
-	if incoming.UpdatedAtMs < existing.UpdatedAtMs {
-		return Reminder{}, false, errors.New("reminder updated_at_ms cannot move backwards")
-	}
-	if err := s.updateReminder(owned.Agent, incoming); err != nil {
-		return Reminder{}, false, err
-	}
-	return incoming, true, nil
-}
-
 // MaterializeOwnedReminderMessage atomically updates a due reminder and persists its
 // fired system message in the same database transaction. Returns ok=false if the
 // reminder changed revision, is no longer scheduled, or its anchor is missing.
@@ -292,7 +282,7 @@ func (s *Store) MaterializeOwnedReminderMessage(expectedRevision int64, owned Ow
 		return messages.Message{}, false, err
 	}
 	thread := owned.OwnerThread()
-	existingOwned, ok, err := s.GetOwnedReminder(owned.Agent, thread, incoming.ReminderID)
+	existingOwned, ok, err := s.getOwnedRaw(owned.Agent, thread, incoming.ReminderID)
 	if err != nil || !ok {
 		return messages.Message{}, false, err
 	}
@@ -341,7 +331,7 @@ func (s *Store) ResolveReminderAnchor(owner actor.Agent, msg messages.Message) (
 	if _, err := CanonicalIDReference(reminderID); err != nil {
 		return messages.Message{}, false, nil
 	}
-	owned, found, err := s.GetOwnedReminder(owner, actor.Thread(msg.ThreadID), reminderID)
+	owned, found, err := s.getOwnedRaw(owner, actor.Thread(msg.ThreadID), reminderID)
 	if err != nil || !found {
 		return messages.Message{}, false, err
 	}

@@ -439,8 +439,7 @@ func (s *Store) ListMessages(f filter, o listOptions) ([]Message, error) {
 }
 
 func (s *Store) GetMessage(id, direction string) (Message, bool, error) {
-	where, args := filter{direction: direction}.where(s.agent, "")
-	return s.oneMessage(`SELECT `+messageColumns+` FROM `+s.t.Messages+` WHERE `+where+` AND message_id = ?`, append(args, id)...)
+	return s.ResolveMessage(nil, id, direction, nil)
 }
 
 func (s *Store) ResolveMessage(thread *actor.Thread, id, direction string, states []string) (Message, bool, error) {

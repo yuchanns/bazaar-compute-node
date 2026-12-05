@@ -156,7 +156,6 @@ func init() {
 		"process.spawn":          (*service).spawn,
 		"process.run":            (*service).runProcess,
 		"process.write":          (*service).write,
-		"process.write_line":     (*service).writeLine,
 		"process.close_stdin":    (*service).closeStdin,
 		"process.kill":           (*service).kill,
 		"http.request":           (*service).request,

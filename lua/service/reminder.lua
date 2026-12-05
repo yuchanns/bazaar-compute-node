@@ -277,16 +277,6 @@ bcn.start({
 		remember_scope(scope)
 		poke()
 	end,
-	poke = function(scope)
-		remember_scope(scope)
-		poke()
-	end,
-	agent_ready = function(agent_id)
-		if type(agent_id) == "string" and agent_id ~= "" then
-			unavailable_agents[agent_id] = nil
-		end
-		poke()
-	end,
 }, function()
 	bcn.register(".reminder")
 	bcn.fork(run)

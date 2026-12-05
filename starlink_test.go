@@ -34,10 +34,11 @@ import (
 type starlinkGrant struct {
 	allowAPI []string
 	allowEnv []string
+	readRoot string
 }
 
 func (g starlinkGrant) Module(name string) error {
-	if name == "bcn.http" {
+	if name == "bcn.http" || (name == "bcn.fs" && g.readRoot != "") {
 		return nil
 	}
 	return fmt.Errorf("module %s denied", name)
@@ -45,7 +46,15 @@ func (g starlinkGrant) Module(name string) error {
 
 func (g starlinkGrant) Dial(Endpoint) error { return nil }
 func (g starlinkGrant) Exec(Command) error  { return errors.New("exec denied") }
-func (g starlinkGrant) Read(string) error   { return errors.New("read denied") }
+func (g starlinkGrant) Read(path string) error {
+	if g.readRoot != "" {
+		rel, err := filepath.Rel(g.readRoot, path)
+		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return nil
+		}
+	}
+	return errors.New("read denied")
+}
 func (g starlinkGrant) Env(field string) error {
 	if slices.Contains(g.allowEnv, field) {
 		return nil
