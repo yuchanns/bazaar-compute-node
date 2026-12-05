@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -199,8 +200,8 @@ bcn.start({
 	if len(skillsAgent) != 1 || skillsAgent[0].(map[string]any)["name"] != "ws-skill" {
 		t.Fatalf("inspect(agent_id) skills = %#v, want ws-skill", skillsAgent)
 	}
-	if agentMap["timeout_ms"] != int64(10000) {
-		t.Fatalf("inspect(agent_id) timeout_ms = %#v, want 10000", agentMap["timeout_ms"])
+	if agentMap["timeout_ms"] != int64(15000) {
+		t.Fatalf("inspect(agent_id) timeout_ms = %#v, want 15000", agentMap["timeout_ms"])
 	}
 
 	// 3. Extra 3rd argument rejected (strict 2-arg signature); channel plugin rejected; unknown agent rejected.
@@ -213,6 +214,152 @@ bcn.start({
 	if _, err := remote(socket, "agent-configuration", "inspect", "mockharness", "no-such-agent"); err == nil {
 		t.Fatal("inspect(unknown agent) unexpectedly succeeded")
 	}
+}
+
+func TestAgentConfigurationInspectTimeoutGuard(t *testing.T) {
+	t.Run("inner_timeout_returns_structured_result", func(t *testing.T) {
+		t.Parallel()
+		const slowGraceLua = `
+local bcn = require "bcn"
+
+bcn.start({
+	start = function()
+		return { steer = false, quota = false }
+	end,
+	inspect = function(workspace, timeout_ms)
+		-- Simulate a plugin whose inner inspect hits timeout_ms and spends a short
+		-- cleanup window inside INSPECT_GUARD_MS before returning a structured result.
+		bcn.sleep(timeout_ms + 300)
+		return {
+			available = true,
+			version = "1.2.3",
+			models = bcn.json.array({}),
+			skills = bcn.json.array({
+				{ name = "local-skill", description = "preserved on partial timeout", source = "workspace" },
+			}),
+			mcp_servers = bcn.json.array({}),
+			error = "models timed out",
+			workspace = workspace,
+			timeout_ms = timeout_ms,
+		}
+	end,
+})
+`
+		plug := &LuaPlugin{
+			Manifest: Manifest{Name: "slowgrace", Version: "1.0.0", Kind: KindHarness, Main: "main.lua"},
+			Files:    fstest.MapFS{"main.lua": {Data: []byte(slowGraceLua)}},
+			Revision: "1",
+		}
+		socket, _, _ := startNode(t, &memory{}, WithPlugin(plug))
+
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		raw, err := ipc.Call(ctx, socket, ipc.Request{
+			Service: "agent-configuration",
+			Method:  "inspect",
+			Args:    []any{"slowgrace"},
+		})
+		if err != nil {
+			t.Fatalf("inspect(slowgrace) failed instead of returning structured result: %v", err)
+		}
+		got, ok := raw.(map[string]any)
+		if !ok {
+			t.Fatalf("inspect(slowgrace) = %#v, want map", raw)
+		}
+		if got["available"] != true || got["version"] != "1.2.3" || got["error"] != "models timed out" {
+			t.Fatalf("inspect(slowgrace) = %#v", got)
+		}
+		if got["timeout_ms"] != int64(15000) {
+			t.Fatalf("inspect(slowgrace) timeout_ms = %#v, want 15000", got["timeout_ms"])
+		}
+		skills, ok := got["skills"].([]any)
+		if !ok || len(skills) != 1 || skills[0].(map[string]any)["name"] != "local-skill" {
+			t.Fatalf("inspect(slowgrace) skills = %#v, want local-skill", got["skills"])
+		}
+		tempWS, _ := got["workspace"].(string)
+		if tempWS == "" {
+			t.Fatalf("inspect(slowgrace) temp workspace missing: %#v", got)
+		}
+		if _, err := os.Stat(tempWS); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("temporary inspect workspace %q was not cleaned up: err=%v", tempWS, err)
+		}
+	})
+
+	t.Run("hard_hang_times_out_and_cleans_up", func(t *testing.T) {
+		t.Parallel()
+		const hardHangLua = `
+local bcn = require "bcn"
+
+local prev_quit = bcn.quit
+bcn.quit = function()
+	bcn.audit.publish("test.inspect.quit", nil, { id = bcn.instance.id })
+	return prev_quit()
+end
+
+bcn.start({
+	start = function()
+		return { steer = false, quota = false }
+	end,
+	inspect = function(workspace, timeout_ms)
+		bcn.audit.publish("test.inspect.started", nil, {
+			workspace = workspace,
+			timeout_ms = timeout_ms,
+		})
+		bcn.sleep(60000)
+		return { available = true }
+	end,
+})
+`
+		auditLog := &auditEventCollector{}
+		hangPlug := &LuaPlugin{
+			Manifest: Manifest{Name: "hardhang", Version: "1.0.0", Kind: KindHarness, Main: "main.lua"},
+			Files:    fstest.MapFS{"main.lua": {Data: []byte(hardHangLua)}},
+			Revision: "1",
+		}
+		socket, _, _ := startNode(t, &memory{},
+			WithLogger(slog.New(auditLog)),
+			WithPlugin(hangPlug),
+			WithPlugin(newTestHarness().plugin("healthy")),
+		)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
+		defer cancel()
+		start := time.Now()
+		_, err := ipc.Call(ctx, socket, ipc.Request{
+			Service: "agent-configuration",
+			Method:  "inspect",
+			Args:    []any{"hardhang"},
+		})
+		elapsed := time.Since(start)
+		var remErr *ipc.RemoteError
+		if !errors.As(err, &remErr) || remErr.Type != "INSPECT_TIMEOUT" {
+			t.Fatalf("inspect(hardhang) err = %#v, want *ipc.RemoteError with Type=INSPECT_TIMEOUT", err)
+		}
+		if elapsed < 20*time.Second {
+			t.Fatalf("inspect(hardhang) timed out too early after %v, want >= 20s (INSPECT_TIMEOUT_MS + INSPECT_GUARD_MS)", elapsed)
+		}
+
+		waitFor(t, func() bool {
+			return len(auditLog.byName("test.inspect.started")) == 1 && len(auditLog.byName("test.inspect.quit")) == 1
+		})
+		started := auditLog.byName("test.inspect.started")
+		payload, _ := started[0]["payload"].(map[string]any)
+		if gotTimeout, _ := payload["timeout_ms"].(float64); int64(gotTimeout) != 15000 {
+			t.Fatalf("hardhang timeout_ms = %#v, want 15000", payload["timeout_ms"])
+		}
+		tempWS, _ := payload["workspace"].(string)
+		if tempWS == "" {
+			t.Fatalf("hardhang workspace missing from audit payload: %#v", payload)
+		}
+		if _, err := os.Stat(tempWS); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("temporary inspect workspace %q was not cleaned up after timeout: err=%v", tempWS, err)
+		}
+
+		// Supervisor must remain healthy for subsequent inspect calls after timeout cleanup.
+		if _, err := remote(socket, "agent-configuration", "inspect", "healthy"); err != nil {
+			t.Fatalf("subsequent inspect(healthy) failed after timeout: %v", err)
+		}
+	})
 }
 
 func TestConversationKeyHydrationRunningAndStoppedAgents(t *testing.T) {

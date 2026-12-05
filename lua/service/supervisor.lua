@@ -16,7 +16,8 @@ local ephemeral_seq = 0
 local key_workers = {}
 local active_ephemerals = {}
 
-local INSPECT_TIMEOUT_MS <const> = 10000
+local INSPECT_TIMEOUT_MS <const> = 15000
+local INSPECT_GUARD_MS <const> = 6000
 local CONVERSATION_KEY_TIMEOUT_MS <const> = 5000
 local KEY_WORKER_PREFIX <const> = "node/conversation-key:"
 local EMPTY_LIST <const> = {}
@@ -425,7 +426,7 @@ local function inspect_harness(kind, agent_id)
 		bcn.error("NODE_STOPPING", "node is stopping")
 	end
 	active_ephemerals[id] = true
-	local ok, out = call_with_timeout(addr, INSPECT_TIMEOUT_MS, "inspect", effective_ws, INSPECT_TIMEOUT_MS)
+	local ok, out = call_with_timeout(addr, INSPECT_TIMEOUT_MS + INSPECT_GUARD_MS, "inspect", effective_ws, INSPECT_TIMEOUT_MS)
 	active_ephemerals[id] = nil
 	pcall(bcn.native, ".plugins", "stop", id)
 	if not ok then
