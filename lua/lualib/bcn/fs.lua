@@ -10,15 +10,15 @@ function fs.read(path, opts)
 	return io.call("fs.read", path, opts)
 end
 
--- fs.list(path) is the names in a directory, sorted.
-function fs.list(path)
-	return io.call("fs.list", path)
+-- fs.list(path[, opts]) is the names in a directory, sorted.
+-- Pass { stat = true } to skip symlinks and return {name, dir, size, modified_ms} entries.
+function fs.list(path, opts)
+	return io.call("fs.list", path, opts)
 end
 
--- fs.stat(path[, opts]) is {size, dir, modified_ms, symlink}.
--- Pass { no_follow = true } to inspect a path without following a final symlink.
-function fs.stat(path, opts)
-	return io.call("fs.stat", path, opts)
+-- fs.stat(path) is {size, dir, modified_ms}.
+function fs.stat(path)
+	return io.call("fs.stat", path)
 end
 
 -- fs.watch(paths) watches file paths (relative to workspace or "~") and returns a Watcher.

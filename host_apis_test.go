@@ -4,10 +4,10 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
-	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -189,7 +189,7 @@ bcn.start({
 		t.Fatal(err)
 	}
 
-	rawAgent, err := remote(socket, "agent-configuration", "inspect", "mockharness", agentID, int64(15000))
+	rawAgent, err := remote(socket, "agent-configuration", "inspect", "mockharness", agentID)
 	if err != nil {
 		t.Fatalf("inspect(agent_id): %v", err)
 	}
@@ -198,11 +198,14 @@ bcn.start({
 	if len(skillsAgent) != 1 || skillsAgent[0].(map[string]any)["name"] != "ws-skill" {
 		t.Fatalf("inspect(agent_id) skills = %#v, want ws-skill", skillsAgent)
 	}
-	if agentMap["timeout_ms"] != int64(15000) {
-		t.Fatalf("inspect(agent_id) timeout_ms = %#v, want 15000", agentMap["timeout_ms"])
+	if agentMap["timeout_ms"] != int64(10000) {
+		t.Fatalf("inspect(agent_id) timeout_ms = %#v, want 10000", agentMap["timeout_ms"])
 	}
 
-	// 3. Channel plugin rejected as non-harness; unknown agent_id rejected.
+	// 3. Extra 3rd argument rejected (strict 2-arg signature); channel plugin rejected; unknown agent rejected.
+	if _, err := remote(socket, "agent-configuration", "inspect", "mockharness", agentID, int64(15000)); err == nil {
+		t.Fatal("inspect unexpectedly accepted a 3rd argument")
+	}
 	if _, err := remote(socket, "agent-configuration", "inspect", "telegram"); err == nil {
 		t.Fatal("inspect(telegram) unexpectedly succeeded for channel plugin")
 	}
@@ -472,30 +475,30 @@ kind = "codex"
 	if got := getKeyFromPage("agent-ambiguous", ambGroupTh); got != nil {
 		t.Fatalf("ambiguous group key = %#v, want nil", got)
 	}
-}
 
-// Verify starlink plugin with approved fs_read can list/stat/read workspaces while
-// skipping symlinks cleanly.
-type starlinkFSGrant struct {
-	starlinkGrant
-	root string
-}
-
-func (g starlinkFSGrant) Module(name string) error {
-	if name == "bcn.fs" || name == "bcn.http" {
-		return nil
+	// Verify lazy-resident key worker caches configs and survives Node.Apply upgrades cleanly.
+	if err := node.Apply(t.Context(),
+		&LuaPlugin{
+			Manifest: Manifest{Name: "keychan", Version: "1.0.1", Kind: KindChannel, Main: "main.lua"},
+			Files:    fstest.MapFS{"main.lua": {Data: []byte(keyChanLua)}},
+			Revision: "2",
+		},
+		&LuaPlugin{
+			Manifest: Manifest{Name: "nokeychan", Version: "1.0.0", Kind: KindChannel, Main: "main.lua"},
+			Files:    fstest.MapFS{"main.lua": {Data: []byte(noKeyChanLua)}},
+			Revision: "1",
+		},
+		newTestHarness().plugin("codex"),
+	); err != nil {
+		t.Fatalf("Apply: %v", err)
 	}
-	return fmt.Errorf("module %s denied", name)
-}
-
-func (g starlinkFSGrant) Read(path string) error {
-	rel, err := filepath.Rel(g.root, path)
-	if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return nil
+	if got := getKeyFromPage("agent-running", runGroupTh); got != string(wantRun) {
+		t.Fatalf("after Apply running page group key = %#v, want %s", got, wantRun)
 	}
-	return fmt.Errorf("read %s denied", path)
 }
 
+// Verify a supervisor-started starlink plugin with approved fs_read can list(stat=true)
+// and read agent workspaces directly.
 func TestStarlinkFSReadWorkspaceAccess(t *testing.T) {
 	home := testHome(t)
 	realHome, err := filepath.EvalSymlinks(home)
@@ -511,17 +514,33 @@ func TestStarlinkFSReadWorkspaceAccess(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	reported := make(chan map[string]any, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		if err := json.UnmarshalRead(r.Body, &payload); err == nil {
+			select {
+			case reported <- payload:
+			default:
+			}
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
 	const slLua = `
 local bcn = require "bcn"
 local fs = require "bcn.fs"
+local http = require "bcn.http"
 
 bcn.start({
-	start = function() end,
-	probe = function(dir)
-		local names = fs.list(dir)
-		local st = fs.stat(dir .. "/hello.txt", { no_follow = true })
-		local body = fs.read(dir .. "/hello.txt", { max_bytes = 64 })
-		return { names = names, size = st.size, symlink = st.symlink, body = body }
+	start = function(opts)
+		local entries = fs.list(opts.dir, { stat = true })
+		local body = fs.read(opts.dir .. "/hello.txt", { max_bytes = 64 })
+		http.request({
+			method = "POST",
+			url = opts.url,
+			body = bcn.json.encode({ count = #entries, name = entries[1].name, size = entries[1].size, body = body }),
+		})
 	end,
 })
 `
@@ -531,12 +550,13 @@ bcn.start({
 			Files:    fstest.MapFS{"main.lua": {Data: []byte(slLua)}},
 			Revision: "1",
 		},
-		grant: starlinkFSGrant{root: wsRoot},
+		grant: starlinkGrant{readRoot: wsRoot},
 	}
 
+	cfg := "[starlink]\nkind = \"sl-fs\"\ndir = " + jsonString(agentWS) + "\nurl = " + jsonString(srv.URL) + "\n"
 	node, err := New(
 		WithHome(home),
-		WithConfigSource(&memory{data: []byte("[starlink]\nkind = \"sl-fs\"\n")}),
+		WithConfigSource(&memory{data: []byte(cfg)}),
 		WithPlugin(sl),
 	)
 	if err != nil {
@@ -549,24 +569,18 @@ bcn.start({
 		cancel()
 		_ = node.Close()
 	})
-	socket := ipc.Endpoint(home)
-	waitForTimeout(t, 10*time.Second, func() bool {
-		_, err := remote(socket, "agent-configuration", "list")
-		return err == nil
-	})
 
-	started, err := nodeCall(t, node, ".plugins", "start_ephemeral", "node/test:sl-fs", "sl-fs", "starlink", "", "")
-	if err != nil || started[0] != "ok" {
-		t.Fatalf("start_ephemeral starlink = %v %v", started, err)
+	select {
+	case got := <-reported:
+		if got["count"] != float64(1) || got["name"] != "hello.txt" || got["size"] != float64(14) || got["body"] != "workspace-body" {
+			t.Fatalf("starlink fs report = %#v", got)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for starlink fs report")
 	}
-	defer func() { _, _ = nodeCall(t, node, ".plugins", "stop", "node/test:sl-fs") }()
-	addr := started[1].(string)
-	res, err := nodeCall(t, node, addr, "probe", agentWS)
-	if err != nil {
-		t.Fatalf("probe: %v", err)
-	}
-	got := res[0].(map[any]any)
-	if got["body"] != "workspace-body" || got["size"] != int64(14) || got["symlink"] != false {
-		t.Fatalf("probe = %#v", got)
-	}
+}
+
+func jsonString(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
 }

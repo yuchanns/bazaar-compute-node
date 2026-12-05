@@ -13,11 +13,22 @@ local stopped = false
 local ready = false
 local db_enabled = bcn.getenv("bcn_db") == "on"
 local ephemeral_seq = 0
+local key_workers = {}
+local active_ephemerals = {}
 
-local DEFAULT_INSPECT_TIMEOUT_MS <const> = 60000
+local INSPECT_TIMEOUT_MS <const> = 10000
+local CONVERSATION_KEY_TIMEOUT_MS <const> = 5000
+local KEY_WORKER_PREFIX <const> = "node/conversation-key:"
+local EMPTY_LIST <const> = {}
 
 local changes = bcn.queue("configuration")
 local agent_retries = {}
+
+local function invalidate_key_configs(id)
+	for _, worker in pairs(key_workers) do
+		worker.configs[id] = nil
+	end
+end
 
 local function cancel_agent_retry(id)
 	local slot = agent_retries[id]
@@ -52,6 +63,7 @@ local function apply_agent(id, agent, agent_json)
 	end
 	running.config = agent
 	running.json = agent_json
+	invalidate_key_configs(id)
 	if is_new then
 		agents[id] = running
 		if reminder_addr ~= nil then
@@ -72,6 +84,7 @@ local function retry_agent(id, name, config, agent_json, err)
 	slot.delay = provider.retry_delay(slot.delay)
 	slot.config, slot.json = config, agent_json
 	agent_retries[id] = slot
+	invalidate_key_configs(id)
 	bcn.log.error("supervisor could not apply agent %s, retrying in %dms: %s", name, slot.delay, tostring(err))
 	slot.timer = bcn.timeout(slot.delay, function()
 		changes(function()
@@ -96,11 +109,13 @@ local function apply(list, json_by_id, target_id)
 	for id in pairs(agent_retries) do
 		if not wanted[id] then
 			cancel_agent_retry(id)
+			invalidate_key_configs(id)
 		end
 	end
 	for id, running in pairs(agents) do
 		if not wanted[id] then
 			agents[id] = nil
+			invalidate_key_configs(id)
 			pcall(bcn.call, running.address, "quit")
 		end
 	end
@@ -374,147 +389,211 @@ local function find_agent_config(selector)
 	return match
 end
 
-local function with_ephemeral(prefix, plugin_name, expected_kind, agent_id, workspace, fn)
-	if stopped then
-		bcn.error("NODE_STOPPING", "node is stopping")
+local function call_with_timeout(address, timeout_ms, ...)
+	local req <close> = bcn.request()
+	req:add(address, ...)
+	for _, resp in req:select(timeout_ms) do
+		if not resp then
+			return false, "remote call failed"
+		end
+		return true, table.unpack(resp, 1, resp.n)
 	end
-	ephemeral_seq = ephemeral_seq + 1
-	local id = "node/" .. prefix .. ":" .. tostring(ephemeral_seq) .. ":" .. plugin_name
-	local addr, effective_ws = bcn.native(".plugins", "start_ephemeral", id, plugin_name, expected_kind, agent_id or "", workspace or "")
-	local ok, r1, r2 = pcall(fn, addr, id, effective_ws)
-	pcall(bcn.native, ".plugins", "stop", id)
-	if not ok then
-		error(r1, 0)
-	end
-	return r1, r2
+	return false, "timeout"
 end
 
-local function inspect_harness(kind, agent_id, timeout_ms)
+local function inspect_harness(kind, agent_id)
 	if stopped then
 		bcn.error("NODE_STOPPING", "node is stopping")
 	end
 	if type(kind) ~= "string" or kind == "" then
 		bcn.error("INVALID_ARGUMENTS", "kind must be a non-empty string")
 	end
-	local timeout = DEFAULT_INSPECT_TIMEOUT_MS
-	if timeout_ms ~= nil and timeout_ms ~= bcn.json.null then
-		if type(timeout_ms) ~= "number" or timeout_ms <= 0 then
-			bcn.error("INVALID_ARGUMENTS", "timeout_ms must be a positive number")
-		end
-		timeout = math.floor(timeout_ms)
-	end
 	local target_agent_id, workspace = "", ""
 	if agent_id ~= nil and agent_id ~= bcn.json.null then
 		if type(agent_id) ~= "string" or agent_id == "" then
 			bcn.error("INVALID_ARGUMENTS", "agent_id must be a non-empty string")
 		end
-		local info = find_agent_config(agent_id)
+		local info <const> = find_agent_config(agent_id)
 		if info == nil then
 			bcn.error("AGENT_NOT_FOUND", "Agent not found: " .. agent_id)
 		end
-		target_agent_id = info.id or agent_id
+		target_agent_id = info.id
 		workspace = info.workspace or ""
 	end
-	local res = with_ephemeral("inspect", kind, "harness", target_agent_id, workspace, function(addr, _, effective_ws)
-		return bcn.call(addr, "inspect", effective_ws, timeout)
-	end)
-	return bcn.json.encode(normalize_inspection(res))
+	ephemeral_seq = ephemeral_seq + 1
+	local id <const> = "node/inspect:" .. tostring(ephemeral_seq) .. ":" .. kind
+	local addr, effective_ws = bcn.native(".plugins", "start_ephemeral", id, kind, "harness", target_agent_id, workspace)
+	if stopped then
+		pcall(bcn.native, ".plugins", "stop", id)
+		bcn.error("NODE_STOPPING", "node is stopping")
+	end
+	active_ephemerals[id] = true
+	local ok, out = call_with_timeout(addr, INSPECT_TIMEOUT_MS, "inspect", effective_ws, INSPECT_TIMEOUT_MS)
+	active_ephemerals[id] = nil
+	pcall(bcn.native, ".plugins", "stop", id)
+	if not ok then
+		if out == "timeout" then
+			bcn.error("INSPECT_TIMEOUT", "harness inspect timed out")
+		end
+		bcn.error("INSPECT_FAILED", "harness inspect failed")
+	end
+	return bcn.json.encode(normalize_inspection(out))
 end
 
 local function agent_channel_configs(agent_id)
-	local entry = agent_retries[agent_id] or agents[agent_id]
+	local entry <const> = agent_retries[agent_id] or agents[agent_id]
 	if entry == nil then
 		return nil
 	end
 	return entry.config.channel
 end
 
-local function hydrate_conversations(agent_id, items)
-	if type(items) ~= "table" or #items == 0 then
-		return false
+local function ensure_key_worker(channel_kind)
+	local worker = key_workers[channel_kind]
+	if worker ~= nil then
+		return worker
 	end
-	local groups = {}
-	local kinds = {}
-	for i = 1, #items do
-		local conv = items[i]
-		if type(conv) == "table"
-			and type(conv.channel) == "string" and conv.channel ~= ""
-			and type(conv.provider_thread_id) == "string" and conv.provider_thread_id ~= ""
-		then
-			local bucket = groups[conv.channel]
+	if stopped then
+		return nil
+	end
+	return bcn.queue("key-worker:" .. channel_kind)(function()
+		local existing = key_workers[channel_kind]
+		if existing ~= nil or stopped then
+			return existing
+		end
+		local id <const> = KEY_WORKER_PREFIX .. channel_kind
+		local ok, addr = pcall(bcn.native, ".plugins", "start", id, channel_kind, "", "", "channel")
+		if not ok then
+			return nil
+		end
+		if stopped then
+			pcall(bcn.native, ".plugins", "stop", id)
+			return nil
+		end
+		local created = { id = id, address = addr, unsupported = false, configs = {} }
+		key_workers[channel_kind] = created
+		return created
+	end)
+end
+
+local function resolved_channel_configs(worker, agent_id, channel_kind)
+	local cached = worker.configs[agent_id]
+	if cached ~= nil then
+		return cached
+	end
+	local all_channels <const> = agent_channel_configs(agent_id)
+	if all_channels == nil then
+		return EMPTY_LIST
+	end
+	local configs = {}
+	for i = 1, #all_channels do
+		local entry <const> = all_channels[i]
+		if entry.kind == channel_kind then
+			local raw_opts = provider.options(entry)
+			local ok_opts, resolved_opts = pcall(bcn.native, ".plugins", "options", worker.id, raw_opts, true)
+			if ok_opts and type(resolved_opts) == "table" then
+				raw_opts = resolved_opts
+			end
+			configs[#configs + 1] = raw_opts
+		end
+	end
+	worker.configs[agent_id] = configs
+	return configs
+end
+
+local function resolve_channel_keys(agent_id, channel_kind, targets)
+	local worker <const> = ensure_key_worker(channel_kind)
+	if worker == nil or worker.unsupported then
+		return nil
+	end
+	local configs <const> = resolved_channel_configs(worker, agent_id, channel_kind)
+	local ok, keys, supported = call_with_timeout(worker.address, CONVERSATION_KEY_TIMEOUT_MS, "conversation_keys", targets, configs)
+	if not ok then
+		if keys == "timeout" and key_workers[channel_kind] == worker then
+			key_workers[channel_kind] = nil
+			pcall(bcn.native, ".plugins", "stop", worker.id)
+		end
+		return nil
+	end
+	if supported == false then
+		worker.unsupported = true
+		return nil
+	end
+	return type(keys) == "table" and keys or nil
+end
+
+local function hydrate_page(agent_id, raw)
+	if not raw:find('"kind":"group"', 1, true) then
+		return raw
+	end
+	local page <const> = bcn.json.decode(raw)
+	local items <const> = page.conversations
+	local n <const> = items ~= nil and #items or 0
+	if n == 0 then
+		return raw
+	end
+	local groups
+	local kinds
+	for i = 1, n do
+		local conv <const> = items[i]
+		if conv.kind == "group" and conv.channel ~= nil and conv.channel ~= "" and conv.provider_thread_id ~= nil and conv.provider_thread_id ~= "" then
+			if groups == nil then
+				groups = {}
+				kinds = {}
+			end
+			local ch <const> = conv.channel
+			local bucket = groups[ch]
 			if bucket == nil then
 				bucket = {}
-				groups[conv.channel] = bucket
-				kinds[#kinds + 1] = conv.channel
+				groups[ch] = bucket
+				kinds[#kinds + 1] = ch
 			end
 			bucket[#bucket + 1] = conv
 		end
 	end
-	if #kinds == 0 then
-		return false
+	if kinds == nil then
+		return raw
 	end
-	local all_channels = agent_channel_configs(agent_id)
 	local changed = false
 	for k = 1, #kinds do
-		local channel_kind = kinds[k]
-		local ok, hydrated = pcall(with_ephemeral, "conversation-key", channel_kind, "channel", agent_id, "", function(addr, eid)
-			local configs = {}
-			if type(all_channels) == "table" then
-				for i = 1, #all_channels do
-					local entry = all_channels[i]
-					if type(entry) == "table" and entry.kind == channel_kind then
-						local raw_opts = provider.options(entry)
-						local ok_opts, resolved_opts = pcall(bcn.native, ".plugins", "options", eid, raw_opts, true)
-						if ok_opts and type(resolved_opts) == "table" then
-							raw_opts = resolved_opts
-						end
-						configs[#configs + 1] = raw_opts
-					end
+		local ch <const> = kinds[k]
+		local bucket <const> = groups[ch]
+		local count <const> = #bucket
+		local targets = table.create(count)
+		for i = 1, count do
+			targets[i] = { kind = "group", thread_id = bucket[i].provider_thread_id }
+		end
+		local keys <const> = resolve_channel_keys(agent_id, ch, targets)
+		if keys ~= nil then
+			for i = 1, count do
+				local key = keys[i]
+				if key ~= nil then
+					bucket[i].conversation_key = key
+					changed = true
 				end
 			end
-			local bucket = groups[channel_kind]
-			local updated = false
-			local target = {}
-			for i = 1, #bucket do
-				local conv = bucket[i]
-				target.kind = conv.kind
-				target.thread_id = conv.provider_thread_id
-				local ok_key, key, supported = pcall(bcn.call, addr, "conversation_key", target, configs)
-				if ok_key then
-					if supported == false then
-						break
-					end
-					if type(key) == "string" and key ~= "" then
-						conv.conversation_key = key
-						updated = true
-					end
-				end
-			end
-			return updated
-		end)
-		if ok and hydrated then
-			changed = true
 		end
 	end
-	return changed
-end
-
-local function hydrate_page(agent_id, raw)
-	local page = bcn.json.decode(raw)
-	if type(page) ~= "table" or not hydrate_conversations(agent_id, page.conversations) then
+	if not changed then
 		return raw
 	end
 	return bcn.json.encode(page)
 end
 
 local function hydrate_detail(agent_id, raw)
-	local detail = bcn.json.decode(raw)
-	if type(detail) ~= "table" or type(detail.conversation) ~= "table" then
+	if not raw:find('"kind":"group"', 1, true) then
 		return raw
 	end
-	if not hydrate_conversations(agent_id, { detail.conversation }) then
+	local detail <const> = bcn.json.decode(raw)
+	local conv <const> = detail.conversation
+	if conv == nil or conv.kind ~= "group" or conv.channel == nil or conv.channel == "" or conv.provider_thread_id == nil or conv.provider_thread_id == "" then
 		return raw
 	end
+	local keys <const> = resolve_channel_keys(agent_id, conv.channel, { { kind = "group", thread_id = conv.provider_thread_id } })
+	if keys == nil or keys[1] == nil then
+		return raw
+	end
+	conv.conversation_key = keys[1]
 	return bcn.json.encode(detail)
 end
 
@@ -532,7 +611,7 @@ local remotes = {
 			end,
 		},
 		inspect = {
-			params = { "kind", "agent_id", "timeout_ms" },
+			params = { "kind", "agent_id" },
 			required = 1,
 			raw_json = true,
 			fn = inspect_harness,
@@ -735,6 +814,22 @@ bcn.quit = function()
 			cancel_agent_retry(id)
 		end
 		stop_starlink()
+		local plugin_stops <close> = bcn.request()
+		local plugin_stop_count = 0
+		for kind, worker in pairs(key_workers) do
+			key_workers[kind] = nil
+			plugin_stops:add(".plugins", "stop", worker.id)
+			plugin_stop_count = plugin_stop_count + 1
+		end
+		for id in pairs(active_ephemerals) do
+			active_ephemerals[id] = nil
+			plugin_stops:add(".plugins", "stop", id)
+			plugin_stop_count = plugin_stop_count + 1
+		end
+		if plugin_stop_count > 0 then
+			for _ in plugin_stops:select(5000) do
+			end
+		end
 		if reminder_addr ~= nil then
 			local addr = reminder_addr
 			reminder_addr = nil
@@ -819,8 +914,26 @@ bcn.start({
 		end)
 	end,
 	-- plugin(id, address) is .plugins reporting that a node-level plugin instance
-	-- (starlink) stopped or restarted after Node.Apply.
+	-- (starlink or a lazy-resident conversation-key worker) stopped or restarted after Node.Apply.
 	plugin = function(id, address)
+		if id:sub(1, #KEY_WORKER_PREFIX) == KEY_WORKER_PREFIX then
+			local kind <const> = id:sub(#KEY_WORKER_PREFIX + 1)
+			bcn.queue("key-worker:" .. kind)(function()
+				if stopped then
+					key_workers[kind] = nil
+					if address ~= nil then
+						pcall(bcn.native, ".plugins", "stop", id)
+					end
+					return
+				end
+				if address == nil then
+					key_workers[kind] = nil
+				else
+					key_workers[kind] = { id = id, address = address, unsupported = false, configs = {} }
+				end
+			end)
+			return
+		end
 		changes(function()
 			if stopped then
 				if address ~= nil then

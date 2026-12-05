@@ -131,9 +131,11 @@ func run(ctx context.Context, n *node) error {
 				}
 			}
 			if lang == "" {
-				if cfg, _, err := n.load(ctx); err == nil {
-					lang = cfg.Lang
+				cfg, _, err := n.load(ctx)
+				if err != nil {
+					return nil, err
 				}
+				lang = cfg.Lang
 			}
 			return n.plugins().Providers(lang)
 		default:

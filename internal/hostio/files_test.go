@@ -266,10 +266,7 @@ type grantedLua struct {
 
 func (g grantedLua) Grant(plugin.Instance) (plugin.Grant, error) { return g.grant, nil }
 
-func TestFSStatSymlinkAndNoFollow(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("symlink creation requires elevated privileges on Windows")
-	}
+func TestFSListStatSkipsSymlinks(t *testing.T) {
 	ws := t.TempDir()
 	outside := t.TempDir()
 	realWS, err := filepath.EvalSymlinks(ws)
@@ -303,8 +300,8 @@ local bcn = require "bcn"
 local fs = require "bcn.fs"
 
 bcn.start({
-	stat = function(path, opts)
-		local ok, res = pcall(fs.stat, path, opts)
+	list = function(path, opts)
+		local ok, res = pcall(fs.list, path, opts)
 		if not ok then
 			return false, type(res) == "table" and res.code or tostring(res)
 		end
@@ -314,7 +311,7 @@ bcn.start({
 `
 	pkg := grantedLua{
 		Lua: &plugin.Lua{
-			Manifest: plugin.Manifest{Name: "fsstat", Version: "1.0.0", Kind: plugin.Starlink, Main: "main.lua"},
+			Manifest: plugin.Manifest{Name: "fslist", Version: "1.0.0", Kind: plugin.Starlink, Main: "main.lua"},
 			Files:    fstest.MapFS{"main.lua": {Data: []byte(script)}},
 			Revision: "1",
 		},
@@ -357,77 +354,51 @@ bcn.start({
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	started, err := call(".plugins", "start", "node/starlink:fsstat", "fsstat", "", "")
+	started, err := call(".plugins", "start", "node/starlink:fslist", "fslist", "", "")
 	if err != nil || started[0] != "ok" {
 		t.Fatalf("start = %v %v", started, err)
 	}
 	addr := started[1].(string)
 
-	// Regular file
-	res, err := call(addr, "stat", regular, nil)
+	// Plain fs.list(ws) still returns all entry names.
+	res, err := call(addr, "list", ws, nil)
 	if err != nil || res[0] != true {
-		t.Fatalf("regular stat = %v %v", res, err)
+		t.Fatalf("plain list = %v %v", res, err)
 	}
-	st := res[1].(map[any]any)
-	if st["symlink"] != false || st["dir"] != false || st["size"] != int64(5) {
-		t.Fatalf("regular = %#v", st)
+	plain := res[1].(map[any]any)
+	if len(plain) != 5 {
+		t.Fatalf("plain list count = %d, want 5 (%#v)", len(plain), plain)
 	}
 
-	// Directory
-	res, err = call(addr, "stat", subDir, map[string]any{"no_follow": true})
+	// fs.list(ws, { stat = true }) skips all symlinks (internal, escaping, broken) in one call.
+	res, err = call(addr, "list", ws, map[string]any{"stat": true})
 	if err != nil || res[0] != true {
-		t.Fatalf("subdir stat = %v %v", res, err)
+		t.Fatalf("stat list = %v %v", res, err)
 	}
-	st = res[1].(map[any]any)
-	if st["symlink"] != false || st["dir"] != true {
-		t.Fatalf("subdir = %#v", st)
+	items := res[1].(map[any]any)
+	if len(items) != 2 {
+		t.Fatalf("stat list count = %d, want 2 (%#v)", len(items), items)
 	}
-
-	// Internal symlink: detected both with and without no_follow
-	res, err = call(addr, "stat", filepath.Join(ws, "in-link.txt"), nil)
-	if err != nil || res[0] != true || res[1].(map[any]any)["symlink"] != true {
-		t.Fatalf("in-link stat = %v %v", res, err)
+	first := items[int64(1)].(map[any]any)
+	second := items[int64(2)].(map[any]any)
+	if first["name"] != "regular.txt" || first["dir"] != false || first["size"] != int64(5) || first["modified_ms"].(int64) <= 0 {
+		t.Fatalf("first entry = %#v", first)
 	}
-	res, err = call(addr, "stat", filepath.Join(ws, "in-link.txt"), map[string]any{"no_follow": true})
-	if err != nil || res[0] != true || res[1].(map[any]any)["symlink"] != true {
-		t.Fatalf("in-link no_follow stat = %v %v", res, err)
+	if second["name"] != "subdir" || second["dir"] != true || second["modified_ms"].(int64) <= 0 {
+		t.Fatalf("second entry = %#v", second)
 	}
 
-	// Escaping symlink: refused when following, safely reported as symlink=true with no_follow
-	res, err = call(addr, "stat", filepath.Join(ws, "escape-link.txt"), nil)
+	// Outside grant is denied cleanly.
+	res, err = call(addr, "list", outside, map[string]any{"stat": true})
 	if err != nil || res[0] != false || res[1] != CodeGrantDenied {
-		t.Fatalf("escape-link follow = %v %v, want grant_denied", res, err)
-	}
-	res, err = call(addr, "stat", filepath.Join(ws, "escape-link.txt"), map[string]any{"no_follow": true})
-	if err != nil || res[0] != true {
-		t.Fatalf("escape-link no_follow = %v %v", res, err)
-	}
-	st = res[1].(map[any]any)
-	if st["symlink"] != true || st["dir"] != false {
-		t.Fatalf("escape-link no_follow = %#v", st)
+		t.Fatalf("outside list = %v %v, want grant_denied", res, err)
 	}
 
-	// Broken symlink: safely reported as symlink=true with no_follow
-	res, err = call(addr, "stat", filepath.Join(ws, "broken-link.txt"), map[string]any{"no_follow": true})
-	if err != nil || res[0] != true || res[1].(map[any]any)["symlink"] != true {
-		t.Fatalf("broken-link no_follow = %v %v", res, err)
-	}
-
-	// Outside grant (even non-existent file or missing parent dir): grant_denied without leaking existence
-	res, err = call(addr, "stat", filepath.Join(outside, "does-not-exist"), map[string]any{"no_follow": true})
-	if err != nil || res[0] != false || res[1] != CodeGrantDenied {
-		t.Fatalf("outside no_follow = %v %v, want grant_denied", res, err)
-	}
-	res, err = call(addr, "stat", filepath.Join(outside, "missing-dir", "does-not-exist"), map[string]any{"no_follow": true})
-	if err != nil || res[0] != false || res[1] != CodeGrantDenied {
-		t.Fatalf("outside missing parent no_follow = %v %v, want grant_denied", res, err)
-	}
-
-	// Empty or relative paths for a caller without a workspace (starlink) are rejected rather than resolved against cwd
+	// Empty or relative paths for a caller without a workspace (starlink) are rejected rather than resolved against cwd.
 	for _, bad := range []string{"", ".", "relative.txt"} {
-		res, err = call(addr, "stat", bad, nil)
+		res, err = call(addr, "list", bad, nil)
 		if err != nil || res[0] != false || res[1] != CodeInvalidArgument {
-			t.Fatalf("stat(%q) = %v %v, want invalid_argument", bad, res, err)
+			t.Fatalf("list(%q) = %v %v, want invalid_argument", bad, res, err)
 		}
 	}
 }

@@ -195,10 +195,18 @@ func (s *service) Dispatch(actor *runtime.Actor, msg *runtime.Message) error {
 	case "start":
 		// answered once the instance is up
 		source, session := msg.Source, msg.Session
-		s.start(argAt[string](args, 1), argAt[string](args, 2), argAt[string](args, 3), argAt[string](args, 4), source,
-			func(address string, err error) {
+		s.startInstance(
+			argAt[string](args, 1),
+			argAt[string](args, 2),
+			Kind(argAt[string](args, 5)),
+			argAt[string](args, 3),
+			argAt[string](args, 4),
+			false,
+			source,
+			func(address, _ string, err error) {
 				s.reply(&runtime.Message{Source: source, Session: session}, []any{address}, err)
-			})
+			},
+		)
 	case "start_ephemeral":
 		source, session := msg.Source, msg.Session
 		s.startInstance(
@@ -443,7 +451,7 @@ func (s *service) exited(address uint32) {
 }
 
 func (s *service) reconcileAfterExit(i *instance) {
-	if _, ok := s.plugins[i.Plugin]; !ok {
+	if p, ok := s.plugins[i.Plugin]; !ok || p.base().kind != i.Kind {
 		s.notify(i.starter, i.ID, nil)
 		return
 	}
@@ -505,8 +513,11 @@ func (s *service) reply(msg *runtime.Message, out []any, err error) {
 }
 
 func (s *service) Signal(*runtime.Actor, int) {}
-func (s *service) Close(*runtime.Actor) {
+func (s *service) Close(actor *runtime.Actor) {
 	for _, i := range s.running {
+		if h := i.handle.Load(); h != 0 {
+			s.node.Kill(actor, h)
+		}
 		if i.tempDir != "" {
 			_ = os.RemoveAll(i.tempDir)
 			i.tempDir = ""

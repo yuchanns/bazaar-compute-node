@@ -97,6 +97,8 @@ func TestPluginInstallReachesRunningNode(t *testing.T) {
 
 func TestPluginsProvidersRemote(t *testing.T) {
 	t.Setenv("NO_COLOR", "1")
+	t.Setenv("LANG", "en_US.UTF-8")
+	t.Setenv("LC_ALL", "en_US.UTF-8")
 	home, err := os.MkdirTemp("", "bcn")
 	if err != nil {
 		t.Fatal(err)
@@ -188,7 +190,7 @@ description = "Bot token EN"
 		t.Fatalf("token option = %#v", tok)
 	}
 	// Omitting lang reads the current config.toml lang dynamically instead of caching startup config.
-	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte("lang = \"zh-CN\"\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte("version = \"6\"\nlang = \"zh-CN\"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	rawDefault, err := n.remote(t.Context(), "plugins", "providers")

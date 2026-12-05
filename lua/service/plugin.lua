@@ -72,16 +72,31 @@ for _, name in ipairs {
 	template[name] = bcn[name]
 end
 if spec.kind == "channel" then
-	local function unsupported_conversation_key()
+	local function unsupported_conversation_keys()
 		return nil, false
 	end
 	template.start = function(commands, init)
-		if type(commands) == "table" and commands.conversation_key == nil then
+		if type(commands) == "table" and commands.conversation_keys == nil then
 			local wrapped = {}
 			for k, v in pairs(commands) do
 				wrapped[k] = v
 			end
-			wrapped.conversation_key = unsupported_conversation_key
+			local single <const> = commands.conversation_key
+			if single == nil then
+				wrapped.conversation_keys = unsupported_conversation_keys
+			else
+				wrapped.conversation_keys = function(targets, configs)
+					local n <const> = #targets
+					local out = table.create(n)
+					for i = 1, n do
+						local ok, key = pcall(single, targets[i], configs)
+						if ok and type(key) == "string" and key ~= "" then
+							out[i] = key
+						end
+					end
+					return out, true
+				end
+			end
 			commands = wrapped
 		end
 		return bcn.start(commands, init)
