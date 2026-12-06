@@ -2,6 +2,7 @@ package lualib
 
 import (
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"mime"
 	"net/url"
@@ -48,6 +49,15 @@ func base64Encoding(s *moelua.State, args []moelua.Value) (*base64.Encoding, err
 	default:
 		return nil, fmt.Errorf("base64: unknown variant %q", variant)
 	}
+}
+
+func hexEncode(v string) (string, error) {
+	return hex.EncodeToString([]byte(v)), nil
+}
+
+func hexDecode(v string) (string, error) {
+	b, err := hex.DecodeString(v)
+	return string(b), err
 }
 
 func base64Encode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
@@ -132,6 +142,10 @@ func queryDecode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 func encodingFields() map[string]any {
 	return map[string]any{
 		"base64": map[string]any{"encode": moelua.GoFunc1(base64Encode), "decode": moelua.GoFunc1(base64Decode)},
+		"hex": map[string]any{
+			"encode": stringTransform(hexEncode),
+			"decode": stringTransform(hexDecode),
+		},
 		"url": map[string]any{
 			"parse": moelua.GoFunc1(func(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 				text, err := ArgString(s, args, 0)

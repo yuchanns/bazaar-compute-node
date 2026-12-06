@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
-	"encoding/hex"
 	"fmt"
 	"math/big"
 	"os"
@@ -21,7 +20,7 @@ import (
 // CoreModule is the name required by bcn.lua for the Go-backed helpers.
 const CoreModule = "bcn.core"
 
-// Core loads bcn.core: json, uuid, now and sha256, all computed in Go without a message.
+// Core loads bcn.core: json, uuid, now, crypto and the encodings, all computed in Go without a message.
 func Core(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 	null, err := NullValue(s)
 	if err != nil {
@@ -47,8 +46,10 @@ func Core(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 			"v5":  moelua.GoFunc1(uuidV5),
 			"url": "6ba7b811-9dad-11d1-80b4-00c04fd430c8",
 		},
-		"now":                 moelua.GoFunc1(now),
-		"sha256":              moelua.GoFunc1(sha256Hex),
+		"now": moelua.GoFunc1(now),
+		"crypto": map[string]any{
+			"sha256": stringTransform(sha256Sum),
+		},
 		"constant_time_equal": moelua.GoFunc1(constantTimeEqual),
 		"random_token":        moelua.GoFunc1(randomToken),
 		"random_int":          moelua.GoFunc1(randomInt),
@@ -181,13 +182,9 @@ func hostPath(s *moelua.State, _ []moelua.Value) (moelua.Value, error) {
 	return s.TryString(os.Getenv("PATH"))
 }
 
-func sha256Hex(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
-	str, err := ArgString(s, args, 0)
-	if err != nil {
-		return moelua.Nil(), err
-	}
-	sum := sha256.Sum256([]byte(str))
-	return s.TryString(hex.EncodeToString(sum[:]))
+func sha256Sum(v string) (string, error) {
+	sum := sha256.Sum256([]byte(v))
+	return string(sum[:]), nil
 }
 
 func constantTimeEqual(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
