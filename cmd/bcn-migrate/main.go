@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/yuchanns/bazaar-compute-node/cmd/internal/configwrite"
@@ -24,19 +25,53 @@ func main() {
 }
 
 func command() *cobra.Command {
-	home := os.Getenv("BCN_HOME")
-	if home == "" {
-		if userHome, err := os.UserHomeDir(); err == nil {
-			home = filepath.Join(userHome, ".bcn")
-		}
-	}
+	var home string
 	cmd := &cobra.Command{
 		Use: "bcn-migrate", Short: "Upgrade legacy BCN configuration and SQLite data (stop the node first)",
 		Version: version, Args: cobra.NoArgs, SilenceUsage: true, SilenceErrors: true,
-		RunE: func(cmd *cobra.Command, _ []string) error { return migrate(cmd.Context(), home, cmd.OutOrStdout()) },
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			dataDir, err := resolveDataDir(home)
+			if err != nil {
+				return err
+			}
+			return migrate(cmd.Context(), dataDir, cmd.OutOrStdout())
+		},
 	}
-	cmd.Flags().StringVar(&home, "home", home, "node home directory ($BCN_HOME, default ~/.bcn)")
+	cmd.Flags().StringVar(&home, "home", "", "BCN home directory; node data lives in <home>/.bcn ($BCN_HOME, default ~)")
 	return cmd
+}
+
+func resolveDataDir(home string) (string, error) {
+	home = strings.TrimSpace(home)
+	if home == "" {
+		home = strings.TrimSpace(os.Getenv("BCN_HOME"))
+	}
+	if home == "" {
+		userHome, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("cannot resolve user home directory: %w", err)
+		}
+		home = userHome
+	}
+	if home == "~" || strings.HasPrefix(home, "~/") || strings.HasPrefix(home, `~\`) {
+		userHome, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("cannot resolve user home directory: %w", err)
+		}
+		if home == "~" {
+			home = userHome
+		} else {
+			home = filepath.Join(userHome, home[2:])
+		}
+	}
+	abs, err := filepath.Abs(home)
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = resolved
+	}
+	return filepath.Join(abs, ".bcn"), nil
 }
 
 func migrate(ctx context.Context, home string, out io.Writer) error {

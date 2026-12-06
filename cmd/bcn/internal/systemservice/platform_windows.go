@@ -123,7 +123,7 @@ func startWindows(ctx context.Context) error {
 
 func managedWindowsProcessIDs(ctx context.Context, sctx Context) ([]int, error) {
 	_, wrapperPath, launcherPath := windowsPaths(sctx.DataDir)
-	exactNodeArgs := windowsCommandLine([]string{"run", "--home", sctx.DataDir})
+	exactNodeArgs := windowsCommandLine([]string{"run", "--home", windowsParentDir(sctx.DataDir)})
 	script := strings.Join([]string{
 		"$ErrorActionPreference = 'Stop'",
 		"$queryProcessId = $PID",

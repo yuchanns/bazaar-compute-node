@@ -17,11 +17,12 @@ import (
 )
 
 func TestRenderPlatformArtifacts(t *testing.T) {
+	posixHome := "/tmp/bcn-test/installed ${TEAM} %Q '夜班'"
 	posix := Context{
 		Executable: "/tmp/bcn-test/tools bin/bcn",
-		DataDir:    "/tmp/bcn-test/installed ${TEAM} %Q '夜班'/.bcn",
+		DataDir:    posixHome + "/.bcn",
 		EnvFile:    "/tmp/bcn-test/.config/bcn/runtime.env",
-		LogPath:    "/tmp/bcn-test/installed ${TEAM} %Q '夜班'/.bcn/system-service.log",
+		LogPath:    posixHome + "/.bcn/system-service.log",
 		User:       "editor",
 	}
 
@@ -30,16 +31,25 @@ func TestRenderPlatformArtifacts(t *testing.T) {
 		t.Fatal(err)
 	}
 	values := map[string]string{}
+	var envLines []string
 	for _, line := range strings.Split(unit, "\n") {
 		if k, v, ok := strings.Cut(strings.TrimRight(line, "\r"), "="); ok {
-			values[k] = strings.ReplaceAll(v, "%%", "%")
+			unescaped := strings.ReplaceAll(v, "%%", "%")
+			values[k] = unescaped
+			if k == "Environment" {
+				envLines = append(envLines, unescaped)
+			}
 		}
 	}
+	wantHomeEnv := `"BCN_HOME=` + posixHome + `"`
+	wantHomeArg := `run --home "` + posixHome + `"`
 	if !strings.Contains(unit, ManagedMarker) || !strings.HasPrefix(values["ExecStart"], ":env ") ||
-		!strings.Contains(values["ExecStart"], "BCN_HOME="+posix.DataDir) ||
+		!strings.Contains(values["ExecStart"], wantHomeEnv) ||
+		strings.Contains(values["ExecStart"], "BCN_HOME="+posix.DataDir) ||
 		!strings.Contains(values["ExecStart"], "BCN_SYSTEM_SERVICE=1") ||
 		!strings.Contains(values["ExecStart"], posix.Executable) ||
-		!strings.Contains(values["ExecStart"], "run --home") ||
+		!strings.Contains(values["ExecStart"], wantHomeArg) ||
+		!strings.Contains(strings.Join(envLines, "\n"), wantHomeEnv) ||
 		!strings.Contains(unit, "Environment=BCN_SYSTEM_SERVICE=1") ||
 		values["Restart"] != "always" ||
 		values["WorkingDirectory"] != posix.DataDir || values["EnvironmentFile"] != "-"+posix.EnvFile {
@@ -53,23 +63,31 @@ func TestRenderPlatformArtifacts(t *testing.T) {
 		t.Fatalf("unexpected launchd wrapper: err=%v\n%s", err, wrapper)
 	}
 	plistBytes, err := RenderLaunchdPlist(posix, "/tmp/bcn-test/LaunchAgents/bcn-run.sh")
-	if err != nil || !containsManagedMarker(plistBytes) || !bytes.Contains(plistBytes, []byte("<key>BCN_SYSTEM_SERVICE</key>")) {
+	plistText := strings.ReplaceAll(string(plistBytes), "\r\n", "\n")
+	wantLaunchdHome := "<key>BCN_HOME</key>\n        <string>" + xmlEscape(posixHome) + "</string>"
+	if err != nil || !containsManagedMarker(plistBytes) ||
+		!strings.Contains(plistText, "<key>BCN_SYSTEM_SERVICE</key>") ||
+		!strings.Contains(plistText, wantLaunchdHome) {
 		t.Fatalf("unexpected launchd plist: err=%v\n%s", err, string(plistBytes))
 	}
 	if dir, ok := parsePlistWorkingDirectory(plistBytes); !ok || dir != posix.DataDir {
 		t.Fatalf("parsePlistWorkingDirectory = (%q, %v), want %q", dir, ok, posix.DataDir)
 	}
 
+	winHome := `C:\Users\夜班\installed ${TEAM} %Q '夜班'`
 	win := Context{
 		Executable: `C:\tools bin\bcn.exe`,
-		DataDir:    `C:\Users\夜班\installed ${TEAM} %Q '夜班'\.bcn`,
+		DataDir:    winHome + `\.bcn`,
 		EnvFile:    `C:\Users\夜班\.config\bcn\runtime.ps1`,
-		LogPath:    `C:\Users\夜班\installed ${TEAM} %Q '夜班'\.bcn\system-service.log`,
+		LogPath:    winHome + `\.bcn\system-service.log`,
 		User:       `WORKGROUP\editor`,
 	}
 	ps1, err := RenderWindowsWrapper(win)
-	if err != nil || !bytes.HasPrefix(ps1, []byte{0xEF, 0xBB, 0xBF}) || !containsManagedMarker(ps1) {
-		t.Fatalf("unexpected windows wrapper: err=%v", err)
+	wantWinArgs := `$arguments = ` + powershellLiteral(windowsCommandLine([]string{"run", "--home", winHome}))
+	wantWinHome := `$env:BCN_HOME = ` + powershellLiteral(winHome)
+	if err != nil || !bytes.HasPrefix(ps1, []byte{0xEF, 0xBB, 0xBF}) || !containsManagedMarker(ps1) ||
+		!bytes.Contains(ps1, []byte(wantWinArgs)) || !bytes.Contains(ps1, []byte(wantWinHome)) {
+		t.Fatalf("unexpected windows wrapper: err=%v\n%s", err, string(ps1))
 	}
 	vbs, err := RenderWindowsLauncher(win.DataDir + `\bcn-system-service.ps1`)
 	if err != nil || !bytes.HasPrefix(vbs, []byte{0xFF, 0xFE}) || !containsManagedMarker(vbs) {
@@ -102,10 +120,11 @@ func TestRenderPlatformArtifacts(t *testing.T) {
 	}
 
 	for in, want := range map[string]string{
-		"":                         `""`,
-		"two words":                `"two words"`,
-		`C:\data dir\`:             `"C:\data dir\\"`,
-		`{"token": "two words"}`:   `"{\"token\": \"two words\"}"`,
+		"":                       `""`,
+		"two words":              `"two words"`,
+		`E:\`:                    `E:\`,
+		`C:\data dir\`:           `"C:\data dir\\"`,
+		`{"token": "two words"}`: `"{\"token\": \"two words\"}"`,
 	} {
 		if got := quoteWindowsArg(in); got != want {
 			t.Errorf("quoteWindowsArg(%q) = %q, want %q", in, got, want)

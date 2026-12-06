@@ -501,7 +501,10 @@ func (s Store) Plugins() ([]bcn.Plugin, error) {
 	if err != nil {
 		return nil, err
 	}
-	bcnHome := filepath.Dir(filepath.Clean(s.Dir))
+	var bcnHome string
+	if dataDir := filepath.Dir(filepath.Clean(s.Dir)); filepath.Base(dataDir) == ".bcn" {
+		bcnHome = filepath.Dir(dataDir)
+	}
 	out := make([]bcn.Plugin, len(installed))
 	for i, p := range installed {
 		m := p.Package.Manifest

@@ -91,9 +91,11 @@ func DefaultEnvFile() (string, error) {
 	return cleanResolvedPath(filepath.Join(home, ".config", "bcn", name))
 }
 
-// ResolveDataDir resolves the node home directory from home (or $BCN_HOME, or ~/.bcn).
+// ResolveDataDir resolves the node data directory (<home>/.bcn) from home
+// (or $BCN_HOME, or ~).
 func ResolveDataDir(home string) (string, error) {
-	if strings.TrimSpace(home) == "" {
+	home = strings.TrimSpace(home)
+	if home == "" {
 		home = strings.TrimSpace(os.Getenv("BCN_HOME"))
 	}
 	if home == "" {
@@ -101,9 +103,17 @@ func ResolveDataDir(home string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("cannot resolve user home directory: %w", err)
 		}
-		home = filepath.Join(userHome, ".bcn")
+		home = userHome
 	}
-	return cleanResolvedPath(expandTilde(home))
+	expanded, err := expandTilde(home)
+	if err != nil {
+		return "", err
+	}
+	homeDir, err := cleanResolvedPath(expanded)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(homeDir, ".bcn"), nil
 }
 
 // ResolveServiceDataDir returns the data directory registered in an installed managed
@@ -117,16 +127,18 @@ func ResolveServiceDataDir(ctx context.Context, home string, registered bool) (s
 	return ResolveDataDir(home)
 }
 
-func expandTilde(path string) string {
+func expandTilde(path string) (string, error) {
 	if path == "~" || strings.HasPrefix(path, "~/") || strings.HasPrefix(path, `~\`) {
-		if home, err := os.UserHomeDir(); err == nil {
-			if path == "~" {
-				return home
-			}
-			return filepath.Join(home, path[2:])
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("cannot resolve user home directory: %w", err)
 		}
+		if path == "~" {
+			return home, nil
+		}
+		return filepath.Join(home, path[2:]), nil
 	}
-	return path
+	return path, nil
 }
 
 // cleanResolvedPath returns an absolute path with symlinks resolved along its
@@ -227,7 +239,11 @@ func buildContext(ctx context.Context, opts Options, requireExe bool) (Context, 
 			return Context{}, err
 		}
 	} else {
-		envFile, err = cleanResolvedPath(expandTilde(envFile))
+		expanded, err := expandTilde(envFile)
+		if err != nil {
+			return Context{}, err
+		}
+		envFile, err = cleanResolvedPath(expanded)
 		if err != nil {
 			return Context{}, err
 		}

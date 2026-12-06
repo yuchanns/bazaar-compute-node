@@ -17,6 +17,7 @@ import (
 	bcn "github.com/yuchanns/bazaar-compute-node"
 	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/logging"
 	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/sqlite"
+	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/systemservice"
 	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/upgrade"
 	"github.com/yuchanns/bazaar-compute-node/contrib/protobuf"
 )
@@ -24,12 +25,7 @@ import (
 var version = "dev"
 
 func main() {
-	n := &node{home: os.Getenv("BCN_HOME")}
-	if n.home == "" {
-		if dir, err := os.UserHomeDir(); err == nil {
-			n.home = filepath.Join(dir, ".bcn")
-		}
-	}
+	n := &node{}
 	if err := command(n).ExecuteContext(context.Background()); err != nil {
 		fmt.Fprintln(os.Stderr, "Error:", err)
 		os.Exit(1)
@@ -37,14 +33,36 @@ func main() {
 }
 
 func command(n *node) *cobra.Command {
+	var rawHome string
 	root := &cobra.Command{
 		Use:           "bcn",
 		Short:         "Bazaar Compute Node",
 		Version:       version,
 		SilenceUsage:  true,
 		SilenceErrors: true,
+		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
+			if n.home != "" && !cmd.Flags().Changed("home") {
+				return nil
+			}
+			for c := cmd; c != nil; c = c.Parent() {
+				if c.Name() == "system-service" {
+					return nil
+				}
+			}
+			if cmd.Name() == "upgrade" {
+				if checkOnly, _ := cmd.Flags().GetBool("check"); checkOnly {
+					return nil
+				}
+			}
+			dir, err := systemservice.ResolveDataDir(rawHome)
+			if err != nil {
+				return err
+			}
+			n.home = dir
+			return nil
+		},
 	}
-	root.PersistentFlags().StringVar(&n.home, "home", n.home, "node home directory ($BCN_HOME, default ~/.bcn)")
+	root.PersistentFlags().StringVar(&rawHome, "home", "", "BCN home directory; node data lives in <home>/.bcn ($BCN_HOME, default ~)")
 	root.AddCommand(&cobra.Command{
 		Use:   "run",
 		Short: "Run the node in the foreground",
@@ -52,7 +70,7 @@ func command(n *node) *cobra.Command {
 			return run(cmd.Context(), n)
 		},
 	})
-	root.AddCommand(agentCommand(n), pluginCommand(n), systemServiceCommand(n), upgradeCommand(n))
+	root.AddCommand(agentCommand(n), pluginCommand(n), systemServiceCommand(&rawHome), upgradeCommand(n))
 	return root
 }
 
