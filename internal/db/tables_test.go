@@ -13,7 +13,8 @@ func TestNewTablesDefaultAndPrefixed(t *testing.T) {
 	if def.ChannelSessions != "channel_sessions" || def.Threads != "threads" ||
 		def.Messages != "messages" || def.InboundAttachments != "inbound_attachments" ||
 		def.ConsumerCursors != "consumer_cursors" || def.Reminders != "reminders" ||
-		def.RuntimeAttempts != "runtime_attempts" || def.Settings != "settings" {
+		def.RuntimeAttempts != "runtime_attempts" || def.Settings != "settings" ||
+		def.ChannelValues != "channel_values" {
 		t.Fatalf("unexpected default tables: %+v", def)
 	}
 
@@ -24,7 +25,8 @@ func TestNewTablesDefaultAndPrefixed(t *testing.T) {
 	if pref.ChannelSessions != "app_bcn_channel_sessions" || pref.Threads != "app_bcn_threads" ||
 		pref.Messages != "app_bcn_messages" || pref.InboundAttachments != "app_bcn_inbound_attachments" ||
 		pref.ConsumerCursors != "app_bcn_consumer_cursors" || pref.Reminders != "app_bcn_reminders" ||
-		pref.RuntimeAttempts != "app_bcn_runtime_attempts" || pref.Settings != "app_bcn_settings" {
+		pref.RuntimeAttempts != "app_bcn_runtime_attempts" || pref.Settings != "app_bcn_settings" ||
+		pref.ChannelValues != "app_bcn_channel_values" {
 		t.Fatalf("unexpected prefixed tables: %+v", pref)
 	}
 }

@@ -39,6 +39,19 @@ local function publish_audit(event_name, ctx, payload, occurred_at_ms, err)
 	return bcn.audit.publish(event_name, ctx, payload, occurred_at_ms, err)
 end
 
+-- bcn.kv keeps a channel's own values, such as login credentials, in the node
+-- database under its agent and connection; values are byte strings.
+local kv
+if spec.kind == "channel" then
+	local agent = ".agent." .. spec.agent
+	kv = {
+		get = function(name) return bcn.call(agent, "kv_get", name) end,
+		set = function(name, value) bcn.call(agent, "kv_set", name, value) end,
+		delete = function(name) bcn.call(agent, "kv_delete", name) end,
+		list = function(prefix) return bcn.call(agent, "kv_list", prefix) end,
+	}
+end
+
 local audit_api = { publish = publish_audit }
 if spec.kind == "starlink" then
 	audit_api.subscribe = bcn.audit.subscribe
@@ -47,6 +60,7 @@ end
 
 local template = {
 	audit = audit_api,
+	kv = kv,
 	locale = sandbox.locale(id),
 	instance = {
 		plugin = spec.plugin,

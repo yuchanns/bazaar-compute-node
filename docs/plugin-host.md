@@ -167,6 +167,20 @@ decimal strings. Absent fields are omitted; unknown wire fields are accepted.
 Invalid wire data, missing required fields, unknown encode fields and out-of-range
 integers raise errors. Encoding is deterministic and uses the protobuf library’s default recursion limit.
 
+## Channel values
+
+```lua
+local token = bcn.kv.get("token") -- nil when unset
+bcn.kv.set("token", bytes)
+bcn.kv.delete("token")
+local names = bcn.kv.list("session:") -- sorted names with that prefix; all when omitted
+```
+
+A channel keeps its own byte-string values, such as credentials from a login, in
+the node database. They belong to the agent and the channel connection
+(`telegram:0`) the instance serves, so another agent or connection never sees
+them. Only channel instances have `bcn.kv`, and it needs the node database.
+
 ## TCP
 
 ```lua

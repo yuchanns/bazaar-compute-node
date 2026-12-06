@@ -31,6 +31,7 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/db"
 	"github.com/yuchanns/bazaar-compute-node/internal/hostio"
 	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
+	"github.com/yuchanns/bazaar-compute-node/internal/kv"
 	"github.com/yuchanns/bazaar-compute-node/internal/lualib"
 	"github.com/yuchanns/bazaar-compute-node/internal/messages"
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
@@ -253,6 +254,7 @@ func New(opts ...Option) (*Node, error) {
 			messages.Ops(tables),
 			reminders.Ops(tables),
 			conversation.Ops(workspaces, tables),
+			kv.Ops(tables),
 		)
 		contribs = append(contribs, db.Contrib(cfg.resolver, cfg.dialect, ops))
 		native = append(native, db.ServiceName)

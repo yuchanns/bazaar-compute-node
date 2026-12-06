@@ -50,3 +50,7 @@ CREATE TABLE settings (
     agent_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, updated_at_ms BIGINT NOT NULL,
     PRIMARY KEY (agent_id, key)
 );
+CREATE TABLE channel_values (
+    agent_id TEXT NOT NULL, channel TEXT NOT NULL, name TEXT NOT NULL, value BYTEA NOT NULL, updated_at_ms BIGINT NOT NULL,
+    PRIMARY KEY (agent_id, channel, name)
+);

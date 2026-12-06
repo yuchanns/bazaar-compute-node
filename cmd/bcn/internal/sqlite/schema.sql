@@ -198,3 +198,12 @@ CREATE TABLE IF NOT EXISTS settings (
     updated_at_ms INTEGER NOT NULL,
     PRIMARY KEY (agent_id, key)
 );
+
+CREATE TABLE IF NOT EXISTS channel_values (
+    agent_id TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    name TEXT NOT NULL,
+    value BLOB NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (agent_id, channel, name)
+);

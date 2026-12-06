@@ -162,7 +162,7 @@ func callCheck(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	// Channel and harness instances may invoke their own agent's plugin callbacks
 	// without requiring host_api approval.
 	if i.Agent != "" && addr == ".agent."+i.Agent {
-		if (i.Kind == Channel && slices.Contains([]string{"inbound", "channel_session"}, cmd)) ||
+		if (i.Kind == Channel && slices.Contains([]string{"inbound", "channel_session", "kv_get", "kv_set", "kv_delete", "kv_list"}, cmd)) ||
 			(i.Kind == Harness && slices.Contains([]string{"request_approval", "turn_event", "harness_expire"}, cmd)) {
 			return moelua.Nil(), nil
 		}

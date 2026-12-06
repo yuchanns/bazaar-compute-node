@@ -20,6 +20,7 @@ type Tables struct {
 	Reminders          string
 	RuntimeAttempts    string
 	Settings           string
+	ChannelValues      string
 }
 
 // NewTables validates prefix and returns the physical Core table names.
@@ -42,6 +43,7 @@ func NewTables(prefix string) (Tables, error) {
 		Reminders:          prefix + "reminders",
 		RuntimeAttempts:    prefix + "runtime_attempts",
 		Settings:           prefix + "settings",
+		ChannelValues:      prefix + "channel_values",
 	}, nil
 }
 

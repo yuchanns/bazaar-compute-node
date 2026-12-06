@@ -47,3 +47,7 @@ CREATE TABLE settings (
     agent_id VARCHAR(191) NOT NULL, `key` VARCHAR(191) NOT NULL, value TEXT NOT NULL, updated_at_ms BIGINT NOT NULL,
     PRIMARY KEY (agent_id, `key`)
 );
+CREATE TABLE channel_values (
+    agent_id VARCHAR(191) NOT NULL, channel VARCHAR(191) NOT NULL, name VARCHAR(191) NOT NULL, value LONGBLOB NOT NULL,
+    updated_at_ms BIGINT NOT NULL, PRIMARY KEY (agent_id, channel, name)
+);
