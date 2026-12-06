@@ -4,10 +4,12 @@ import (
 	"context"
 	"database/sql"
 	_ "embed"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 )
 
@@ -53,13 +55,16 @@ func TestOpeningA03DatabaseLeavesItsSchemaAlone(t *testing.T) {
 	}
 	defer db.Close()
 	after := objects(t, db)
-	if len(after) != len(before) {
-		t.Fatalf("objects %d -> %d", len(before), len(after))
-	}
 	for name, text := range before {
 		if after[name] != text {
 			t.Fatalf("%s changed:\n%s\n->\n%s", name, text, after[name])
 		}
+		delete(after, name)
+	}
+	// only the tables 0.3 did not have are added
+	added := slices.Sorted(maps.Keys(after))
+	if want := []string{"index:sqlite_autoindex_channel_values_1", "table:channel_values"}; !slices.Equal(added, want) {
+		t.Fatalf("added %v, want %v", added, want)
 	}
 }
 

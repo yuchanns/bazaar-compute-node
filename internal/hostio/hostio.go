@@ -32,6 +32,8 @@ func Contrib() *contrib.Contrib {
 				owners:  map[uint32]map[int64]func(){},
 				procs:   map[int64]*proc{},
 				sockets: map[int64]*socket{},
+				streams: map[int64]*stream{},
+				writers: map[int64]*attachmentWriter{},
 				clients: map[uint32]*ownerClient{},
 			}
 		}),
@@ -50,6 +52,8 @@ type service struct {
 	inspected sync.Map
 	procs     map[int64]*proc
 	sockets   map[int64]*socket
+	streams   map[int64]*stream
+	writers   map[int64]*attachmentWriter
 	clients   map[uint32]*ownerClient
 	cleanupWG sync.WaitGroup
 	next      int64
@@ -103,6 +107,9 @@ func (s *service) Dispatch(_ *runtime.Actor, msg *runtime.Message) error {
 	case opened:
 		s.opened(m)
 		return nil
+	case streamOpened:
+		s.streamOpened(m)
+		return nil
 	case inspectedReady:
 		s.recordStamp(m)
 		return nil
@@ -115,6 +122,7 @@ func (s *service) Dispatch(_ *runtime.Actor, msg *runtime.Message) error {
 	case gone:
 		delete(s.procs, m.id)
 		delete(s.sockets, m.id)
+		delete(s.streams, m.id)
 		return nil
 	}
 	if msg.Type == runtime.PTypeClient && msg.Payload == nil {
@@ -161,6 +169,8 @@ func init() {
 		"http.request":           (*service).request,
 		"websocket.connect":      (*service).connect,
 		"websocket.send":         (*service).wsSend,
+		"tcp.connect":            (*service).tcpConnect,
+		"tcp.write":              (*service).tcpWrite,
 		"close":                  (*service).closeHandle,
 		"fs.read":                (*service).read,
 		"fs.list":                (*service).list,
@@ -169,6 +179,10 @@ func init() {
 		"fs.watch":               (*service).watch,
 		"attachments.download":   (*service).download,
 		"attachments.upload":     (*service).upload,
+		"attachments.create":     (*service).createAttachment,
+		"attachments.write":      (*service).writeAttachment,
+		"attachments.commit":     (*service).commitAttachment,
+		"attachments.thumbnail":  (*service).thumbnail,
 		"attachments.inspect":    (*service).inspect,
 	}
 }

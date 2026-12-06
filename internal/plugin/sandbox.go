@@ -17,9 +17,6 @@ import (
 // the plugin's own code never reaches it.
 const SandboxModule = "bcn.sandbox"
 
-// memoryLimit caps the memory a plugin instance's Lua VM may hold.
-const memoryLimit = 64 << 20
-
 func sandbox(s *moelua.State, _ []moelua.Value, modules map[string]moelua.GoFunc) ([]moelua.Value, error) {
 	names := make(map[string]any, len(modules))
 	for name := range modules {
@@ -72,7 +69,7 @@ func spec(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	s.SetMemoryLimit(memoryLimit)
+	s.SetMemoryLimit(lualib.MemoryLimit)
 	h := actor.Handle()
 	i.handle.Store(h)
 	reg.handles.Store(h, i)
@@ -165,7 +162,7 @@ func callCheck(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	// Channel and harness instances may invoke their own agent's plugin callbacks
 	// without requiring host_api approval.
 	if i.Agent != "" && addr == ".agent."+i.Agent {
-		if (i.Kind == Channel && slices.Contains([]string{"inbound", "channel_session"}, cmd)) ||
+		if (i.Kind == Channel && slices.Contains([]string{"inbound", "channel_session", "kv_get", "kv_set", "kv_delete", "kv_list"}, cmd)) ||
 			(i.Kind == Harness && slices.Contains([]string{"request_approval", "turn_event", "harness_expire"}, cmd)) {
 			return moelua.Nil(), nil
 		}

@@ -64,6 +64,60 @@ URL parsing returns `scheme`, `host`, `hostname`, `port`, decoded `path`,
 `bcn.hex.decode` raises a Lua error on invalid hex.
 `bcn.constant_time_equal(a, b)` is also exported.
 
+## Cryptography
+
+Every input and output is a raw byte string.
+
+```lua
+local c = bcn.crypto
+local digest = c.sha256(data) -- 32 bytes; c.md5(data) is 16
+local mac = c.hmac_sha256(key, data)
+local nonce = c.random_bytes(12)
+local ciphertext, tag = c.aes_gcm_seal(key, nonce, plaintext [, aad]) -- 16-byte tag
+local plaintext = c.aes_gcm_open(key, nonce, ciphertext, tag [, aad])
+local cbc = c.aes_cbc_encrypt(key, iv, data [, "pkcs7" | "none"])
+local plain = c.aes_cbc_decrypt(key, iv, cbc [, "pkcs7" | "none"])
+local ecb = c.aes_ecb_encrypt(key, data [, "pkcs7" | "none"])
+local plain = c.aes_ecb_decrypt(key, ecb [, "pkcs7" | "none"])
+local private, public = c.ecdh_generate("p256") -- or "p224"
+local shared = c.ecdh_shared("p256", private, peer_public)
+local ok = c.ecdsa_verify(public_key_pem, data, der_signature)
+local private_pem, public_pem = c.rsa_generate(2048)
+```
+
+AES keys are 16, 24 or 32 bytes and GCM nonces 12. Padding defaults to PKCS#7;
+`"none"` requires whole 16-byte blocks. ECDH public keys are uncompressed SEC 1
+points; the shared secret is the x coordinate at full field width, and a peer
+key off the curve raises an error. `ecdsa_verify` checks the signature over
+SHA-256 of `data` with a PEM SubjectPublicKeyInfo key. `rsa_generate` returns a
+PKCS #8 private key and a SubjectPublicKeyInfo public key, both PEM. Failed GCM
+authentication and malformed input raise Lua errors.
+
+## XML
+
+```lua
+local doc = bcn.xml.decode('<msg type="1"><item>a</item><item>b</item></msg>')
+-- {name="msg", attrs={type="1"}, text="", children={{name="item", text="a", ...}, ...}}
+local text = bcn.xml.encode(doc)
+```
+
+An element is `{name, attrs, children, text}`: names keep their prefix as written
+(`"x:y"`), `children` is an array of elements in document order (repeated names
+stay separate) and `text` is the element's own character data, CDATA included.
+`encode` writes attributes sorted by name and `text` before the children, omits
+the XML declaration, and treats missing `attrs`, `children` and `text` as empty.
+Malformed documents and tables of the wrong shape raise Lua errors.
+
+## Compression
+
+```lua
+local packed = bcn.zlib.compress(data [, level]) -- level -2..9, default -1
+local data = bcn.zlib.decompress(packed)
+```
+
+`decompress` raises a Lua error on malformed input or when the output would
+exceed the plugin VM memory limit (64 MiB).
+
 ## Protobuf
 
 Protobuf lives in the separate `contrib/protobuf` Go module. The `bcn` command
@@ -113,6 +167,36 @@ decimal strings. Absent fields are omitted; unknown wire fields are accepted.
 Invalid wire data, missing required fields, unknown encode fields and out-of-range
 integers raise errors. Encoding is deterministic and uses the protobuf library’s default recursion limit.
 
+## Channel values
+
+```lua
+local token = bcn.kv.get("token") -- nil when unset
+bcn.kv.set("token", bytes)
+bcn.kv.delete("token")
+local names = bcn.kv.list("session:") -- sorted names with that prefix; all when omitted
+```
+
+A channel keeps its own byte-string values, such as credentials from a login, in
+the node database. They belong to the agent and the channel connection
+(`telegram:0`) the instance serves, so another agent or connection never sees
+them. Only channel instances have `bcn.kv`, and it needs the node database.
+
+## TCP
+
+```lua
+local tcp = require "bcn.tcp"
+local conn <close> = tcp.connect("example.com:80", { timeout_ms = 10000 })
+conn:write(bytes [, timeout_ms])
+local chunk, reason = conn:read() -- whatever arrived next; nil, "eof" | "closed" | error at the end
+local frame, reason = conn:read_exact(16) -- exactly 16 bytes, or nil and the reason
+conn:close()
+```
+
+Plain TCP only. `bcn.tcp` needs the same `network`/`private_hosts` approval as
+`bcn.http`, and every resolved address is checked against it. One coroutine may
+read while others write; writes are serialized. `timeout_ms` on `connect` bounds
+resolving and connecting. Connections close when the instance exits.
+
 ## Attachments
 
 ```lua
@@ -143,6 +227,19 @@ decode provider encodings with `bcn.base64`. The default PKCS#7 block size is 16
 truncated ciphertext before publishing the file. The provider chooses the IV
 (WeCom uses the first 16 key bytes).
 
+When the channel has to fetch or decode the bytes itself, it writes the
+attachment piece by piece instead:
+
+```lua
+local w <close> = attachments.create{attachment_id=id, name="photo.jpg"}
+w:write(piece) -- as many times as needed
+local saved = w:commit() -- same table as download
+```
+
+`create` takes the same `name`, `media_type` and `kind` metadata as `download`.
+The pieces go to a temporary file that `commit` publishes; closing the writer
+first, or the instance exiting, discards it.
+
 ```lua
 local facts = attachments.inspect{path=path, max_bytes=limit}
 -- inside, relative_path (when inside), symlink, regular, too_large, size_bytes, sha256, md5, stamp
@@ -152,6 +249,13 @@ local chunk = attachments.read_chunk{
 -- chunk.data, chunk.size_bytes, chunk.eof (short read)
 attachments.release(facts.stamp)
 ```
+
+`attachments.thumbnail{stamp=facts.stamp, max_side=1280, quality=75}` re-encodes an
+inspected JPEG, PNG, GIF (first frame) or WebP image as a JPEG whose longer side is
+at most `max_side`, never enlarging it, transparency flattened onto white.
+`quality` (1–100) defaults to the encoder's 75. It returns `{data, width, height,
+source_width, source_height}`; a file that is not a supported image raises
+`invalid_argument`.
 
 MD5 is a provider interoperability checksum, computed in the same pass as SHA256.
 When `inside` is true, `relative_path` reports the slash-normalized workspace-relative path.

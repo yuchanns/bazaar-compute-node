@@ -122,6 +122,18 @@ local function resolve_thread_scope(thread, explicit_scope)
 	return true, matches[1] or nil, false
 end
 
+-- own_connection is the channel connection that sent the command being handled.
+local function own_connection()
+	local connection = agent:sender_of(bcn.caller())
+	if connection == nil then
+		bcn.error("FORBIDDEN", "only this agent's channels keep values here")
+	end
+	if bcn.getenv("bcn_db") ~= "on" then
+		bcn.error("UNAVAILABLE", "channel values need the node database")
+	end
+	return connection
+end
+
 -- reconcile_attachments removes orphaned managed files from <workspace>/attachments
 -- once during startup strictly before channels have ever started downloading.
 local function reconcile_attachments(workspace)
@@ -308,6 +320,19 @@ bcn.start({
 			return nil
 		end
 		return { review = session.review, thread_id = thread_id and agent:local_id("bcn-session", thread_id) }
+	end,
+	-- kv_* keep a channel's own values, scoped to the connection that asks
+	kv_get = function(name)
+		return bcn.db.kv.get(nil, id, own_connection().key, name)
+	end,
+	kv_set = function(name, value)
+		bcn.db.kv.set(nil, id, own_connection().key, name, value)
+	end,
+	kv_delete = function(name)
+		bcn.db.kv.delete(nil, id, own_connection().key, name)
+	end,
+	kv_list = function(prefix)
+		return bcn.db.kv.list(nil, id, own_connection().key, prefix or "")
 	end,
 	-- request_approval handles both harness ApprovalRequests (via ApprovalRoute) and
 	-- direct ChannelApprovalRequests.

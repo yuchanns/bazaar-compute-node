@@ -9,14 +9,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
-	"net/netip"
 	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
-
-	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
 )
 
 // ownerClient is one plugin instance's reusable HTTP client and transport; its idle
@@ -71,37 +68,15 @@ func (s *service) client(c caller) *ownerClient {
 			}
 			defer cancelDial()
 		}
-		host, port, err := net.SplitHostPort(address)
+		conn, err := dialGranted(dialCtx, c, dialer, network, address)
 		if err != nil {
 			return nil, err
 		}
-		addrs, err := net.DefaultResolver.LookupNetIP(dialCtx, "ip", host)
-		if err != nil {
-			return nil, err
+		if guard != nil && !guard.attachDialConn(dialHop, conn) {
+			_ = conn.Close()
+			return nil, errConnectTimeout
 		}
-		var refused error
-		for _, addr := range addrs {
-			endpoint := plugin.Endpoint{Host: host, Addr: netip.AddrPortFrom(addr.Unmap(), parsePort(port))}
-			if c.grant != nil {
-				if err := c.grant.Dial(endpoint); err != nil {
-					refused = coded(CodeGrantDenied, err)
-					continue
-				}
-			}
-			conn, err := dialer.DialContext(dialCtx, network, endpoint.Addr.String())
-			if err == nil {
-				if guard != nil && !guard.attachDialConn(dialHop, conn) {
-					_ = conn.Close()
-					return nil, errConnectTimeout
-				}
-				return &phaseConn{Conn: conn}, nil
-			}
-			refused = err
-		}
-		if refused == nil {
-			refused = codef(CodeTransport, "io: %s resolved to nothing", host)
-		}
-		return nil, refused
+		return &phaseConn{Conn: conn}, nil
 	}
 	http1Transport := transport.Clone()
 	http1Transport.ForceAttemptHTTP2 = false

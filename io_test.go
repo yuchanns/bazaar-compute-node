@@ -2,9 +2,13 @@ package bcn
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"image"
+	"image/jpeg"
+	"image/png"
 	"io"
 	"net"
 	"net/http"
@@ -182,6 +186,50 @@ bcn.start({
 		ws:close()
 		local after, reason = ws:receive()
 		return reply, after, reason
+	end,
+	thumbnail = function(path, max_side)
+		local attachments = require "bcn.attachments"
+		local facts = attachments.inspect { path = path, max_bytes = 1 << 20 }
+		local ok, res = pcall(attachments.thumbnail, { stamp = facts.stamp, max_side = max_side })
+		attachments.release(facts.stamp)
+		if not ok then
+			return false, type(res) == "table" and res.code or tostring(res)
+		end
+		return res.data, res.width, res.height, res.source_width, res.source_height
+	end,
+	writer = function(kept, dropped)
+		local attachments = require "bcn.attachments"
+		local w = attachments.create { attachment_id = kept, name = "note.txt" }
+		w:write("first ")
+		w:write("second")
+		local saved = w:commit()
+		local ok, err = pcall(w.write, w, "late")
+		do
+			local d <close> = attachments.create { attachment_id = dropped, media_type = "image/png" }
+			d:write("discarded")
+		end
+		return saved.relative_path, saved.size_bytes, saved.name, saved.media_type, ok, type(err) == "table" and err.code or tostring(err)
+	end,
+	tcp = function(address)
+		local tcp = require "bcn.tcp"
+		local conn <close> = tcp.connect(address, { timeout_ms = 2000 })
+		conn:write("he")
+		conn:write("llo\n")
+		local head = conn:read_exact(3)
+		local tail = conn:read_exact(6)
+		local rest, reason = conn:read()
+		local after, after_reason = conn:read()
+		return head, tail, rest, reason, after, after_reason
+	end,
+	tcp_denied = function(address)
+		local tcp = require "bcn.tcp"
+		local ok, err = pcall(tcp.connect, address)
+		return ok, type(err) == "table" and err.code or tostring(err)
+	end,
+	tcp_hold = function(address)
+		local tcp = require "bcn.tcp"
+		tcp.connect(address)
+		bcn.fork(function() bcn.exit() end)
 	end,
 	hold = function(url, beat)
 		local websocket = require "bcn.websocket"
@@ -592,6 +640,103 @@ func TestWebSocketMessages(t *testing.T) {
 	res := ioCall(t, node, address, "socket", "ws"+strings.TrimPrefix(server.URL, "http"))
 	if res[0] != "re:ping" || res[1] != nil || res[2] == nil {
 		t.Fatalf("socket = %v", res)
+	}
+}
+
+// echoTCP answers each connection with "re:" and what it read up to a newline,
+// then closes; done receives what was read before the peer closed.
+func echoTCP(t *testing.T) (string, <-chan string) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	done := make(chan string, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		line, err := bufio.NewReader(conn).ReadString('\n')
+		if err != nil {
+			done <- line
+			return
+		}
+		io.WriteString(conn, "re:"+line)
+		done <- line
+	}()
+	return ln.Addr().String(), done
+}
+
+func TestAttachmentThumbnail(t *testing.T) {
+	node, plugin, workspace := ioNode(t, nil)
+	img := image.NewNRGBA(image.Rect(0, 0, 400, 200))
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(workspace, "wide.png"), buf.Bytes(), 0o600)
+	os.WriteFile(filepath.Join(workspace, "text.png"), []byte("not an image"), 0o600)
+	res := ioCall(t, node, plugin, "thumbnail", "wide.png", 100)
+	if res[1] != int64(100) || res[2] != int64(50) || res[3] != int64(400) || res[4] != int64(200) {
+		t.Fatalf("thumbnail = %v", res[1:])
+	}
+	cfg, err := jpeg.DecodeConfig(strings.NewReader(res[0].(string)))
+	if err != nil || cfg.Width != 100 || cfg.Height != 50 {
+		t.Fatalf("thumbnail JPEG = %+v %v", cfg, err)
+	}
+	if res := ioCall(t, node, plugin, "thumbnail", "wide.png", 1000); res[1] != int64(400) || res[2] != int64(200) {
+		t.Fatalf("an image within max_side was resized to %vx%v", res[1], res[2])
+	}
+	if res := ioCall(t, node, plugin, "thumbnail", "text.png", 100); res[0] != false || res[1] != "invalid_argument" {
+		t.Fatalf("thumbnail of a non-image = %v", res)
+	}
+}
+
+func TestAttachmentWriter(t *testing.T) {
+	node, plugin, workspace := ioNode(t, nil)
+	kept, dropped := "0190a7a4-0000-7000-8000-000000000001", "0190a7a4-0000-7000-8000-000000000002"
+	res := ioCall(t, node, plugin, "writer", kept, dropped)
+	if res[0] != "attachments/"+kept+".txt" || res[1] != int64(12) || res[2] != "note.txt" || res[3] != "text/plain; charset=utf-8" || res[4] != false || res[5] != "not_found" {
+		t.Fatalf("writer = %q", res)
+	}
+	data, err := os.ReadFile(filepath.Join(workspace, "attachments", kept+".txt"))
+	if err != nil || string(data) != "first second" {
+		t.Fatalf("saved = %q %v", data, err)
+	}
+	entries, _ := os.ReadDir(filepath.Join(workspace, "attachments"))
+	if len(entries) != 1 {
+		t.Fatalf("attachments/ holds %d entries, want only the committed one", len(entries))
+	}
+}
+
+func TestTCPConnection(t *testing.T) {
+	address, _ := echoTCP(t)
+	node, plugin, _ := ioNode(t, nil)
+	res := ioCall(t, node, plugin, "tcp", address)
+	if res[0] != "re:" || res[1] != "hello\n" || res[2] != nil || res[3] != "eof" || res[4] != nil || res[5] != "eof" {
+		t.Fatalf("tcp = %q", res)
+	}
+}
+
+func TestTCPRefusedByGrant(t *testing.T) {
+	address, _ := echoTCP(t)
+	node, plugin, _ := ioNode(t, map[string]string{"dial": "127.0.0.1"})
+	if res := ioCall(t, node, plugin, "tcp_denied", address); res[0] != false || res[1] != "grant_denied" {
+		t.Fatalf("tcp_denied = %v", res)
+	}
+}
+
+func TestTCPClosesWhenInstanceExits(t *testing.T) {
+	address, done := echoTCP(t)
+	node, plugin, _ := ioNode(t, nil)
+	ioCall(t, node, plugin, "tcp_hold", address)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the connection stayed open after its instance exited")
 	}
 }
 

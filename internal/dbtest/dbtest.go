@@ -96,6 +96,8 @@ func prefixSchema(schema, prefix string) string {
 		"content = 'messages'", "content = '"+prefix+"messages'",
 		"CREATE TABLE settings", "CREATE TABLE "+prefix+"settings",
 		"CREATE TABLE IF NOT EXISTS settings", "CREATE TABLE IF NOT EXISTS "+prefix+"settings",
+		"CREATE TABLE channel_values", "CREATE TABLE "+prefix+"channel_values",
+		"CREATE TABLE IF NOT EXISTS channel_values", "CREATE TABLE IF NOT EXISTS "+prefix+"channel_values",
 		"CREATE VIRTUAL TABLE message_search", "CREATE VIRTUAL TABLE "+prefix+"message_search",
 		"CREATE VIRTUAL TABLE IF NOT EXISTS message_search", "CREATE VIRTUAL TABLE IF NOT EXISTS "+prefix+"message_search",
 		"CREATE TRIGGER message_search_insert", "CREATE TRIGGER "+prefix+"message_search_insert",
