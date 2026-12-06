@@ -182,6 +182,7 @@ func init() {
 		"attachments.create":     (*service).createAttachment,
 		"attachments.write":      (*service).writeAttachment,
 		"attachments.commit":     (*service).commitAttachment,
+		"attachments.thumbnail":  (*service).thumbnail,
 		"attachments.inspect":    (*service).inspect,
 	}
 }

@@ -236,6 +236,13 @@ local chunk = attachments.read_chunk{
 attachments.release(facts.stamp)
 ```
 
+`attachments.thumbnail{stamp=facts.stamp, max_side=1280, quality=75}` re-encodes an
+inspected JPEG, PNG, GIF (first frame) or WebP image as a JPEG whose longer side is
+at most `max_side`, never enlarging it, transparency flattened onto white.
+`quality` (1–100) defaults to the encoder's 75. It returns `{data, width, height,
+source_width, source_height}`; a file that is not a supported image raises
+`invalid_argument`.
+
 MD5 is a provider interoperability checksum, computed in the same pass as SHA256.
 When `inside` is true, `relative_path` reports the slash-normalized workspace-relative path.
 Chunks have a positive size and a nonnegative offset; omit `encoding` for binary

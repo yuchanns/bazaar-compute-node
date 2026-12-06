@@ -34,6 +34,13 @@ function attachments.read_chunk(opts)
 	return io.call("attachments.read_chunk", opts)
 end
 
+-- attachments.thumbnail{stamp, max_side, quality} re-encodes an inspected image as a
+-- JPEG no larger than max_side on its longer side:
+-- {data, width, height, source_width, source_height}.
+function attachments.thumbnail(opts)
+	return io.call("attachments.thumbnail", opts)
+end
+
 local Writer = {}
 Writer.__index = Writer
 

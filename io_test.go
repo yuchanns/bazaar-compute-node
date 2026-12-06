@@ -2,9 +2,13 @@ package bcn
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"image"
+	"image/jpeg"
+	"image/png"
 	"io"
 	"net"
 	"net/http"
@@ -182,6 +186,16 @@ bcn.start({
 		ws:close()
 		local after, reason = ws:receive()
 		return reply, after, reason
+	end,
+	thumbnail = function(path, max_side)
+		local attachments = require "bcn.attachments"
+		local facts = attachments.inspect { path = path, max_bytes = 1 << 20 }
+		local ok, res = pcall(attachments.thumbnail, { stamp = facts.stamp, max_side = max_side })
+		attachments.release(facts.stamp)
+		if not ok then
+			return false, type(res) == "table" and res.code or tostring(res)
+		end
+		return res.data, res.width, res.height, res.source_width, res.source_height
 	end,
 	writer = function(kept, dropped)
 		local attachments = require "bcn.attachments"
@@ -654,6 +668,31 @@ func echoTCP(t *testing.T) (string, <-chan string) {
 		done <- line
 	}()
 	return ln.Addr().String(), done
+}
+
+func TestAttachmentThumbnail(t *testing.T) {
+	node, plugin, workspace := ioNode(t, nil)
+	img := image.NewNRGBA(image.Rect(0, 0, 400, 200))
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(workspace, "wide.png"), buf.Bytes(), 0o600)
+	os.WriteFile(filepath.Join(workspace, "text.png"), []byte("not an image"), 0o600)
+	res := ioCall(t, node, plugin, "thumbnail", "wide.png", 100)
+	if res[1] != int64(100) || res[2] != int64(50) || res[3] != int64(400) || res[4] != int64(200) {
+		t.Fatalf("thumbnail = %v", res[1:])
+	}
+	cfg, err := jpeg.DecodeConfig(strings.NewReader(res[0].(string)))
+	if err != nil || cfg.Width != 100 || cfg.Height != 50 {
+		t.Fatalf("thumbnail JPEG = %+v %v", cfg, err)
+	}
+	if res := ioCall(t, node, plugin, "thumbnail", "wide.png", 1000); res[1] != int64(400) || res[2] != int64(200) {
+		t.Fatalf("an image within max_side was resized to %vx%v", res[1], res[2])
+	}
+	if res := ioCall(t, node, plugin, "thumbnail", "text.png", 100); res[0] != false || res[1] != "invalid_argument" {
+		t.Fatalf("thumbnail of a non-image = %v", res)
+	}
 }
 
 func TestAttachmentWriter(t *testing.T) {
