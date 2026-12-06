@@ -179,6 +179,17 @@ func TestCheckAdvancesTheCursorAndHistoryReadsAround(t *testing.T) {
 		if strings.Join(bodies, ",") != "m1,m2,m3" || !history.HasBefore || history.SnapshotSeq != 5 {
 			return fmt.Errorf("history around m2 = %v before=%v snapshot=%d", bodies, history.HasBefore, history.SnapshotSeq)
 		}
+		latest, err := s.ReadHistory("dm:session-400", "", 3, ReviewApproved)
+		if err != nil {
+			return err
+		}
+		bodies = nil
+		for _, m := range latest.Messages {
+			bodies = append(bodies, m.Body)
+		}
+		if strings.Join(bodies, ",") != "m2,m3,m4" || !latest.HasBefore {
+			return fmt.Errorf("latest history = %v before=%v", bodies, latest.HasBefore)
+		}
 		return nil
 	})
 }
