@@ -6,7 +6,7 @@ require (
 	github.com/BurntSushi/toml v1.6.0
 	github.com/dustin/go-humanize v1.1.0
 	github.com/spf13/cobra v1.10.2
-	github.com/yuchanns/bazaar-compute-node v0.5.0-alpha.3
+	github.com/yuchanns/bazaar-compute-node v0.5.0-alpha.4
 	modernc.org/sqlite v1.63.0
 )
 
