@@ -303,33 +303,32 @@ local function open_starlink(entry)
 end
 
 local function start_starlinks(configs)
-	if type(configs) ~= "table" or #configs == 0 then
+	local count <const> = #configs
+	if count == 0 then
 		return
 	end
 	local positions = {}
-	for i = 1, #configs do
+	for i = 1, count do
 		local cfg <const> = configs[i]
-		if type(cfg) == "table" and type(cfg.kind) == "string" and cfg.kind ~= "" then
-			local position <const> = positions[cfg.kind] or 0
-			positions[cfg.kind] = position + 1
-			local id <const> = "node/starlink:" .. cfg.kind .. ":" .. position
-			local entry <const> = {
-				id = id,
-				kind = cfg.kind,
-				options = provider.options(cfg),
-			}
-			local ok_start, addr = pcall(bcn.native, ".plugins", "start", id, cfg.kind, "", "", "starlink")
-			if not ok_start then
-				bcn.log.error("supervisor could not start starlink %s: %s", id, tostring(addr))
+		local kind <const> = cfg.kind
+		local position <const> = positions[kind] or 0
+		positions[kind] = position + 1
+		local id <const> = "node/starlink:" .. kind .. ":" .. position
+		local entry <const> = {
+			id = id,
+			options = provider.options(cfg),
+		}
+		local ok_start, addr = pcall(bcn.native, ".plugins", "start", id, kind, "", "", "starlink")
+		if not ok_start then
+			bcn.log.error("supervisor could not start starlink %s: %s", id, tostring(addr))
+		else
+			entry.address = addr
+			local ok_open, err = pcall(open_starlink, entry)
+			if not ok_open then
+				pcall(bcn.native, ".plugins", "stop", id)
+				bcn.log.error("supervisor could not initialize starlink %s: %s", id, tostring(err))
 			else
-				entry.address = addr
-				local ok_open, err = pcall(open_starlink, entry)
-				if not ok_open then
-					pcall(bcn.native, ".plugins", "stop", id)
-					bcn.log.error("supervisor could not initialize starlink %s: %s", id, tostring(err))
-				else
-					starlinks[id] = entry
-				end
+				starlinks[id] = entry
 			end
 		end
 	end
@@ -959,10 +958,7 @@ bcn.start({
 		if db_enabled then
 			reminder_addr = bcn.newservice("reminder")
 		end
-		local sl_cfgs <const> = bcn.native(".config", "starlink")
-		if sl_cfgs ~= nil then
-			start_starlinks(sl_cfgs)
-		end
+		start_starlinks(bcn.native(".config", "starlink"))
 		if not stopped then
 			ready = true
 		end

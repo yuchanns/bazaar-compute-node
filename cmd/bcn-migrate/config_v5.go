@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"maps"
 	"math"
 	"strings"
 
@@ -80,9 +79,8 @@ func v5ToV6(m *configMigration, data []byte) ([]byte, error) {
 				out.Logging = entry.Config
 			case "starlink":
 				if len(entry.Config) > 0 {
-					cfg := maps.Clone(entry.Config)
-					cfg["kind"] = "starlink-legacy"
-					out.Starlink = append(out.Starlink, cfg)
+					entry.Config["kind"] = "starlink-legacy"
+					out.Starlink = append(out.Starlink, entry.Config)
 				}
 			}
 		}
