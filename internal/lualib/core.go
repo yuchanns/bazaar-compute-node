@@ -48,6 +48,8 @@ func Core(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 		},
 		"now":                 moelua.GoFunc1(now),
 		"crypto":              cryptoFields(),
+		"xml":                 xmlFields(),
+		"zlib":                zlibFields(),
 		"constant_time_equal": moelua.GoFunc1(constantTimeEqual),
 		"random_token":        moelua.GoFunc1(randomToken),
 		"random_int":          moelua.GoFunc1(randomInt),

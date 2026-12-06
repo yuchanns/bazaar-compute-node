@@ -93,6 +93,31 @@ SHA-256 of `data` with a PEM SubjectPublicKeyInfo key. `rsa_generate` returns a
 PKCS #8 private key and a SubjectPublicKeyInfo public key, both PEM. Failed GCM
 authentication and malformed input raise Lua errors.
 
+## XML
+
+```lua
+local doc = bcn.xml.decode('<msg type="1"><item>a</item><item>b</item></msg>')
+-- {name="msg", attrs={type="1"}, text="", children={{name="item", text="a", ...}, ...}}
+local text = bcn.xml.encode(doc)
+```
+
+An element is `{name, attrs, children, text}`: names keep their prefix as written
+(`"x:y"`), `children` is an array of elements in document order (repeated names
+stay separate) and `text` is the element's own character data, CDATA included.
+`encode` writes attributes sorted by name and `text` before the children, omits
+the XML declaration, and treats missing `attrs`, `children` and `text` as empty.
+Malformed documents and tables of the wrong shape raise Lua errors.
+
+## Compression
+
+```lua
+local packed = bcn.zlib.compress(data [, level]) -- level -2..9, default -1
+local data = bcn.zlib.decompress(packed)
+```
+
+`decompress` raises a Lua error on malformed input or when the output would
+exceed the plugin VM memory limit (64 MiB).
+
 ## Protobuf
 
 Protobuf lives in the separate `contrib/protobuf` Go module. The `bcn` command
