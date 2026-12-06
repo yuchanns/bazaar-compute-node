@@ -124,7 +124,13 @@ max_size = "1.5 MiB"
 [[contribs.enabled]]
 entry = "starlink"
 [contribs.enabled.config]
+server = "http://127.0.0.1:8765"
+token_env = "LOCAL_STARLINK_TOKEN"
+[[contribs.enabled]]
+entry = "starlink"
+[contribs.enabled.config]
 server = "https://example.test"
+token_env = "REMOTE_STARLINK_TOKEN"
 `
 	data, _, err := convertConfig(t.Context(), []byte(raw), t.TempDir())
 	if err != nil {
@@ -138,7 +144,10 @@ server = "https://example.test"
 	if len(a.Harness) != 3 || len(a.Channel) != 3 || a.Sandbox != "workspace-write" || a.IdleTimeout != 2.5 {
 		t.Fatalf("agent=%+v", a)
 	}
-	if cfg.Section("logging").(map[string]any)["max_size"] != int64(1572864) || cfg.Starlink["server"] != "https://example.test" {
+	if cfg.Section("logging").(map[string]any)["max_size"] != int64(1572864) ||
+		len(cfg.Starlink) != 2 ||
+		cfg.Starlink[0].Kind() != "starlink-legacy" || cfg.Starlink[0]["server"] != "http://127.0.0.1:8765" || cfg.Starlink[0]["token_env"] != "LOCAL_STARLINK_TOKEN" ||
+		cfg.Starlink[1].Kind() != "starlink-legacy" || cfg.Starlink[1]["server"] != "https://example.test" || cfg.Starlink[1]["token_env"] != "REMOTE_STARLINK_TOKEN" {
 		t.Fatalf("settings=%s", data)
 	}
 	again, _, err := convertConfig(t.Context(), data, t.TempDir())

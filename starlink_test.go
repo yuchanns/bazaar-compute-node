@@ -132,7 +132,7 @@ bcn.start({
 		server_url = opts.server
 		token = opts.token
 		bcn.audit.subscribe("raw")
-		post_json("/started", bcn.json.encode({ rev = rev, token = token }))
+		post_json("/started", bcn.json.encode({ rev = rev, token = token, id = bcn.instance.id }))
 		bcn.fork(function()
 			while not stopped do
 				local ok, res = pcall(http.request, {
@@ -304,7 +304,7 @@ bcn.start({
 		}
 	}
 
-	cfg := fmt.Sprintf(`[starlink]
+	cfg := fmt.Sprintf(`[[starlink]]
 kind = "starlink"
 server = %q
 token_env = "BCN_TEST_STARLINK_TOKEN"
@@ -709,7 +709,7 @@ bcn.start({
 }
 
 func TestStarlinkStartFailureDoesNotCrashNode(t *testing.T) {
-	cfg := `[starlink]
+	cfg := `[[starlink]]
 kind = "missing-starlink"
 server = "http://127.0.0.1:1"
 token = "unused"
@@ -722,6 +722,246 @@ token = "unused"
 	}
 	if len(list.([]any)) != 0 {
 		t.Fatalf("expected empty agent list, got %#v", list)
+	}
+}
+
+func TestMultipleStarlinkInstancesIsolationReloadAndShutdown(t *testing.T) {
+	type pendingCall struct {
+		Number  int64          `json:"number"`
+		Request map[string]any `json:"request"`
+	}
+	type mockPeer struct {
+		srv      *httptest.Server
+		token    string
+		mu       sync.Mutex
+		started  []map[string]any
+		queue    []pendingCall
+		answers  map[string]string
+		reported []map[string]any
+	}
+	newPeer := func(token string) *mockPeer {
+		p := &mockPeer{token: token, answers: map[string]string{}}
+		p.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "Bearer "+token {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/started":
+				var m map[string]any
+				_ = json.UnmarshalRead(r.Body, &m)
+				p.mu.Lock()
+				p.started = append(p.started, m)
+				p.mu.Unlock()
+				w.WriteHeader(http.StatusNoContent)
+			case r.Method == http.MethodGet && r.URL.Path == "/poll":
+				p.mu.Lock()
+				calls := p.queue
+				p.queue = nil
+				p.mu.Unlock()
+				if len(calls) == 0 {
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.MarshalWrite(w, map[string]any{"calls": calls})
+			case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/announce/"):
+				num := strings.TrimPrefix(r.URL.Path, "/announce/")
+				var buf bytes.Buffer
+				_, _ = buf.ReadFrom(r.Body)
+				p.mu.Lock()
+				p.answers[num] = buf.String()
+				p.mu.Unlock()
+				w.WriteHeader(http.StatusNoContent)
+			case r.Method == http.MethodPost && r.URL.Path == "/report":
+				var m map[string]any
+				_ = json.UnmarshalRead(r.Body, &m)
+				p.mu.Lock()
+				p.reported = append(p.reported, m)
+				p.mu.Unlock()
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(p.srv.Close)
+		return p
+	}
+	enqueue := func(p *mockPeer, num int64, req map[string]any) {
+		p.mu.Lock()
+		p.queue = append(p.queue, pendingCall{Number: num, Request: req})
+		p.mu.Unlock()
+	}
+	getAnswer := func(p *mockPeer, num string) (string, bool) {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		v, ok := p.answers[num]
+		return v, ok
+	}
+
+	peerA := newPeer("tok-a")
+	peerB := newPeer("tok-b")
+	peerC := newPeer("tok-c")
+	t.Setenv("BCN_MULTI_SL_TOKEN_A", peerA.token)
+	t.Setenv("BCN_MULTI_SL_TOKEN_B", peerB.token)
+	t.Setenv("BCN_MULTI_SL_TOKEN_C", peerC.token)
+
+	makePlugin := func(name, rev string) Plugin {
+		src := strings.ReplaceAll(testStarlinkLua, "REV_TAG", fmt.Sprintf("%q", rev))
+		return grantedStarlink{
+			LuaPlugin: &LuaPlugin{
+				Manifest: Manifest{Name: name, Version: "0.1.0", Kind: KindStarlink, Main: "main.lua"},
+				Files:    fstest.MapFS{"main.lua": {Data: []byte(src)}},
+				Revision: rev,
+			},
+			grant: starlinkGrant{
+				allowAPI: []string{"probe.*"},
+				allowEnv: []string{"token"},
+			},
+		}
+	}
+
+	var slowInFlight atomic.Int32
+	slowStarted := make(chan struct{}, 2)
+	probeRemote := func(ctx context.Context, r Request) (any, error) {
+		switch r.Method {
+		case "echo":
+			return r.Args, nil
+		case "slow":
+			slowInFlight.Add(1)
+			defer slowInFlight.Add(-1)
+			slowStarted <- struct{}{}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		default:
+			return nil, &RemoteError{Type: "LookupError", Message: "unknown probe." + r.Method}
+		}
+	}
+
+	// Configure two instances of the same starlink plugin ("starlink"), one missing
+	// starlink (must be isolated), and a second distinct starlink plugin ("starlink-alt").
+	cfg := fmt.Sprintf(`[[starlink]]
+kind = "starlink"
+server = %q
+token_env = "BCN_MULTI_SL_TOKEN_A"
+
+[[starlink]]
+kind = "missing-starlink"
+server = "http://127.0.0.1:1"
+token = "unused"
+
+[[starlink]]
+kind = "starlink"
+server = %q
+token_env = "BCN_MULTI_SL_TOKEN_B"
+
+[[starlink]]
+kind = "starlink-alt"
+server = %q
+token_env = "BCN_MULTI_SL_TOKEN_C"
+`, peerA.srv.URL, peerB.srv.URL, peerC.srv.URL)
+
+	node, err := New(
+		WithHome(testHome(t)),
+		WithConfigSource(&memory{data: []byte(cfg)}),
+		WithPlugin(makePlugin("starlink", "rev-1"), makePlugin("starlink-alt", "alt-1")),
+		WithRemote("probe", probeRemote),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	go func() { _ = node.Run(runCtx) }()
+	defer func() {
+		cancelRun()
+		_ = node.Close()
+	}()
+
+	// All 3 valid starlink instances boot with distinct instance IDs and credentials.
+	waitStarted := func(p *mockPeer, count int, wantRev, wantID string) {
+		t.Helper()
+		waitFor(t, func() bool {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			if len(p.started) < count {
+				return false
+			}
+			last := p.started[count-1]
+			return last["rev"] == wantRev && last["token"] == p.token && last["id"] == wantID
+		})
+	}
+	waitStarted(peerA, 1, "rev-1", "node/starlink:starlink:0")
+	waitStarted(peerB, 1, "rev-1", "node/starlink:starlink:1")
+	waitStarted(peerC, 1, "alt-1", "node/starlink:starlink-alt:0")
+
+	// Independent .ipc calls from each starlink return their own results.
+	for i, tc := range []struct {
+		peer *mockPeer
+		tag  string
+	}{{peerA, "from-a"}, {peerB, "from-b"}, {peerC, "from-c"}} {
+		num := int64(i + 1)
+		enqueue(tc.peer, num, map[string]any{"service": "probe", "method": "echo", "args": []any{tc.tag}, "kwargs": map[string]any{}})
+		key := fmt.Sprint(num)
+		waitFor(t, func() bool { _, ok := getAnswer(tc.peer, key); return ok })
+		ans, _ := getAnswer(tc.peer, key)
+		want := fmt.Sprintf(`{"kind":"result","value":[%q]}`, tc.tag)
+		if ans != want {
+			t.Fatalf("%s answer = %s, want %s", tc.tag, ans, want)
+		}
+	}
+
+	// One published audit event is fanned out to all 3 starlink peers independently.
+	aud, ok := audit.From(node.sn.Runtime())
+	if !ok {
+		t.Fatal("audit ext not found")
+	}
+	aud.Publish(audit.Event{Name: "probe.multi", Payload: map[string]any{"ok": true}})
+	for _, p := range []*mockPeer{peerA, peerB, peerC} {
+		waitFor(t, func() bool {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			for _, r := range p.reported {
+				if ev, _ := r["event"].(map[string]any); ev != nil && ev["event_name"] == "probe.multi" {
+					return true
+				}
+			}
+			return false
+		})
+	}
+
+	// Node.Apply updating only "starlink" hot-reloads both :0 and :1 without restarting "starlink-alt".
+	if err := node.Apply(context.Background(), makePlugin("starlink", "rev-2"), makePlugin("starlink-alt", "alt-1")); err != nil {
+		t.Fatal(err)
+	}
+	waitStarted(peerA, 2, "rev-2", "node/starlink:starlink:0")
+	waitStarted(peerB, 2, "rev-2", "node/starlink:starlink:1")
+	peerC.mu.Lock()
+	cStarts := len(peerC.started)
+	peerC.mu.Unlock()
+	if cStarts != 1 {
+		t.Fatalf("unchanged starlink-alt restarted unexpectedly: starts=%d", cStarts)
+	}
+
+	// Node.Close() cancels in-flight calls across multiple starlinks concurrently and promptly.
+	enqueue(peerA, 10, map[string]any{"service": "probe", "method": "slow", "args": []any{}, "kwargs": map[string]any{}, "timeout_ms": 60000})
+	enqueue(peerB, 11, map[string]any{"service": "probe", "method": "slow", "args": []any{}, "kwargs": map[string]any{}, "timeout_ms": 60000})
+	for range 2 {
+		select {
+		case <-slowStarted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("in-flight slow calls did not start on both starlinks")
+		}
+	}
+	closeStart := time.Now()
+	cancelRun()
+	if err := node.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(closeStart) > 5*time.Second {
+		t.Fatalf("Node.Close() took too long with multiple in-flight starlink calls: %v", time.Since(closeStart))
+	}
+	if n := slowInFlight.Load(); n != 0 {
+		t.Fatalf("in-flight slow calls still running after Node.Close(): %d", n)
 	}
 }
 

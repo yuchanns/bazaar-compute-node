@@ -141,29 +141,52 @@ func TestAgentFromMapAndLuaRejectNonNumericIdleTimeout(t *testing.T) {
 
 func TestParseStarlinkRoundTripAndValidation(t *testing.T) {
 	doc := sample + `
-[starlink]
-kind = "starlink"
+[[starlink]]
+kind = "starlink-legacy"
+server = "http://127.0.0.1:8765"
+token_env = "LOCAL_STARLINK_TOKEN"
+
+[[starlink]]
+kind = "starlink-legacy"
 server = "https://bazaar.example.com"
-token_env = "STARLINK_TOKEN"
+token_env = "REMOTE_STARLINK_TOKEN"
+
+[[starlink]]
+kind = "starlink"
+server = "https://next.example.com"
 `
 	c, err := Parse([]byte(doc))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Starlink.Kind() != "starlink" || c.Starlink["server"] != "https://bazaar.example.com" || c.Starlink["token_env"] != "STARLINK_TOKEN" {
-		t.Fatalf("unexpected starlink: %+v", c.Starlink)
+	if len(c.Starlink) != 3 {
+		t.Fatalf("len(Starlink) = %d, want 3: %+v", len(c.Starlink), c.Starlink)
+	}
+	if c.Starlink[0].Kind() != "starlink-legacy" || c.Starlink[0]["server"] != "http://127.0.0.1:8765" || c.Starlink[0]["token_env"] != "LOCAL_STARLINK_TOKEN" {
+		t.Fatalf("unexpected starlink[0]: %+v", c.Starlink[0])
+	}
+	if c.Starlink[1].Kind() != "starlink-legacy" || c.Starlink[1]["server"] != "https://bazaar.example.com" || c.Starlink[1]["token_env"] != "REMOTE_STARLINK_TOKEN" {
+		t.Fatalf("unexpected starlink[1]: %+v", c.Starlink[1])
+	}
+	if c.Starlink[2].Kind() != "starlink" || c.Starlink[2]["server"] != "https://next.example.com" {
+		t.Fatalf("unexpected starlink[2]: %+v", c.Starlink[2])
 	}
 	encoded, err := c.Encode()
 	if err != nil {
 		t.Fatal(err)
 	}
 	again, err := Parse(encoded)
-	if err != nil || again.Starlink.Kind() != "starlink" || again.Starlink["server"] != "https://bazaar.example.com" {
+	if err != nil || len(again.Starlink) != 3 ||
+		again.Starlink[0]["server"] != "http://127.0.0.1:8765" ||
+		again.Starlink[1]["server"] != "https://bazaar.example.com" ||
+		again.Starlink[2].Kind() != "starlink" {
 		t.Fatalf("round trip %+v %v\n%s", again.Starlink, err, encoded)
 	}
 	for name, bad := range map[string]string{
-		"missing kind":     sample + "\n[starlink]\nserver = \"https://bazaar.example.com\"\n",
-		"non-finite float": sample + "\n[starlink]\nkind = \"starlink\"\ntimeout = nan\n",
+		"single table":     sample + "\n[starlink]\nkind = \"starlink-legacy\"\nserver = \"https://bazaar.example.com\"\n",
+		"missing kind":     sample + "\n[[starlink]]\nserver = \"https://bazaar.example.com\"\n",
+		"second bad kind":  sample + "\n[[starlink]]\nkind = \"starlink-legacy\"\n[[starlink]]\nserver = \"https://bazaar.example.com\"\n",
+		"non-finite float": sample + "\n[[starlink]]\nkind = \"starlink\"\ntimeout = nan\n",
 	} {
 		if _, err := Parse([]byte(bad)); err == nil {
 			t.Errorf("%s was accepted", name)

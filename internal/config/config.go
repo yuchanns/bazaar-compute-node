@@ -54,7 +54,7 @@ type Agent struct {
 type Config struct {
 	Lang     string
 	Agents   []Agent
-	Starlink Provider
+	Starlink []Provider
 	rest     map[string]any
 }
 
@@ -69,9 +69,9 @@ func Parse(data []byte) (Config, error) {
 		return Config{rest: map[string]any{}}, nil
 	}
 	var doc struct {
-		Lang     string   `toml:"lang"`
-		Agents   []Agent  `toml:"agents"`
-		Starlink Provider `toml:"starlink"`
+		Lang     string     `toml:"lang"`
+		Agents   []Agent    `toml:"agents"`
+		Starlink []Provider `toml:"starlink"`
 	}
 	if _, err := toml.Decode(string(data), &doc); err != nil {
 		return Config{}, fmt.Errorf("config: %w", err)
@@ -126,12 +126,12 @@ func (c Config) Validate() error {
 		}
 		ids[a.ID], names[a.Name] = true, true
 	}
-	if len(c.Starlink) > 0 {
-		if c.Starlink.Kind() == "" {
+	for _, p := range c.Starlink {
+		if p.Kind() == "" {
 			return errors.New("config: starlink provider without kind")
 		}
-		if hasNonFiniteFloat(map[string]any(c.Starlink)) {
-			return fmt.Errorf("config: starlink provider %s contains a non-finite number", c.Starlink.Kind())
+		if hasNonFiniteFloat(map[string]any(p)) {
+			return fmt.Errorf("config: starlink provider %s contains a non-finite number", p.Kind())
 		}
 	}
 	return nil
@@ -178,7 +178,7 @@ func (c Config) Encode() ([]byte, error) {
 	}
 	doc["agents"] = c.Agents
 	if len(c.Starlink) > 0 {
-		doc["starlink"] = map[string]any(c.Starlink)
+		doc["starlink"] = c.Starlink
 	}
 	var buf bytes.Buffer
 	if err := toml.NewEncoder(&buf).Encode(doc); err != nil {

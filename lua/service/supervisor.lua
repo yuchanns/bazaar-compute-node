@@ -8,7 +8,7 @@ local agents = {}
 local host_notices = {}
 local host_notice_seqs = {}
 local reminder_addr
-local starlink
+local starlinks = {}
 local stopped = false
 local ready = false
 local db_enabled = bcn.getenv("bcn_db") == "on"
@@ -298,42 +298,41 @@ local function format_error(err)
 end
 
 local function open_starlink(entry)
-	local resolved = bcn.native(".plugins", "options", entry.id, entry.options)
+	local resolved <const> = bcn.native(".plugins", "options", entry.id, entry.options)
 	bcn.call(entry.address, "start", resolved)
 end
 
-local function stop_starlink()
-	local current = starlink
-	if current == nil then
+local function start_starlinks(configs)
+	if type(configs) ~= "table" or #configs == 0 then
 		return
 	end
-	starlink = nil
-	pcall(bcn.native, ".plugins", "stop", current.id)
-end
-
-local function start_starlink(cfg)
-	if type(cfg) ~= "table" or type(cfg.kind) ~= "string" or cfg.kind == "" then
-		return
+	local positions = {}
+	for i = 1, #configs do
+		local cfg <const> = configs[i]
+		if type(cfg) == "table" and type(cfg.kind) == "string" and cfg.kind ~= "" then
+			local position <const> = positions[cfg.kind] or 0
+			positions[cfg.kind] = position + 1
+			local id <const> = "node/starlink:" .. cfg.kind .. ":" .. position
+			local entry <const> = {
+				id = id,
+				kind = cfg.kind,
+				options = provider.options(cfg),
+			}
+			local ok_start, addr = pcall(bcn.native, ".plugins", "start", id, cfg.kind, "", "", "starlink")
+			if not ok_start then
+				bcn.log.error("supervisor could not start starlink %s: %s", id, tostring(addr))
+			else
+				entry.address = addr
+				local ok_open, err = pcall(open_starlink, entry)
+				if not ok_open then
+					pcall(bcn.native, ".plugins", "stop", id)
+					bcn.log.error("supervisor could not initialize starlink %s: %s", id, tostring(err))
+				else
+					starlinks[id] = entry
+				end
+			end
+		end
 	end
-	local id = "node/starlink:" .. cfg.kind
-	local entry = {
-		id = id,
-		kind = cfg.kind,
-		options = provider.options(cfg),
-	}
-	local ok_start, addr = pcall(bcn.native, ".plugins", "start", id, cfg.kind, "", "")
-	if not ok_start then
-		bcn.log.error("supervisor could not start starlink %s: %s", cfg.kind, tostring(addr))
-		return
-	end
-	entry.address = addr
-	local ok_open, err = pcall(open_starlink, entry)
-	if not ok_open then
-		pcall(bcn.native, ".plugins", "stop", id)
-		bcn.log.error("supervisor could not initialize starlink %s: %s", cfg.kind, tostring(err))
-		return
-	end
-	starlink = entry
 end
 
 local function normalize_inspection(res)
@@ -800,9 +799,13 @@ bcn.quit = function()
 		for id in pairs(agent_retries) do
 			cancel_agent_retry(id)
 		end
-		stop_starlink()
 		local plugin_stops <close> = bcn.request()
 		local plugin_stop_count = 0
+		for id in pairs(starlinks) do
+			starlinks[id] = nil
+			plugin_stops:add(".plugins", "stop", id)
+			plugin_stop_count = plugin_stop_count + 1
+		end
 		for kind, worker in pairs(key_workers) do
 			key_workers[kind] = nil
 			plugin_stops:add(".plugins", "stop", worker.id)
@@ -928,17 +931,18 @@ bcn.start({
 				end
 				return
 			end
-			if starlink == nil or starlink.id ~= id then
+			local entry <const> = starlinks[id]
+			if entry == nil then
 				return
 			end
 			if address == nil then
-				starlink = nil
+				starlinks[id] = nil
 				return
 			end
-			starlink.address = address
-			local ok, err = pcall(open_starlink, starlink)
+			entry.address = address
+			local ok, err = pcall(open_starlink, entry)
 			if not ok then
-				starlink = nil
+				starlinks[id] = nil
 				pcall(bcn.native, ".plugins", "stop", id)
 				bcn.log.error("supervisor could not reopen starlink %s: %s", id, tostring(err))
 			end
@@ -955,9 +959,9 @@ bcn.start({
 		if db_enabled then
 			reminder_addr = bcn.newservice("reminder")
 		end
-		local sl_cfg = bcn.native(".config", "starlink")
-		if sl_cfg ~= nil then
-			start_starlink(sl_cfg)
+		local sl_cfgs <const> = bcn.native(".config", "starlink")
+		if sl_cfgs ~= nil then
+			start_starlinks(sl_cfgs)
 		end
 		if not stopped then
 			ready = true

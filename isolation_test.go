@@ -104,7 +104,7 @@ func TestProviderFailuresStayIsolatedAndRetry(t *testing.T) {
 				providers = "[[agents.harness]]\nkind=\"broken-rt\"\n"
 				plugins = append(plugins, flakyHarness("broken-rt", 1<<62, &attempts, newTestHarness()))
 			case "failing_starlink":
-				prefix = "[starlink]\nkind=\"broken-sl\"\n"
+				prefix = "[[starlink]]\nkind=\"broken-sl\"\n"
 				plugins = append(plugins, &GoPlugin{Name: "broken-sl", Kind: KindStarlink, Revision: "1", New: func(context.Context, Instance, Peer) (Handler, error) {
 					return &funcHandler{fn: func(_ context.Context, cmd string, _ []any) ([]any, error) {
 						if cmd == "start" {

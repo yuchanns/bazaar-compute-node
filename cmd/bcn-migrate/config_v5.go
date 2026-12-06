@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"strings"
 
@@ -78,12 +79,13 @@ func v5ToV6(m *configMigration, data []byte) ([]byte, error) {
 			case "logging":
 				out.Logging = entry.Config
 			case "starlink":
-				out.Starlink = entry.Config
+				if len(entry.Config) > 0 {
+					cfg := maps.Clone(entry.Config)
+					cfg["kind"] = "starlink-legacy"
+					out.Starlink = append(out.Starlink, cfg)
+				}
 			}
 		}
-	}
-	if len(out.Starlink) > 0 {
-		out.Starlink["kind"] = "starlink"
 	}
 	if size, ok := out.Logging["max_size"].(string); ok {
 		n, err := humanize.ParseBytes(strings.TrimSpace(size))

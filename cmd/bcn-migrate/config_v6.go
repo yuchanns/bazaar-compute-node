@@ -6,7 +6,7 @@ type configV6 struct {
 	Lang     string         `toml:"lang,omitempty"`
 	Agents   []agentV6      `toml:"agents,omitempty"`
 	Logging  map[string]any `toml:"logging,omitempty"`
-	Starlink map[string]any `toml:"starlink,omitempty"`
+	Starlink []provider     `toml:"starlink,omitempty"`
 }
 
 type agentV6 struct {
