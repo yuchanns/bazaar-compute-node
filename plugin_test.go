@@ -50,6 +50,10 @@ bcn.start({
 		local ok, err = pcall(require, name)
 		return ok, tostring(err)
 	end,
+	grow = function(bytes)
+		local ok, err = pcall(string.rep, "x", bytes)
+		return ok, tostring(err)
+	end,
 })
 `
 
@@ -104,7 +108,10 @@ func pluginNode(t *testing.T, plugins ...Plugin) *Node {
 	t.Cleanup(func() { cancel(); _ = node.Close() })
 	go func() { _ = node.Run(ctx) }()
 	waitFor(t, func() bool { _, err := nodeCall(t, node, ".plugins", "stop", "none"); return err == nil })
-	waitFor(t, func() bool { res, err := nodeCall(t, node, ".bcn", "ping"); return err == nil && len(res) == 1 && res[0] == "pong" })
+	waitFor(t, func() bool {
+		res, err := nodeCall(t, node, ".bcn", "ping")
+		return err == nil && len(res) == 1 && res[0] == "pong"
+	})
 	return node
 }
 
@@ -140,6 +147,31 @@ func TestLuaPluginRunsInSandbox(t *testing.T) {
 	}
 	if res, err := nodeCall(t, node, address, "helper"); err != nil || res[0] != "hello agent-1" || res[1] != "/work/agent-1" {
 		t.Fatalf("helper = %v %v", res, err)
+	}
+}
+
+func TestLuaPluginMemoryIsCapped(t *testing.T) {
+	node := pluginNode(t, luaPackage("echo", "1"))
+	address := startInstance(t, node, "agent-1/channel:0", "echo")
+	var res []any
+	waitFor(t, func() bool {
+		var err error
+		res, err = nodeCall(t, node, address, "grow", int64(128<<20))
+		return err == nil
+	})
+	if res[0] != false || !strings.Contains(res[1].(string), "not enough memory") {
+		t.Fatalf("grow = %v", res)
+	}
+	if res, err := nodeCall(t, node, address, "echo", "alive"); err != nil || res[0] != "alive" {
+		t.Fatalf("echo after the cap = %v %v", res, err)
+	}
+
+	greedy := &LuaPlugin{Manifest: Manifest{Name: "greedy", Version: "1.0.0", Kind: KindChannel, Main: "main.lua"},
+		Files: fstest.MapFS{"main.lua": {Data: []byte(`local big = string.rep("x", 128 << 20)`)}}, Revision: "1"}
+	node = pluginNode(t, greedy)
+	res, err := nodeCall(t, node, ".plugins", "start", "a/greedy", "greedy", "agent-1", "/work")
+	if err != nil || res[0] != "error" {
+		t.Fatalf("start greedy = %v %v", res, err)
 	}
 }
 

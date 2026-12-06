@@ -17,6 +17,9 @@ import (
 // the plugin's own code never reaches it.
 const SandboxModule = "bcn.sandbox"
 
+// memoryLimit caps the memory a plugin instance's Lua VM may hold.
+const memoryLimit = 64 << 20
+
 func sandbox(s *moelua.State, _ []moelua.Value, modules map[string]moelua.GoFunc) ([]moelua.Value, error) {
 	names := make(map[string]any, len(modules))
 	for name := range modules {
@@ -61,13 +64,15 @@ func lookup(s *moelua.State, args []moelua.Value) (*instance, error) {
 	return i, err
 }
 
-// spec(id) describes the instance and the package file it runs, and registers its
-// service address before plugin code executes so startup callbacks can use .io.
+// spec(id) describes the instance and the package file it runs; before plugin code
+// executes it caps the VM's memory and registers the service address so startup
+// callbacks can use .io.
 func spec(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	i, reg, actor, err := lookupActor(s, args)
 	if err != nil {
 		return moelua.Nil(), err
 	}
+	s.SetMemoryLimit(memoryLimit)
 	h := actor.Handle()
 	i.handle.Store(h)
 	reg.handles.Store(h, i)
