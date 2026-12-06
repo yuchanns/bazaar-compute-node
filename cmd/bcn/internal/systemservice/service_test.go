@@ -64,10 +64,11 @@ func TestRenderPlatformArtifacts(t *testing.T) {
 		t.Fatalf("unexpected launchd wrapper: err=%v\n%s", err, wrapper)
 	}
 	plistBytes, err := RenderLaunchdPlist(posix, "/tmp/bcn-test/LaunchAgents/bcn-run.sh")
+	plistText := strings.ReplaceAll(string(plistBytes), "\r\n", "\n")
 	wantLaunchdHome := "<key>BCN_HOME</key>\n        <string>" + xmlEscape(posix.HomeDir) + "</string>"
 	if err != nil || !containsManagedMarker(plistBytes) ||
-		!bytes.Contains(plistBytes, []byte("<key>BCN_SYSTEM_SERVICE</key>")) ||
-		!bytes.Contains(plistBytes, []byte(wantLaunchdHome)) {
+		!strings.Contains(plistText, "<key>BCN_SYSTEM_SERVICE</key>") ||
+		!strings.Contains(plistText, wantLaunchdHome) {
 		t.Fatalf("unexpected launchd plist: err=%v\n%s", err, string(plistBytes))
 	}
 	if dir, ok := parsePlistWorkingDirectory(plistBytes); !ok || dir != posix.DataDir {
