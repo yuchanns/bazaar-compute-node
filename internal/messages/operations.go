@@ -205,7 +205,7 @@ func (s *Store) ReadUnreadSummary(thread *actor.Thread, limit int64) (UnreadSumm
 	return UnreadSummary{total, msgs}, err
 }
 
-// ReadHistory reads a conversation's messages around an optional anchor message;
+// ReadHistory reads a conversation's latest messages, or those around an optional anchor message;
 // conversations outside the requested review state are rejected unless review is empty.
 func (s *Store) ReadHistory(rawTarget, around string, limit int64, review string) (ReadResult, error) {
 	target, err := s.ResolveTarget(rawTarget)
@@ -217,7 +217,7 @@ func (s *Store) ReadHistory(rawTarget, around string, limit int64, review string
 	}
 	thread := actor.Thread(target.Thread.ID)
 	f := filter{thread: &thread, target: target.CanonicalTarget(), deliveryStates: historyStates}
-	msgs, err := s.ListMessages(f, listOptions{around: around, limit: limit})
+	msgs, err := s.ListMessages(f, listOptions{around: around, latest: true, limit: limit})
 	if err != nil {
 		return ReadResult{}, err
 	}
