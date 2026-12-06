@@ -183,6 +183,27 @@ bcn.start({
 		local after, reason = ws:receive()
 		return reply, after, reason
 	end,
+	tcp = function(address)
+		local tcp = require "bcn.tcp"
+		local conn <close> = tcp.connect(address, { timeout_ms = 2000 })
+		conn:write("he")
+		conn:write("llo\n")
+		local head = conn:read_exact(3)
+		local tail = conn:read_exact(6)
+		local rest, reason = conn:read()
+		local after, after_reason = conn:read()
+		return head, tail, rest, reason, after, after_reason
+	end,
+	tcp_denied = function(address)
+		local tcp = require "bcn.tcp"
+		local ok, err = pcall(tcp.connect, address)
+		return ok, type(err) == "table" and err.code or tostring(err)
+	end,
+	tcp_hold = function(address)
+		local tcp = require "bcn.tcp"
+		tcp.connect(address)
+		bcn.fork(function() bcn.exit() end)
+	end,
 	hold = function(url, beat)
 		local websocket = require "bcn.websocket"
 		websocket.connect(url)
@@ -592,6 +613,61 @@ func TestWebSocketMessages(t *testing.T) {
 	res := ioCall(t, node, address, "socket", "ws"+strings.TrimPrefix(server.URL, "http"))
 	if res[0] != "re:ping" || res[1] != nil || res[2] == nil {
 		t.Fatalf("socket = %v", res)
+	}
+}
+
+// echoTCP answers each connection with "re:" and what it read up to a newline,
+// then closes; done receives what was read before the peer closed.
+func echoTCP(t *testing.T) (string, <-chan string) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	done := make(chan string, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		line, err := bufio.NewReader(conn).ReadString('\n')
+		if err != nil {
+			done <- line
+			return
+		}
+		io.WriteString(conn, "re:"+line)
+		done <- line
+	}()
+	return ln.Addr().String(), done
+}
+
+func TestTCPConnection(t *testing.T) {
+	address, _ := echoTCP(t)
+	node, plugin, _ := ioNode(t, nil)
+	res := ioCall(t, node, plugin, "tcp", address)
+	if res[0] != "re:" || res[1] != "hello\n" || res[2] != nil || res[3] != "eof" || res[4] != nil || res[5] != "eof" {
+		t.Fatalf("tcp = %q", res)
+	}
+}
+
+func TestTCPRefusedByGrant(t *testing.T) {
+	address, _ := echoTCP(t)
+	node, plugin, _ := ioNode(t, map[string]string{"dial": "127.0.0.1"})
+	if res := ioCall(t, node, plugin, "tcp_denied", address); res[0] != false || res[1] != "grant_denied" {
+		t.Fatalf("tcp_denied = %v", res)
+	}
+}
+
+func TestTCPClosesWhenInstanceExits(t *testing.T) {
+	address, done := echoTCP(t)
+	node, plugin, _ := ioNode(t, nil)
+	ioCall(t, node, plugin, "tcp_hold", address)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the connection stayed open after its instance exited")
 	}
 }
 

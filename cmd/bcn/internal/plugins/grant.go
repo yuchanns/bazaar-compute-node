@@ -33,7 +33,7 @@ func (g grant) Module(name string) error {
 		ok = true // pure value codec; no host I/O
 	case "bcn.process":
 		ok = len(g.approved.Exec) > 0
-	case "bcn.http", "bcn.websocket":
+	case "bcn.http", "bcn.websocket", "bcn.tcp":
 		ok = len(g.approved.Network) > 0 || len(g.approved.PrivateHosts) > 0
 	case "bcn.fs":
 		// Harnesses may require bcn.fs to read their own agent workspace; every read

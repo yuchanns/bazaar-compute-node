@@ -167,6 +167,22 @@ decimal strings. Absent fields are omitted; unknown wire fields are accepted.
 Invalid wire data, missing required fields, unknown encode fields and out-of-range
 integers raise errors. Encoding is deterministic and uses the protobuf library’s default recursion limit.
 
+## TCP
+
+```lua
+local tcp = require "bcn.tcp"
+local conn <close> = tcp.connect("example.com:80", { timeout_ms = 10000 })
+conn:write(bytes [, timeout_ms])
+local chunk, reason = conn:read() -- whatever arrived next; nil, "eof" | "closed" | error at the end
+local frame, reason = conn:read_exact(16) -- exactly 16 bytes, or nil and the reason
+conn:close()
+```
+
+Plain TCP only. `bcn.tcp` needs the same `network`/`private_hosts` approval as
+`bcn.http`, and every resolved address is checked against it. One coroutine may
+read while others write; writes are serialized. `timeout_ms` on `connect` bounds
+resolving and connecting. Connections close when the instance exits.
+
 ## Attachments
 
 ```lua

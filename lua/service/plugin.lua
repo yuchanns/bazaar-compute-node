@@ -125,6 +125,7 @@ local hosts = {
 	["bcn.process"] = true,
 	["bcn.http"] = true,
 	["bcn.websocket"] = true,
+	["bcn.tcp"] = true,
 	["bcn.fs"] = true,
 	["bcn.attachments"] = true,
 }
