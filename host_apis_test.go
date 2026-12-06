@@ -703,7 +703,7 @@ bcn.start({
 		grant: starlinkGrant{readRoot: wsRoot},
 	}
 
-	cfg := "[starlink]\nkind = \"sl-fs\"\ndir = " + jsonString(agentWS) + "\nurl = " + jsonString(srv.URL) + "\n"
+	cfg := "[[starlink]]\nkind = \"sl-fs\"\ndir = " + jsonString(agentWS) + "\nurl = " + jsonString(srv.URL) + "\n"
 	node, err := New(
 		WithHome(home),
 		WithConfigSource(&memory{data: []byte(cfg)}),

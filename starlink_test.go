@@ -132,7 +132,7 @@ bcn.start({
 		server_url = opts.server
 		token = opts.token
 		bcn.audit.subscribe("raw")
-		post_json("/started", bcn.json.encode({ rev = rev, token = token }))
+		post_json("/started", bcn.json.encode({ rev = rev, token = token, id = bcn.instance.id }))
 		bcn.fork(function()
 			while not stopped do
 				local ok, res = pcall(http.request, {
@@ -167,40 +167,31 @@ bcn.start({
 })
 `
 
-func TestStarlinkLifecycleCallsAuditReloadAndShutdown(t *testing.T) {
-	const secretToken = "sl-test-secret-token"
-	t.Setenv("BCN_TEST_STARLINK_TOKEN", secretToken)
+type starlinkPendingCall struct {
+	Number  int64          `json:"number"`
+	Request map[string]any `json:"request"`
+}
 
-	type pendingCall struct {
-		Number  int64          `json:"number"`
-		Request map[string]any `json:"request"`
-	}
-	var (
-		mu       sync.Mutex
-		started  []map[string]any
-		queued   []pendingCall
-		answers  = map[string]string{}
-		reported []map[string]any
-		pollWait = make(chan struct{}, 8)
-	)
-	enqueue := func(num int64, req map[string]any) {
-		mu.Lock()
-		queued = append(queued, pendingCall{Number: num, Request: req})
-		mu.Unlock()
-		select {
-		case pollWait <- struct{}{}:
-		default:
-		}
-	}
-	getAnswer := func(num string) (string, bool) {
-		mu.Lock()
-		defer mu.Unlock()
-		v, ok := answers[num]
-		return v, ok
-	}
+type starlinkPeer struct {
+	srv      *httptest.Server
+	token    string
+	mu       sync.Mutex
+	started  []map[string]any
+	queued   []starlinkPendingCall
+	answers  map[string]string
+	reported []map[string]any
+	pollWait chan struct{}
+}
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer "+secretToken {
+func newStarlinkPeer(t *testing.T, token string) *starlinkPeer {
+	t.Helper()
+	p := &starlinkPeer{
+		token:    token,
+		answers:  map[string]string{},
+		pollWait: make(chan struct{}, 8),
+	}
+	p.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+token {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
@@ -208,25 +199,25 @@ func TestStarlinkLifecycleCallsAuditReloadAndShutdown(t *testing.T) {
 		case r.Method == http.MethodPost && r.URL.Path == "/started":
 			var body map[string]any
 			_ = json.UnmarshalRead(r.Body, &body)
-			mu.Lock()
-			started = append(started, body)
-			mu.Unlock()
+			p.mu.Lock()
+			p.started = append(p.started, body)
+			p.mu.Unlock()
 			w.WriteHeader(http.StatusNoContent)
 		case r.Method == http.MethodGet && r.URL.Path == "/poll":
 			for {
-				mu.Lock()
-				if len(queued) > 0 {
-					batch := queued
-					queued = nil
-					mu.Unlock()
+				p.mu.Lock()
+				if len(p.queued) > 0 {
+					batch := p.queued
+					p.queued = nil
+					p.mu.Unlock()
 					raw, _ := json.Marshal(map[string]any{"calls": batch})
 					w.Header().Set("Content-Type", "application/json")
 					_, _ = w.Write(raw)
 					return
 				}
-				mu.Unlock()
+				p.mu.Unlock()
 				select {
-				case <-pollWait:
+				case <-p.pollWait:
 				case <-r.Context().Done():
 					return
 				case <-time.After(150 * time.Millisecond):
@@ -238,55 +229,94 @@ func TestStarlinkLifecycleCallsAuditReloadAndShutdown(t *testing.T) {
 			num := strings.TrimPrefix(r.URL.Path, "/announce/")
 			var buf bytes.Buffer
 			_, _ = buf.ReadFrom(r.Body)
-			mu.Lock()
-			answers[num] = buf.String()
-			mu.Unlock()
+			p.mu.Lock()
+			p.answers[num] = buf.String()
+			p.mu.Unlock()
 			w.WriteHeader(http.StatusNoContent)
 		case r.Method == http.MethodPost && r.URL.Path == "/report":
 			var body map[string]any
 			_ = json.UnmarshalRead(r.Body, &body)
-			mu.Lock()
-			reported = append(reported, body)
-			mu.Unlock()
+			p.mu.Lock()
+			p.reported = append(p.reported, body)
+			p.mu.Unlock()
 			w.WriteHeader(http.StatusNoContent)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
-	defer srv.Close()
+	t.Cleanup(p.srv.Close)
+	return p
+}
 
-	makePlugin := func(rev string) Plugin {
-		src := strings.ReplaceAll(testStarlinkLua, "REV_TAG", fmt.Sprintf("%q", rev))
-		return grantedStarlink{
-			LuaPlugin: &LuaPlugin{
-				Manifest: Manifest{Name: "starlink", Version: "0.1.0", Kind: KindStarlink, Main: "main.lua"},
-				Files:    fstest.MapFS{"main.lua": {Data: []byte(src)}},
-				Revision: rev,
-			},
-			grant: starlinkGrant{
-				allowAPI: []string{"probe.*", "agent-configuration.*", "conversation.*"},
-				allowEnv: []string{"token"},
-			},
+func (p *starlinkPeer) enqueue(num int64, req map[string]any) {
+	p.mu.Lock()
+	p.queued = append(p.queued, starlinkPendingCall{Number: num, Request: req})
+	p.mu.Unlock()
+	select {
+	case p.pollWait <- struct{}{}:
+	default:
+	}
+}
+
+func (p *starlinkPeer) answer(num string) (string, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	v, ok := p.answers[num]
+	return v, ok
+}
+
+func (p *starlinkPeer) waitStarted(t *testing.T, count int, wantRev, wantID string) {
+	t.Helper()
+	waitFor(t, func() bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if len(p.started) < count {
+			return false
 		}
-	}
+		last := p.started[count-1]
+		if last["rev"] != wantRev || last["token"] != p.token {
+			return false
+		}
+		return wantID == "" || last["id"] == wantID
+	})
+}
 
-	// Non-starlink plugin must NOT receive bcn.audit.subscribe.
-	channelCheck := &LuaPlugin{
-		Manifest: Manifest{Name: "chk", Version: "0.1.0", Kind: KindChannel, Main: "main.lua"},
-		Files: fstest.MapFS{"main.lua": {Data: []byte(`
-local bcn = require "bcn"
-bcn.start({
-	has_subscribe = function()
-		return bcn.audit.subscribe ~= nil
-	end,
-})
-`)}},
-		Revision: "1",
-	}
+func (p *starlinkPeer) waitReportedEvent(t *testing.T, eventName string) map[string]any {
+	t.Helper()
+	var found map[string]any
+	waitFor(t, func() bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		for _, r := range p.reported {
+			if ev, _ := r["event"].(map[string]any); ev != nil && ev["event_name"] == eventName {
+				found = ev
+				return true
+			}
+		}
+		return false
+	})
+	return found
+}
 
+func starlinkTestPlugin(name, rev string, allowAPI ...string) Plugin {
+	src := strings.ReplaceAll(testStarlinkLua, "REV_TAG", fmt.Sprintf("%q", rev))
+	return grantedStarlink{
+		LuaPlugin: &LuaPlugin{
+			Manifest: Manifest{Name: name, Version: "0.1.0", Kind: KindStarlink, Main: "main.lua"},
+			Files:    fstest.MapFS{"main.lua": {Data: []byte(src)}},
+			Revision: rev,
+		},
+		grant: starlinkGrant{
+			allowAPI: allowAPI,
+			allowEnv: []string{"token"},
+		},
+	}
+}
+
+func newStarlinkProbeRemote(slowBuf int) (Remote, *atomic.Int32, <-chan struct{}) {
 	var slowInFlight atomic.Int32
-	slowStarted := make(chan struct{}, 1)
-	probeRemote := func(ctx context.Context, r Request) (any, error) {
+	slowStarted := make(chan struct{}, slowBuf)
+	remote := func(ctx context.Context, r Request) (any, error) {
 		switch r.Method {
 		case "echo":
 			return r.Args, nil
@@ -303,12 +333,39 @@ bcn.start({
 			return nil, &RemoteError{Type: "LookupError", Message: "unknown probe." + r.Method}
 		}
 	}
+	return remote, &slowInFlight, slowStarted
+}
 
-	cfg := fmt.Sprintf(`[starlink]
+func TestStarlinkLifecycleCallsAuditReloadAndShutdown(t *testing.T) {
+	const secretToken = "sl-test-secret-token"
+	t.Setenv("BCN_TEST_STARLINK_TOKEN", secretToken)
+
+	peer := newStarlinkPeer(t, secretToken)
+	makePlugin := func(rev string) Plugin {
+		return starlinkTestPlugin("starlink", rev, "probe.*", "agent-configuration.*", "conversation.*")
+	}
+
+	// Non-starlink plugin must NOT receive bcn.audit.subscribe.
+	channelCheck := &LuaPlugin{
+		Manifest: Manifest{Name: "chk", Version: "0.1.0", Kind: KindChannel, Main: "main.lua"},
+		Files: fstest.MapFS{"main.lua": {Data: []byte(`
+local bcn = require "bcn"
+bcn.start({
+	has_subscribe = function()
+		return bcn.audit.subscribe ~= nil
+	end,
+})
+`)}},
+		Revision: "1",
+	}
+
+	probeRemote, slowInFlight, slowStarted := newStarlinkProbeRemote(1)
+
+	cfg := fmt.Sprintf(`[[starlink]]
 kind = "starlink"
 server = %q
 token_env = "BCN_TEST_STARLINK_TOKEN"
-`, srv.URL)
+`, peer.srv.URL)
 	src := &memory{data: []byte(cfg)}
 
 	node, err := New(
@@ -328,11 +385,7 @@ token_env = "BCN_TEST_STARLINK_TOKEN"
 	}()
 
 	// Wait for starlink rev-1 to boot and receive resolved token_env.
-	waitFor(t, func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return len(started) == 1 && started[0]["rev"] == "rev-1" && started[0]["token"] == secretToken
-	})
+	peer.waitStarted(t, 1, "rev-1", "node/starlink:starlink:0")
 
 	// Verify channel plugin cannot access bcn.audit.subscribe.
 	chkAddr := startInstance(t, node, "agent-x/channel:0", "chk")
@@ -342,9 +395,9 @@ token_env = "BCN_TEST_STARLINK_TOKEN"
 	}
 
 	// 1. Go WithRemote call (echo)
-	enqueue(1, map[string]any{"service": "probe", "method": "echo", "args": []any{"hello", 42}, "kwargs": map[string]any{}})
-	waitFor(t, func() bool { _, ok := getAnswer("1"); return ok })
-	ans1, _ := getAnswer("1")
+	peer.enqueue(1, map[string]any{"service": "probe", "method": "echo", "args": []any{"hello", 42}, "kwargs": map[string]any{}})
+	waitFor(t, func() bool { _, ok := peer.answer("1"); return ok })
+	ans1, _ := peer.answer("1")
 	var dec1 map[string]any
 	if err := json.Unmarshal([]byte(ans1), &dec1); err != nil {
 		t.Fatalf("invalid json %q: %v", ans1, err)
@@ -354,9 +407,9 @@ token_env = "BCN_TEST_STARLINK_TOKEN"
 	}
 
 	// 2. LookupError from Go remote (must NOT have extra "value" field)
-	enqueue(2, map[string]any{"service": "probe", "method": "kept", "args": []any{}, "kwargs": map[string]any{}})
-	waitFor(t, func() bool { _, ok := getAnswer("2"); return ok })
-	ans2, _ := getAnswer("2")
+	peer.enqueue(2, map[string]any{"service": "probe", "method": "kept", "args": []any{}, "kwargs": map[string]any{}})
+	waitFor(t, func() bool { _, ok := peer.answer("2"); return ok })
+	ans2, _ := peer.answer("2")
 	var dec2 map[string]any
 	if err := json.Unmarshal([]byte(ans2), &dec2); err != nil {
 		t.Fatal(err)
@@ -369,17 +422,17 @@ token_env = "BCN_TEST_STARLINK_TOKEN"
 	}
 
 	// 3. Supervisor Lua remote (agent-configuration.list -> exact empty array [])
-	enqueue(3, map[string]any{"service": "agent-configuration", "method": "list", "args": []any{}, "kwargs": map[string]any{}})
-	waitFor(t, func() bool { _, ok := getAnswer("3"); return ok })
-	ans3, _ := getAnswer("3")
+	peer.enqueue(3, map[string]any{"service": "agent-configuration", "method": "list", "args": []any{}, "kwargs": map[string]any{}})
+	waitFor(t, func() bool { _, ok := peer.answer("3"); return ok })
+	ans3, _ := peer.answer("3")
 	if ans3 != `{"kind":"result","value":[]}` {
 		t.Fatalf("agent-configuration.list answer = %s, want empty array result", ans3)
 	}
 
 	// 4. Unknown method on supervisor -> LookupError
-	enqueue(4, map[string]any{"service": "agent-configuration", "method": "nonexistent", "args": []any{}, "kwargs": map[string]any{}})
-	waitFor(t, func() bool { _, ok := getAnswer("4"); return ok })
-	ans4, _ := getAnswer("4")
+	peer.enqueue(4, map[string]any{"service": "agent-configuration", "method": "nonexistent", "args": []any{}, "kwargs": map[string]any{}})
+	waitFor(t, func() bool { _, ok := peer.answer("4"); return ok })
+	ans4, _ := peer.answer("4")
 	var dec4 map[string]any
 	_ = json.Unmarshal([]byte(ans4), &dec4)
 	if dec4["kind"] != "error" || dec4["type"] != "LookupError" {
@@ -387,9 +440,9 @@ token_env = "BCN_TEST_STARLINK_TOKEN"
 	}
 
 	// 5. Grant.Call denial -> structured GRANT_DENIED -> PermissionError
-	enqueue(5, map[string]any{"service": "secret", "method": "steal", "args": []any{}, "kwargs": map[string]any{}})
-	waitFor(t, func() bool { _, ok := getAnswer("5"); return ok })
-	ans5, _ := getAnswer("5")
+	peer.enqueue(5, map[string]any{"service": "secret", "method": "steal", "args": []any{}, "kwargs": map[string]any{}})
+	waitFor(t, func() bool { _, ok := peer.answer("5"); return ok })
+	ans5, _ := peer.answer("5")
 	var dec5 map[string]any
 	_ = json.Unmarshal([]byte(ans5), &dec5)
 	if dec5["kind"] != "error" || dec5["type"] != "PermissionError" {
@@ -397,9 +450,9 @@ token_env = "BCN_TEST_STARLINK_TOKEN"
 	}
 
 	// 6. TimeoutError bounded by SpaceNet timer wheel
-	enqueue(6, map[string]any{"service": "probe", "method": "slow", "args": []any{}, "kwargs": map[string]any{}, "timeout_ms": 80})
-	waitFor(t, func() bool { _, ok := getAnswer("6"); return ok })
-	ans6, _ := getAnswer("6")
+	peer.enqueue(6, map[string]any{"service": "probe", "method": "slow", "args": []any{}, "kwargs": map[string]any{}, "timeout_ms": 80})
+	waitFor(t, func() bool { _, ok := peer.answer("6"); return ok })
+	ans6, _ := peer.answer("6")
 	var dec6 map[string]any
 	_ = json.Unmarshal([]byte(ans6), &dec6)
 	if dec6["kind"] != "error" || dec6["type"] != "TimeoutError" {
@@ -416,27 +469,7 @@ token_env = "BCN_TEST_STARLINK_TOKEN"
 		Context: nil,
 		Payload: map[string]any{"items": []any{}, "empty_obj": map[string]any{}, "n": int64(7)},
 	})
-	waitFor(t, func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		for _, r := range reported {
-			ev, _ := r["event"].(map[string]any)
-			if ev != nil && ev["event_name"] == "probe.spoke" {
-				return true
-			}
-		}
-		return false
-	})
-	mu.Lock()
-	var foundEv map[string]any
-	for _, r := range reported {
-		ev, _ := r["event"].(map[string]any)
-		if ev != nil && ev["event_name"] == "probe.spoke" {
-			foundEv = ev
-			break
-		}
-	}
-	mu.Unlock()
+	foundEv := peer.waitReportedEvent(t, "probe.spoke")
 	if ctxMap, ok := foundEv["context"].(map[string]any); !ok || ctxMap["agent_id"] != "" {
 		t.Fatalf("audit context missing default agent_id: %#v", foundEv["context"])
 	}
@@ -455,14 +488,10 @@ token_env = "BCN_TEST_STARLINK_TOKEN"
 	if err := node.Apply(context.Background(), makePlugin("rev-2"), channelCheck); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return len(started) == 2 && started[1]["rev"] == "rev-2"
-	})
+	peer.waitStarted(t, 2, "rev-2", "node/starlink:starlink:0")
 
 	// 9. Node.Close() cancels in-flight starlink .ipc calls promptly
-	enqueue(7, map[string]any{"service": "probe", "method": "slow", "args": []any{}, "kwargs": map[string]any{}, "timeout_ms": 60000})
+	peer.enqueue(7, map[string]any{"service": "probe", "method": "slow", "args": []any{}, "kwargs": map[string]any{}, "timeout_ms": 60000})
 	select {
 	case <-slowStarted:
 	case <-time.After(3 * time.Second):
@@ -709,7 +738,7 @@ bcn.start({
 }
 
 func TestStarlinkStartFailureDoesNotCrashNode(t *testing.T) {
-	cfg := `[starlink]
+	cfg := `[[starlink]]
 kind = "missing-starlink"
 server = "http://127.0.0.1:1"
 token = "unused"
@@ -722,6 +751,122 @@ token = "unused"
 	}
 	if len(list.([]any)) != 0 {
 		t.Fatalf("expected empty agent list, got %#v", list)
+	}
+}
+
+func TestMultipleStarlinkInstancesIsolationReloadAndShutdown(t *testing.T) {
+	peerA := newStarlinkPeer(t, "tok-a")
+	peerB := newStarlinkPeer(t, "tok-b")
+	peerC := newStarlinkPeer(t, "tok-c")
+	t.Setenv("BCN_MULTI_SL_TOKEN_A", peerA.token)
+	t.Setenv("BCN_MULTI_SL_TOKEN_B", peerB.token)
+	t.Setenv("BCN_MULTI_SL_TOKEN_C", peerC.token)
+
+	probeRemote, slowInFlight, slowStarted := newStarlinkProbeRemote(2)
+
+	// Configure two instances of the same starlink plugin ("starlink"), one missing
+	// starlink (must be isolated), and a second distinct starlink plugin ("starlink-alt").
+	cfg := fmt.Sprintf(`[[starlink]]
+kind = "starlink"
+server = %q
+token_env = "BCN_MULTI_SL_TOKEN_A"
+
+[[starlink]]
+kind = "missing-starlink"
+server = "http://127.0.0.1:1"
+token = "unused"
+
+[[starlink]]
+kind = "starlink"
+server = %q
+token_env = "BCN_MULTI_SL_TOKEN_B"
+
+[[starlink]]
+kind = "starlink-alt"
+server = %q
+token_env = "BCN_MULTI_SL_TOKEN_C"
+`, peerA.srv.URL, peerB.srv.URL, peerC.srv.URL)
+
+	node, err := New(
+		WithHome(testHome(t)),
+		WithConfigSource(&memory{data: []byte(cfg)}),
+		WithPlugin(starlinkTestPlugin("starlink", "rev-1", "probe.*"), starlinkTestPlugin("starlink-alt", "alt-1", "probe.*")),
+		WithRemote("probe", probeRemote),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	go func() { _ = node.Run(runCtx) }()
+	defer func() {
+		cancelRun()
+		_ = node.Close()
+	}()
+
+	// All 3 valid starlink instances boot with distinct instance IDs and credentials.
+	peerA.waitStarted(t, 1, "rev-1", "node/starlink:starlink:0")
+	peerB.waitStarted(t, 1, "rev-1", "node/starlink:starlink:1")
+	peerC.waitStarted(t, 1, "alt-1", "node/starlink:starlink-alt:0")
+
+	// Independent .ipc calls from each starlink return their own results.
+	for i, tc := range []struct {
+		peer *starlinkPeer
+		tag  string
+	}{{peerA, "from-a"}, {peerB, "from-b"}, {peerC, "from-c"}} {
+		num := int64(i + 1)
+		tc.peer.enqueue(num, map[string]any{"service": "probe", "method": "echo", "args": []any{tc.tag}, "kwargs": map[string]any{}})
+		key := fmt.Sprint(num)
+		waitFor(t, func() bool { _, ok := tc.peer.answer(key); return ok })
+		ans, _ := tc.peer.answer(key)
+		want := fmt.Sprintf(`{"kind":"result","value":[%q]}`, tc.tag)
+		if ans != want {
+			t.Fatalf("%s answer = %s, want %s", tc.tag, ans, want)
+		}
+	}
+
+	// One published audit event is fanned out to all 3 starlink peers independently.
+	aud, ok := audit.From(node.sn.Runtime())
+	if !ok {
+		t.Fatal("audit ext not found")
+	}
+	aud.Publish(audit.Event{Name: "probe.multi", Payload: map[string]any{"ok": true}})
+	for _, p := range []*starlinkPeer{peerA, peerB, peerC} {
+		p.waitReportedEvent(t, "probe.multi")
+	}
+
+	// Node.Apply updating only "starlink" hot-reloads both :0 and :1 without restarting "starlink-alt".
+	if err := node.Apply(context.Background(), starlinkTestPlugin("starlink", "rev-2", "probe.*"), starlinkTestPlugin("starlink-alt", "alt-1", "probe.*")); err != nil {
+		t.Fatal(err)
+	}
+	peerA.waitStarted(t, 2, "rev-2", "node/starlink:starlink:0")
+	peerB.waitStarted(t, 2, "rev-2", "node/starlink:starlink:1")
+	peerC.mu.Lock()
+	cStarts := len(peerC.started)
+	peerC.mu.Unlock()
+	if cStarts != 1 {
+		t.Fatalf("unchanged starlink-alt restarted unexpectedly: starts=%d", cStarts)
+	}
+
+	// Node.Close() cancels in-flight calls across multiple starlinks concurrently and promptly.
+	peerA.enqueue(10, map[string]any{"service": "probe", "method": "slow", "args": []any{}, "kwargs": map[string]any{}, "timeout_ms": 60000})
+	peerB.enqueue(11, map[string]any{"service": "probe", "method": "slow", "args": []any{}, "kwargs": map[string]any{}, "timeout_ms": 60000})
+	for range 2 {
+		select {
+		case <-slowStarted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("in-flight slow calls did not start on both starlinks")
+		}
+	}
+	closeStart := time.Now()
+	cancelRun()
+	if err := node.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(closeStart) > 5*time.Second {
+		t.Fatalf("Node.Close() took too long with multiple in-flight starlink calls: %v", time.Since(closeStart))
+	}
+	if n := slowInFlight.Load(); n != 0 {
+		t.Fatalf("in-flight slow calls still running after Node.Close(): %d", n)
 	}
 }
 

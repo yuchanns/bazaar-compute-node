@@ -34,9 +34,9 @@ Bazaar Compute 在你自己的电脑上运行 AI 智能体，并将它们接入�
 
 ## Quick Start / 快速开始
 
-Download a prebuilt `bcn` binary from [GitHub Releases](https://github.com/yuchanns/bazaar-compute-node/releases) (`linux/amd64`, `darwin/arm64`, `windows/amd64`), or install with Go:
+Download a prebuilt `bcn` binary from [GitHub Releases](https://github.com/yuchanns/bazaar-compute-node/releases) (`linux/amd64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`), or install with Go:
 
-从 [GitHub Releases](https://github.com/yuchanns/bazaar-compute-node/releases) 下载预编译的 `bcn` 二进制文件（支持 `linux/amd64`、`darwin/arm64`、`windows/amd64`），或使用 Go 安装：
+从 [GitHub Releases](https://github.com/yuchanns/bazaar-compute-node/releases) 下载预编译的 `bcn` 二进制文件（支持 `linux/amd64`、`darwin/amd64`、`darwin/arm64`、`windows/amd64`），或使用 Go 安装：
 
 ```sh
 go install github.com/yuchanns/bazaar-compute-node/cmd/bcn@latest
