@@ -53,57 +53,25 @@ func resolveDataDir(home string) (string, error) {
 		}
 		home = userHome
 	}
-	expanded, err := expandTilde(home)
-	if err != nil {
-		return "", err
-	}
-	homeDir, err := cleanResolvedPath(expanded)
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(homeDir, ".bcn"), nil
-}
-
-func expandTilde(path string) (string, error) {
-	if path == "~" || strings.HasPrefix(path, "~/") || strings.HasPrefix(path, `~\`) {
-		home, err := os.UserHomeDir()
+	if home == "~" || strings.HasPrefix(home, "~/") || strings.HasPrefix(home, `~\`) {
+		userHome, err := os.UserHomeDir()
 		if err != nil {
 			return "", fmt.Errorf("cannot resolve user home directory: %w", err)
 		}
-		if path == "~" {
-			return home, nil
+		if home == "~" {
+			home = userHome
+		} else {
+			home = filepath.Join(userHome, home[2:])
 		}
-		return filepath.Join(home, path[2:]), nil
 	}
-	return path, nil
-}
-
-func cleanResolvedPath(path string) (string, error) {
-	abs, err := filepath.Abs(path)
+	abs, err := filepath.Abs(home)
 	if err != nil {
 		return "", err
 	}
 	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-		return resolved, nil
+		abs = resolved
 	}
-	var suffix []string
-	cur := abs
-	for {
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return abs, nil
-		}
-		suffix = append(suffix, filepath.Base(cur))
-		cur = parent
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
-			parts := make([]string, 0, 1+len(suffix))
-			parts = append(parts, resolved)
-			for i := len(suffix) - 1; i >= 0; i-- {
-				parts = append(parts, suffix[i])
-			}
-			return filepath.Join(parts...), nil
-		}
-	}
+	return filepath.Join(abs, ".bcn"), nil
 }
 
 func migrate(ctx context.Context, home string, out io.Writer) error {

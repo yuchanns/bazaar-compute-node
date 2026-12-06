@@ -7,6 +7,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"io"
+	"path"
 	"strings"
 	"text/template"
 	"unicode/utf16"
@@ -163,13 +164,25 @@ func renderTemplate(name string, data any) (string, error) {
 	return buf.String(), nil
 }
 
+func windowsParentDir(p string) string {
+	p = strings.TrimRight(p, `\`)
+	i := strings.LastIndexByte(p, '\\')
+	if i < 0 {
+		return p
+	}
+	if i == 2 && p[1] == ':' {
+		return p[:3]
+	}
+	return p[:i]
+}
+
 // RenderSystemdUnit renders the Linux systemd user unit for ctx.
 func RenderSystemdUnit(ctx Context) (string, error) {
 	exe, err := requireExecutable(ctx)
 	if err != nil {
 		return "", err
 	}
-	homeDir := ctx.homeDir()
+	homeDir := path.Dir(path.Clean(ctx.DataDir))
 	return renderTemplate("systemd.service", struct {
 		ManagedMarker   string
 		Executable      string
@@ -216,7 +229,7 @@ func RenderLaunchdPlist(ctx Context, wrapperPath string) ([]byte, error) {
 		ManagedMarker:   ManagedMarker,
 		WrapperPath:     wrapperPath,
 		DataDir:         ctx.DataDir,
-		HomeDir:         ctx.homeDir(),
+		HomeDir:         path.Dir(path.Clean(ctx.DataDir)),
 		EnvironmentFile: ctx.EnvFile,
 		Executable:      exe,
 		LogPath:         ctx.LogPath,
@@ -233,7 +246,7 @@ func RenderWindowsWrapper(ctx Context) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	homeDir := ctx.homeDir()
+	homeDir := windowsParentDir(ctx.DataDir)
 	args := windowsCommandLine([]string{"run", "--home", homeDir})
 	rendered, err := renderTemplate("windows.ps1", struct {
 		ManagedMarker     string

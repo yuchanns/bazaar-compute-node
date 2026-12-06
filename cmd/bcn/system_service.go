@@ -6,7 +6,7 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/systemservice"
 )
 
-func systemServiceCommand(n *node) *cobra.Command {
+func systemServiceCommand(home *string) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "system-service",
 		Short: "Manage the user-level host service for bcn.",
@@ -27,7 +27,7 @@ func systemServiceCommand(n *node) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
 			lines, err := systemservice.Install(c.Context(), systemservice.Options{
-				Home:    n.home,
+				Home:    *home,
 				EnvFile: envFile,
 				Force:   force,
 			})
@@ -51,35 +51,35 @@ func systemServiceCommand(n *node) *cobra.Command {
 			use:   "start",
 			short: "Start the registered host service through the native service manager.",
 			run: func(c *cobra.Command) ([]string, error) {
-				return systemservice.Start(c.Context(), systemservice.Options{Home: n.home})
+				return systemservice.Start(c.Context(), systemservice.Options{Home: *home})
 			},
 		},
 		{
 			use:   "stop",
 			short: "Stop the registered host service.",
 			run: func(c *cobra.Command) ([]string, error) {
-				return systemservice.Stop(c.Context(), systemservice.Options{Home: n.home})
+				return systemservice.Stop(c.Context(), systemservice.Options{Home: *home})
 			},
 		},
 		{
 			use:   "restart",
 			short: "Restart the registered host service.",
 			run: func(c *cobra.Command) ([]string, error) {
-				return systemservice.Restart(c.Context(), systemservice.Options{Home: n.home})
+				return systemservice.Restart(c.Context(), systemservice.Options{Home: *home})
 			},
 		},
 		{
 			use:   "uninstall",
 			short: "Remove the registered host service and its managed files.",
 			run: func(c *cobra.Command) ([]string, error) {
-				return systemservice.Uninstall(c.Context(), systemservice.Options{Home: n.home})
+				return systemservice.Uninstall(c.Context(), systemservice.Options{Home: *home})
 			},
 		},
 		{
 			use:   "status",
 			short: "Report host service registration and bcn health.",
 			run: func(c *cobra.Command) ([]string, error) {
-				return systemservice.Status(c.Context(), systemservice.Options{Home: n.home})
+				return systemservice.Status(c.Context(), systemservice.Options{Home: *home})
 			},
 		},
 	} {

@@ -35,21 +35,10 @@ const (
 // Context holds resolved paths used to render one user-level system service.
 type Context struct {
 	Executable string
-	HomeDir    string
 	DataDir    string
 	EnvFile    string
 	LogPath    string
 	User       string
-}
-
-func (c Context) homeDir() string {
-	if c.HomeDir != "" {
-		return c.HomeDir
-	}
-	if c.DataDir == "" {
-		return ""
-	}
-	return filepath.Dir(filepath.Clean(c.DataDir))
 }
 
 // NativeStatus describes the OS-level service registration and run state.
@@ -102,35 +91,29 @@ func DefaultEnvFile() (string, error) {
 	return cleanResolvedPath(filepath.Join(home, ".config", "bcn", name))
 }
 
-// ResolveDirs resolves the parent BCN home directory and its .bcn data directory
-// from home (or $BCN_HOME, or ~).
-func ResolveDirs(home string) (homeDir, dataDir string, err error) {
+// ResolveDataDir resolves the node data directory (<home>/.bcn) from home
+// (or $BCN_HOME, or ~).
+func ResolveDataDir(home string) (string, error) {
 	home = strings.TrimSpace(home)
 	if home == "" {
 		home = strings.TrimSpace(os.Getenv("BCN_HOME"))
 	}
 	if home == "" {
-		home, err = os.UserHomeDir()
+		userHome, err := os.UserHomeDir()
 		if err != nil {
-			return "", "", fmt.Errorf("cannot resolve user home directory: %w", err)
+			return "", fmt.Errorf("cannot resolve user home directory: %w", err)
 		}
+		home = userHome
 	}
 	expanded, err := expandTilde(home)
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
-	homeDir, err = cleanResolvedPath(expanded)
+	homeDir, err := cleanResolvedPath(expanded)
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
-	return homeDir, filepath.Join(homeDir, ".bcn"), nil
-}
-
-// ResolveDataDir resolves the node data directory (<home>/.bcn) from home
-// (or $BCN_HOME, or ~).
-func ResolveDataDir(home string) (string, error) {
-	_, dataDir, err := ResolveDirs(home)
-	return dataDir, err
+	return filepath.Join(homeDir, ".bcn"), nil
 }
 
 // ResolveServiceDataDir returns the data directory registered in an installed managed
@@ -245,15 +228,7 @@ func buildContext(ctx context.Context, opts Options, requireExe bool) (Context, 
 			return Context{}, err
 		}
 	}
-	var homeDir, dataDir string
-	if requireExe {
-		homeDir, dataDir, err = ResolveDirs(opts.Home)
-	} else {
-		dataDir, err = ResolveServiceDataDir(ctx, opts.Home, true)
-		if err == nil {
-			homeDir = filepath.Dir(filepath.Clean(dataDir))
-		}
-	}
+	dataDir, err := ResolveServiceDataDir(ctx, opts.Home, !requireExe)
 	if err != nil {
 		return Context{}, err
 	}
@@ -282,7 +257,6 @@ func buildContext(ctx context.Context, opts Options, requireExe bool) (Context, 
 	}
 	return Context{
 		Executable: executable,
-		HomeDir:    homeDir,
 		DataDir:    dataDir,
 		EnvFile:    envFile,
 		LogPath:    filepath.Join(dataDir, "system-service.log"),

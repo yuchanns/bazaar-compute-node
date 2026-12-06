@@ -11,7 +11,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/systemservice"
 	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/upgrade"
 	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
 )
@@ -47,14 +46,7 @@ func upgradeCommand(n *node) *cobra.Command {
 				Repo:              repo,
 				IncludePrerelease: includePrerelease,
 			}
-			var endpoint string
-			if !opts.checkOnly {
-				var err error
-				endpoint, err = resolveUpgradeEndpoint(cmd, n.home)
-				if err != nil {
-					return err
-				}
-			}
+			endpoint := resolveUpgradeEndpoint(cmd, n.home)
 			return executeUpgrade(cmd.Context(), cmd.OutOrStdout(), endpoint, mgr, opts)
 		},
 	}
@@ -67,18 +59,17 @@ func upgradeCommand(n *node) *cobra.Command {
 	return cmd
 }
 
-func resolveUpgradeEndpoint(cmd *cobra.Command, home string) (string, error) {
+func resolveUpgradeEndpoint(cmd *cobra.Command, home string) string {
 	if cmd == nil || !cmd.Flags().Changed("home") {
 		if ep := strings.TrimSpace(os.Getenv("BCN_ENDPOINT")); ep != "" &&
 			!strings.HasPrefix(ep, "http://") && !strings.HasPrefix(ep, "https://") {
-			return ep, nil
+			return ep
 		}
 	}
-	dataDir, err := systemservice.ResolveDataDir(home)
-	if err != nil {
-		return "", err
+	if home == "" {
+		return ""
 	}
-	return ipc.Endpoint(dataDir), nil
+	return ipc.Endpoint(home)
 }
 
 func executeUpgrade(ctx context.Context, out io.Writer, endpoint string, mgr *upgrade.Manager, opts upgradeOptions) error {

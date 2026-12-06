@@ -15,13 +15,11 @@ import (
 	"github.com/spf13/cobra"
 
 	bcn "github.com/yuchanns/bazaar-compute-node"
-	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/configfile"
 	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/logging"
-	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/plugins"
 	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/sqlite"
+	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/systemservice"
 	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/upgrade"
 	"github.com/yuchanns/bazaar-compute-node/contrib/protobuf"
-	"github.com/yuchanns/bazaar-compute-node/internal/config"
 )
 
 var version = "dev"
@@ -35,14 +33,36 @@ func main() {
 }
 
 func command(n *node) *cobra.Command {
+	var rawHome string
 	root := &cobra.Command{
 		Use:           "bcn",
 		Short:         "Bazaar Compute Node",
 		Version:       version,
 		SilenceUsage:  true,
 		SilenceErrors: true,
+		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
+			if n.home != "" && !cmd.Flags().Changed("home") {
+				return nil
+			}
+			for c := cmd; c != nil; c = c.Parent() {
+				if c.Name() == "system-service" {
+					return nil
+				}
+			}
+			if cmd.Name() == "upgrade" {
+				if checkOnly, _ := cmd.Flags().GetBool("check"); checkOnly {
+					return nil
+				}
+			}
+			dir, err := systemservice.ResolveDataDir(rawHome)
+			if err != nil {
+				return err
+			}
+			n.home = dir
+			return nil
+		},
 	}
-	root.PersistentFlags().StringVar(&n.home, "home", n.home, "BCN home directory; node data lives in <home>/.bcn ($BCN_HOME, default ~)")
+	root.PersistentFlags().StringVar(&rawHome, "home", "", "BCN home directory; node data lives in <home>/.bcn ($BCN_HOME, default ~)")
 	root.AddCommand(&cobra.Command{
 		Use:   "run",
 		Short: "Run the node in the foreground",
@@ -50,21 +70,16 @@ func command(n *node) *cobra.Command {
 			return run(cmd.Context(), n)
 		},
 	})
-	root.AddCommand(agentCommand(n), pluginCommand(n), systemServiceCommand(n), upgradeCommand(n))
+	root.AddCommand(agentCommand(n), pluginCommand(n), systemServiceCommand(&rawHome), upgradeCommand(n))
 	return root
 }
 
 func run(ctx context.Context, n *node) error {
 	upgrade.CleanupOldExecutable()
-	homeDir, dataDir, err := n.dirs()
-	if err != nil {
+	if err := os.MkdirAll(n.home, 0o700); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(dataDir, 0o700); err != nil {
-		return err
-	}
-	source := configfile.File{Path: filepath.Join(dataDir, "config.toml")}
-	pluginStore := plugins.Store{Dir: filepath.Join(dataDir, "plugins"), Home: homeDir}
+	source := n.source()
 	data, _, err := source.Load(ctx)
 	if err != nil {
 		return err
@@ -80,17 +95,17 @@ func run(ctx context.Context, n *node) error {
 		return err
 	}
 	defer closeLog()
-	store, err := sqlite.Open(ctx, filepath.Join(dataDir, "node.sqlite3"))
+	store, err := sqlite.Open(ctx, filepath.Join(n.home, "node.sqlite3"))
 	if err != nil {
 		return err
 	}
 	defer store.Close()
 	database := sqlite.Database{DB: store}
 	// no instance reads a package yet, so the ones no receipt names can go
-	if err := pluginStore.Prune(); err != nil {
+	if err := n.plugins().Prune(); err != nil {
 		return err
 	}
-	installed, err := pluginStore.Plugins()
+	installed, err := n.plugins().Plugins()
 	if err != nil {
 		return err
 	}
@@ -100,7 +115,7 @@ func run(ctx context.Context, n *node) error {
 	pluginsRemote := func(ctx context.Context, r bcn.Request) (any, error) {
 		switch r.Method {
 		case "apply":
-			installed, err := pluginStore.Plugins()
+			installed, err := n.plugins().Plugins()
 			if err != nil {
 				return nil, err
 			}
@@ -118,17 +133,13 @@ func run(ctx context.Context, n *node) error {
 				lang = s
 			}
 			if lang == "" {
-				raw, _, err := source.Load(ctx)
-				if err != nil {
-					return nil, err
-				}
-				cfg, err := config.Parse(raw)
+				cfg, _, err := n.load(ctx)
 				if err != nil {
 					return nil, err
 				}
 				lang = cfg.Lang
 			}
-			return pluginStore.Providers(lang)
+			return n.plugins().Providers(lang)
 		default:
 			return nil, &bcn.RemoteError{Type: "LookupError", Message: fmt.Sprintf("unknown plugins.%s", r.Method)}
 		}
@@ -170,7 +181,7 @@ func run(ctx context.Context, n *node) error {
 
 	opts := []bcn.Option{
 		bcn.WithLogger(logger),
-		bcn.WithHome(dataDir),
+		bcn.WithHome(n.home),
 		bcn.WithConfigSource(source),
 		bcn.WithDatabase(database, database),
 		bcn.WithPlugin(installed...),
