@@ -46,6 +46,8 @@ function channels.new(agent, db)
 		connections = {}, -- key → connection
 		retries = {}, -- key → retry state of a channel that could not connect
 		addresses = {}, -- instance address → connection
+		logins = {}, -- connection key → { id, key, address, ended } of its login
+		login_addresses = {}, -- login instance address → login
 		turns = {}, -- session_id → { turn_id → { thread_id → { key, target } } }
 		ingress = setmetatable({}, { __mode = "v" }), -- scoped thread_id → ingress queue
 		thread_scopes = {}, -- actor thread → { [scope_key] = canonical scope table or false }
@@ -129,6 +131,118 @@ end
 
 function Channels:sender_of(address)
 	return self.addresses[handle(address)]
+end
+
+-- owner_of is the connection, or the login, an instance address serves; both carry
+-- the connection key.
+function Channels:owner_of(address)
+	local h = handle(address)
+	return self.addresses[h] or self.login_addresses[h]
+end
+
+-- login_start runs the configured channel key in an instance of its own and asks it
+-- to begin a login, answering what it shows the user plus the login_id to wait on.
+function Channels:login_start(key, headless)
+	local entry = configured_entry(self.configured, key)
+	if entry == nil then
+		bcn.error("NOT_FOUND", "no channel " .. tostring(key))
+	end
+	if self.logins[key] ~= nil then
+		bcn.error("LOGIN_IN_PROGRESS", "channel " .. key .. " is already logging in")
+	end
+	-- the instance is named after the connection; each login gets an id of its own
+	local login = { id = bcn.random_token(16), key = key, instance = self.agent.id .. "/login:" .. key }
+	self.logins[key] = login
+	local ok, result = pcall(function()
+		login.address = bcn.native(".plugins", "start", login.instance, entry.kind, self.agent.id, self.agent.workspace, "channel", true)
+		self.login_addresses[handle(login.address)] = login
+		local options = bcn.native(".plugins", "options", login.instance, entry.options)
+		return bcn.call(login.address, "login_start", {
+			agent_id = self.agent.id, agent_name = self.agent.name, workspace = self.agent.workspace,
+			headless = headless == true,
+		}, options)
+	end)
+	if not ok then
+		self:end_login(login)
+		error(result, 0)
+	end
+	if type(result) ~= "table" then
+		self:end_login(login)
+		bcn.error("CHANNEL_ERROR", "channel " .. entry.kind .. " does not support login")
+	end
+	result.login_id = login.id
+	return result
+end
+
+function Channels:login_of(id)
+	for _, login in pairs(self.logins) do
+		if login.id == id and not login.ended then
+			return login
+		end
+	end
+	return nil
+end
+
+-- login_wait waits for the login to finish, then reconnects the channel so it picks
+-- up what the login stored.
+function Channels:login_wait(id)
+	local login = self:login_of(id)
+	if login == nil then
+		bcn.error("NOT_FOUND", "no login " .. tostring(id))
+	end
+	local ok, result = pcall(bcn.call, login.address, "login_wait")
+	self:end_login(login)
+	if not ok then
+		error(result, 0)
+	end
+	self:reconnect(login.key)
+	return result
+end
+
+function Channels:login_cancel(id)
+	local login = self:login_of(id)
+	if login ~= nil then
+		self:end_login(login)
+	end
+end
+
+-- end_login stops the login instance; the connection stays busy logging in until
+-- the instance has exited, so a new login cannot collide with it.
+function Channels:end_login(login)
+	if login.ended then
+		return
+	end
+	login.ended = true
+	if login.address ~= nil then
+		self.login_addresses[handle(login.address)] = nil
+	end
+	pcall(bcn.native, ".plugins", "stop", login.instance)
+	if self.logins[login.key] == login then
+		self.logins[login.key] = nil
+	end
+end
+
+-- reconnect connects key again now: at once when it is waiting to retry, after
+-- retiring it when it is connected.
+function Channels:reconnect(key)
+	local retry = self.retries[key]
+	if retry ~= nil then
+		if retry.connecting then
+			-- the attempt under way may have read the channel before the login finished
+			retry.want = configured_entry(self.configured, key) or false
+		else
+			if retry.timer ~= nil then retry.timer() end
+			retry.timer, retry.delay = nil, nil
+			bcn.fork(function() self:attempt(retry) end)
+		end
+		return
+	end
+	local connection = self.connections[key]
+	local entry = configured_entry(self.configured, key)
+	if connection ~= nil and entry ~= nil then
+		self:retire(connection)
+		bcn.fork(function() self:attempt({ entry = entry }) end)
+	end
 end
 
 function Channels:detach(connection, addr)
@@ -386,6 +500,13 @@ function Channels:stop()
 	end
 	for i = 1, #connecting do
 		pcall(bcn.native, ".plugins", "stop", self:instance(connecting[i]))
+	end
+	local logins = {}
+	for _, login in pairs(self.logins) do
+		logins[#logins + 1] = login
+	end
+	for _, login in ipairs(logins) do
+		self:end_login(login)
 	end
 end
 

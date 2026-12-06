@@ -444,6 +444,28 @@ local function agent_channel_configs(agent_id)
 	return entry.config.channel
 end
 
+-- channel_key resolves selector among an agent's configured channels: a key such as
+-- "telegram:0" as is, a kind when the agent has exactly one of it, or nothing when
+-- the agent has exactly one channel.
+local function channel_key(cfg, selector)
+	local keys, positions = {}, {}
+	for _, provider in ipairs(cfg.channel or {}) do
+		local position = positions[provider.kind] or 0
+		positions[provider.kind] = position + 1
+		local key = provider.kind .. ":" .. position
+		if selector == nil or selector == key or selector == provider.kind then
+			keys[#keys + 1] = key
+		end
+	end
+	if #keys == 0 then
+		bcn.error("NOT_FOUND", "no channel " .. tostring(selector or "") .. " on agent " .. cfg.id)
+	end
+	if #keys > 1 then
+		bcn.error("AMBIGUOUS_CHANNEL", "choose one of: " .. table.concat(keys, ", "))
+	end
+	return keys[1]
+end
+
 local function ensure_key_worker(channel_kind)
 	local worker = key_workers[channel_kind]
 	if worker ~= nil then
@@ -778,6 +800,45 @@ local remotes = {
 			fn = function(agent_id, thread_id, metadata)
 				require_db()
 				return bcn.db.conversation.reminders(validate_metadata(metadata), agent_id, thread_id)
+			end,
+		},
+	},
+	channel = {
+		login_start = {
+			params = { "agent", "channel", "headless" },
+			required = 1,
+			fn = function(selector, channel, headless)
+				if stopped then
+					bcn.error("NODE_STOPPING", "node is stopping")
+				end
+				local cfg = find_agent_config(selector)
+				if cfg == nil then
+					bcn.error("AGENT_NOT_FOUND", "Agent not found: " .. tostring(selector))
+				end
+				if channel == bcn.json.null then
+					channel = nil
+				end
+				local key = channel_key(cfg, channel)
+				local out = bcn.call(agent(cfg.id).address, "login_start", key, headless == true)
+				out.agent_id, out.channel = cfg.id, key
+				-- the image travels as text to the client
+				if out.qrcode_png ~= nil then
+					out.qrcode_png = bcn.base64.encode(out.qrcode_png, "standard")
+				end
+				return out
+			end,
+		},
+		login_wait = {
+			params = { "agent_id", "login_id" },
+			fn = function(id, login_id)
+				return bcn.call(agent(id).address, "login_wait", login_id)
+			end,
+		},
+		login_cancel = {
+			params = { "agent_id", "login_id" },
+			fn = function(id, login_id)
+				bcn.call(agent(id).address, "login_cancel", login_id)
+				return true
 			end,
 		},
 	},
