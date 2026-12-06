@@ -183,6 +183,19 @@ bcn.start({
 		local after, reason = ws:receive()
 		return reply, after, reason
 	end,
+	writer = function(kept, dropped)
+		local attachments = require "bcn.attachments"
+		local w = attachments.create { attachment_id = kept, name = "note.txt" }
+		w:write("first ")
+		w:write("second")
+		local saved = w:commit()
+		local ok, err = pcall(w.write, w, "late")
+		do
+			local d <close> = attachments.create { attachment_id = dropped, media_type = "image/png" }
+			d:write("discarded")
+		end
+		return saved.relative_path, saved.size_bytes, saved.name, saved.media_type, ok, type(err) == "table" and err.code or tostring(err)
+	end,
 	tcp = function(address)
 		local tcp = require "bcn.tcp"
 		local conn <close> = tcp.connect(address, { timeout_ms = 2000 })
@@ -641,6 +654,23 @@ func echoTCP(t *testing.T) (string, <-chan string) {
 		done <- line
 	}()
 	return ln.Addr().String(), done
+}
+
+func TestAttachmentWriter(t *testing.T) {
+	node, plugin, workspace := ioNode(t, nil)
+	kept, dropped := "0190a7a4-0000-7000-8000-000000000001", "0190a7a4-0000-7000-8000-000000000002"
+	res := ioCall(t, node, plugin, "writer", kept, dropped)
+	if res[0] != "attachments/"+kept+".txt" || res[1] != int64(12) || res[2] != "note.txt" || res[3] != "text/plain; charset=utf-8" || res[4] != false || res[5] != "not_found" {
+		t.Fatalf("writer = %q", res)
+	}
+	data, err := os.ReadFile(filepath.Join(workspace, "attachments", kept+".txt"))
+	if err != nil || string(data) != "first second" {
+		t.Fatalf("saved = %q %v", data, err)
+	}
+	entries, _ := os.ReadDir(filepath.Join(workspace, "attachments"))
+	if len(entries) != 1 {
+		t.Fatalf("attachments/ holds %d entries, want only the committed one", len(entries))
+	}
 }
 
 func TestTCPConnection(t *testing.T) {

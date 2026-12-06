@@ -213,6 +213,19 @@ decode provider encodings with `bcn.base64`. The default PKCS#7 block size is 16
 truncated ciphertext before publishing the file. The provider chooses the IV
 (WeCom uses the first 16 key bytes).
 
+When the channel has to fetch or decode the bytes itself, it writes the
+attachment piece by piece instead:
+
+```lua
+local w <close> = attachments.create{attachment_id=id, name="photo.jpg"}
+w:write(piece) -- as many times as needed
+local saved = w:commit() -- same table as download
+```
+
+`create` takes the same `name`, `media_type` and `kind` metadata as `download`.
+The pieces go to a temporary file that `commit` publishes; closing the writer
+first, or the instance exiting, discards it.
+
 ```lua
 local facts = attachments.inspect{path=path, max_bytes=limit}
 -- inside, relative_path (when inside), symlink, regular, too_large, size_bytes, sha256, md5, stamp

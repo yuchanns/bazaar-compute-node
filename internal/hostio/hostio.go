@@ -33,6 +33,7 @@ func Contrib() *contrib.Contrib {
 				procs:   map[int64]*proc{},
 				sockets: map[int64]*socket{},
 				streams: map[int64]*stream{},
+				writers: map[int64]*attachmentWriter{},
 				clients: map[uint32]*ownerClient{},
 			}
 		}),
@@ -52,6 +53,7 @@ type service struct {
 	procs     map[int64]*proc
 	sockets   map[int64]*socket
 	streams   map[int64]*stream
+	writers   map[int64]*attachmentWriter
 	clients   map[uint32]*ownerClient
 	cleanupWG sync.WaitGroup
 	next      int64
@@ -177,6 +179,9 @@ func init() {
 		"fs.watch":               (*service).watch,
 		"attachments.download":   (*service).download,
 		"attachments.upload":     (*service).upload,
+		"attachments.create":     (*service).createAttachment,
+		"attachments.write":      (*service).writeAttachment,
+		"attachments.commit":     (*service).commitAttachment,
 		"attachments.inspect":    (*service).inspect,
 	}
 }

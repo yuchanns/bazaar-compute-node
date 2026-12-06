@@ -34,4 +34,39 @@ function attachments.read_chunk(opts)
 	return io.call("attachments.read_chunk", opts)
 end
 
+local Writer = {}
+Writer.__index = Writer
+
+-- attachments.create{attachment_id, name, media_type, kind} starts an inbound
+-- attachment the channel writes itself; commit() saves it like download and returns
+-- the same table, and closing it uncommitted discards what was written.
+function attachments.create(opts)
+	return setmetatable({ id = io.call("attachments.create", opts) }, Writer)
+end
+
+function Writer:write(data)
+	io.call("attachments.write", self.id, data)
+end
+
+function Writer:commit()
+	self.done = true
+	return io.call("attachments.commit", self.id)
+end
+
+function Writer:close()
+	if not self.done then
+		self.done = true
+		io.call("close", self.id)
+	end
+end
+
+Writer.__close = Writer.close
+
+function Writer:__gc()
+	if not self.done then
+		self.done = true
+		io.send("close", self.id)
+	end
+end
+
 return attachments
