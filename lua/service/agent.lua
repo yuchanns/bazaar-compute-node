@@ -124,7 +124,7 @@ end
 
 -- own_connection is the channel connection that sent the command being handled.
 local function own_connection()
-	local connection = agent:sender_of(bcn.caller())
+	local connection = agent:owner_of(bcn.caller())
 	if connection == nil then
 		bcn.error("FORBIDDEN", "only this agent's channels keep values here")
 	end
@@ -320,6 +320,17 @@ bcn.start({
 			return nil
 		end
 		return { review = session.review, thread_id = thread_id and agent:local_id("bcn-session", thread_id) }
+	end,
+	-- login_* run a channel's login for the node: start answers what to show the
+	-- user and a login_id, wait blocks until the channel finished, cancel ends it
+	login_start = function(key, headless)
+		return agent:login_start(key, headless)
+	end,
+	login_wait = function(login_id)
+		return agent:login_wait(login_id)
+	end,
+	login_cancel = function(login_id)
+		agent:login_cancel(login_id)
 	end,
 	-- kv_* keep a channel's own values, scoped to the connection that asks
 	kv_get = function(name)

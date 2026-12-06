@@ -70,7 +70,7 @@ func command(n *node) *cobra.Command {
 			return run(cmd.Context(), n)
 		},
 	})
-	root.AddCommand(agentCommand(n), pluginCommand(n), systemServiceCommand(&rawHome), upgradeCommand(n))
+	root.AddCommand(agentCommand(n), channelCommand(n), pluginCommand(n), systemServiceCommand(&rawHome), upgradeCommand(n))
 	return root
 }
 

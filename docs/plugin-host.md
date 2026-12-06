@@ -181,6 +181,31 @@ the node database. They belong to the agent and the channel connection
 (`telegram:0`) the instance serves, so another agent or connection never sees
 them. Only channel instances have `bcn.kv`, and it needs the node database.
 
+## Channel login
+
+A channel that needs an interactive login, such as scanning a QR code, adds two
+commands. `bcn channel login AGENT [CHANNEL]` runs them in a separate instance of
+the agent's channel connection, so `bcn.kv` there is the connection's own:
+
+```lua
+bcn.start({
+	login_start = function(input, options)
+		-- input: agent_id, agent_name, workspace, headless
+		return { qrcode_png = png_bytes, url = link, message = text } -- each optional
+	end,
+	login_wait = function()
+		-- block until the user finished or the code expired; store what connect needs
+		bcn.kv.set("token", token)
+		return { identity = { id = bot_id, name = bot_name } }
+	end,
+	-- connect, prepare_send, ...
+})
+```
+
+`login_wait` decides how long a login may take. When it returns, the login instance
+stops and the connection reconnects at once, so `connect` reads what the login
+stored. Raising an error from either command fails the login.
+
 ## TCP
 
 ```lua

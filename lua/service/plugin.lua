@@ -10,7 +10,7 @@ local spec = sandbox.spec(id)
 
 local default_connection
 if spec.kind == "channel" then
-	default_connection = spec.id:match("/channel:(.+)$")
+	default_connection = spec.id:match("/channel:(.+)$") or spec.id:match("/login:(.+)$")
 elseif spec.kind == "harness" then
 	default_connection = spec.id:match("/harness:(.+)$")
 end
