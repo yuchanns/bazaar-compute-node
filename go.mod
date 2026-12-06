@@ -3,6 +3,7 @@ module github.com/yuchanns/bazaar-compute-node
 go 1.27.0
 
 require (
+	filippo.io/nistec v0.0.4
 	github.com/BurntSushi/toml v1.6.0
 	github.com/Microsoft/go-winio v0.6.4
 	github.com/andreburgaud/crypt2go v1.8.0

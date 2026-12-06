@@ -64,6 +64,35 @@ URL parsing returns `scheme`, `host`, `hostname`, `port`, decoded `path`,
 `bcn.hex.decode` raises a Lua error on invalid hex.
 `bcn.constant_time_equal(a, b)` is also exported.
 
+## Cryptography
+
+Every input and output is a raw byte string.
+
+```lua
+local c = bcn.crypto
+local digest = c.sha256(data) -- 32 bytes; c.md5(data) is 16
+local mac = c.hmac_sha256(key, data)
+local nonce = c.random_bytes(12)
+local ciphertext, tag = c.aes_gcm_seal(key, nonce, plaintext [, aad]) -- 16-byte tag
+local plaintext = c.aes_gcm_open(key, nonce, ciphertext, tag [, aad])
+local cbc = c.aes_cbc_encrypt(key, iv, data [, "pkcs7" | "none"])
+local plain = c.aes_cbc_decrypt(key, iv, cbc [, "pkcs7" | "none"])
+local ecb = c.aes_ecb_encrypt(key, data [, "pkcs7" | "none"])
+local plain = c.aes_ecb_decrypt(key, ecb [, "pkcs7" | "none"])
+local private, public = c.ecdh_generate("p256") -- or "p224"
+local shared = c.ecdh_shared("p256", private, peer_public)
+local ok = c.ecdsa_verify(public_key_pem, data, der_signature)
+local private_pem, public_pem = c.rsa_generate(2048)
+```
+
+AES keys are 16, 24 or 32 bytes and GCM nonces 12. Padding defaults to PKCS#7;
+`"none"` requires whole 16-byte blocks. ECDH public keys are uncompressed SEC 1
+points; the shared secret is the x coordinate at full field width, and a peer
+key off the curve raises an error. `ecdsa_verify` checks the signature over
+SHA-256 of `data` with a PEM SubjectPublicKeyInfo key. `rsa_generate` returns a
+PKCS #8 private key and a SubjectPublicKeyInfo public key, both PEM. Failed GCM
+authentication and malformed input raise Lua errors.
+
 ## Protobuf
 
 Protobuf lives in the separate `contrib/protobuf` Go module. The `bcn` command
