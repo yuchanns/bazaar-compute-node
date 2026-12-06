@@ -82,7 +82,7 @@ bcn.start({
 		local decoded = bcn.json.decode(bcn.json.encode({ name = "x", list = bcn.json.array({}) }))
 		return decoded.name, bcn.json.encode(decoded.list),
 			bcn.uuid.v5(bcn.uuid.url, "bcn:agent:message:x"), #bcn.uuid.v7(),
-			bcn.sha256("abc"), math.type(bcn.now())
+			bcn.hex.encode(bcn.crypto.sha256("abc")), math.type(bcn.now())
 	end,
 	json = function()
 		local encoded = bcn.json.encode({ b = 1, a = { 1, 2, bcn.json.null }, c = 1.5, d = {}, e = bcn.json.array() })

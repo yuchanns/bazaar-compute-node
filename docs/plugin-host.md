@@ -12,6 +12,8 @@ local token = bcn.random_token(18) -- 18 random bytes, 24 Base64URL characters
 local index = bcn.random_int(10) -- cryptographic random integer in [0, 10)
 local encoded = bcn.base64.encode(binary, "standard")
 local binary = bcn.base64.decode(encoded, "standard")
+local hex = bcn.hex.encode(bcn.crypto.sha256(data)) -- sha256 returns the 32 raw bytes
+local raw = bcn.hex.decode(hex)
 local escaped = bcn.url.quote("a/b + 中") -- percent encoding, including / and +
 local original = bcn.url.unquote(escaped) -- a literal + remains +
 local query = bcn.url.query_encode({key={"first", "second"}, token="value"})
@@ -59,6 +61,7 @@ input unchanged when `old == ""`); `bcn.text.splitlines` splits Unicode line bre
 MIME lookup returns an empty string for unknown types/extensions.
 URL parsing returns `scheme`, `host`, `hostname`, `port`, decoded `path`,
 `raw_query` and decoded `fragment`. Query encoding accepts strings or string lists.
+`bcn.hex.decode` raises a Lua error on invalid hex.
 `bcn.constant_time_equal(a, b)` is also exported.
 
 ## Protobuf

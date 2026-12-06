@@ -13,6 +13,7 @@ local bcn = {
 	json = core.json,
 	yaml = core.yaml,
 	base64 = core.base64,
+	hex = core.hex,
 	url = core.url,
 	mime = core.mime,
 	time = core.time,
@@ -24,7 +25,7 @@ local bcn = {
 		return spacenet.hpc() // 1000000
 	end,
 	monotonic_ns = spacenet.hpc,
-	sha256 = core.sha256,
+	crypto = core.crypto,
 	constant_time_equal = core.constant_time_equal,
 	random_token = core.random_token,
 	random_int = core.random_int,
