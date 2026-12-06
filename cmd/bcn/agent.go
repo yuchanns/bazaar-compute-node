@@ -16,26 +16,51 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/configfile"
+	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/systemservice"
 	"github.com/yuchanns/bazaar-compute-node/internal/config"
 	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
 )
 
 type node struct{ home string }
 
-func (n node) socket() string { return ipc.Endpoint(n.home) }
-func (n node) source() configfile.File {
-	return configfile.File{Path: filepath.Join(n.home, "config.toml")}
+func (n node) dirs() (homeDir, dataDir string, err error) {
+	return systemservice.ResolveDirs(n.home)
+}
+func (n node) dataDir() (string, error) {
+	return systemservice.ResolveDataDir(n.home)
+}
+func (n node) socket() (string, error) {
+	dir, err := n.dataDir()
+	if err != nil {
+		return "", err
+	}
+	return ipc.Endpoint(dir), nil
+}
+func (n node) source() (configfile.File, error) {
+	dir, err := n.dataDir()
+	if err != nil {
+		return configfile.File{}, err
+	}
+	return configfile.File{Path: filepath.Join(dir, "config.toml")}, nil
 }
 func (n node) remote(ctx context.Context, service, method string, args ...any) (any, error) {
 	return n.remoteReq(ctx, ipc.Request{Service: service, Method: method, Args: args})
 }
 
 func (n node) remoteReq(ctx context.Context, req ipc.Request) (any, error) {
-	return ipc.Call(ctx, n.socket(), req)
+	sock, err := n.socket()
+	if err != nil {
+		return nil, err
+	}
+	return ipc.Call(ctx, sock, req)
 }
 
 func (n node) load(ctx context.Context) (config.Config, string, error) {
-	data, revision, err := n.source().Load(ctx)
+	src, err := n.source()
+	if err != nil {
+		return config.Config{}, "", err
+	}
+	data, revision, err := src.Load(ctx)
 	if err != nil {
 		return config.Config{}, "", err
 	}
@@ -47,7 +72,11 @@ func (n node) load(ctx context.Context) (config.Config, string, error) {
 // committing without applying live. When expectedRevision is non-nil, the current source
 // revision must still match it before the change is applied.
 func (n node) local(ctx context.Context, expectedRevision *string, change func(config.Config) (config.Config, config.Agent, error)) (config.Agent, error) {
-	data, revision, err := n.source().Load(ctx)
+	src, err := n.source()
+	if err != nil {
+		return config.Agent{}, err
+	}
+	data, revision, err := src.Load(ctx)
 	if err != nil {
 		return config.Agent{}, err
 	}
@@ -66,7 +95,7 @@ func (n node) local(ctx context.Context, expectedRevision *string, change func(c
 	if err != nil {
 		return config.Agent{}, err
 	}
-	_, err = n.source().Save(ctx, encoded, revision)
+	_, err = src.Save(ctx, encoded, revision)
 	return agent, err
 }
 

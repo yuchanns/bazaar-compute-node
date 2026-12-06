@@ -19,7 +19,13 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
 )
 
-func (n node) plugins() plugins.Store { return plugins.Store{Dir: filepath.Join(n.home, "plugins")} }
+func (n node) plugins() (plugins.Store, error) {
+	homeDir, dataDir, err := n.dirs()
+	if err != nil {
+		return plugins.Store{}, err
+	}
+	return plugins.Store{Dir: filepath.Join(dataDir, "plugins"), Home: homeDir}, nil
+}
 
 // applyPlugins tells a running node to run what is installed now; a node that is not
 // running reads it when it starts.
@@ -79,8 +85,7 @@ func pluginCommand(n *node) *cobra.Command {
 		return slices.Contains([]string{"y", "yes"}, answer), nil
 	}
 	// install shows what pkg asks for beyond what is approved and installs it
-	install := func(c *cobra.Command, pkg *plugins.Package, source string) error {
-		store := n.plugins()
+	install := func(c *cobra.Command, store plugins.Store, pkg *plugins.Package, source string) error {
 		m := pkg.Manifest
 		asks := m.Permissions
 		current, err := store.Get(m.Name)
@@ -123,12 +128,12 @@ func pluginCommand(n *node) *cobra.Command {
 		errOut(c).println(fmt.Sprintf("Installed %s %s", r.Name, r.Version))
 		return n.applyPlugins(c.Context())
 	}
-	fetch := func(c *cobra.Command, target string) (*plugins.Package, string, error) {
+	fetch := func(c *cobra.Command, store plugins.Store, target string) (*plugins.Package, string, error) {
 		if strings.HasSuffix(target, ".zip") {
 			if f, err := os.Open(target); err == nil {
 				defer f.Close()
 				// every local package is one source: the operator's own
-				pkg, err := n.plugins().Stage(f)
+				pkg, err := store.Stage(f)
 				return pkg, "local", err
 			}
 		}
@@ -140,7 +145,7 @@ func pluginCommand(n *node) *cobra.Command {
 		if err != nil {
 			return nil, "", err
 		}
-		pkg, err := github.Download(c.Context(), release, n.plugins())
+		pkg, err := github.Download(c.Context(), release, store)
 		return pkg, "github.com/" + repo, err
 	}
 
@@ -149,11 +154,15 @@ func pluginCommand(n *node) *cobra.Command {
 		Short: "Install a plugin from a GitHub repository or a plugin.zip",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
-			pkg, source, err := fetch(c, args[0])
+			store, err := n.plugins()
 			if err != nil {
 				return err
 			}
-			return install(c, pkg, source)
+			pkg, source, err := fetch(c, store, args[0])
+			if err != nil {
+				return err
+			}
+			return install(c, store, pkg, source)
 		},
 	}
 	installCmd.Flags().StringVar(&version, "version", "", "Install this release instead of the latest")
@@ -165,7 +174,11 @@ func pluginCommand(n *node) *cobra.Command {
 		Use:   "update [NAME...]",
 		Short: "Upgrade plugins installed from GitHub to their latest release",
 		RunE: func(c *cobra.Command, args []string) error {
-			installed, err := n.plugins().List()
+			store, err := n.plugins()
+			if err != nil {
+				return err
+			}
+			installed, err := store.List()
 			if err != nil {
 				return err
 			}
@@ -187,11 +200,11 @@ func pluginCommand(n *node) *cobra.Command {
 				if semver.Compare("v"+release.Version(), "v"+p.Version) <= 0 {
 					continue
 				}
-				pkg, err := github.Download(c.Context(), release, n.plugins())
+				pkg, err := github.Download(c.Context(), release, store)
 				if err != nil {
 					return err
 				}
-				if err := install(c, pkg, p.Source); err != nil {
+				if err := install(c, store, pkg, p.Source); err != nil {
 					return err
 				}
 				updated = true
@@ -214,7 +227,11 @@ func pluginCommand(n *node) *cobra.Command {
 		Short: "Approve the upgrade a plugin waits with",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
-			r, err := n.plugins().Approve(args[0])
+			store, err := n.plugins()
+			if err != nil {
+				return err
+			}
+			r, err := store.Approve(args[0])
 			if err != nil {
 				return err
 			}
@@ -228,7 +245,11 @@ func pluginCommand(n *node) *cobra.Command {
 		Short: "Uninstall a plugin",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
-			if err := n.plugins().Remove(args[0]); err != nil {
+			store, err := n.plugins()
+			if err != nil {
+				return err
+			}
+			if err := store.Remove(args[0]); err != nil {
 				return err
 			}
 			errOut(c).println("Removed " + args[0])
@@ -240,7 +261,11 @@ func pluginCommand(n *node) *cobra.Command {
 		Use:   "list",
 		Short: "List installed plugins",
 		RunE: func(c *cobra.Command, _ []string) error {
-			installed, err := n.plugins().List()
+			store, err := n.plugins()
+			if err != nil {
+				return err
+			}
+			installed, err := store.List()
 			if err != nil {
 				return err
 			}
@@ -266,7 +291,11 @@ func pluginCommand(n *node) *cobra.Command {
 		Short: "Show a plugin's permissions and options",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
-			p, err := n.plugins().Get(args[0])
+			store, err := n.plugins()
+			if err != nil {
+				return err
+			}
+			p, err := store.Get(args[0])
 			if err != nil {
 				return err
 			}

@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/yuchanns/bazaar-compute-node/cmd/internal/configwrite"
@@ -24,19 +25,85 @@ func main() {
 }
 
 func command() *cobra.Command {
-	home := os.Getenv("BCN_HOME")
-	if home == "" {
-		if userHome, err := os.UserHomeDir(); err == nil {
-			home = filepath.Join(userHome, ".bcn")
-		}
-	}
+	var home string
 	cmd := &cobra.Command{
 		Use: "bcn-migrate", Short: "Upgrade legacy BCN configuration and SQLite data (stop the node first)",
 		Version: version, Args: cobra.NoArgs, SilenceUsage: true, SilenceErrors: true,
-		RunE: func(cmd *cobra.Command, _ []string) error { return migrate(cmd.Context(), home, cmd.OutOrStdout()) },
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			dataDir, err := resolveDataDir(home)
+			if err != nil {
+				return err
+			}
+			return migrate(cmd.Context(), dataDir, cmd.OutOrStdout())
+		},
 	}
-	cmd.Flags().StringVar(&home, "home", home, "node home directory ($BCN_HOME, default ~/.bcn)")
+	cmd.Flags().StringVar(&home, "home", "", "BCN home directory; node data lives in <home>/.bcn ($BCN_HOME, default ~)")
 	return cmd
+}
+
+func resolveDataDir(home string) (string, error) {
+	home = strings.TrimSpace(home)
+	if home == "" {
+		home = strings.TrimSpace(os.Getenv("BCN_HOME"))
+	}
+	if home == "" {
+		userHome, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("cannot resolve user home directory: %w", err)
+		}
+		home = userHome
+	}
+	expanded, err := expandTilde(home)
+	if err != nil {
+		return "", err
+	}
+	homeDir, err := cleanResolvedPath(expanded)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(homeDir, ".bcn"), nil
+}
+
+func expandTilde(path string) (string, error) {
+	if path == "~" || strings.HasPrefix(path, "~/") || strings.HasPrefix(path, `~\`) {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("cannot resolve user home directory: %w", err)
+		}
+		if path == "~" {
+			return home, nil
+		}
+		return filepath.Join(home, path[2:]), nil
+	}
+	return path, nil
+}
+
+func cleanResolvedPath(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved, nil
+	}
+	var suffix []string
+	cur := abs
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs, nil
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, 1+len(suffix))
+			parts = append(parts, resolved)
+			for i := len(suffix) - 1; i >= 0; i-- {
+				parts = append(parts, suffix[i])
+			}
+			return filepath.Join(parts...), nil
+		}
+	}
 }
 
 func migrate(ctx context.Context, home string, out io.Writer) error {

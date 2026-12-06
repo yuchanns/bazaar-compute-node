@@ -176,20 +176,24 @@ func TestSystemServiceCLIAndManagedRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(fgHome) })
+	fgDataDir, err := systemservice.ResolveDataDir(fgHome)
+	if err != nil {
+		t.Fatal(err)
+	}
 	fgCtx, cancelFG := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancelFG()
 	fgDone := make(chan error, 1)
 	go func() { fgDone <- run(fgCtx, &node{home: fgHome}) }()
-	if got := systemservice.WaitUntilReady(fgCtx, fgHome); got != "ready" {
+	if got := systemservice.WaitUntilReady(fgCtx, fgDataDir); got != "ready" {
 		cancelFG()
 		t.Fatalf("foreground health = %q, want ready (runErr=%v)", got, <-fgDone)
 	}
 	var re *ipc.RemoteError
-	if _, err := ipc.Call(fgCtx, ipc.Endpoint(fgHome), ipc.Request{Service: "system-service", Method: "status"}); !errors.As(err, &re) || re.Type != "LookupError" {
+	if _, err := ipc.Call(fgCtx, ipc.Endpoint(fgDataDir), ipc.Request{Service: "system-service", Method: "status"}); !errors.As(err, &re) || re.Type != "LookupError" {
 		cancelFG()
 		t.Fatalf("foreground system-service.status err = %v, want LookupError", err)
 	}
-	if err := requestSystemServiceRestart(fgCtx, ipc.Endpoint(fgHome)); !errors.As(err, &re) || re.Type != "LookupError" {
+	if err := requestSystemServiceRestart(fgCtx, ipc.Endpoint(fgDataDir)); !errors.As(err, &re) || re.Type != "LookupError" {
 		cancelFG()
 		t.Fatalf("foreground requestSystemServiceRestart err = %v, want LookupError", err)
 	}
@@ -197,7 +201,7 @@ func TestSystemServiceCLIAndManagedRestart(t *testing.T) {
 	fgTarget := makeTarget(t)
 	hitsBefore := apiHits.Load()
 	out.Reset()
-	if err := executeUpgrade(fgCtx, &out, ipc.Endpoint(fgHome), makeMgr(fgTarget), upgradeOptions{}); err == nil || !strings.Contains(err.Error(), "UPGRADE_UNSUPPORTED") {
+	if err := executeUpgrade(fgCtx, &out, ipc.Endpoint(fgDataDir), makeMgr(fgTarget), upgradeOptions{}); err == nil || !strings.Contains(err.Error(), "UPGRADE_UNSUPPORTED") {
 		cancelFG()
 		t.Fatalf("foreground executeUpgrade err = %v, want UPGRADE_UNSUPPORTED", err)
 	}
@@ -212,7 +216,7 @@ func TestSystemServiceCLIAndManagedRestart(t *testing.T) {
 
 	// Explicit --no-restart upgrades the binary on disk without touching the running foreground node.
 	out.Reset()
-	if err := executeUpgrade(fgCtx, &out, ipc.Endpoint(fgHome), makeMgr(fgTarget), upgradeOptions{noRestart: true}); err != nil {
+	if err := executeUpgrade(fgCtx, &out, ipc.Endpoint(fgDataDir), makeMgr(fgTarget), upgradeOptions{noRestart: true}); err != nil {
 		cancelFG()
 		t.Fatalf("foreground --no-restart err = %v", err)
 	}
@@ -220,7 +224,7 @@ func TestSystemServiceCLIAndManagedRestart(t *testing.T) {
 		cancelFG()
 		t.Fatalf("foreground --no-restart binary = %q err=%v", string(data), err)
 	}
-	if got := systemservice.Health(fgCtx, fgHome); got != "ready" {
+	if got := systemservice.Health(fgCtx, fgDataDir); got != "ready" {
 		cancelFG()
 		t.Fatalf("foreground health after --no-restart = %q, want ready", got)
 	}
@@ -254,10 +258,14 @@ func TestSystemServiceCLIAndManagedRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(svcHome) })
+	svcDataDir, err := systemservice.ResolveDataDir(svcHome)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if got := systemservice.Health(ctx, svcHome); got != "unreachable" {
+	if got := systemservice.Health(ctx, svcDataDir); got != "unreachable" {
 		t.Fatalf("health before start = %q, want unreachable", got)
 	}
 
@@ -266,18 +274,18 @@ func TestSystemServiceCLIAndManagedRestart(t *testing.T) {
 
 	waitCtx, cancelWait := context.WithTimeout(ctx, 15*time.Second)
 	defer cancelWait()
-	if got := systemservice.WaitUntilReady(waitCtx, svcHome); got != "ready" {
+	if got := systemservice.WaitUntilReady(waitCtx, svcDataDir); got != "ready" {
 		cancel()
 		t.Fatalf("health after start = %q, want ready (runErr=%v)", got, <-runErr)
 	}
 
-	if _, err := ipc.Call(ctx, ipc.Endpoint(svcHome), ipc.Request{Service: "system-service", Method: "nope"}); !errors.As(err, &re) || re.Type != "LookupError" {
+	if _, err := ipc.Call(ctx, ipc.Endpoint(svcDataDir), ipc.Request{Service: "system-service", Method: "nope"}); !errors.As(err, &re) || re.Type != "LookupError" {
 		cancel()
 		t.Fatalf("unknown method err = %v, want LookupError", err)
 	}
 	svcTarget := makeTarget(t)
 	out.Reset()
-	if err := executeUpgrade(ctx, &out, ipc.Endpoint(svcHome), makeMgr(svcTarget), upgradeOptions{}); err != nil {
+	if err := executeUpgrade(ctx, &out, ipc.Endpoint(svcDataDir), makeMgr(svcTarget), upgradeOptions{}); err != nil {
 		cancel()
 		t.Fatalf("managed executeUpgrade err = %v", err)
 	}

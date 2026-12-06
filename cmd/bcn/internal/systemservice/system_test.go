@@ -99,6 +99,7 @@ func TestInstalledCommandsDriveNativeService(t *testing.T) {
 	}
 
 	home := filepath.Join(root, "${T} %Q '夜班'")
+	dataDir := filepath.Join(home, ".bcn")
 	binaries := filepath.Join(root, "bin ${T} %Q")
 	if err := os.MkdirAll(home, 0o700); err != nil {
 		t.Fatal(err)
@@ -138,7 +139,7 @@ func TestInstalledCommandsDriveNativeService(t *testing.T) {
 			out, _ := cmd.CombinedOutput()
 			return string(out)
 		}
-		data, _ := os.ReadFile(filepath.Join(home, "system-service.log"))
+		data, _ := os.ReadFile(filepath.Join(dataDir, "system-service.log"))
 		return string(data)
 	}
 	run := func(args ...string) string {
@@ -176,7 +177,7 @@ func TestInstalledCommandsDriveNativeService(t *testing.T) {
 		agents := filepath.Join(u, "Library", "LaunchAgents")
 		managed = []string{filepath.Join(agents, LaunchdLabel+".plist"), filepath.Join(agents, "bcn-run.sh")}
 	case "windows":
-		managed = []string{filepath.Join(home, "bcn-system-service.xml"), filepath.Join(home, "bcn-system-service.ps1"), filepath.Join(home, "bcn-system-service.vbs")}
+		managed = []string{filepath.Join(dataDir, "bcn-system-service.xml"), filepath.Join(dataDir, "bcn-system-service.ps1"), filepath.Join(dataDir, "bcn-system-service.vbs")}
 	}
 
 	if out := run("system-service", "install"); !strings.Contains(out, "system service installed") {
@@ -225,7 +226,7 @@ func TestInstalledCommandsDriveNativeService(t *testing.T) {
 	}
 	callCtx, cancelCall := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelCall()
-	if _, err := ipc.Call(callCtx, ipc.Endpoint(home), ipc.Request{Service: "system-service", Method: "restart"}); err != nil {
+	if _, err := ipc.Call(callCtx, ipc.Endpoint(dataDir), ipc.Request{Service: "system-service", Method: "restart"}); err != nil {
 		t.Fatalf("IPC restart: %v\n%s", err, logs())
 	}
 	if !eventually(func() bool { pid, ok := findRunningNodePID(root); return ok && pid != beforeIPC }, 60*time.Second) ||

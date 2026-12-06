@@ -21,7 +21,12 @@ import (
 // and its packages named by their sha256: the running one, and an upgrade waiting for
 // approval. A package is written once and never changed, so an instance still
 // reading the one it started from is not disturbed by an upgrade.
-type Store struct{ Dir string }
+// Home is the parent BCN home directory used to expand $BCN_HOME in fs_read grants;
+// when empty, it is derived from Dir when Dir lives under <home>/.bcn/.
+type Store struct {
+	Dir  string
+	Home string
+}
 
 // Receipt is what was installed from where, and what was approved.
 type Receipt struct {
@@ -501,7 +506,12 @@ func (s Store) Plugins() ([]bcn.Plugin, error) {
 	if err != nil {
 		return nil, err
 	}
-	bcnHome := filepath.Dir(filepath.Clean(s.Dir))
+	bcnHome := s.Home
+	if bcnHome == "" {
+		if dataDir := filepath.Dir(filepath.Clean(s.Dir)); filepath.Base(dataDir) == ".bcn" {
+			bcnHome = filepath.Dir(dataDir)
+		}
+	}
 	out := make([]bcn.Plugin, len(installed))
 	for i, p := range installed {
 		m := p.Package.Manifest

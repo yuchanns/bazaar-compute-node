@@ -169,6 +169,7 @@ func RenderSystemdUnit(ctx Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	homeDir := ctx.homeDir()
 	return renderTemplate("systemd.service", struct {
 		ManagedMarker   string
 		Executable      string
@@ -179,9 +180,9 @@ func RenderSystemdUnit(ctx Context) (string, error) {
 	}{
 		ManagedMarker:   ManagedMarker,
 		Executable:      systemdQuote(exe, true),
-		HomeArg:         systemdQuote(ctx.DataDir, true),
+		HomeArg:         systemdQuote(homeDir, true),
 		DataDir:         systemdQuote(ctx.DataDir, false),
-		HomeEnvironment: systemdQuote("BCN_HOME="+ctx.DataDir, true),
+		HomeEnvironment: systemdQuote("BCN_HOME="+homeDir, true),
 		EnvironmentFile: systemdQuote(ctx.EnvFile, false),
 	})
 }
@@ -215,7 +216,7 @@ func RenderLaunchdPlist(ctx Context, wrapperPath string) ([]byte, error) {
 		ManagedMarker:   ManagedMarker,
 		WrapperPath:     wrapperPath,
 		DataDir:         ctx.DataDir,
-		HomeDir:         ctx.DataDir,
+		HomeDir:         ctx.homeDir(),
 		EnvironmentFile: ctx.EnvFile,
 		Executable:      exe,
 		LogPath:         ctx.LogPath,
@@ -232,7 +233,8 @@ func RenderWindowsWrapper(ctx Context) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	args := windowsCommandLine([]string{"run", "--home", ctx.DataDir})
+	homeDir := ctx.homeDir()
+	args := windowsCommandLine([]string{"run", "--home", homeDir})
 	rendered, err := renderTemplate("windows.ps1", struct {
 		ManagedMarker     string
 		Executable        string
@@ -244,7 +246,7 @@ func RenderWindowsWrapper(ctx Context) ([]byte, error) {
 		ManagedMarker:     ManagedMarker,
 		Executable:        powershellLiteral(exe),
 		Arguments:         powershellLiteral(args),
-		HomeDir:           powershellLiteral(ctx.DataDir),
+		HomeDir:           powershellLiteral(homeDir),
 		EnvironmentScript: powershellLiteral(ctx.EnvFile),
 		LogPath:           powershellLiteral(ctx.LogPath),
 	})

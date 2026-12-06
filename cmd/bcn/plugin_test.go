@@ -190,7 +190,7 @@ description = "Bot token EN"
 		t.Fatalf("token option = %#v", tok)
 	}
 	// Omitting lang reads the current config.toml lang dynamically instead of caching startup config.
-	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte("version = \"6\"\nlang = \"zh-CN\"\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(home, ".bcn", "config.toml"), []byte("version = \"6\"\nlang = \"zh-CN\"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	rawDefault, err := n.remote(t.Context(), "plugins", "providers")

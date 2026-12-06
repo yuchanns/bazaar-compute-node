@@ -15,21 +15,19 @@ import (
 	"github.com/spf13/cobra"
 
 	bcn "github.com/yuchanns/bazaar-compute-node"
+	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/configfile"
 	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/logging"
+	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/plugins"
 	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/sqlite"
 	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/upgrade"
 	"github.com/yuchanns/bazaar-compute-node/contrib/protobuf"
+	"github.com/yuchanns/bazaar-compute-node/internal/config"
 )
 
 var version = "dev"
 
 func main() {
-	n := &node{home: os.Getenv("BCN_HOME")}
-	if n.home == "" {
-		if dir, err := os.UserHomeDir(); err == nil {
-			n.home = filepath.Join(dir, ".bcn")
-		}
-	}
+	n := &node{}
 	if err := command(n).ExecuteContext(context.Background()); err != nil {
 		fmt.Fprintln(os.Stderr, "Error:", err)
 		os.Exit(1)
@@ -44,7 +42,7 @@ func command(n *node) *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
-	root.PersistentFlags().StringVar(&n.home, "home", n.home, "node home directory ($BCN_HOME, default ~/.bcn)")
+	root.PersistentFlags().StringVar(&n.home, "home", n.home, "BCN home directory; node data lives in <home>/.bcn ($BCN_HOME, default ~)")
 	root.AddCommand(&cobra.Command{
 		Use:   "run",
 		Short: "Run the node in the foreground",
@@ -58,10 +56,15 @@ func command(n *node) *cobra.Command {
 
 func run(ctx context.Context, n *node) error {
 	upgrade.CleanupOldExecutable()
-	if err := os.MkdirAll(n.home, 0o700); err != nil {
+	homeDir, dataDir, err := n.dirs()
+	if err != nil {
 		return err
 	}
-	source := n.source()
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return err
+	}
+	source := configfile.File{Path: filepath.Join(dataDir, "config.toml")}
+	pluginStore := plugins.Store{Dir: filepath.Join(dataDir, "plugins"), Home: homeDir}
 	data, _, err := source.Load(ctx)
 	if err != nil {
 		return err
@@ -77,17 +80,17 @@ func run(ctx context.Context, n *node) error {
 		return err
 	}
 	defer closeLog()
-	store, err := sqlite.Open(ctx, filepath.Join(n.home, "node.sqlite3"))
+	store, err := sqlite.Open(ctx, filepath.Join(dataDir, "node.sqlite3"))
 	if err != nil {
 		return err
 	}
 	defer store.Close()
 	database := sqlite.Database{DB: store}
 	// no instance reads a package yet, so the ones no receipt names can go
-	if err := n.plugins().Prune(); err != nil {
+	if err := pluginStore.Prune(); err != nil {
 		return err
 	}
-	installed, err := n.plugins().Plugins()
+	installed, err := pluginStore.Plugins()
 	if err != nil {
 		return err
 	}
@@ -97,7 +100,7 @@ func run(ctx context.Context, n *node) error {
 	pluginsRemote := func(ctx context.Context, r bcn.Request) (any, error) {
 		switch r.Method {
 		case "apply":
-			installed, err := n.plugins().Plugins()
+			installed, err := pluginStore.Plugins()
 			if err != nil {
 				return nil, err
 			}
@@ -115,13 +118,17 @@ func run(ctx context.Context, n *node) error {
 				lang = s
 			}
 			if lang == "" {
-				cfg, _, err := n.load(ctx)
+				raw, _, err := source.Load(ctx)
+				if err != nil {
+					return nil, err
+				}
+				cfg, err := config.Parse(raw)
 				if err != nil {
 					return nil, err
 				}
 				lang = cfg.Lang
 			}
-			return n.plugins().Providers(lang)
+			return pluginStore.Providers(lang)
 		default:
 			return nil, &bcn.RemoteError{Type: "LookupError", Message: fmt.Sprintf("unknown plugins.%s", r.Method)}
 		}
@@ -163,7 +170,7 @@ func run(ctx context.Context, n *node) error {
 
 	opts := []bcn.Option{
 		bcn.WithLogger(logger),
-		bcn.WithHome(n.home),
+		bcn.WithHome(dataDir),
 		bcn.WithConfigSource(source),
 		bcn.WithDatabase(database, database),
 		bcn.WithPlugin(installed...),
