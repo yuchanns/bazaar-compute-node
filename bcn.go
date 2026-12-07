@@ -85,6 +85,12 @@ type Resolver = db.Resolver
 // database.
 type Dialect = db.Dialect
 
+// TxOptioner is implemented by a Dialect value that chooses the sql.TxOptions
+// for each storage transaction (for example, returning nil for proxies that reject
+// READ ONLY or SET TRANSACTION). Without it, read operations run in read-only
+// transactions and writes in read-write ones.
+type TxOptioner = db.TxOptioner
+
 // WithDatabase stores data in the databases resolver picks. Creating tables is the
 // embedder's job; the node expects the standard BCN table schema.
 func WithDatabase(resolver Resolver, dialect Dialect) Option {

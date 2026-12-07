@@ -3,7 +3,10 @@ package db_test
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
+	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -455,5 +458,96 @@ func TestWithTimeoutUsesSpaceNetWheel(t *testing.T) {
 	}
 	if len(res) < 2 || res[0] != "error" || res[1] != context.DeadlineExceeded.Error() {
 		t.Fatalf("wait_budget = %v, want error %q", res, context.DeadlineExceeded.Error())
+	}
+}
+
+type rejectTxModifiersConnector struct {
+	drv driver.Driver
+	dsn string
+}
+
+func (c rejectTxModifiersConnector) Connect(context.Context) (driver.Conn, error) {
+	conn, err := c.drv.Open(c.dsn)
+	if err != nil {
+		return nil, err
+	}
+	return rejectTxModifiersConn{Conn: conn}, nil
+}
+
+func (c rejectTxModifiersConnector) Driver() driver.Driver { return c.drv }
+
+type rejectTxModifiersConn struct {
+	driver.Conn
+}
+
+func (c rejectTxModifiersConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	if opts.ReadOnly || opts.Isolation != 0 {
+		return nil, errors.New("proxy: START TRANSACTION modifiers are not supported")
+	}
+	if bt, ok := c.Conn.(driver.ConnBeginTx); ok {
+		return bt.BeginTx(ctx, opts)
+	}
+	return c.Conn.Begin()
+}
+
+type plainTxDialect struct {
+	dbtest.Dialect
+	mu     sync.Mutex
+	writes []bool
+}
+
+func (d *plainTxDialect) TxOptions(write bool) *sql.TxOptions {
+	d.mu.Lock()
+	d.writes = append(d.writes, write)
+	d.mu.Unlock()
+	return nil
+}
+
+func TestDialectTxOptionerOverridesBeginTxOptions(t *testing.T) {
+	t.Setenv("BCN_TEST_POSTGRES", "")
+	t.Setenv("BCN_TEST_MYSQL", "")
+	baseDB, baseDialect := open(t)
+	dsn := "file:" + filepath.Join(t.TempDir(), "plain.sqlite3") + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"
+	strictDB := sql.OpenDB(rejectTxModifiersConnector{drv: baseDB.Driver(), dsn: dsn})
+	t.Cleanup(func() { strictDB.Close() })
+	if _, err := strictDB.Exec(schemas.SQLite); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default dialect passes ReadOnly: true for read operations, which strictDB rejects.
+	defaultNode := start(t, tenants{"a": strictDB}, baseDialect)
+	res, err := call(t, defaultNode, "latest", map[string]any{"tenant": "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res) < 2 || res[0] != "error" || !strings.Contains(fmt.Sprint(res[1]), "modifiers are not supported") {
+		t.Fatalf("default dialect read on strictDB = %v, want modifier rejection error", res)
+	}
+
+	// Implementing TxOptioner lets the dialect request plain BeginTx(ctx, nil).
+	customDialect := &plainTxDialect{Dialect: baseDialect}
+	customNode := start(t, tenants{"a": strictDB}, customDialect)
+	res, err = call(t, customNode, "append", map[string]any{"tenant": "a"}, "plain-tx", int64(0))
+	if err != nil || len(res) < 2 || res[0] != "ok" || res[1] != "plain-tx" {
+		t.Fatalf("custom dialect write = %v, %v", res, err)
+	}
+	res, err = call(t, customNode, "latest", map[string]any{"tenant": "a"})
+	if err != nil || len(res) < 2 || res[0] != "ok" || res[1] != "plain-tx" {
+		t.Fatalf("custom dialect read = %v, %v", res, err)
+	}
+
+	customDialect.mu.Lock()
+	calls := append([]bool(nil), customDialect.writes...)
+	customDialect.mu.Unlock()
+	var sawWrite, sawRead bool
+	for _, w := range calls {
+		if w {
+			sawWrite = true
+		} else {
+			sawRead = true
+		}
+	}
+	if !sawWrite || !sawRead {
+		t.Fatalf("TxOptions observed writes=%v, want both true and false", calls)
 	}
 }
