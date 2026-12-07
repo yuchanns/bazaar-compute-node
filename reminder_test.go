@@ -1269,7 +1269,14 @@ func TestReminderDispatcherCrossNodeLazyDeliveryAndRetry(t *testing.T) {
 		WithHome(homeA),
 		WithConfigSource(&memory{data: []byte(auditTapConfig)}),
 		WithDatabase(resolver, dialect),
-		WithBackgroundMetadata(func(string) []map[string]string { return bgScopes }),
+		// only the frontier scans every scope; recovering unread messages across them
+		// would let Node A pick up a message Node B just wrote
+		WithBackgroundMetadata(func(job string) []map[string]string {
+			if job == "reminder.frontier" {
+				return bgScopes
+			}
+			return []map[string]string{}
+		}),
 		WithReminderDispatcher(deliverToOwner),
 		WithLogger(slog.New(auditA)),
 		auditA.plugin(),
