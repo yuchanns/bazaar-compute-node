@@ -1160,6 +1160,8 @@ end
 
 -- STREAMED are the harness events that arrive piece by piece; they go to bcn.events
 -- for whoever follows them, the rest are audited.
+local TURN_ENDS = { completed = true, failed = true, cancelled = true, interrupted = true }
+
 local STREAMED = {
 	["content.delta"] = true,
 	["tool.text.delta"] = true,
@@ -1194,7 +1196,24 @@ function AgentLoop:forward(context, event, deliver, secret)
 			end
 		end
 	end
-	if STREAMED[ptype] and not bcn.events.subscribed("harness." .. ptype, context.agent_id) then
+	-- a turn moving between thinking and replying is a fact worth auditing; the
+	-- deltas themselves are not
+	local phase_changed = false
+	if ptype == "content.delta" then
+		local phases = self.content_phases
+		if phases == nil then
+			phases = {}
+			self.content_phases = phases
+		end
+		if event.turn_id ~= nil and phases[event.turn_id] ~= payload.kind then
+			phases[event.turn_id] = payload.kind
+			phase_changed = true
+		end
+	elseif TURN_ENDS[ptype] and self.content_phases ~= nil and event.turn_id ~= nil then
+		self.content_phases[event.turn_id] = nil
+	end
+	local streamed_followed = STREAMED[ptype] and bcn.events.subscribed("harness." .. ptype, context.agent_id)
+	if STREAMED[ptype] and not streamed_followed and not phase_changed then
 		if deliver then
 			self.channels:announce(event)
 		end
@@ -1226,11 +1245,20 @@ function AgentLoop:forward(context, event, deliver, secret)
 	if call_id ~= nil then
 		context.call_id = call_id
 	end
-	local publish = bcn.audit.publish
-	if STREAMED[ptype] then
-		publish = bcn.events.publish
+	local ok, pub_err = true, nil
+	if not STREAMED[ptype] then
+		ok, pub_err = pcall(bcn.audit.publish, "harness." .. ptype, context, event, event.occurred_at_ms, audit_err)
+	else
+		if streamed_followed then
+			ok, pub_err = pcall(bcn.events.publish, "harness." .. ptype, context, event, event.occurred_at_ms)
+		end
+		if ok and phase_changed then
+			local marker = copy_shallow(event)
+			marker.payload = copy_shallow(payload)
+			marker.payload.text = ""
+			ok, pub_err = pcall(bcn.audit.publish, "harness." .. ptype, context, marker, event.occurred_at_ms)
+		end
 	end
-	local ok, pub_err = pcall(publish, "harness." .. ptype, context, event, event.occurred_at_ms, audit_err)
 	context.provider_session_id = prev_psid
 	context.provider_turn_id = prev_ptid
 	context.call_id = prev_cid

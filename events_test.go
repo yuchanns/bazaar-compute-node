@@ -75,10 +75,12 @@ bcn.start({
 	start_turn = function(session, turn, stream_id)
 		local target = agent_addr
 		bcn.fork(function()
-			bcn.send(target, "turn_event", stream_id, {
-				session_id = session.id, turn_id = turn.id, raw = { wire = "blob" },
-				payload = { type = "content.delta", kind = "reply", text = "hi" },
-			})
+			for _, delta in ipairs { { "thinking", "a" }, { "thinking", "b" }, { "reply", "hi" } } do
+				bcn.send(target, "turn_event", stream_id, {
+					session_id = session.id, turn_id = turn.id, raw = { wire = "blob" },
+					payload = { type = "content.delta", kind = delta[1], text = delta[2] },
+				})
+			end
 			bcn.send(target, "turn_event", stream_id, {
 				session_id = session.id, turn_id = turn.id, payload = { type = "completed" },
 			})
@@ -123,17 +125,26 @@ func TestStreamedHarnessEventsGoToEvents(t *testing.T) {
 		"attachments": []any{}, "metadata": map[string]any{"review": "approved"},
 	})
 	waitFor(t, func() bool { return len(audit.byName("harness.completed")) == 1 })
-	waitFor(t, func() bool { return len(events.received("harness.content.delta")) == 1 })
+	waitFor(t, func() bool { return len(events.received("harness.content.delta")) == 3 })
 
-	got := events.received("harness.content.delta")[0]
+	got := events.received("harness.content.delta")[2]
 	payload, _ := got["payload"].(map[string]any)
 	inner, _ := payload["payload"].(map[string]any)
 	ctx, _ := got["context"].(map[string]any)
 	if got["event_name"] != "harness.content.delta" || inner["text"] != "hi" || payload["raw"] != nil || ctx["turn_id"] == nil {
 		t.Fatalf("event = %v", got)
 	}
-	if n := len(audit.byName("harness.content.delta")); n != 0 {
-		t.Fatalf("harness.content.delta audited %d times", n)
+	// audit keeps only the phase changes, without their text
+	markers := audit.byName("harness.content.delta")
+	if len(markers) != 2 {
+		t.Fatalf("harness.content.delta audited %d times, want one per phase", len(markers))
+	}
+	for i, kind := range []string{"thinking", "reply"} {
+		p, _ := markers[i]["payload"].(map[string]any)
+		inner, _ := p["payload"].(map[string]any)
+		if inner["kind"] != kind || inner["text"] != "" {
+			t.Fatalf("phase marker %d = %v", i, inner)
+		}
 	}
 }
 
