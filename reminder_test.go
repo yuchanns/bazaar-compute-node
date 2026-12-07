@@ -3,7 +3,6 @@ package bcn
 import (
 	"context"
 	"database/sql"
-	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -51,16 +50,17 @@ func (a *auditCapture) Handle(_ context.Context, r slog.Record) error {
 		a.mu.Lock()
 		a.logs = append(a.logs, r.Message)
 		a.mu.Unlock()
-		return nil
 	}
-	var ev map[string]any
-	if err := json.Unmarshal([]byte(r.Message), &ev); err != nil {
-		return nil
-	}
+	return nil
+}
+
+// plugin is the audit tap that fills a's events; the node needs auditTapConfig.
+func (a *auditCapture) plugin() Option { return newAuditTap(a).plugin() }
+
+func (a *auditCapture) observe(ev map[string]any) {
 	a.mu.Lock()
 	a.events = append(a.events, ev)
 	a.mu.Unlock()
-	return nil
 }
 
 func (a *auditCapture) find(eventName, reminderID string) []map[string]any {
@@ -201,8 +201,9 @@ func TestReminderRealShimEndToEnd(t *testing.T) {
 	auditLog := &auditCapture{}
 	ch := newMultiAgentChannel("rem-bot")
 	h := newTestHarness()
-	socket, _, stop := startReminderNode(t, home, &memory{}, storeDB, dialect,
+	socket, _, stop := startReminderNode(t, home, &memory{data: []byte(auditTapConfig)}, storeDB, dialect,
 		WithLogger(slog.New(auditLog)),
+		auditLog.plugin(),
 		WithPlugin(ch.plugin("telegram")),
 		WithPlugin(h.plugin("codex")),
 	)
@@ -484,7 +485,7 @@ func TestReminderRealShimEndToEnd(t *testing.T) {
 }
 
 func TestReminderNodeRestartFrontierRecovery(t *testing.T) {
-	source := &memory{}
+	source := &memory{data: []byte(auditTapConfig)}
 	home, err := os.MkdirTemp("", "bcn-rem-restart")
 	if err != nil {
 		t.Fatal(err)
@@ -498,6 +499,7 @@ func TestReminderNodeRestartFrontierRecovery(t *testing.T) {
 	h1 := newTestHarness()
 	socket1, _, stop1 := startReminderNode(t, home, source, store, dialect,
 		WithLogger(slog.New(audit1)),
+		audit1.plugin(),
 		WithPlugin(ch1.plugin("telegram")),
 		WithPlugin(h1.plugin("codex")),
 	)
@@ -593,6 +595,7 @@ func TestReminderNodeRestartFrontierRecovery(t *testing.T) {
 	audit2 := &auditCapture{}
 	socket2, _, stop2 := startReminderNode(t, home, source, store, dialect,
 		WithLogger(slog.New(audit2)),
+		audit2.plugin(),
 		WithPlugin(ch2.plugin("telegram")),
 		WithPlugin(h2.plugin("codex")),
 	)
@@ -641,7 +644,7 @@ func TestReminderMultiTenantBackgroundFrontier(t *testing.T) {
 	t.Cleanup(func() { os.RemoveAll(home) })
 	auditLog := &auditCapture{}
 	ch := newMultiAgentChannel("mt-bot")
-	source := &memory{}
+	source := &memory{data: []byte(auditTapConfig)}
 
 	h := newTestHarness()
 	node, err := New(
@@ -652,6 +655,7 @@ func TestReminderMultiTenantBackgroundFrontier(t *testing.T) {
 			return []map[string]string{{"tenant": "alpha"}, {"tenant": "beta"}}
 		}),
 		WithLogger(slog.New(auditLog)),
+		auditLog.plugin(),
 		WithPlugin(ch.plugin("telegram")),
 		WithPlugin(h.plugin("codex")),
 	)
@@ -781,8 +785,9 @@ func TestReminderUnusableAutoRetirement(t *testing.T) {
 	auditLog := &auditCapture{}
 	ch := newMultiAgentChannel("retire-bot")
 	h := newTestHarness()
-	socket, _, stop := startReminderNode(t, home, &memory{}, storeDB, dialect,
+	socket, _, stop := startReminderNode(t, home, &memory{data: []byte(auditTapConfig)}, storeDB, dialect,
 		WithLogger(slog.New(auditLog)),
+		auditLog.plugin(),
 		WithPlugin(ch.plugin("telegram")),
 		WithPlugin(h.plugin("codex")),
 	)
@@ -1144,11 +1149,12 @@ func TestReminderDispatcherCrossNodeLazyDeliveryAndRetry(t *testing.T) {
 	hB := newTestHarness()
 	nodeB, err := New(
 		WithHome(homeB),
-		WithConfigSource(&memory{}),
+		WithConfigSource(&memory{data: []byte(auditTapConfig)}),
 		WithDatabase(resolver, dialect),
 		WithBackgroundMetadata(func(string) []map[string]string { return []map[string]string{} }),
 		WithReminderDispatcher(func(context.Context, string, map[string]string) error { return nil }),
 		WithLogger(slog.New(auditB)),
+		auditB.plugin(),
 		WithPlugin(chB.plugin("telegram")),
 		WithPlugin(hB.plugin("codex")),
 	)
@@ -1261,11 +1267,12 @@ func TestReminderDispatcherCrossNodeLazyDeliveryAndRetry(t *testing.T) {
 	hA := newTestHarness()
 	nodeA, err := New(
 		WithHome(homeA),
-		WithConfigSource(&memory{}),
+		WithConfigSource(&memory{data: []byte(auditTapConfig)}),
 		WithDatabase(resolver, dialect),
 		WithBackgroundMetadata(func(string) []map[string]string { return bgScopes }),
 		WithReminderDispatcher(deliverToOwner),
 		WithLogger(slog.New(auditA)),
+		auditA.plugin(),
 		WithPlugin(chA.plugin("telegram")),
 		WithPlugin(hA.plugin("codex")),
 	)

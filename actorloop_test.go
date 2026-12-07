@@ -6,7 +6,6 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -351,17 +350,13 @@ type auditEventCollector struct {
 	records []map[string]any
 }
 
-func (a *auditEventCollector) Enabled(context.Context, slog.Level) bool { return true }
-func (a *auditEventCollector) WithAttrs([]slog.Attr) slog.Handler       { return a }
-func (a *auditEventCollector) WithGroup(string) slog.Handler            { return a }
-func (a *auditEventCollector) Handle(_ context.Context, r slog.Record) error {
-	var rec map[string]any
-	if err := json.Unmarshal([]byte(r.Message), &rec); err == nil && rec["event_name"] != nil {
-		a.mu.Lock()
-		a.records = append(a.records, rec)
-		a.mu.Unlock()
-	}
-	return nil
+// plugin is the audit tap that fills a; the node needs auditTapConfig.
+func (a *auditEventCollector) plugin() Option { return newAuditTap(a).plugin() }
+
+func (a *auditEventCollector) observe(rec map[string]any) {
+	a.mu.Lock()
+	a.records = append(a.records, rec)
+	a.mu.Unlock()
 }
 
 func (a *auditEventCollector) byName(name string) []map[string]any {
@@ -466,8 +461,8 @@ func TestActorLoopMultiTurnRealBCCAndSessionReuse(t *testing.T) {
 		}
 	}
 
-	socket, node, _, storeDB := startNodeDB(t, &memory{},
-		WithLogger(slog.New(auditLog)),
+	socket, node, _, storeDB := startNodeDB(t, &memory{data: []byte(auditTapConfig)},
+		auditLog.plugin(),
 		WithPlugin(ch.plugin("telegram")),
 		WithPlugin(h.plugin("codex")),
 	)
@@ -619,8 +614,8 @@ func TestActorLoopMidTurnSteering(t *testing.T) {
 		return map[string]any{"ok": true}, nil
 	}
 
-	socket, _, _ := startNode(t, &memory{},
-		WithLogger(slog.New(auditLog)),
+	socket, _, _ := startNode(t, &memory{data: []byte(auditTapConfig)},
+		auditLog.plugin(),
 		WithPlugin(ch.plugin("telegram")),
 		WithPlugin(h.plugin("codex")),
 	)
@@ -778,8 +773,8 @@ func TestActorLoopApprovals(t *testing.T) {
 			},
 		}
 
-		socket, _, _ := startNode(t, &memory{},
-			WithLogger(slog.New(auditLog)),
+		socket, _, _ := startNode(t, &memory{data: []byte(auditTapConfig)},
+			auditLog.plugin(),
 			WithPlugin(chWrap),
 			WithPlugin(h.plugin("codex")),
 		)
@@ -939,8 +934,8 @@ func TestActorLoopFailoverBanReconcileExpireAndPriorityReorder(t *testing.T) {
 		}, nil
 	}
 
-	socket, _, _ := startNode(t, &memory{},
-		WithLogger(slog.New(auditLog)),
+	socket, _, _ := startNode(t, &memory{data: []byte(auditTapConfig)},
+		auditLog.plugin(),
 		WithPlugin(ch.plugin("telegram")),
 		WithPlugin(primary.plugin("primary")),
 		WithPlugin(secondary.plugin("secondary")),
@@ -1230,8 +1225,8 @@ bcn.start {
 	// Wrap with a strict Granter that denies all Call() calls — only sandbox's built-in
 	// harness callbacks (turn_event, request_approval, harness_expire) to .agent.<id> pass!
 	strict := &strictHarnessPlugin{LuaPlugin: lp}
-	socket, _, _ := startNode(t, &memory{},
-		WithLogger(slog.New(auditLog)),
+	socket, _, _ := startNode(t, &memory{data: []byte(auditTapConfig)},
+		auditLog.plugin(),
 		WithPlugin(ch.plugin("telegram")),
 		WithPlugin(strict),
 	)
@@ -1395,8 +1390,8 @@ func TestActorLoopSandboxChangeCancelUnavailableRedactionAndScopePartition(t *te
 			h.mu.Unlock()
 			return map[string]any{"unavailable": true, "message": "dead cap=" + capSecret}, nil
 		}
-		socket, _, _ := startNode(t, &memory{},
-			WithLogger(slog.New(auditLog)),
+		socket, _, _ := startNode(t, &memory{data: []byte(auditTapConfig)},
+			auditLog.plugin(),
 			WithPlugin(ch.plugin("telegram")),
 			WithPlugin(h.plugin("codex")),
 		)

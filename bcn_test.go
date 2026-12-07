@@ -5,7 +5,6 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -128,8 +127,8 @@ bcn.start({
 		Files:    fstest.MapFS{"main.lua": {Data: []byte(luaHarnessSrc)}},
 	}
 
-	socket, node, _ := startNode(t, &memory{},
-		WithLogger(slog.New(auditLog)),
+	socket, node, _ := startNode(t, &memory{data: []byte(auditTapConfig)},
+		auditLog.plugin(),
 		WithPlugin(ch.plugin("telegram")),
 		WithPlugin(luaHarness),
 	)
@@ -230,8 +229,8 @@ bcn.start({
 		Files:    fstest.MapFS{"main.lua": {Data: []byte(luaHarnessSrc)}},
 	}
 
-	socket, node, _ := startNode(t, &memory{},
-		WithLogger(slog.New(auditLog)),
+	socket, node, _ := startNode(t, &memory{data: []byte(auditTapConfig)},
+		auditLog.plugin(),
 		WithPlugin(ch.plugin("telegram")),
 		WithPlugin(luaHarness),
 	)
