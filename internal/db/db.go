@@ -44,6 +44,15 @@ type Dialect interface {
 	Search(rowKey string) (predicate string, arg func(term string) any)
 }
 
+// TxOptioner is implemented by a Dialect value that chooses the sql.TxOptions
+// passed to (*sql.DB).BeginTx for each operation (for example, returning nil for
+// database proxies that reject START TRANSACTION READ ONLY or SET TRANSACTION).
+// Without it, read operations run with &sql.TxOptions{ReadOnly: true} and writes
+// with &sql.TxOptions{ReadOnly: false}.
+type TxOptioner interface {
+	TxOptions(write bool) *sql.TxOptions
+}
+
 // Resolver picks the database for one operation from the channel metadata it carries.
 type Resolver interface {
 	Resolve(ctx context.Context, metadata map[string]string) (*sql.DB, error)
@@ -311,9 +320,16 @@ func (s *service) drainWrites(db *sql.DB, q *writeQueue) {
 	}
 }
 
+func (s *service) txOptions(write bool) *sql.TxOptions {
+	if opt, ok := s.dialect.(TxOptioner); ok {
+		return opt.TxOptions(write)
+	}
+	return &sql.TxOptions{ReadOnly: !write}
+}
+
 func (s *service) runTx(db *sql.DB, op Op, args []any) ([]any, error) {
 	ctx := context.WithValue(s.ctx, timerKey{}, s.node.Timer())
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: !op.Write})
+	tx, err := db.BeginTx(ctx, s.txOptions(op.Write))
 	if err != nil {
 		return nil, err
 	}
