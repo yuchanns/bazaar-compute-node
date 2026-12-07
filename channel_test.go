@@ -1589,8 +1589,8 @@ bcn.start({
 		Files:    fstest.MapFS{"main.lua": {Data: []byte(connLua)}},
 		Revision: "1",
 	}
-	socket, node, _ := startNode(t, &memory{},
-		WithLogger(slog.New(auditLog)),
+	socket, node, _ := startNode(t, &memory{data: []byte(auditTapConfig)},
+		auditLog.plugin(),
 		WithPlugin(luaPlug),
 		WithPlugin(newTestHarness().plugin("codex")),
 	)
@@ -1752,8 +1752,8 @@ func TestChannelOutboundAuditCarriesSessionTurnAndMessageContext(t *testing.T) {
 		return map[string]any{"ok": true}, nil
 	}
 
-	socket, node, _ := startNode(t, &memory{},
-		WithLogger(slog.New(auditLog)),
+	socket, node, _ := startNode(t, &memory{data: []byte(auditTapConfig)},
+		auditLog.plugin(),
 		WithPlugin(ch.plugin("telegram")),
 		WithPlugin(h.plugin("codex")),
 	)

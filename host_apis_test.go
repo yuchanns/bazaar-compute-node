@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -316,8 +315,8 @@ bcn.start({
 			Files:    fstest.MapFS{"main.lua": {Data: []byte(hardHangLua)}},
 			Revision: "1",
 		}
-		socket, _, _ := startNode(t, &memory{},
-			WithLogger(slog.New(auditLog)),
+		socket, _, _ := startNode(t, &memory{data: []byte(auditTapConfig)},
+			auditLog.plugin(),
 			WithPlugin(hangPlug),
 			WithPlugin(newTestHarness().plugin("healthy")),
 		)
@@ -344,7 +343,7 @@ bcn.start({
 		})
 		started := auditLog.byName("test.inspect.started")
 		payload, _ := started[0]["payload"].(map[string]any)
-		if gotTimeout, _ := payload["timeout_ms"].(float64); int64(gotTimeout) != 15000 {
+		if payload["timeout_ms"] != int64(15000) {
 			t.Fatalf("hardhang timeout_ms = %#v, want 15000", payload["timeout_ms"])
 		}
 		tempWS, _ := payload["workspace"].(string)

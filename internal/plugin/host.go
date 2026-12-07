@@ -32,7 +32,8 @@ type Registry struct {
 	node      *runtime.Node
 	instances sync.Map // id → *instance
 	handles   sync.Map // address → *instance
-	exits     atomic.Uint32
+	exitsMu   sync.Mutex
+	exits     atomic.Pointer[[]uint32]
 	catalogs  atomic.Pointer[catalogs]
 }
 
@@ -67,7 +68,14 @@ type launched struct {
 // ForwardExits sends the exits .plugins learns of on to address too, as .plugins
 // receives them: from the exiting service, with no payload.
 func (r *Registry) ForwardExits(address uint32) {
-	r.exits.Store(address)
+	r.exitsMu.Lock()
+	defer r.exitsMu.Unlock()
+	var next []uint32
+	if cur := r.exits.Load(); cur != nil {
+		next = append(next, *cur...)
+	}
+	next = append(next, address)
+	r.exits.Store(&next)
 }
 
 // From returns the node's registry once .plugins is up.
@@ -389,8 +397,10 @@ func (s *service) ask(i *instance) {
 
 // exited forgets the instance at address, if it was one, and runs what waited for it.
 func (s *service) exited(address uint32) {
-	if forward := s.reg.exits.Load(); forward != 0 {
-		s.node.PushTypedMessage(forward, runtime.Message{Source: address, Type: runtime.PTypeClient})
+	if forwards := s.reg.exits.Load(); forwards != nil {
+		for _, forward := range *forwards {
+			s.node.PushTypedMessage(forward, runtime.Message{Source: address, Type: runtime.PTypeClient})
+		}
 	}
 	v, ok := s.reg.handles.LoadAndDelete(address)
 	if !ok {

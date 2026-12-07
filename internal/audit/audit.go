@@ -1,5 +1,5 @@
-// Package audit publishes structured execution events and writes service logs; it is
-// the .audit service.
+// Package audit publishes structured execution events to their subscribers and writes
+// service logs; it is the .audit service.
 package audit
 
 import (
@@ -235,13 +235,16 @@ func packActivity(ev Event, ctx map[string]any, occurred int64) ([]byte, error) 
 	return runtime.PackGoValues("audit", ev.Name, occurred)
 }
 
-// publish stamps the audit record, logs it as sorted JSON at info or
-// error level, and forwards it to matching subscribers: activity subscribers receive
-// flat scalar fields for their own agent_id, record subscribers receive audit(record),
-// and raw subscribers receive audit(run_id, sequence, json_line).
+// publish stamps the audit record and forwards it to matching subscribers: activity
+// subscribers receive flat scalar fields for their own agent_id, record subscribers
+// receive audit(record), and raw subscribers receive audit(run_id, sequence, json_line).
+// Without subscribers an event only advances the sequence.
 func (s *service) publish(actor *runtime.Actor, ev Event) {
-	observed := time.Now().UnixMilli()
 	s.sequence++
+	if len(s.subscribers) == 0 {
+		return
+	}
+	observed := time.Now().UnixMilli()
 	occurred := ev.OccurredAtMs
 	if occurred == 0 {
 		occurred = observed
@@ -256,37 +259,6 @@ func (s *service) publish(actor *runtime.Actor, ev Event) {
 		ctx = maps.Clone(ctx)
 		ctx["agent_id"] = ""
 	}
-	record := map[string]any{
-		"id":             uuid.NewV7().String(),
-		"run_id":         s.runID,
-		"sequence":       s.sequence,
-		"event_name":     ev.Name,
-		"occurred_at_ms": occurred,
-		"observed_at_ms": observed,
-		"monotonic_ns":   s.timer.HPC(),
-		"context":        ctx,
-		"payload":        ev.Payload,
-		"level":          "info",
-	}
-	lvl := slog.LevelInfo
-	if ev.Error != nil {
-		record["level"] = "error"
-		errMap := map[string]any{"kind": ev.Error.Kind}
-		if ev.Error.Message != "" {
-			errMap["message"] = ev.Error.Message
-		}
-		record["error"] = errMap
-		lvl = slog.LevelError
-	}
-	line, err := json.Marshal(record, json.Deterministic(true), jsontext.AllowInvalidUTF8(true))
-	if err != nil {
-		s.logger.Log(context.Background(), slog.LevelError, "audit marshal failed: "+err.Error(), "publisher", "audit", "event_name", ev.Name)
-		return
-	}
-	s.logger.Log(context.Background(), lvl, string(line), "publisher", "audit")
-	if len(s.subscribers) == 0 {
-		return
-	}
 	if activitySubs := s.activityByAgent[evAgentID]; len(activitySubs) > 0 {
 		if activityData, err := packActivity(ev, ctx, occurred); err == nil {
 			for address := range activitySubs {
@@ -299,13 +271,36 @@ func (s *service) publish(actor *runtime.Actor, ev Event) {
 	if len(s.otherSubs) == 0 {
 		return
 	}
+	record := map[string]any{
+		"id":             uuid.NewV7().String(),
+		"run_id":         s.runID,
+		"sequence":       s.sequence,
+		"event_name":     ev.Name,
+		"occurred_at_ms": occurred,
+		"observed_at_ms": observed,
+		"monotonic_ns":   s.timer.HPC(),
+		"context":        ctx,
+		"payload":        ev.Payload,
+		"level":          "info",
+	}
+	if ev.Error != nil {
+		record["level"] = "error"
+		errMap := map[string]any{"kind": ev.Error.Kind}
+		if ev.Error.Message != "" {
+			errMap["message"] = ev.Error.Message
+		}
+		record["error"] = errMap
+	}
 	var recordData, rawData []byte
 	for address, sub := range s.otherSubs {
 		if sub.mode == subRaw {
 			if rawData == nil {
-				var err error
-				rawData, err = runtime.PackGoValues("audit", s.runID, s.sequence, string(line))
+				line, err := json.Marshal(record, json.Deterministic(true), jsontext.AllowInvalidUTF8(true))
 				if err != nil {
+					s.logger.Log(context.Background(), slog.LevelError, "audit marshal failed: "+err.Error(), "publisher", "audit", "event_name", ev.Name)
+					return
+				}
+				if rawData, err = runtime.PackGoValues("audit", s.runID, s.sequence, string(line)); err != nil {
 					continue
 				}
 			}

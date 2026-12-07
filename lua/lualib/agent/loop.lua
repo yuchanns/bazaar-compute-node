@@ -1158,6 +1158,15 @@ function AgentLoop:steer(loop, pending)
 	return accepted
 end
 
+-- STREAMED are the harness events that arrive piece by piece; they go to bcn.events
+-- for whoever follows them, the rest are audited.
+local STREAMED = {
+	["content.delta"] = true,
+	["tool.text.delta"] = true,
+	["tool.patch.updated"] = true,
+	["tool.interaction"] = true,
+}
+
 function AgentLoop:forward(context, event, deliver, secret)
 	-- Drop event.raw up front (before any redaction shallow-copy) so neither audit,
 	-- mid-turn announce, nor terminal outcome announce carries provider wire payloads.
@@ -1185,6 +1194,12 @@ function AgentLoop:forward(context, event, deliver, secret)
 			end
 		end
 	end
+	if STREAMED[ptype] and not bcn.events.subscribed("harness." .. ptype, context.agent_id) then
+		if deliver then
+			self.channels:announce(event)
+		end
+		return
+	end
 	local call_id = nil
 	if ptype == "tool.started" or ptype == "tool.completed" or ptype == "tool.failed" then
 		call_id = payload.call and payload.call.call_id or nil
@@ -1211,7 +1226,11 @@ function AgentLoop:forward(context, event, deliver, secret)
 	if call_id ~= nil then
 		context.call_id = call_id
 	end
-	local ok, pub_err = pcall(bcn.audit.publish, "harness." .. ptype, context, event, event.occurred_at_ms, audit_err)
+	local publish = bcn.audit.publish
+	if STREAMED[ptype] then
+		publish = bcn.events.publish
+	end
+	local ok, pub_err = pcall(publish, "harness." .. ptype, context, event, event.occurred_at_ms, audit_err)
 	context.provider_session_id = prev_psid
 	context.provider_turn_id = prev_ptid
 	context.call_id = prev_cid

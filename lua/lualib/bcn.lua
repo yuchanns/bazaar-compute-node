@@ -4,6 +4,7 @@ require "spacenet.manager"
 local newqueue = require "spacenet.queue"
 local core = require "bcn.core"
 local audit_core = require "bcn.audit.core"
+local events_core = require "bcn.events.core"
 
 -- SpaceNet's TIMEOUT command takes signed int32 centiseconds (10ms ticks).
 -- Reserve 1 tick for upward partial-tick rounding so positive delays never fire early.
@@ -234,6 +235,22 @@ bcn.audit = {
 	end,
 	unsubscribe = function()
 		spacenet.call(".audit", "lua", "unsubscribe")
+	end,
+}
+
+-- bcn.events carries transient events, such as streamed output, to whoever
+-- subscribed; publishing one nobody subscribed to does nothing. A subscriber gets
+-- event(record) with record = {event_name, context, payload, occurred_at_ms}.
+bcn.events = {
+	publish = events_core.publish,
+	subscribed = events_core.subscribed,
+	-- subscribe(pattern[, agent_id]): an event name, or a prefix ending in "."
+	subscribe = function(pattern, agent_id)
+		spacenet.call(".events", "lua", "subscribe", pattern, agent_id)
+	end,
+	-- unsubscribe([pattern]) drops one subscription, or all of the caller's
+	unsubscribe = function(pattern)
+		spacenet.call(".events", "lua", "unsubscribe", pattern)
 	end,
 }
 

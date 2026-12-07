@@ -828,11 +828,6 @@ bcn.quit = function()
 		end
 		local plugin_stops <close> = bcn.request()
 		local plugin_stop_count = 0
-		for id in pairs(starlinks) do
-			starlinks[id] = nil
-			plugin_stops:add(".plugins", "stop", id)
-			plugin_stop_count = plugin_stop_count + 1
-		end
 		for kind, worker in pairs(key_workers) do
 			key_workers[kind] = nil
 			plugin_stops:add(".plugins", "stop", worker.id)
@@ -861,6 +856,19 @@ bcn.quit = function()
 		end
 		if count > 0 then
 			for _ in req:select() do
+			end
+		end
+		-- starlinks stop after the agents so they still receive what the agents
+		-- publish while stopping
+		local starlink_stops <close> = bcn.request()
+		local starlink_count = 0
+		for id in pairs(starlinks) do
+			starlinks[id] = nil
+			starlink_stops:add(".plugins", "stop", id)
+			starlink_count = starlink_count + 1
+		end
+		if starlink_count > 0 then
+			for _ in starlink_stops:select(5000) do
 			end
 		end
 	end)
