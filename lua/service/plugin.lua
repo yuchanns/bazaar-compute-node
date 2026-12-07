@@ -15,26 +15,34 @@ elseif spec.kind == "harness" then
 	default_connection = spec.id:match("/harness:(.+)$")
 end
 
+-- own_context fills in a channel's or harness's agent, plugin and connection; with
+-- force the agent is always its own.
+local function own_context(ctx, force)
+	local merged = {}
+	if type(ctx) == "table" then
+		for k, v in pairs(ctx) do
+			merged[k] = v
+		end
+	end
+	if force then
+		merged.agent_id = spec.agent ~= "" and spec.agent or nil
+	elseif merged.agent_id == nil and spec.agent ~= "" then
+		merged.agent_id = spec.agent
+	end
+	if spec.kind == "channel" and merged.channel == nil and spec.plugin ~= "" then
+		merged.channel = spec.plugin
+	elseif spec.kind == "harness" and merged.harness == nil and spec.plugin ~= "" then
+		merged.harness = spec.plugin
+	end
+	if merged.connection == nil and default_connection ~= nil then
+		merged.connection = default_connection
+	end
+	return merged
+end
+
 local function publish_audit(event_name, ctx, payload, occurred_at_ms, err)
 	if spec.kind == "channel" or spec.kind == "harness" then
-		local merged = {}
-		if type(ctx) == "table" then
-			for k, v in pairs(ctx) do
-				merged[k] = v
-			end
-		end
-		if merged.agent_id == nil and spec.agent ~= "" then
-			merged.agent_id = spec.agent
-		end
-		if spec.kind == "channel" and merged.channel == nil and spec.plugin ~= "" then
-			merged.channel = spec.plugin
-		elseif spec.kind == "harness" and merged.harness == nil and spec.plugin ~= "" then
-			merged.harness = spec.plugin
-		end
-		if merged.connection == nil and default_connection ~= nil then
-			merged.connection = default_connection
-		end
-		ctx = merged
+		ctx = own_context(ctx, false)
 	end
 	return bcn.audit.publish(event_name, ctx, payload, occurred_at_ms, err)
 end
@@ -45,8 +53,33 @@ if spec.kind == "starlink" then
 	audit_api.unsubscribe = bcn.audit.unsubscribe
 end
 
+-- a starlink publishes and follows every agent's events; any other instance only its
+-- own agent's, which its events always carry
+local events_api = { unsubscribe = bcn.events.unsubscribe }
+if spec.kind == "starlink" then
+	events_api.publish = bcn.events.publish
+	events_api.subscribed = bcn.events.subscribed
+	events_api.subscribe = bcn.events.subscribe
+else
+	local own_agent = spec.agent ~= "" and spec.agent or nil
+	events_api.subscribed = function(event_name)
+		return bcn.events.subscribed(event_name, own_agent)
+	end
+	events_api.publish = function(event_name, ctx, payload, occurred_at_ms)
+		if bcn.events.subscribed(event_name, own_agent) then
+			bcn.events.publish(event_name, own_context(ctx, true), payload, occurred_at_ms)
+		end
+	end
+	if own_agent ~= nil then
+		events_api.subscribe = function(pattern)
+			bcn.events.subscribe(pattern, own_agent)
+		end
+	end
+end
+
 local template = {
 	audit = audit_api,
+	events = events_api,
 	locale = sandbox.locale(id),
 	instance = {
 		plugin = spec.plugin,

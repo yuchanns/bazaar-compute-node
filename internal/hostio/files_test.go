@@ -19,6 +19,7 @@ import (
 	"github.com/yuchanns/spacenet/runtime/contrib"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/audit"
+	"github.com/yuchanns/bazaar-compute-node/internal/events"
 	"github.com/yuchanns/bazaar-compute-node/internal/lualib"
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
 )
@@ -71,6 +72,7 @@ bcn.start({
 				lualib.BackgroundModule: lualib.Background(nil),
 			})),
 			audit.Contrib(slog.New(slog.NewJSONHandler(io.Discard, nil))),
+			events.Contrib(),
 			plugin.Contrib([]plugin.Plugin{pkg}, "", nil),
 			Contrib(),
 		),
@@ -173,6 +175,7 @@ bcn.start({
 				lualib.BackgroundModule: lualib.Background(nil),
 			})),
 			audit.Contrib(slog.New(slog.NewJSONHandler(io.Discard, nil))),
+			events.Contrib(),
 			plugin.Contrib([]plugin.Plugin{pkg}, "", nil),
 			Contrib(),
 		),
@@ -325,6 +328,7 @@ bcn.start({
 				lualib.BackgroundModule: lualib.Background(nil),
 			})),
 			audit.Contrib(slog.New(slog.NewJSONHandler(io.Discard, nil))),
+			events.Contrib(),
 			plugin.Contrib([]plugin.Plugin{pkg}, "", nil),
 			Contrib(),
 		),

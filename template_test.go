@@ -28,6 +28,7 @@ local bcn = require "bcn"
 local order = {}
 local events = {}
 local last_record
+local received = {}
 
 bcn.start({
 	queued = function(key, label, ms)
@@ -122,11 +123,34 @@ bcn.start({
 	last_audit = function()
 		return last_record
 	end,
+	event = function(record)
+		received[#received + 1] = record.event_name .. ":" .. tostring(record.context.agent_id)
+			.. ":" .. tostring(record.payload and record.payload.n)
+	end,
+	events_roundtrip = function()
+		local before = bcn.events.subscribed("demo.one")
+		bcn.events.publish("demo.one", { agent_id = "a1" }, { n = 0 })
+		bcn.events.subscribe("demo.")
+		bcn.events.subscribe("only.a1", "a1")
+		local during = bcn.events.subscribed("demo.one") and bcn.events.subscribed("only.a1")
+			and not bcn.events.subscribed("demo") and not bcn.events.subscribed("other.one")
+		bcn.events.publish("demo.one", { agent_id = "a1" }, { n = 1 })
+		bcn.events.publish("other.one", { agent_id = "a1" }, { n = 2 })
+		bcn.events.publish("only.a1", { agent_id = "a2" }, { n = 3 })
+		bcn.events.publish("only.a1", { agent_id = "a1" }, { n = 4 }, 1234)
+		bcn.events.unsubscribe("demo.")
+		bcn.events.publish("demo.one", { agent_id = "a1" }, { n = 5 })
+		local after = bcn.events.subscribed("demo.one")
+		-- events sent before a call to .events are handled before its answer
+		bcn.events.unsubscribe()
+		return before, during, after, bcn.events.subscribed("only.a1"), table.concat(received, ",")
+	end,
 	events = function()
 		return table.concat(events, ",")
 	end,
 }, function()
 	bcn.launch("bcn_audit")
+	bcn.launch("bcn_events")
 	bcn.launch("bcn_db")
 	bcn.call(".audit", "subscribe", "raw")
 	bcn.register(".probe")
@@ -330,6 +354,20 @@ func TestTemplateHelpers(t *testing.T) {
 	}
 	if call(t, node, "caller")[0] == nil {
 		t.Fatal("caller is unknown")
+	}
+}
+
+func TestTemplateEvents(t *testing.T) {
+	node, logs := startProbe(t)
+	got := call(t, node, "events_roundtrip")
+	want := []any{false, true, false, false, "demo.one:a1:1,only.a1:a1:4"}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("events_roundtrip[%d] = %v, want %v (all %v)", i, got[i], want[i], got)
+		}
+	}
+	if strings.Contains(logs.String(), "demo.one") {
+		t.Fatalf("an event was logged: %s", logs.String())
 	}
 }
 

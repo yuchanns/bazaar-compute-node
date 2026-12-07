@@ -113,6 +113,25 @@ decimal strings. Absent fields are omitted; unknown wire fields are accepted.
 Invalid wire data, missing required fields, unknown encode fields and out-of-range
 integers raise errors. Encoding is deterministic and uses the protobuf library’s default recursion limit.
 
+## Events
+
+`bcn.events` carries transient, high-volume events such as streamed output. Unlike
+`bcn.audit` they are not sequenced, and publishing one nobody subscribed to does
+nothing, so check `subscribed` before building an expensive payload:
+
+```lua
+if bcn.events.subscribed("harness.source.received") then
+	bcn.events.publish("harness.source.received", ctx, payload [, occurred_at_ms])
+end
+bcn.events.subscribe("harness.content.delta") -- a name, or a prefix ending in "."
+bcn.events.unsubscribe("harness.content.delta") -- or all subscriptions when omitted
+```
+
+A subscriber receives `event(record)` with `record = {event_name, context, payload,
+occurred_at_ms}`. A channel or harness publishes with its own `agent_id` in the
+context and receives only its own agent's events; a starlink may subscribe to
+every agent's. Subscriptions end when the instance exits.
+
 ## Attachments
 
 ```lua

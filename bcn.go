@@ -29,6 +29,7 @@ import (
 	nodeconfig "github.com/yuchanns/bazaar-compute-node/internal/config"
 	"github.com/yuchanns/bazaar-compute-node/internal/conversation"
 	"github.com/yuchanns/bazaar-compute-node/internal/db"
+	"github.com/yuchanns/bazaar-compute-node/internal/events"
 	"github.com/yuchanns/bazaar-compute-node/internal/hostio"
 	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
 	"github.com/yuchanns/bazaar-compute-node/internal/lualib"
@@ -262,7 +263,7 @@ func New(opts ...Option) (*Node, error) {
 	endpoint := ipc.Endpoint(home)
 	workspaces := filepath.Join(home, "workspaces")
 	contribs = append(contribs, hostio.Contrib(), bcc.Contrib(endpoint))
-	native = append(native, plugin.ServiceName, hostio.ServiceName, bcc.ServiceName)
+	native = append(native, plugin.ServiceName, events.ServiceName, hostio.ServiceName, bcc.ServiceName)
 	dbEnabled := "off"
 	if cfg.resolver != nil {
 		ops := slices.Concat(
@@ -354,6 +355,7 @@ func services(logger *slog.Logger, background func(job string) []map[string]stri
 			agentprompt.CoreModule:  agentprompt.Preload,
 		})),
 		audit.Contrib(logger),
+		events.Contrib(),
 	}, []string{audit.ServiceName}
 }
 
