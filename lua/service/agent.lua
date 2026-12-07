@@ -271,6 +271,10 @@ bcn.start({
 	reminder_due = function(snapshots, scope)
 		return rem_service:handle_due(snapshots, scope)
 	end,
+	-- reminder_deliver queries and materializes due reminders for this agent under scope
+	reminder_deliver = function(scope)
+		return rem_service:deliver_due(scope)
+	end,
 	-- bind_session / unbind_session track active runtime sessions for bcc verification
 	bind_session = function(actor, binding)
 		msg_service:bind_session(actor, binding)

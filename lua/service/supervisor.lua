@@ -12,6 +12,7 @@ local starlinks = {}
 local stopped = false
 local ready = false
 local db_enabled = bcn.getenv("bcn_db") == "on"
+local has_reminder_dispatch <const> = bcn.getenv("bcn_reminder_dispatch") == "on"
 local ephemeral_seq = 0
 local key_workers = {}
 local active_ephemerals = {}
@@ -67,7 +68,7 @@ local function apply_agent(id, agent, agent_json)
 	invalidate_key_configs(id)
 	if is_new then
 		agents[id] = running
-		if reminder_addr ~= nil then
+		if reminder_addr ~= nil and not has_reminder_dispatch then
 			pcall(bcn.send, reminder_addr, "report", id)
 		end
 	end
@@ -674,6 +675,32 @@ local remotes = {
 			raw_json = true,
 			fn = function(payload)
 				return agent_request("reminder_request", payload)
+			end,
+		},
+		deliver = {
+			params = { "agent_id", "metadata" },
+			required = 1,
+			fn = function(agent_id, metadata)
+				require_db()
+				if type(agent_id) ~= "string" or agent_id == "" then
+					bcn.error("INVALID_ARGUMENTS", "agent_id must be a non-empty string")
+				end
+				local scope = validate_metadata(metadata)
+				local running = agent(agent_id)
+				local call_ok, ok, a, b = pcall(bcn.call, running.address, "reminder_deliver", scope)
+				if not call_ok then
+					if stopped or agents[agent_id] ~= running then
+						bcn.error("AGENT_NOT_AVAILABLE", "Agent is not available")
+					end
+					error(ok, 0)
+				end
+				if not ok then
+					if type(a) == "string" and a ~= "" then
+						bcn.error(a, b)
+					end
+					error(b, 0)
+				end
+				return a
 			end,
 		},
 	},

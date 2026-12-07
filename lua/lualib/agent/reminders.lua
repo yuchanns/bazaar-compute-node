@@ -464,6 +464,8 @@ function Reminders:cancel_unusable(scope, current, reason, at_ms)
 		reason, self.agent.id, current.owner_thread_id, current.reminder_id, current.anchor_message_id)
 end
 
+local DUE_BATCH_SIZE <const> = 100
+
 -- handle_due materializes one batch of due reminder snapshots for this agent under scope,
 -- serialized per owning thread queue, then publishes wakes in (thread_id, seq) order.
 function Reminders:handle_due(snapshots, scope)
@@ -484,6 +486,52 @@ function Reminders:handle_due(snapshots, scope)
 		return result
 	end
 	error(result, 0)
+end
+
+-- deliver_due queries and materializes all currently due reminders for this agent under scope.
+-- Returns (true, total) on success or (false, code, message) so structured error codes cross
+-- the SpaceNet actor boundary to .supervisor intact.
+function Reminders:deliver_due(scope)
+	local total = 0
+	while true do
+		if not self.accepting then
+			return false, "AGENT_NOT_AVAILABLE", "Agent is not available"
+		end
+		local ok, due = pcall(self.rem_db, scope, "list_due", bcn.now(), DUE_BATCH_SIZE, nil, self.actor)
+		if not ok then
+			if not self.accepting then
+				return false, "AGENT_NOT_AVAILABLE", "Agent is not available"
+			end
+			if type(due) == "table" and type(due.code) == "string" and due.code ~= "" then
+				return false, due.code, tostring(due.message or due)
+			end
+			return false, nil, tostring(due)
+		end
+		if type(due) ~= "table" or #due == 0 then
+			break
+		end
+		if not self.accepting then
+			return false, "AGENT_NOT_AVAILABLE", "Agent is not available"
+		end
+		local h_ok, advanced = pcall(self.handle_due, self, due, scope)
+		if not h_ok then
+			if not self.accepting then
+				return false, "AGENT_NOT_AVAILABLE", "Agent is not available"
+			end
+			if type(advanced) == "table" and type(advanced.code) == "string" and advanced.code ~= "" then
+				return false, advanced.code, tostring(advanced.message or advanced)
+			end
+			return false, nil, tostring(advanced)
+		end
+		total = total + advanced
+		if advanced <= 0 or #due < DUE_BATCH_SIZE then
+			break
+		end
+	end
+	if total > 0 then
+		self:report_frontier(scope)
+	end
+	return true, total
 end
 
 local function fire_due_item(self, scope, thread, snap, to_wake)
