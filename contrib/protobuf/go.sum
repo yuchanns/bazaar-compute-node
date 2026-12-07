@@ -10,10 +10,10 @@ github.com/stretchr/testify v1.9.0 h1:HtqpIVDClZ4nwg75+f6Lvsy/wHu+3BoSGCbBAcpTsT
 github.com/stretchr/testify v1.9.0/go.mod h1:r2ic/lqez/lEtzL7wO/rwa5dbSLXVDPFyf8C91i36aY=
 github.com/yuchanns/bazaar-compute-node v0.5.0-alpha.1 h1:trFSJwMQqh7+7JCfGUMWLng0zou9RPr8/prueT5AyMo=
 github.com/yuchanns/bazaar-compute-node v0.5.0-alpha.1/go.mod h1:K6AzP9GSncnwY3sIrbVUITovVely11HGpJtMUU0Rvgw=
-github.com/yuchanns/moelua v0.1.5 h1:RmsZMn7XKloXebZLhDWmTJfi8qh+M/GQjda6m9DgUeg=
-github.com/yuchanns/moelua v0.1.5/go.mod h1:ezhZR6E+sTXsytPbRMafK4S26Hj3vEYmrehPIf8eFmU=
-github.com/yuchanns/spacenet v0.0.0-20261202005923-fdccfef4b0bf h1:SPqRUNZAXgg7e8lOnR+QsDUb+VfoXdGdL6f1wciNr6A=
-github.com/yuchanns/spacenet v0.0.0-20261202005923-fdccfef4b0bf/go.mod h1:C53dkGQBb24riEVVEPkm514wLANR8lwZcbYzsKG6SqY=
+github.com/yuchanns/moelua v0.1.7-alpha.1 h1:mvN5ogTALQlLkwbK38A01tm+GJRSAssSf+GAM5ze1Ko=
+github.com/yuchanns/moelua v0.1.7-alpha.1/go.mod h1:ezhZR6E+sTXsytPbRMafK4S26Hj3vEYmrehPIf8eFmU=
+github.com/yuchanns/spacenet v0.0.0-20261207140603-bce114b73049 h1:yL1766hItbTLztU5uZEMJYL0xvh/Ru1xRnTWin2iZhw=
+github.com/yuchanns/spacenet v0.0.0-20261207140603-bce114b73049/go.mod h1:FY5T68SlPUSSYK1zbMBwuGIZvwv7rE0ucEf7RCbg2MA=
 go.yaml.in/yaml/v3 v3.0.5 h1:N6y/pJk8buWs9NY5ERU2HSMfm+IuD/OtfdAnq6kESPw=
 go.yaml.in/yaml/v3 v3.0.5/go.mod h1:HVTZu1O7/Vkt2N+BFy8Zza+lnLsABggaTM2ZpNIGuKg=
 golang.org/x/sync v0.25.0 h1:dJnifr0nMV8/SBnBvdo4eSGGnrc3O4FFx6IqvtLcmRs=

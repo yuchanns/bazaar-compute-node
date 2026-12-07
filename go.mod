@@ -14,8 +14,8 @@ require (
 	github.com/nicksnyder/go-i18n/v2 v2.7.0
 	github.com/shirou/gopsutil/v4 v4.26.11
 	github.com/spf13/cobra v1.10.2
-	github.com/yuchanns/moelua v0.1.5
-	github.com/yuchanns/spacenet v0.0.0-20261202005923-fdccfef4b0bf
+	github.com/yuchanns/moelua v0.1.7-alpha.1
+	github.com/yuchanns/spacenet v0.0.0-20261207140603-bce114b73049
 	go.yaml.in/yaml/v3 v3.0.5
 	golang.org/x/sys v0.50.0
 	golang.org/x/text v0.44.0
