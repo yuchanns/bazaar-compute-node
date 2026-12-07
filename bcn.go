@@ -47,9 +47,10 @@ type config struct {
 	logger      *slog.Logger
 	resolver    Resolver
 	dialect     Dialect
-	tablePrefix string
-	background  func(job string) []map[string]string
-	source      ConfigSource
+	tablePrefix      string
+	background       func(job string) []map[string]string
+	reminderDispatch reminders.Dispatcher
+	source           ConfigSource
 	home        string
 	language    string
 	modules     map[string]moelua.GoFunc
@@ -116,6 +117,15 @@ func WithLogger(logger *slog.Logger) Option {
 // nil and every job runs once with no metadata.
 func WithBackgroundMetadata(sets func(job string) []map[string]string) Option {
 	return func(c *config) { c.background = sets }
+}
+
+// WithReminderDispatcher delegates due-reminder delivery to dispatch instead of
+// calling a local .agent.<agentID> service directly. For each (agentID, metadata)
+// with due reminders, .reminder calls dispatch; the embedder routes to the node
+// that owns agentID and calls reminder.deliver there. Without it, .reminder
+// dispatches due batches to local .agent.<agentID> services directly.
+func WithReminderDispatcher(dispatch func(ctx context.Context, agentID string, metadata map[string]string) error) Option {
+	return func(c *config) { c.reminderDispatch = dispatch }
 }
 
 // Plugin is a *LuaPlugin or a *GoPlugin, or a value of the embedder's that embeds one;
@@ -264,6 +274,12 @@ func New(opts ...Option) (*Node, error) {
 		native = append(native, db.ServiceName)
 		dbEnabled = "on"
 	}
+	reminderDispatch := "off"
+	if cfg.reminderDispatch != nil {
+		contribs = append(contribs, reminders.DispatcherContrib(cfg.reminderDispatch))
+		native = append(native, reminders.DispatcherServiceName)
+		reminderDispatch = "on"
+	}
 	supervisor := "off"
 	if cfg.source != nil {
 		data, _, err := cfg.source.Load(context.Background())
@@ -299,6 +315,7 @@ func New(opts ...Option) (*Node, error) {
 	sn, err := spacenet.New(
 		spacenet.WithContrib(contribs...),
 		spacenet.WithEnv("bcn_db", dbEnabled),
+		spacenet.WithEnv("bcn_reminder_dispatch", reminderDispatch),
 		spacenet.WithEnv("bcn_supervisor", supervisor),
 		spacenet.WithEnv("bcn_log_level", logLevel(cfg.logger)),
 		spacenet.WithStart("bcn"),

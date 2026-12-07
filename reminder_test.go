@@ -4,12 +4,15 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json/v2"
+	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -28,6 +31,7 @@ import (
 type auditCapture struct {
 	mu     sync.Mutex
 	events []map[string]any
+	logs   []string
 }
 
 func (a *auditCapture) Enabled(context.Context, slog.Level) bool { return true }
@@ -44,6 +48,9 @@ func (a *auditCapture) Handle(_ context.Context, r slog.Record) error {
 		return true
 	})
 	if !isAudit {
+		a.mu.Lock()
+		a.logs = append(a.logs, r.Message)
+		a.mu.Unlock()
 		return nil
 	}
 	var ev map[string]any
@@ -74,6 +81,18 @@ func (a *auditCapture) find(eventName, reminderID string) []map[string]any {
 		out = append(out, ev)
 	}
 	return out
+}
+
+func (a *auditCapture) countLog(substr string) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	n := 0
+	for _, msg := range a.logs {
+		if strings.Contains(msg, substr) {
+			n++
+		}
+	}
+	return n
 }
 
 // multiAgentChannel routes inbound messages to a specific agent instance of one channel plugin.
@@ -1016,5 +1035,392 @@ end)
 	})
 	if elapsed := time.Since(started); elapsed >= 2*time.Second {
 		t.Fatalf("agent_ready took %v to dispatch due reminder; expected immediate wakeup", elapsed)
+	}
+}
+
+type gateResolver struct {
+	base    Resolver
+	mu      sync.Mutex
+	gateFor string
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (g *gateResolver) Resolve(ctx context.Context, meta map[string]string) (*sql.DB, error) {
+	g.mu.Lock()
+	shouldGate := g.gateFor != "" && meta["tenant"] == g.gateFor
+	entered := g.entered
+	release := g.release
+	if shouldGate {
+		g.gateFor = ""
+	}
+	g.mu.Unlock()
+	if shouldGate {
+		close(entered)
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return g.base.Resolve(ctx, meta)
+}
+
+func TestReminderDispatcherCrossNodeLazyDeliveryAndRetry(t *testing.T) {
+	const numExtraTenants = 18 // >16 total scopes so .reminder exercises multi-chunk concurrent frontier & due scans
+	dbs := map[string]*sql.DB{}
+	var dialect dbtest.Dialect
+	bgScopes := make([]map[string]string, 0, numExtraTenants+2)
+	for _, name := range []string{"alpha", "beta"} {
+		d, dl := dbtest.Open(t, dbtest.Schemas{SQLite: v03SQLite, Postgres: v03Postgres, MySQL: v03MySQL})
+		dbs[name] = d
+		if dialect == nil {
+			dialect = dl
+		}
+		bgScopes = append(bgScopes, map[string]string{"tenant": name})
+	}
+	for i := range numExtraTenants {
+		name := fmt.Sprintf("idle-%02d", i)
+		d, _ := dbtest.Open(t, dbtest.Schemas{SQLite: v03SQLite, Postgres: v03Postgres, MySQL: v03MySQL})
+		dbs[name] = d
+		bgScopes = append(bgScopes, map[string]string{"tenant": name})
+	}
+	resolver := &gateResolver{base: tenantResolver{dbs: dbs}}
+
+	seedDue := func(targetDB *sql.DB, agentID, threadID, title string, dueAtMs int64) string {
+		tx, err := targetDB.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		anchorID := uuid.NewV7().String()
+		ms := messages.NewStore(t.Context(), tx, dialect, db.DefaultTables(), actor.Agent(agentID), "Agent-"+agentID)
+		if _, err := ms.RecordInbound(messages.Message{
+			Direction: messages.Inbound, MessageID: anchorID, ThreadID: threadID,
+			ChannelSessionID: "cs-" + threadID, Target: "dm:cs-" + threadID, Body: "anchor for " + title,
+			MessageType: "text", TargetKind: messages.KindDM, Channel: strp("telegram"),
+			ChannelIdentity: strp("shared-bot-" + agentID), ProviderThreadID: strp("dm:" + threadID),
+			ProviderMessageID: strp("pm-" + anchorID), ReceivedAtMs: intp(dueAtMs - 1000),
+			Sender:          &messages.Sender{ID: strp("u1"), Name: strp("alice")},
+			NotifiesRuntime: true, Metadata: map[string]any{"sender_kind": messages.SenderHuman},
+		}, dueAtMs-1000, messages.ReviewApproved); err != nil {
+			_ = tx.Rollback()
+			t.Fatal(err)
+		}
+		rs := reminders.NewStore(t.Context(), tx, dialect, db.DefaultTables(), actor.Agent(agentID))
+		saved, err := rs.SaveNewReminder(reminders.Reminder{
+			ReminderID:      "pending",
+			OwnerThreadID:   threadID,
+			AnchorMessageID: anchorID,
+			Title:           title,
+			State:           reminders.StateScheduled,
+			NextFireAtMs:    &dueAtMs,
+			Timezone:        "UTC",
+			Revision:        1,
+			CreatedAtMs:     dueAtMs - 1000,
+			UpdatedAtMs:     dueAtMs - 1000,
+		})
+		if err != nil {
+			_ = tx.Rollback()
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		return saved.ReminderID
+	}
+
+	now := time.Now().UnixMilli()
+	const convAlpha = "conv-alpha"
+	const convBeta = "conv-beta"
+	const convGamma = "conv-gamma"
+	const convStopping = "conv-stopping"
+	remAlphaID := seedDue(dbs["alpha"], convAlpha, "th-alpha", "Alpha lazy cross-pod reminder", now-200)
+
+	// Start Node B (the target owner Pod) FIRST with zero pre-registered agents and inert background scopes
+	// so Node A's .reminder is the sole sentinel driving convAlpha's transient-failure -> retry cycle.
+	homeB := t.TempDir()
+	auditB := &auditCapture{}
+	chB := newMultiAgentChannel("shared-bot")
+	hB := newTestHarness()
+	nodeB, err := New(
+		WithHome(homeB),
+		WithConfigSource(&memory{}),
+		WithDatabase(resolver, dialect),
+		WithBackgroundMetadata(func(string) []map[string]string { return []map[string]string{} }),
+		WithReminderDispatcher(func(context.Context, string, map[string]string) error { return nil }),
+		WithLogger(slog.New(auditB)),
+		WithPlugin(chB.plugin("telegram")),
+		WithPlugin(hB.plugin("codex")),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctxB, cancelB := context.WithCancel(context.Background())
+	t.Cleanup(func() { cancelB(); _ = nodeB.Close() })
+	go nodeB.Run(ctxB)
+	waitFor(t, func() bool {
+		_, err := nodeB.Call(t.Context(), Request{Service: "agent-configuration", Method: "list"})
+		return err == nil
+	})
+
+	// Validate reminder.deliver argument & availability errors before any agent is registered on Node B.
+	var remErr *RemoteError
+	if _, err := nodeB.Call(t.Context(), Request{Service: "reminder", Method: "deliver", Args: []any{""}}); !errors.As(err, &remErr) || remErr.Type != "INVALID_ARGUMENTS" {
+		t.Fatalf("deliver empty agent_id err = %#v, want INVALID_ARGUMENTS", err)
+	}
+	if _, err := nodeB.Call(t.Context(), Request{Service: "reminder", Method: "deliver", Args: []any{convAlpha, "bad-meta"}}); !errors.As(err, &remErr) || remErr.Type != "INVALID_ARGUMENTS" {
+		t.Fatalf("deliver non-object metadata err = %#v, want INVALID_ARGUMENTS", err)
+	}
+	if _, err := nodeB.Call(t.Context(), Request{Service: "reminder", Method: "deliver", Args: []any{convAlpha, map[string]any{"tenant": "alpha"}}}); !errors.As(err, &remErr) || remErr.Type != "AGENT_NOT_AVAILABLE" {
+		t.Fatalf("deliver unregistered agent err = %#v, want AGENT_NOT_AVAILABLE", err)
+	}
+
+	var (
+		mu             sync.Mutex
+		alphaAttempts  atomic.Int32
+		gammaAttempts  atomic.Int32
+		nodeARef       atomic.Pointer[Node]
+		registeredOnA  = map[string]bool{}
+		registeredOnB  = map[string]bool{}
+		deliverToOwner = func(ctx context.Context, agentID string, metadata map[string]string) error {
+			if agentID == convAlpha && alphaAttempts.Add(1) == 1 {
+				return errors.New("simulated transient pod routing error")
+			}
+			var metaArg any
+			if len(metadata) > 0 {
+				m := make(map[string]any, len(metadata))
+				for k, v := range metadata {
+					m[k] = v
+				}
+				metaArg = m
+			}
+			if agentID == convGamma {
+				gammaAttempts.Add(1)
+				ownerA := nodeARef.Load()
+				mu.Lock()
+				if !registeredOnA[agentID] {
+					if _, err := ownerA.Call(ctx, Request{
+						Service: "agent-configuration",
+						Method:  "add",
+						Args: []any{map[string]any{
+							"id":      agentID,
+							"name":    "SamePod-" + agentID,
+							"mode":    "session",
+							"channel": []any{map[string]any{"kind": "telegram"}},
+							"harness": []any{map[string]any{"kind": "codex"}},
+						}},
+					}); err != nil {
+						mu.Unlock()
+						return err
+					}
+					registeredOnA[agentID] = true
+				}
+				mu.Unlock()
+				// Hold briefly between OnAcquire (add) and ownerLoop (deliver) to verify
+				// supervisor's add does NOT clear backoff and re-enter WithReminderDispatcher.
+				time.Sleep(100 * time.Millisecond)
+				_, err := ownerA.Call(ctx, Request{
+					Service: "reminder",
+					Method:  "deliver",
+					Args:    []any{agentID, metaArg},
+				})
+				return err
+			}
+			mu.Lock()
+			if !registeredOnB[agentID] {
+				if _, err := nodeB.Call(ctx, Request{
+					Service: "agent-configuration",
+					Method:  "add",
+					Args: []any{map[string]any{
+						"id":      agentID,
+						"name":    "Lazy-" + agentID,
+						"mode":    "session",
+						"channel": []any{map[string]any{"kind": "telegram"}},
+						"harness": []any{map[string]any{"kind": "codex"}},
+					}},
+				}); err != nil {
+					mu.Unlock()
+					return err
+				}
+				registeredOnB[agentID] = true
+			}
+			mu.Unlock()
+			_, err := nodeB.Call(ctx, Request{
+				Service: "reminder",
+				Method:  "deliver",
+				Args:    []any{agentID, metaArg},
+			})
+			return err
+		}
+	)
+
+	// Start Node A (sentinel Pod with >16 background scopes and zero pre-registered agents for convAlpha).
+	homeA := t.TempDir()
+	auditA := &auditCapture{}
+	chA := newMultiAgentChannel("shared-bot")
+	hA := newTestHarness()
+	nodeA, err := New(
+		WithHome(homeA),
+		WithConfigSource(&memory{}),
+		WithDatabase(resolver, dialect),
+		WithBackgroundMetadata(func(string) []map[string]string { return bgScopes }),
+		WithReminderDispatcher(deliverToOwner),
+		WithLogger(slog.New(auditA)),
+		WithPlugin(chA.plugin("telegram")),
+		WithPlugin(hA.plugin("codex")),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeARef.Store(nodeA)
+	ctxA, cancelA := context.WithCancel(context.Background())
+	t.Cleanup(func() { cancelA(); _ = nodeA.Close() })
+	go nodeA.Run(ctxA)
+	waitFor(t, func() bool {
+		_, err := nodeA.Call(t.Context(), Request{Service: "agent-configuration", Method: "list"})
+		return err == nil
+	})
+
+	// 1. First attempt for convAlpha fails transiently: reminder stays 'scheduled' in DB, logs dispatch_failed,
+	//    and then automatically retries after CYCLE_RETRY_MS (5s), lazily registering convAlpha on Node B,
+	//    materializing the reminder once, and running the turn on Node B!
+	waitForTimeout(t, 3*time.Second, func() bool {
+		return alphaAttempts.Load() >= 1 && auditA.countLog("reminder.due.dispatch_failed: agent="+convAlpha) >= 1
+	})
+	var stateAfterFail string
+	if err := dbs["alpha"].QueryRow(dialect.Rebind(`SELECT state FROM reminders WHERE reminder_id = ?`), remAlphaID).Scan(&stateAfterFail); err != nil {
+		t.Fatal(err)
+	}
+	if stateAfterFail != reminders.StateScheduled {
+		t.Fatalf("state after transient dispatch error = %q, want scheduled", stateAfterFail)
+	}
+
+	waitForTimeout(t, 10*time.Second, func() bool {
+		return len(auditB.find("reminder.fired", remAlphaID)) >= 1 && hB.turnsFinished() >= 1
+	})
+	if got := len(auditB.find("reminder.fired", remAlphaID)); got != 1 {
+		t.Fatalf("Node B reminder.fired count for %s = %d, want 1", remAlphaID, got)
+	}
+	var alphaSysCount int
+	if err := dbs["alpha"].QueryRow(`SELECT COUNT(*) FROM messages WHERE sender = 'system'`).Scan(&alphaSysCount); err != nil || alphaSysCount != 1 {
+		t.Fatalf("alpha system messages = %d, err=%v, want 1", alphaSysCount, err)
+	}
+	// Repeat reminder.deliver when nothing is due is an idempotent no-op returning 0.
+	deliveredAgain, err := nodeB.Call(t.Context(), Request{
+		Service: "reminder",
+		Method:  "deliver",
+		Args:    []any{convAlpha, map[string]any{"tenant": "alpha"}},
+	})
+	if err != nil || deliveredAgain != int64(0) {
+		t.Fatalf("idempotent second reminder.deliver = %#v, err=%v, want int64(0)", deliveredAgain, err)
+	}
+
+	// 2. Lease-handoff fence: even when convBeta IS locally registered on Node A (simulating a stale Pod
+	//    between lease loss and OnRelease cleanup), WithReminderDispatcher on Node A MUST still intercept
+	//    and route convBeta to Node B rather than executing local .agent.conv-beta!
+	if _, err := nodeA.Call(t.Context(), Request{
+		Service: "agent-configuration",
+		Method:  "add",
+		Args: []any{map[string]any{
+			"id":      convBeta,
+			"name":    "StaleLocal-" + convBeta,
+			"mode":    "session",
+			"channel": []any{map[string]any{"kind": "telegram"}},
+			"harness": []any{map[string]any{"kind": "codex"}},
+		}},
+	}); err != nil {
+		t.Fatalf("register stale convBeta on Node A: %v", err)
+	}
+	waitFor(t, func() bool { return chA.ready(convBeta) })
+	turnsOnABefore := hA.turnsFinished()
+
+	remBetaID := seedDue(dbs["beta"], convBeta, "th-beta", "Beta lease-fenced reminder", time.Now().UnixMilli()-100)
+	if _, err := nodeCall(t, nodeA, ".reminder", "report", convBeta, map[string]any{"tenant": "beta"}); err != nil {
+		t.Fatalf("poke Node A .reminder for convBeta: %v", err)
+	}
+
+	waitForTimeout(t, 8*time.Second, func() bool {
+		return len(auditB.find("reminder.fired", remBetaID)) >= 1 && hB.turnsFinished() >= 2
+	})
+	if hA.turnsFinished() != turnsOnABefore || len(auditA.find("reminder.fired", remBetaID)) != 0 {
+		t.Fatalf("stale local Node A executed due reminder despite WithReminderDispatcher: turnsA=%d (was %d), auditA=%d",
+			hA.turnsFinished(), turnsOnABefore, len(auditA.find("reminder.fired", remBetaID)))
+	}
+	var betaSysCount int
+	if err := dbs["beta"].QueryRow(`SELECT COUNT(*) FROM messages WHERE sender = 'system'`).Scan(&betaSysCount); err != nil || betaSysCount != 1 {
+		t.Fatalf("beta system messages = %d, err=%v, want 1", betaSysCount, err)
+	}
+	if unavailLogs := auditA.countLog("reminder.due.agent_unavailable"); unavailLogs != 0 {
+		t.Fatalf("expected 0 agent_unavailable warnings when WithReminderDispatcher is configured, got %d", unavailLogs)
+	}
+
+	// 3. Same-Pod lazy registration (Node A is both sentinel and target owner): agent-configuration.add
+	//    must NOT poke .reminder with a nil-scope report before reminder.deliver finishes, so
+	//    WithReminderDispatcher is invoked strictly once for convGamma.
+	remGammaID := seedDue(dbs["alpha"], convGamma, "th-gamma", "Gamma same-pod lazy reminder", time.Now().UnixMilli()-100)
+	if _, err := nodeCall(t, nodeA, ".reminder", "report", convGamma, map[string]any{"tenant": "alpha"}); err != nil {
+		t.Fatalf("poke Node A .reminder for convGamma: %v", err)
+	}
+	waitForTimeout(t, 8*time.Second, func() bool {
+		return len(auditA.find("reminder.fired", remGammaID)) >= 1 && hA.turnsFinished() >= turnsOnABefore+1
+	})
+	if got := gammaAttempts.Load(); got != 1 {
+		t.Fatalf("convGamma dispatcher invocations = %d, want 1 (no re-entry during agent-configuration.add)", got)
+	}
+
+	// 4. Stopping race during reminder.deliver: if .agent.<id> stops while list_due is yielding
+	//    and list_due returns non-empty due items, reminder.deliver must fail with AGENT_NOT_AVAILABLE
+	//    instead of silently returning 0.
+	if _, err := nodeB.Call(t.Context(), Request{
+		Service: "agent-configuration",
+		Method:  "add",
+		Args: []any{map[string]any{
+			"id":      convStopping,
+			"name":    "Stopping-" + convStopping,
+			"mode":    "session",
+			"channel": []any{map[string]any{"kind": "telegram"}},
+			"harness": []any{map[string]any{"kind": "codex"}},
+		}},
+	}); err != nil {
+		t.Fatalf("add convStopping on Node B: %v", err)
+	}
+	remStopID := seedDue(dbs["idle-00"], convStopping, "th-stop", "Stopping race reminder", time.Now().UnixMilli()-100)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	resolver.mu.Lock()
+	resolver.gateFor = "idle-00"
+	resolver.entered = entered
+	resolver.release = release
+	resolver.mu.Unlock()
+
+	deliverErrCh := make(chan error, 1)
+	go func() {
+		_, dErr := nodeB.Call(t.Context(), Request{
+			Service: "reminder",
+			Method:  "deliver",
+			Args:    []any{convStopping, map[string]any{"tenant": "idle-00"}},
+		})
+		deliverErrCh <- dErr
+	}()
+
+	<-entered
+	if _, err := nodeB.Call(t.Context(), Request{
+		Service: "agent-configuration",
+		Method:  "remove",
+		Args:    []any{convStopping},
+	}); err != nil {
+		close(release)
+		t.Fatalf("remove convStopping during list_due: %v", err)
+	}
+	close(release)
+
+	dErr := <-deliverErrCh
+	if !errors.As(dErr, &remErr) || remErr.Type != "AGENT_NOT_AVAILABLE" {
+		t.Fatalf("deliver racing agent stop err = %#v, want *RemoteError(AGENT_NOT_AVAILABLE)", dErr)
+	}
+	var stopState string
+	if err := dbs["idle-00"].QueryRow(dialect.Rebind(`SELECT state FROM reminders WHERE reminder_id = ?`), remStopID).Scan(&stopState); err != nil || stopState != reminders.StateScheduled {
+		t.Fatalf("stopping-race reminder state = %q, err=%v, want scheduled", stopState, err)
 	}
 }

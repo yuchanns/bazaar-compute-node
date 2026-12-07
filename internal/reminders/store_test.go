@@ -261,4 +261,173 @@ func testStoreLifecycleAndMultiAgentFrontier(t *testing.T, prefix string) {
 		}
 		return nil
 	})
+
+	// Agent-scoped ListDueOwnedReminders returns only that agent's due reminders.
+	f.tx("agent-a", func(s *Store, _ *messages.Store) error {
+		remA2, err := s.SaveNewReminder(Reminder{
+			ReminderID:      "pending",
+			OwnerThreadID:   "thread-a",
+			AnchorMessageID: anchorA,
+			Title:           "Agent A due",
+			State:           StateScheduled,
+			NextFireAtMs:    intPtr(3500),
+			Timezone:        "UTC",
+			Revision:        1,
+			CreatedAtMs:     1000,
+			UpdatedAtMs:     1000,
+		})
+		if err != nil {
+			return err
+		}
+		dueA, err := s.ListDueOwnedReminders(4000, 10, nil)
+		if err != nil || len(dueA) != 1 || dueA[0].Agent != "agent-a" || dueA[0].Reminder.ReminderID != remA2.ReminderID {
+			t.Fatalf("agent-scoped due = %+v, err=%v", dueA, err)
+		}
+		return nil
+	})
+}
+
+type interceptExecQuerier struct {
+	db.Querier
+	beforeUpdate func() error
+}
+
+func (q *interceptExecQuerier) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	if q.beforeUpdate != nil && len(query) >= 6 && query[:6] == "UPDATE" {
+		fn := q.beforeUpdate
+		q.beforeUpdate = nil
+		if err := fn(); err != nil {
+			return nil, err
+		}
+	}
+	return q.Querier.ExecContext(ctx, query, args...)
+}
+
+func TestStoreRevisionSQLCAS(t *testing.T) {
+	for _, prefix := range []string{"", "app_"} {
+		t.Run("prefix="+prefix, func(t *testing.T) {
+			f := newStoreFixture(t, prefix)
+			anchor := f.seedInbound("agent-cas", "thread-cas", "sess-cas", 1000)
+
+			var rem Reminder
+			f.tx("agent-cas", func(s *Store, _ *messages.Store) error {
+				var err error
+				rem, err = s.SaveNewReminder(Reminder{
+					ReminderID:      "pending",
+					OwnerThreadID:   "thread-cas",
+					AnchorMessageID: anchor,
+					Title:           "CAS reminder",
+					State:           StateScheduled,
+					NextFireAtMs:    intPtr(2000),
+					Timezone:        "UTC",
+					Revision:        1,
+					CreatedAtMs:     1000,
+					UpdatedAtMs:     1000,
+				})
+				return err
+			})
+
+			// 1. Concurrent revision advance between SELECT and UPDATE in MaterializeOwnedReminderMessage
+			//    must be caught by WHERE ... AND revision = ? (RowsAffected == 0 -> ok=false, err=nil)
+			//    without inserting a duplicate system message.
+			ch, pt, sysName := "telegram", "chat-thread-cas", "system"
+			fired := rem
+			fired.State = StateFired
+			fired.NextFireAtMs = nil
+			fired.Revision = rem.Revision + 1
+			fired.LastOccurrenceNo = rem.LastOccurrenceNo + 1
+			fired.UpdatedAtMs = 2100
+			fired.LastFiredAtMs = intPtr(2100)
+			body, err := RenderFireBody(fired.ReminderID, fired.Title, nil, "dm:sess-cas", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sysMsg := messages.Message{
+				Direction:        messages.Inbound,
+				MessageID:        uuid.NewV7().String(),
+				ThreadID:         "thread-cas",
+				ChannelSessionID: "sess-cas",
+				Target:           "dm:sess-cas",
+				Body:             body,
+				Sender:           &messages.Sender{Name: &sysName},
+				MessageType:      "text",
+				TargetKind:       messages.KindDM,
+				Channel:          &ch,
+				ProviderThreadID: &pt,
+				ReceivedAtMs:     intPtr(2100),
+				NotifiesRuntime:  true,
+				Metadata: map[string]any{
+					"sender_kind":         messages.SenderSystem,
+					"system_message_kind": "reminder",
+					"reminder_id":         fired.ReminderID,
+				},
+			}
+
+			iq := &interceptExecQuerier{
+				Querier: f.db,
+				beforeUpdate: func() error {
+					// Another process bumps revision from 1 -> 2 after this caller's SELECT passed.
+					_, execErr := f.db.Exec(
+						f.dialect.Rebind(`UPDATE `+f.tables.Reminders+` SET revision = 2, title = ? WHERE agent_id = ? AND reminder_id = ? AND revision = 1`),
+						"Updated elsewhere", "agent-cas", rem.ReminderID,
+					)
+					return execErr
+				},
+			}
+			casStore := NewStore(context.Background(), iq, f.dialect, f.tables, "")
+			if _, ok, err := casStore.MaterializeOwnedReminderMessage(1, OwnedReminder{Agent: "agent-cas", Reminder: fired}, sysMsg); err != nil || ok {
+				t.Fatalf("CAS conflict MaterializeOwnedReminderMessage = ok:%v err:%v, want ok:false err:nil", ok, err)
+			}
+
+			var sysCount int
+			if err := f.db.QueryRow(f.dialect.Rebind(`SELECT COUNT(*) FROM `+f.tables.Messages+` WHERE message_id = ?`), sysMsg.MessageID).Scan(&sysCount); err != nil {
+				t.Fatal(err)
+			}
+			if sysCount != 0 {
+				t.Fatalf("system message inserted despite revision CAS conflict: count=%d", sysCount)
+			}
+
+			// 2. Concurrent revision advance between SELECT and UPDATE in SaveReminderTransition
+			//    must return a revision conflict error (and ok=false, err=nil when allowNoop=true).
+			iq2 := &interceptExecQuerier{
+				Querier: f.db,
+				beforeUpdate: func() error {
+					_, execErr := f.db.Exec(
+						f.dialect.Rebind(`UPDATE `+f.tables.Reminders+` SET revision = 3 WHERE agent_id = ? AND reminder_id = ? AND revision = 2`),
+						"agent-cas", rem.ReminderID,
+					)
+					return execErr
+				},
+			}
+			renamed := rem
+			renamed.Title = "Stale rename"
+			renamed.Revision = 3
+			renamed.UpdatedAtMs = 2200
+			transStore := NewStore(context.Background(), iq2, f.dialect, f.tables, "agent-cas")
+			if _, err := transStore.SaveReminderTransition(2, renamed); err == nil {
+				t.Fatal("expected SaveReminderTransition CAS conflict error, got nil")
+			}
+
+			iq3 := &interceptExecQuerier{
+				Querier: f.db,
+				beforeUpdate: func() error {
+					_, execErr := f.db.Exec(
+						f.dialect.Rebind(`UPDATE `+f.tables.Reminders+` SET revision = 4 WHERE agent_id = ? AND reminder_id = ? AND revision = 3`),
+						"agent-cas", rem.ReminderID,
+					)
+					return execErr
+				},
+			}
+			canceled := rem
+			canceled.State = StateCanceled
+			canceled.NextFireAtMs = nil
+			canceled.Revision = 4
+			canceled.UpdatedAtMs = 2300
+			canceled.CanceledAtMs = intPtr(2300)
+			noopStore := NewStore(context.Background(), iq3, f.dialect, f.tables, "agent-cas")
+			if _, ok, err := noopStore.saveTransition(3, canceled, true); err != nil || ok {
+				t.Fatalf("allowNoop CAS conflict = ok:%v err:%v, want ok:false err:nil", ok, err)
+			}
+		})
+	}
 }

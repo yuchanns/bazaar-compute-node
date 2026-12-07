@@ -84,7 +84,7 @@ func Ops(tables db.Tables) []db.Op {
 			Name:  "reminders.list_due",
 			Write: false,
 			Run: func(ctx context.Context, q db.Querier, d db.Dialect, args []any) ([]any, error) {
-				store := NewStore(ctx, q, d, tables, "")
+				store := NewStore(ctx, q, d, tables, agentArg(args, 3))
 				items, err := store.ListDueOwnedReminders(intArg(args, 0), intArg(args, 1), stringListArg(args, 2))
 				if err != nil {
 					return nil, err

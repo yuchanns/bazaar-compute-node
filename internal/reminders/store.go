@@ -218,8 +218,15 @@ func (s *Store) saveTransition(expectedRevision int64, r Reminder, allowNoop boo
 	} else if !slices.Contains([]string{StateScheduled, StateCanceled}, r.State) {
 		return Reminder{}, false, errors.New("scheduled reminder transition is invalid")
 	}
-	if err := s.updateReminder(s.agent, r); err != nil {
+	updated, err := s.updateReminder(s.agent, expectedRevision, r)
+	if err != nil {
 		return Reminder{}, false, err
+	}
+	if !updated {
+		if allowNoop {
+			return Reminder{}, false, nil
+		}
+		return Reminder{}, false, fmt.Errorf("reminder revision conflict: expected %d", expectedRevision)
 	}
 	return r, true, nil
 }
@@ -308,7 +315,8 @@ func (s *Store) MaterializeOwnedReminderMessage(expectedRevision int64, owned Ow
 	} else if !ok {
 		return messages.Message{}, false, nil
 	}
-	if err := s.updateReminder(owned.Agent, incoming); err != nil {
+	updated, err := s.updateReminder(owned.Agent, expectedRevision, incoming)
+	if err != nil || !updated {
 		return messages.Message{}, false, err
 	}
 	saved, err := msgStore.SaveMessage(sysMsg)
@@ -340,13 +348,21 @@ func (s *Store) ResolveReminderAnchor(owner actor.Agent, msg messages.Message) (
 	return msgStore.ResolveMessage(&thread, owned.Reminder.AnchorMessageID, messages.Inbound, nil)
 }
 
-func (s *Store) updateReminder(owner actor.Agent, r Reminder) error {
-	return s.exec(`UPDATE `+s.t.Reminders+` SET title = ?, state = ?, next_fire_at_ms = ?, repeat_rule = ?,
+func (s *Store) updateReminder(owner actor.Agent, expectedRevision int64, r Reminder) (bool, error) {
+	res, err := s.q.ExecContext(s.ctx, s.d.Rebind(`UPDATE `+s.t.Reminders+` SET title = ?, state = ?, next_fire_at_ms = ?, repeat_rule = ?,
 		timezone = ?, revision = ?, last_occurrence_no = ?, updated_at_ms = ?, last_fired_at_ms = ?,
-		canceled_at_ms = ? WHERE agent_id = ? AND reminder_id = ? AND owner_thread_id = ?`,
+		canceled_at_ms = ? WHERE agent_id = ? AND reminder_id = ? AND owner_thread_id = ? AND revision = ?`),
 		r.Title, r.State, r.NextFireAtMs, r.RepeatRule, r.Timezone, r.Revision,
 		r.LastOccurrenceNo, r.UpdatedAtMs, r.LastFiredAtMs, r.CanceledAtMs,
-		owner, r.ReminderID, r.OwnerThreadID)
+		owner, r.ReminderID, r.OwnerThreadID, expectedRevision)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
 }
 
 func scanOwnedReminder(rows *sql.Rows) (OwnedReminder, error) {
