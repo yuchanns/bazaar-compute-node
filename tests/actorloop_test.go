@@ -1,4 +1,4 @@
-package bcn
+package tests
 
 import (
 	"context"
@@ -17,6 +17,7 @@ import (
 	"time"
 	"uuid"
 
+	bcn "github.com/yuchanns/bazaar-compute-node"
 	"github.com/yuchanns/bazaar-compute-node/internal/actor"
 	"github.com/yuchanns/bazaar-compute-node/internal/db"
 	"github.com/yuchanns/bazaar-compute-node/internal/dbtest"
@@ -57,8 +58,8 @@ type recordedTurn struct {
 // testHarness is a real GoPlugin (KindHarness) for core ActorLoop tests.
 type testHarness struct {
 	mu             sync.Mutex
-	peers          map[string]Peer
-	instances      map[string]Instance
+	peers          map[string]bcn.Peer
+	instances      map[string]bcn.Instance
 	startCount     int
 	sessions       []recordedSession
 	envByActor     map[string]map[string]string
@@ -70,32 +71,32 @@ type testHarness struct {
 	bgBusy         bool
 	allowStart     chan struct{}
 	quotaFn        func() map[string]any
-	onStartSession func(h *testHarness, inst Instance, peer Peer, req map[any]any, scope map[string]string) (map[string]any, error)
-	onStartTurn    func(h *testHarness, inst Instance, peer Peer, session, turn map[any]any, streamID string) (map[string]any, error)
-	onReconcile    func(h *testHarness, inst Instance, peer Peer, session, turn map[any]any, streamID string, hasApproval bool) (map[string]any, error)
+	onStartSession func(h *testHarness, inst bcn.Instance, peer bcn.Peer, req map[any]any, scope map[string]string) (map[string]any, error)
+	onStartTurn    func(h *testHarness, inst bcn.Instance, peer bcn.Peer, session, turn map[any]any, streamID string) (map[string]any, error)
+	onReconcile    func(h *testHarness, inst bcn.Instance, peer bcn.Peer, session, turn map[any]any, streamID string, hasApproval bool) (map[string]any, error)
 	onSteer        func(h *testHarness, session, turn map[any]any, text string) bool
 }
 
 func newTestHarness() *testHarness {
 	return &testHarness{
-		peers:      map[string]Peer{},
-		instances:  map[string]Instance{},
+		peers:      map[string]bcn.Peer{},
+		instances:  map[string]bcn.Instance{},
 		envByActor: map[string]map[string]string{},
 	}
 }
 
 type harnessInstanceHandler struct {
 	h    *testHarness
-	inst Instance
-	peer Peer
+	inst bcn.Instance
+	peer bcn.Peer
 }
 
-func (h *testHarness) plugin(name string) Plugin {
-	return &GoPlugin{
+func (h *testHarness) plugin(name string) bcn.Plugin {
+	return &bcn.GoPlugin{
 		Name:     name,
-		Kind:     KindHarness,
+		Kind:     bcn.KindHarness,
 		Revision: "1",
-		New: func(ctx context.Context, inst Instance, peer Peer) (Handler, error) {
+		New: func(ctx context.Context, inst bcn.Instance, peer bcn.Peer) (bcn.Handler, error) {
 			h.mu.Lock()
 			h.peers[inst.Agent] = peer
 			h.instances[inst.Agent] = inst
@@ -103,6 +104,12 @@ func (h *testHarness) plugin(name string) Plugin {
 			return &harnessInstanceHandler{h: h, inst: inst, peer: peer}, nil
 		},
 	}
+}
+
+func (h *testHarness) peerFor(agentID string) bcn.Peer {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.peers[agentID]
 }
 
 func (hi *harnessInstanceHandler) Close() error { return nil }
@@ -348,10 +355,19 @@ func (h *testHarness) expire(agentID, sessionID string) error {
 type auditEventCollector struct {
 	mu      sync.Mutex
 	records []map[string]any
+	tap     *auditTap
 }
 
 // plugin is the audit tap that fills a; the node needs auditTapConfig.
-func (a *auditEventCollector) plugin() Option { return newAuditTap(a).plugin() }
+func (a *auditEventCollector) plugin() bcn.Option {
+	a.tap = newAuditTap(a)
+	return a.tap.plugin()
+}
+
+func (a *auditEventCollector) flush(t *testing.T) {
+	t.Helper()
+	a.tap.flush(t)
+}
 
 func (a *auditEventCollector) observe(rec map[string]any) {
 	a.mu.Lock()
@@ -377,7 +393,7 @@ func TestActorLoopMultiTurnRealBCCAndSessionReuse(t *testing.T) {
 	h := newTestHarness()
 	var turnWG sync.WaitGroup
 	t.Cleanup(turnWG.Wait)
-	h.onStartTurn = func(h *testHarness, inst Instance, peer Peer, session, turn map[any]any, streamID string) (map[string]any, error) {
+	h.onStartTurn = func(h *testHarness, inst bcn.Instance, peer bcn.Peer, session, turn map[any]any, streamID string) (map[string]any, error) {
 		sid, _ := session["id"].(string)
 		tid, _ := turn["id"].(string)
 		pt, _ := session["provider_thread_id"].(string)
@@ -463,8 +479,8 @@ func TestActorLoopMultiTurnRealBCCAndSessionReuse(t *testing.T) {
 
 	socket, node, _, storeDB := startNodeDB(t, &memory{data: []byte(auditTapConfig)},
 		auditLog.plugin(),
-		WithPlugin(ch.plugin("telegram")),
-		WithPlugin(h.plugin("codex")),
+		bcn.WithPlugin(ch.plugin("telegram")),
+		bcn.WithPlugin(h.plugin("codex")),
 	)
 	node.SetNotice("maintenance", "Superseded maintenance notice.")
 	node.SetNotice("maintenance", "Scheduled maintenance tonight at 02:00 UTC.")
@@ -591,7 +607,7 @@ func TestActorLoopMidTurnSteering(t *testing.T) {
 	h := newTestHarness()
 	turnStarted := make(chan struct{})
 	releaseTurn := make(chan struct{})
-	h.onStartTurn = func(h *testHarness, inst Instance, peer Peer, session, turn map[any]any, streamID string) (map[string]any, error) {
+	h.onStartTurn = func(h *testHarness, inst bcn.Instance, peer bcn.Peer, session, turn map[any]any, streamID string) (map[string]any, error) {
 		sid, _ := session["id"].(string)
 		tid, _ := turn["id"].(string)
 		go func() {
@@ -616,8 +632,8 @@ func TestActorLoopMidTurnSteering(t *testing.T) {
 
 	socket, _, _ := startNode(t, &memory{data: []byte(auditTapConfig)},
 		auditLog.plugin(),
-		WithPlugin(ch.plugin("telegram")),
-		WithPlugin(h.plugin("codex")),
+		bcn.WithPlugin(ch.plugin("telegram")),
+		bcn.WithPlugin(h.plugin("codex")),
 	)
 	if _, err := remote(socket, "agent-configuration", "add", map[string]any{
 		"name": "SteerBot", "mode": "session",
@@ -698,9 +714,9 @@ func TestActorLoopApprovals(t *testing.T) {
 		auditLog := &auditEventCollector{}
 		var chMu sync.Mutex
 		chCalls := 0
-		ch := &GoPlugin{
-			Name: "telegram", Kind: KindChannel, Revision: "1",
-			New: func(ctx context.Context, inst Instance, peer Peer) (Handler, error) {
+		ch := &bcn.GoPlugin{
+			Name: "telegram", Kind: bcn.KindChannel, Revision: "1",
+			New: func(ctx context.Context, inst bcn.Instance, peer bcn.Peer) (bcn.Handler, error) {
 				return &funcHandler{fn: func(ctx context.Context, cmd string, args []any) ([]any, error) {
 					switch cmd {
 					case "connect":
@@ -726,7 +742,7 @@ func TestActorLoopApprovals(t *testing.T) {
 
 		gotDecision := make(chan map[any]any, 1)
 		h := newTestHarness()
-		h.onStartTurn = func(h *testHarness, inst Instance, peer Peer, session, turn map[any]any, streamID string) (map[string]any, error) {
+		h.onStartTurn = func(h *testHarness, inst bcn.Instance, peer bcn.Peer, session, turn map[any]any, streamID string) (map[string]any, error) {
 			sid, _ := session["id"].(string)
 			tid, _ := turn["id"].(string)
 			go func() {
@@ -761,11 +777,11 @@ func TestActorLoopApprovals(t *testing.T) {
 		}
 
 		// Need channel peer to send inbound.
-		var chPeer Peer
+		var chPeer bcn.Peer
 		var chAgent string
-		chWrap := &GoPlugin{
-			Name: "telegram", Kind: KindChannel, Revision: "1",
-			New: func(ctx context.Context, inst Instance, peer Peer) (Handler, error) {
+		chWrap := &bcn.GoPlugin{
+			Name: "telegram", Kind: bcn.KindChannel, Revision: "1",
+			New: func(ctx context.Context, inst bcn.Instance, peer bcn.Peer) (bcn.Handler, error) {
 				chMu.Lock()
 				chPeer, chAgent = peer, inst.Agent
 				chMu.Unlock()
@@ -775,8 +791,8 @@ func TestActorLoopApprovals(t *testing.T) {
 
 		socket, _, _ := startNode(t, &memory{data: []byte(auditTapConfig)},
 			auditLog.plugin(),
-			WithPlugin(chWrap),
-			WithPlugin(h.plugin("codex")),
+			bcn.WithPlugin(chWrap),
+			bcn.WithPlugin(h.plugin("codex")),
 		)
 		if _, err := remote(socket, "agent-configuration", "add", map[string]any{
 			"name": "ApproveBot", "mode": "session", "sandbox": sandbox,
@@ -853,7 +869,7 @@ func TestActorLoopFailoverBanReconcileExpireAndPriorityReorder(t *testing.T) {
 	ch := newBCCTestChannel("bot-1")
 
 	primary := newTestHarness()
-	primary.onStartTurn = func(h *testHarness, inst Instance, peer Peer, session, turn map[any]any, streamID string) (map[string]any, error) {
+	primary.onStartTurn = func(h *testHarness, inst bcn.Instance, peer bcn.Peer, session, turn map[any]any, streamID string) (map[string]any, error) {
 		sid, _ := session["id"].(string)
 		tid, _ := turn["id"].(string)
 		h.mu.Lock()
@@ -885,7 +901,7 @@ func TestActorLoopFailoverBanReconcileExpireAndPriorityReorder(t *testing.T) {
 
 	secondary := newTestHarness()
 	disconnectedOnce := false
-	secondary.onStartTurn = func(h *testHarness, inst Instance, peer Peer, session, turn map[any]any, streamID string) (map[string]any, error) {
+	secondary.onStartTurn = func(h *testHarness, inst bcn.Instance, peer bcn.Peer, session, turn map[any]any, streamID string) (map[string]any, error) {
 		sid, _ := session["id"].(string)
 		tid, _ := turn["id"].(string)
 		h.mu.Lock()
@@ -914,7 +930,7 @@ func TestActorLoopFailoverBanReconcileExpireAndPriorityReorder(t *testing.T) {
 		}()
 		return map[string]any{"ok": true}, nil
 	}
-	secondary.onReconcile = func(h *testHarness, inst Instance, peer Peer, session, turn map[any]any, streamID string, hasApproval bool) (map[string]any, error) {
+	secondary.onReconcile = func(h *testHarness, inst bcn.Instance, peer bcn.Peer, session, turn map[any]any, streamID string, hasApproval bool) (map[string]any, error) {
 		sid, _ := session["id"].(string)
 		tid, _ := turn["id"].(string)
 		go func() {
@@ -936,9 +952,9 @@ func TestActorLoopFailoverBanReconcileExpireAndPriorityReorder(t *testing.T) {
 
 	socket, _, _ := startNode(t, &memory{data: []byte(auditTapConfig)},
 		auditLog.plugin(),
-		WithPlugin(ch.plugin("telegram")),
-		WithPlugin(primary.plugin("primary")),
-		WithPlugin(secondary.plugin("secondary")),
+		bcn.WithPlugin(ch.plugin("telegram")),
+		bcn.WithPlugin(primary.plugin("primary")),
+		bcn.WithPlugin(secondary.plugin("secondary")),
 	)
 	if _, err := remote(socket, "agent-configuration", "add", map[string]any{
 		"name": "FailoverBot", "mode": "session",
@@ -1014,7 +1030,7 @@ func TestActorLoopAllFailReportsErrorFeedbackRedacted(t *testing.T) {
 	ch := newBCCTestChannel("bot-1")
 	h := newTestHarness()
 	var leakedSecret string
-	h.onStartTurn = func(h *testHarness, inst Instance, peer Peer, session, turn map[any]any, streamID string) (map[string]any, error) {
+	h.onStartTurn = func(h *testHarness, inst bcn.Instance, peer bcn.Peer, session, turn map[any]any, streamID string) (map[string]any, error) {
 		sid, _ := session["id"].(string)
 		tid, _ := turn["id"].(string)
 		h.mu.Lock()
@@ -1045,8 +1061,8 @@ func TestActorLoopAllFailReportsErrorFeedbackRedacted(t *testing.T) {
 	}
 
 	socket, _, _ := startNode(t, &memory{},
-		WithPlugin(ch.plugin("telegram")),
-		WithPlugin(h.plugin("codex")),
+		bcn.WithPlugin(ch.plugin("telegram")),
+		bcn.WithPlugin(h.plugin("codex")),
 	)
 	if _, err := remote(socket, "agent-configuration", "add", map[string]any{
 		"name": "ErrBot", "mode": "session",
@@ -1087,8 +1103,8 @@ func TestActorLoopIdleTimeoutAndBackgroundDeferral(t *testing.T) {
 	h.bgBusy = true
 
 	socket, node, _ := startNode(t, &memory{},
-		WithPlugin(ch.plugin("telegram")),
-		WithPlugin(h.plugin("codex")),
+		bcn.WithPlugin(ch.plugin("telegram")),
+		bcn.WithPlugin(h.plugin("codex")),
 	)
 	node.SetNotice("maintenance", "Actor-scoped maintenance notice.")
 	if _, err := remote(socket, "agent-configuration", "add", map[string]any{
@@ -1213,12 +1229,12 @@ bcn.start {
 }
 `
 	type grantedLua struct {
-		*LuaPlugin
+		*bcn.LuaPlugin
 	}
 	auditLog := &auditEventCollector{}
 	ch := newBCCTestChannel("bot-1")
-	lp := &LuaPlugin{
-		Manifest: Manifest{Name: "lua-harness", Version: "0.4.0", Kind: KindHarness, Main: "main.lua"},
+	lp := &bcn.LuaPlugin{
+		Manifest: bcn.Manifest{Name: "lua-harness", Version: "0.4.0", Kind: bcn.KindHarness, Main: "main.lua"},
 		Files:    fstest.MapFS{"main.lua": {Data: []byte(luaHarness)}},
 		Revision: "1",
 	}
@@ -1227,8 +1243,8 @@ bcn.start {
 	strict := &strictHarnessPlugin{LuaPlugin: lp}
 	socket, _, _ := startNode(t, &memory{data: []byte(auditTapConfig)},
 		auditLog.plugin(),
-		WithPlugin(ch.plugin("telegram")),
-		WithPlugin(strict),
+		bcn.WithPlugin(ch.plugin("telegram")),
+		bcn.WithPlugin(strict),
 	)
 	if _, err := remote(socket, "agent-configuration", "add", map[string]any{
 		"name": "LuaBot", "mode": "session", "sandbox": "danger-full-access",
@@ -1259,16 +1275,16 @@ bcn.start {
 }
 
 type strictHarnessPlugin struct {
-	*LuaPlugin
+	*bcn.LuaPlugin
 }
 
-func (p *strictHarnessPlugin) Grant(Instance) (Grant, error) { return denyAllGrant{}, nil }
+func (p *strictHarnessPlugin) Grant(bcn.Instance) (bcn.Grant, error) { return denyAllGrant{}, nil }
 
 type denyAllGrant struct{}
 
 func (denyAllGrant) Module(name string) error { return fmt.Errorf("denied module %s", name) }
-func (denyAllGrant) Dial(Endpoint) error      { return fmt.Errorf("denied dial") }
-func (denyAllGrant) Exec(Command) error       { return fmt.Errorf("denied exec") }
+func (denyAllGrant) Dial(bcn.Endpoint) error  { return fmt.Errorf("denied dial") }
+func (denyAllGrant) Exec(bcn.Command) error   { return fmt.Errorf("denied exec") }
 func (denyAllGrant) Read(path string) error   { return fmt.Errorf("denied read %s", path) }
 func (denyAllGrant) Call(svc, method string) error {
 	return fmt.Errorf("denied call %s.%s", svc, method)
@@ -1279,7 +1295,7 @@ func TestActorLoopSandboxChangeCancelUnavailableRedactionAndScopePartition(t *te
 	t.Run("sandbox_policy_change_recreates_session", func(t *testing.T) {
 		ch := newBCCTestChannel("bot-1")
 		h := newTestHarness()
-		socket, _, _ := startNode(t, &memory{}, WithPlugin(ch.plugin("telegram")), WithPlugin(h.plugin("codex")))
+		socket, _, _ := startNode(t, &memory{}, bcn.WithPlugin(ch.plugin("telegram")), bcn.WithPlugin(h.plugin("codex")))
 		if _, err := remote(socket, "agent-configuration", "add", map[string]any{
 			"name": "SandboxBot", "mode": "session", "sandbox": "danger-full-access",
 			"channel": []any{map[string]any{"kind": "telegram"}},
@@ -1329,13 +1345,13 @@ func TestActorLoopSandboxChangeCancelUnavailableRedactionAndScopePartition(t *te
 		h := newTestHarness()
 		inStartTurn := make(chan struct{})
 		releaseStartTurn := make(chan struct{})
-		h.onStartTurn = func(h *testHarness, inst Instance, peer Peer, session, turn map[any]any, streamID string) (map[string]any, error) {
+		h.onStartTurn = func(h *testHarness, inst bcn.Instance, peer bcn.Peer, session, turn map[any]any, streamID string) (map[string]any, error) {
 			close(inStartTurn)
 			<-releaseStartTurn
 			// Deliberately never push turn_event — if consume() fails to check cancellation first, remove() hangs!
 			return map[string]any{"ok": true}, nil
 		}
-		socket, _, _ := startNode(t, &memory{}, WithPlugin(ch.plugin("telegram")), WithPlugin(h.plugin("codex")))
+		socket, _, _ := startNode(t, &memory{}, bcn.WithPlugin(ch.plugin("telegram")), bcn.WithPlugin(h.plugin("codex")))
 		added, err := remote(socket, "agent-configuration", "add", map[string]any{
 			"name": "CancelBot", "mode": "session",
 			"channel": []any{map[string]any{"kind": "telegram"}},
@@ -1381,7 +1397,7 @@ func TestActorLoopSandboxChangeCancelUnavailableRedactionAndScopePartition(t *te
 		auditLog := &auditEventCollector{}
 		ch := newBCCTestChannel("bot-1")
 		h := newTestHarness()
-		h.onStartTurn = func(h *testHarness, inst Instance, peer Peer, session, turn map[any]any, streamID string) (map[string]any, error) {
+		h.onStartTurn = func(h *testHarness, inst bcn.Instance, peer bcn.Peer, session, turn map[any]any, streamID string) (map[string]any, error) {
 			h.mu.Lock()
 			capSecret := ""
 			if len(h.sessions) > 0 {
@@ -1392,8 +1408,8 @@ func TestActorLoopSandboxChangeCancelUnavailableRedactionAndScopePartition(t *te
 		}
 		socket, _, _ := startNode(t, &memory{data: []byte(auditTapConfig)},
 			auditLog.plugin(),
-			WithPlugin(ch.plugin("telegram")),
-			WithPlugin(h.plugin("codex")),
+			bcn.WithPlugin(ch.plugin("telegram")),
+			bcn.WithPlugin(h.plugin("codex")),
 		)
 		if _, err := remote(socket, "agent-configuration", "add", map[string]any{
 			"name": "RedactUnavailBot", "mode": "session",
@@ -1447,7 +1463,7 @@ func TestActorLoopSandboxChangeCancelUnavailableRedactionAndScopePartition(t *te
 		releaseFirst := make(chan struct{})
 		var mu sync.Mutex
 		startedCount := 0
-		h.onStartTurn = func(h *testHarness, inst Instance, peer Peer, session, turn map[any]any, streamID string) (map[string]any, error) {
+		h.onStartTurn = func(h *testHarness, inst bcn.Instance, peer bcn.Peer, session, turn map[any]any, streamID string) (map[string]any, error) {
 			sid, _ := session["id"].(string)
 			tid, _ := turn["id"].(string)
 			mu.Lock()
@@ -1476,15 +1492,15 @@ func TestActorLoopSandboxChangeCancelUnavailableRedactionAndScopePartition(t *te
 			return map[string]any{"ok": true}, nil
 		}
 
-		node, err := New(
-			WithHome(home),
-			WithConfigSource(&memory{}),
-			WithDatabase(resolver, dialect),
-			WithBackgroundMetadata(func(job string) []map[string]string {
+		node, err := bcn.New(
+			bcn.WithHome(home),
+			bcn.WithConfigSource(&memory{}),
+			bcn.WithDatabase(resolver, dialect),
+			bcn.WithBackgroundMetadata(func(job string) []map[string]string {
 				return []map[string]string{{"tenant": "alpha"}, {"tenant": "beta"}}
 			}),
-			WithPlugin(ch.plugin("telegram")),
-			WithPlugin(h.plugin("codex")),
+			bcn.WithPlugin(ch.plugin("telegram")),
+			bcn.WithPlugin(h.plugin("codex")),
 		)
 		if err != nil {
 			t.Fatal(err)
@@ -1597,7 +1613,7 @@ func TestMultiScopeSameThreadConcurrentSessionsAndBCC(t *testing.T) {
 	sessionByTenant := map[string]string{}
 	capByTenant := map[string]string{}
 
-	h.onStartTurn = func(h *testHarness, inst Instance, peer Peer, session, turn map[any]any, streamID string) (map[string]any, error) {
+	h.onStartTurn = func(h *testHarness, inst bcn.Instance, peer bcn.Peer, session, turn map[any]any, streamID string) (map[string]any, error) {
 		sid, _ := session["id"].(string)
 		tid, _ := turn["id"].(string)
 		h.mu.Lock()
@@ -1653,15 +1669,15 @@ func TestMultiScopeSameThreadConcurrentSessionsAndBCC(t *testing.T) {
 		return map[string]any{"ok": true}, nil
 	}
 
-	node, err := New(
-		WithHome(home),
-		WithConfigSource(&memory{}),
-		WithDatabase(resolver, dialect),
-		WithBackgroundMetadata(func(string) []map[string]string {
+	node, err := bcn.New(
+		bcn.WithHome(home),
+		bcn.WithConfigSource(&memory{}),
+		bcn.WithDatabase(resolver, dialect),
+		bcn.WithBackgroundMetadata(func(string) []map[string]string {
 			return []map[string]string{{"tenant": "alpha"}, {"tenant": "beta"}}
 		}),
-		WithPlugin(ch.plugin("telegram")),
-		WithPlugin(h.plugin("codex")),
+		bcn.WithPlugin(ch.plugin("telegram")),
+		bcn.WithPlugin(h.plugin("codex")),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -1799,12 +1815,12 @@ kind = "codex"
 
 	ch := newBCCTestChannel("bot-rec")
 	h := newTestHarness()
-	node, err := New(
-		WithHome(home),
-		WithConfigSource(&memory{data: []byte(cfgTOML)}),
-		WithDatabase(resolver, dialect),
-		WithPlugin(ch.plugin("telegram")),
-		WithPlugin(h.plugin("codex")),
+	node, err := bcn.New(
+		bcn.WithHome(home),
+		bcn.WithConfigSource(&memory{data: []byte(cfgTOML)}),
+		bcn.WithDatabase(resolver, dialect),
+		bcn.WithPlugin(ch.plugin("telegram")),
+		bcn.WithPlugin(h.plugin("codex")),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -1892,12 +1908,12 @@ kind = "codex"
 
 	ch := newBCCTestChannel("bot-rec-wake")
 	h := newTestHarness()
-	node, err := New(
-		WithHome(home),
-		WithConfigSource(&memory{data: []byte(cfgTOML)}),
-		WithDatabase(&flakyResolver{db: storeDB}, faultDialect),
-		WithPlugin(ch.plugin("telegram")),
-		WithPlugin(h.plugin("codex")),
+	node, err := bcn.New(
+		bcn.WithHome(home),
+		bcn.WithConfigSource(&memory{data: []byte(cfgTOML)}),
+		bcn.WithDatabase(&flakyResolver{db: storeDB}, faultDialect),
+		bcn.WithPlugin(ch.plugin("telegram")),
+		bcn.WithPlugin(h.plugin("codex")),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -1915,8 +1931,8 @@ kind = "codex"
 type gatedAttachmentChannel struct {
 	mu                  sync.Mutex
 	botID               string
-	peer                Peer
-	instance            Instance
+	peer                bcn.Peer
+	instance            bcn.Instance
 	connected           bool
 	downloadStarted     chan struct{}
 	releaseDownload     chan struct{}
@@ -1932,10 +1948,16 @@ func newGatedAttachmentChannel(botID string) *gatedAttachmentChannel {
 	}
 }
 
-func (c *gatedAttachmentChannel) plugin(name string) Plugin {
-	return &GoPlugin{
-		Name: name, Kind: KindChannel, Revision: "1",
-		New: func(_ context.Context, instance Instance, peer Peer) (Handler, error) {
+func (c *gatedAttachmentChannel) peerRef() bcn.Peer {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.peer
+}
+
+func (c *gatedAttachmentChannel) plugin(name string) bcn.Plugin {
+	return &bcn.GoPlugin{
+		Name: name, Kind: bcn.KindChannel, Revision: "1",
+		New: func(_ context.Context, instance bcn.Instance, peer bcn.Peer) (bcn.Handler, error) {
 			c.mu.Lock()
 			c.peer, c.instance = peer, instance
 			c.mu.Unlock()
@@ -2012,12 +2034,12 @@ kind = "codex"
 	ch := newGatedAttachmentChannel("bot-dl-race")
 	h := newTestHarness()
 	h.allowStart = make(chan struct{})
-	node, err := New(
-		WithHome(home),
-		WithConfigSource(&memory{data: []byte(cfgTOML)}),
-		WithDatabase(&flakyResolver{db: storeDB}, dialect),
-		WithPlugin(ch.plugin("telegram")),
-		WithPlugin(h.plugin("codex")),
+	node, err := bcn.New(
+		bcn.WithHome(home),
+		bcn.WithConfigSource(&memory{data: []byte(cfgTOML)}),
+		bcn.WithDatabase(&flakyResolver{db: storeDB}, dialect),
+		bcn.WithPlugin(ch.plugin("telegram")),
+		bcn.WithPlugin(h.plugin("codex")),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -2072,7 +2094,7 @@ kind = "codex"
 	close(ch.releaseDownload)
 
 	waitForTimeout(t, 10*time.Second, func() bool { return h.turnsFinished() == 1 })
-	if _, err := node.sn.Call(ctx, ".audit", "flush"); err != nil {
+	if _, err := ch.peerRef().Call(ctx, ".audit", "flush"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -2154,12 +2176,12 @@ kind = "codex"
 	ch := newGatedAttachmentChannel("bot-quiet-race")
 	h := newTestHarness()
 	h.allowStart = make(chan struct{})
-	node, err := New(
-		WithHome(home),
-		WithConfigSource(&memory{data: []byte(cfgTOML)}),
-		WithDatabase(&flakyResolver{db: storeDB}, dialect),
-		WithPlugin(ch.plugin("telegram")),
-		WithPlugin(h.plugin("codex")),
+	node, err := bcn.New(
+		bcn.WithHome(home),
+		bcn.WithConfigSource(&memory{data: []byte(cfgTOML)}),
+		bcn.WithDatabase(&flakyResolver{db: storeDB}, dialect),
+		bcn.WithPlugin(ch.plugin("telegram")),
+		bcn.WithPlugin(h.plugin("codex")),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -2237,12 +2259,12 @@ kind = "codex"
 
 	ch := newGatedAttachmentChannel("bot-rem-race")
 	h := newTestHarness()
-	node, err := New(
-		WithHome(home),
-		WithConfigSource(&memory{data: []byte(cfgTOML)}),
-		WithDatabase(&flakyResolver{db: storeDB}, dialect),
-		WithPlugin(ch.plugin("telegram")),
-		WithPlugin(h.plugin("codex")),
+	node, err := bcn.New(
+		bcn.WithHome(home),
+		bcn.WithConfigSource(&memory{data: []byte(cfgTOML)}),
+		bcn.WithDatabase(&flakyResolver{db: storeDB}, dialect),
+		bcn.WithPlugin(ch.plugin("telegram")),
+		bcn.WithPlugin(h.plugin("codex")),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -2307,7 +2329,7 @@ kind = "codex"
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := node.sn.Call(ctx, ".reminder", "report", nil, nil); err != nil {
+	if _, err := ch.peerRef().Call(ctx, ".reminder", "report", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 

@@ -1,4 +1,4 @@
-package bcn
+package tests
 
 import (
 	"bufio"
@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	bcn "github.com/yuchanns/bazaar-compute-node"
 	"github.com/yuchanns/moelua"
 )
 
@@ -397,20 +398,20 @@ func (g ioGrant) refuse(kind, target string) error {
 	return nil
 }
 func (g ioGrant) Module(name string) error  { return g.refuse("module", name) }
-func (g ioGrant) Dial(e Endpoint) error     { return g.refuse("dial", e.Host+" "+e.Addr.String()) }
-func (g ioGrant) Exec(c Command) error      { return g.refuse("exec", c.Name) }
+func (g ioGrant) Dial(e bcn.Endpoint) error { return g.refuse("dial", e.Host+" "+e.Addr.String()) }
+func (g ioGrant) Exec(c bcn.Command) error  { return g.refuse("exec", c.Name) }
 func (g ioGrant) Read(path string) error    { return g.refuse("read", path) }
 func (g ioGrant) Call(string, string) error { return nil }
 func (g ioGrant) Env(field string) error    { return g.refuse("env", field) }
 
 type ioPackage struct {
-	*LuaPlugin
+	*bcn.LuaPlugin
 	grant ioGrant
 }
 
-func (p ioPackage) Grant(Instance) (Grant, error) { return p.grant, nil }
+func (p ioPackage) Grant(bcn.Instance) (bcn.Grant, error) { return p.grant, nil }
 
-func ioNode(t *testing.T, deny map[string]string) (*Node, string, string) {
+func ioNode(t *testing.T, deny map[string]string) (*bcn.Node, string, string) {
 	t.Helper()
 	bin := t.TempDir()
 	name := "bcnhelper"
@@ -430,8 +431,8 @@ func ioNode(t *testing.T, deny map[string]string) (*Node, string, string) {
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	workspace := t.TempDir()
-	p := ioPackage{&LuaPlugin{
-		Manifest: Manifest{Name: "io", Version: "1.0.0", Kind: KindHarness, Main: "main.lua"},
+	p := ioPackage{&bcn.LuaPlugin{
+		Manifest: bcn.Manifest{Name: "io", Version: "1.0.0", Kind: bcn.KindHarness, Main: "main.lua"},
 		Files:    fstest.MapFS{"main.lua": {Data: []byte(ioPlugin)}},
 		Revision: "1",
 	}, ioGrant{deny}}
@@ -445,11 +446,17 @@ func ioNode(t *testing.T, deny map[string]string) (*Node, string, string) {
 	return node, address, workspace
 }
 
-func ioCall(t *testing.T, node *Node, address string, args ...any) []any {
+func ioCall(t *testing.T, node *bcn.Node, address string, args ...any) []any {
 	t.Helper()
+	nodeDriversMu.Lock()
+	d := nodeDrivers[node]
+	nodeDriversMu.Unlock()
+	if d == nil {
+		t.Fatalf("no test driver registered for node")
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	res, err := node.sn.Call(ctx, address, args...)
+	res, err := d.peerRef().Call(ctx, address, args...)
 	if err != nil {
 		t.Fatalf("%v: %v", args, err)
 	}
@@ -705,8 +712,8 @@ end)
 	if err := os.WriteFile(filepath.Join(workspace, "boot.txt"), []byte("from-init"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	p := &LuaPlugin{
-		Manifest: Manifest{Name: "initio", Version: "1.0.0", Kind: KindHarness, Main: "main.lua"},
+	p := &bcn.LuaPlugin{
+		Manifest: bcn.Manifest{Name: "initio", Version: "1.0.0", Kind: bcn.KindHarness, Main: "main.lua"},
 		Files:    fstest.MapFS{"main.lua": {Data: []byte(initReader)}},
 		Revision: "1",
 	}
@@ -957,7 +964,7 @@ func TestClosedHandleDropsLateEventsDuringConcurrentOpen(t *testing.T) {
 }
 
 func TestIOLuaDropsLateEventForForgottenHandleDuringConcurrentOpen(t *testing.T) {
-	src, err := os.ReadFile(filepath.Join("lua", "lualib", "bcn", "io.lua"))
+	src, err := os.ReadFile(repoPath("lua", "lualib", "bcn", "io.lua"))
 	if err != nil {
 		t.Fatalf("read io.lua: %v", err)
 	}

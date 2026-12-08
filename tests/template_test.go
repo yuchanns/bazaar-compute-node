@@ -1,4 +1,4 @@
-package bcn
+package tests
 
 import (
 	"bytes"

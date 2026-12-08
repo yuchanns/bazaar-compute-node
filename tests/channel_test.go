@@ -1,4 +1,4 @@
-package bcn
+package tests
 
 import (
 	"context"
@@ -24,6 +24,7 @@ import (
 	"github.com/yuchanns/spacenet"
 	"github.com/yuchanns/spacenet/runtime/contrib"
 
+	bcn "github.com/yuchanns/bazaar-compute-node"
 	"github.com/yuchanns/bazaar-compute-node/internal/actor"
 	"github.com/yuchanns/bazaar-compute-node/internal/db"
 	"github.com/yuchanns/bazaar-compute-node/internal/dbtest"
@@ -35,8 +36,8 @@ import (
 // brings messages in through it and reads what the node sent out.
 type testChannel struct {
 	mu        sync.Mutex
-	peer      Peer
-	instance  Instance
+	peer      bcn.Peer
+	instance  bcn.Instance
 	failures  int
 	sends     int
 	sent      []string
@@ -45,9 +46,9 @@ type testChannel struct {
 	approvals []map[any]any
 }
 
-func (c *testChannel) plugin(name string) Plugin {
-	return &GoPlugin{Name: name, Kind: KindChannel, Revision: "1",
-		New: func(ctx context.Context, instance Instance, peer Peer) (Handler, error) {
+func (c *testChannel) plugin(name string) bcn.Plugin {
+	return &bcn.GoPlugin{Name: name, Kind: bcn.KindChannel, Revision: "1",
+		New: func(ctx context.Context, instance bcn.Instance, peer bcn.Peer) (bcn.Handler, error) {
 			c.mu.Lock()
 			c.peer, c.instance = peer, instance
 			c.mu.Unlock()
@@ -134,7 +135,7 @@ func (c *testChannel) state() ([]string, []map[string]any) {
 
 // platform is the chat platform a test channel plugin speaks for.
 type platform interface {
-	plugin(name string) Plugin
+	plugin(name string) bcn.Plugin
 	options() map[string]any
 	ready() bool
 	bring(t *testing.T, message map[string]any)
@@ -279,8 +280,8 @@ func newLuaPlatform(t *testing.T, failures int) *luaPlatform {
 	return p
 }
 
-func (p *luaPlatform) plugin(name string) Plugin {
-	return &LuaPlugin{Manifest: Manifest{Name: name, Version: "1.0.0", Kind: KindChannel, Main: "main.lua"},
+func (p *luaPlatform) plugin(name string) bcn.Plugin {
+	return &bcn.LuaPlugin{Manifest: bcn.Manifest{Name: name, Version: "1.0.0", Kind: bcn.KindChannel, Main: "main.lua"},
 		Files: fstest.MapFS{"main.lua": {Data: []byte(luaChannel)}}, Revision: "1"}
 }
 
@@ -328,9 +329,11 @@ func TestChannelInboundReviewAndAutoReply(t *testing.T) {
 }
 
 func channelScenario(t *testing.T, channel platform) {
-	socket, node, seed := startNode(t, &memory{},
-		WithPlugin(channel.plugin("telegram")),
-		WithPlugin(newTestHarness().plugin("claudecode")),
+	driver := newTestDriver()
+	socket, _, seed := startNode(t, &memory{data: []byte(testDriverConfig)},
+		bcn.WithPlugin(driver.plugin()),
+		bcn.WithPlugin(channel.plugin("telegram")),
+		bcn.WithPlugin(newTestHarness().plugin("claudecode")),
 	)
 	values := map[string]any{}
 	for k, v := range agentValues {
@@ -397,14 +400,15 @@ func channelScenario(t *testing.T, channel platform) {
 	}
 
 	// an approval reaches the channel the conversation's bot speaks through
-	res, err := nodeCall(t, node, ".agent."+id, "request_approval", map[string]any{
+	waitFor(t, func() bool { return driver.peerRef() != nil })
+	res, err := peerCall(t, driver.peerRef(), ".agent."+id, "request_approval", map[string]any{
 		"approval": map[string]any{"request_id": "r1"}, "channel": "telegram", "channel_identity": "bot-1",
 		"target": map[string]any{"kind": "dm", "thread_id": "dm:erin"}, "sender_id": "erin",
 	}, int64(1000))
 	if err != nil || res[0].(map[any]any)["decision"] != "approved" {
 		t.Fatalf("approval = %v %v", res, err)
 	}
-	if res, err := nodeCall(t, node, ".agent."+id, "request_approval", map[string]any{
+	if res, err := peerCall(t, driver.peerRef(), ".agent."+id, "request_approval", map[string]any{
 		"approval": map[string]any{"request_id": "r2"}, "channel": "telegram", "channel_identity": "bot-9",
 	}, int64(1000)); err != nil || res[0].(map[any]any)["reason"] != "channel_unavailable" {
 		t.Fatalf("unrouted approval = %v %v", res, err)
@@ -416,8 +420,8 @@ func channelScenario(t *testing.T, channel platform) {
 func letIn(t *testing.T, p *luaPlatform) (string, func(fn func(*messages.Store)), *sql.DB) {
 	t.Helper()
 	socket, _, seed, db := startNodeDB(t, &memory{},
-		WithPlugin(p.plugin("telegram")),
-		WithPlugin(newTestHarness().plugin("claudecode")),
+		bcn.WithPlugin(p.plugin("telegram")),
+		bcn.WithPlugin(newTestHarness().plugin("claudecode")),
 	)
 	values := map[string]any{}
 	for k, v := range agentValues {
@@ -543,8 +547,8 @@ func TestChannelAttachmentStoreFailure(t *testing.T) {
 func TestChannelFailedOpenStopsInstanceAndAllowsRecovery(t *testing.T) {
 	ch := &testChannel{prepared: map[string]map[any]any{}}
 	socket, _, seed := startNode(t, &memory{},
-		WithPlugin(ch.plugin("telegram")),
-		WithPlugin(newTestHarness().plugin("claudecode")),
+		bcn.WithPlugin(ch.plugin("telegram")),
+		bcn.WithPlugin(newTestHarness().plugin("claudecode")),
 	)
 
 	// Failing open on add via an unset *_env variable must stop the started instance so
@@ -628,14 +632,14 @@ bcn.start({
 	end,
 })
 `
-	pkg := &LuaPlugin{
-		Manifest: Manifest{Name: "telegram", Version: "1.0.0", Kind: KindChannel, Main: "main.lua"},
+	pkg := &bcn.LuaPlugin{
+		Manifest: bcn.Manifest{Name: "telegram", Version: "1.0.0", Kind: bcn.KindChannel, Main: "main.lua"},
 		Files:    fstest.MapFS{"main.lua": {Data: []byte(earlyChannel)}},
 		Revision: "1",
 	}
 	socket, _, seed := startNode(t, &memory{},
-		WithPlugin(pkg),
-		WithPlugin(newTestHarness().plugin("claudecode")),
+		bcn.WithPlugin(pkg),
+		bcn.WithPlugin(newTestHarness().plugin("claudecode")),
 	)
 	if _, err := remote(socket, "agent-configuration", "add", agentValues); err != nil {
 		t.Fatal(err)
@@ -835,12 +839,12 @@ func TestScopedInboundContactListAndReview(t *testing.T) {
 	t.Cleanup(func() { os.RemoveAll(home) })
 	tenantDB, dialect := dbtest.Open(t, dbtest.Schemas{SQLite: v03SQLite, Postgres: v03Postgres, MySQL: v03MySQL})
 	ch := &testChannel{prepared: map[string]map[any]any{}}
-	node, err := New(
-		WithHome(home),
-		WithConfigSource(&memory{}),
-		WithDatabase(tenantResolver{dbs: map[string]*sql.DB{"acme": tenantDB}}, dialect),
-		WithPlugin(ch.plugin("telegram")),
-		WithPlugin(newTestHarness().plugin("claudecode")),
+	node, err := bcn.New(
+		bcn.WithHome(home),
+		bcn.WithConfigSource(&memory{}),
+		bcn.WithDatabase(tenantResolver{dbs: map[string]*sql.DB{"acme": tenantDB}}, dialect),
+		bcn.WithPlugin(ch.plugin("telegram")),
+		bcn.WithPlugin(newTestHarness().plugin("claudecode")),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -978,15 +982,15 @@ kind = "codex"
 `, agentID, ws)
 
 	ch := &testChannel{prepared: map[string]map[any]any{}}
-	node, err := New(
-		WithHome(home),
-		WithConfigSource(&memory{data: []byte(cfgTOML)}),
-		WithDatabase(tenantResolver{dbs: map[string]*sql.DB{"alpha": dbAlpha, "beta": dbBeta}}, dialect),
-		WithBackgroundMetadata(func(string) []map[string]string {
+	node, err := bcn.New(
+		bcn.WithHome(home),
+		bcn.WithConfigSource(&memory{data: []byte(cfgTOML)}),
+		bcn.WithDatabase(tenantResolver{dbs: map[string]*sql.DB{"alpha": dbAlpha, "beta": dbBeta}}, dialect),
+		bcn.WithBackgroundMetadata(func(string) []map[string]string {
 			return []map[string]string{{"tenant": "alpha"}, {"tenant": "beta"}}
 		}),
-		WithPlugin(ch.plugin("telegram")),
-		WithPlugin(newTestHarness().plugin("codex")),
+		bcn.WithPlugin(ch.plugin("telegram")),
+		bcn.WithPlugin(newTestHarness().plugin("codex")),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -1036,15 +1040,15 @@ func TestMultiScopeAmbiguousContactReviewRequiresMetadata(t *testing.T) {
 	dbAlpha, dialect := dbtest.Open(t, dbtest.Schemas{SQLite: v03SQLite, Postgres: v03Postgres, MySQL: v03MySQL})
 	dbBeta, _ := dbtest.Open(t, dbtest.Schemas{SQLite: v03SQLite, Postgres: v03Postgres, MySQL: v03MySQL})
 	ch := &testChannel{prepared: map[string]map[any]any{}}
-	node, err := New(
-		WithHome(home),
-		WithConfigSource(&memory{}),
-		WithDatabase(tenantResolver{dbs: map[string]*sql.DB{"alpha": dbAlpha, "beta": dbBeta}}, dialect),
-		WithBackgroundMetadata(func(string) []map[string]string {
+	node, err := bcn.New(
+		bcn.WithHome(home),
+		bcn.WithConfigSource(&memory{}),
+		bcn.WithDatabase(tenantResolver{dbs: map[string]*sql.DB{"alpha": dbAlpha, "beta": dbBeta}}, dialect),
+		bcn.WithBackgroundMetadata(func(string) []map[string]string {
 			return []map[string]string{{"tenant": "alpha"}, {"tenant": "beta"}}
 		}),
-		WithPlugin(ch.plugin("telegram")),
-		WithPlugin(newTestHarness().plugin("claudecode")),
+		bcn.WithPlugin(ch.plugin("telegram")),
+		bcn.WithPlugin(newTestHarness().plugin("claudecode")),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -1154,8 +1158,8 @@ func TestMultiScopeAmbiguousContactReviewRequiresMetadata(t *testing.T) {
 
 type auditSubChannel struct {
 	mu        sync.Mutex
-	peer      Peer
-	instance  Instance
+	peer      bcn.Peer
+	instance  bcn.Instance
 	connected bool
 	waiters   map[string]chan map[any]any
 	events    []map[any]any
@@ -1166,10 +1170,10 @@ func newAuditSubChannel() *auditSubChannel {
 	return &auditSubChannel{waiters: map[string]chan map[any]any{}}
 }
 
-func (c *auditSubChannel) plugin(name string) Plugin {
-	return &GoPlugin{
-		Name: name, Kind: KindChannel, Revision: "1",
-		New: func(ctx context.Context, instance Instance, peer Peer) (Handler, error) {
+func (c *auditSubChannel) plugin(name string) bcn.Plugin {
+	return &bcn.GoPlugin{
+		Name: name, Kind: bcn.KindChannel, Revision: "1",
+		New: func(ctx context.Context, instance bcn.Instance, peer bcn.Peer) (bcn.Handler, error) {
 			c.mu.Lock()
 			c.peer, c.instance = peer, instance
 			c.mu.Unlock()
@@ -1184,6 +1188,12 @@ func (c *auditSubChannel) ready() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.peer != nil && c.connected
+}
+
+func (c *auditSubChannel) peerRef() bcn.Peer {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.peer
 }
 
 func (c *auditSubChannel) Call(ctx context.Context, command string, args []any) ([]any, error) {
@@ -1282,9 +1292,9 @@ func TestGoChannelInboundAuditEventsSuccessDuplicateAndFailure(t *testing.T) {
 	home := testHome(t)
 	ch := newAuditSubChannel()
 	h := newTestHarness()
-	node, err := New(
-		WithHome(home),
-		WithConfigSource(&memory{data: []byte(`version = 6
+	node, err := bcn.New(
+		bcn.WithHome(home),
+		bcn.WithConfigSource(&memory{data: []byte(`version = 6
 lang = "en"
 
 [[agents]]
@@ -1298,9 +1308,9 @@ kind = "telegram"
 [[agents.harness]]
 kind = "codex"
 `)}),
-		WithDatabase(&conditionalFailResolver{db: storeDB}, dialect),
-		WithPlugin(ch.plugin("telegram")),
-		WithPlugin(h.plugin("codex")),
+		bcn.WithDatabase(&conditionalFailResolver{db: storeDB}, dialect),
+		bcn.WithPlugin(ch.plugin("telegram")),
+		bcn.WithPlugin(h.plugin("codex")),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -1497,7 +1507,7 @@ kind = "codex"
 		t.Fatalf("post-fail message audit = %#v", recPostFail)
 	}
 	waitForTimeout(t, 10*time.Second, func() bool { return h.turnsFinished() == 2 })
-	if _, err := node.sn.Call(t.Context(), ".audit", "flush"); err != nil {
+	if _, err := ch.peerRef().Call(t.Context(), ".audit", "flush"); err != nil {
 		t.Fatalf("audit flush: %v", err)
 	}
 	ch.mu.Lock()
@@ -1584,15 +1594,15 @@ bcn.start({
 	})
 
 	auditLog := &auditEventCollector{}
-	luaPlug := &LuaPlugin{
-		Manifest: Manifest{Name: "telegram", Version: "1.0.0", Kind: KindChannel, Main: "main.lua"},
+	luaPlug := &bcn.LuaPlugin{
+		Manifest: bcn.Manifest{Name: "telegram", Version: "1.0.0", Kind: bcn.KindChannel, Main: "main.lua"},
 		Files:    fstest.MapFS{"main.lua": {Data: []byte(connLua)}},
 		Revision: "1",
 	}
-	socket, node, _ := startNode(t, &memory{data: []byte(auditTapConfig)},
+	socket, _, _ := startNode(t, &memory{data: []byte(auditTapConfig)},
 		auditLog.plugin(),
-		WithPlugin(luaPlug),
-		WithPlugin(newTestHarness().plugin("codex")),
+		bcn.WithPlugin(luaPlug),
+		bcn.WithPlugin(newTestHarness().plugin("codex")),
 	)
 	values := map[string]any{
 		"name":    "ConnAgent",
@@ -1636,9 +1646,7 @@ bcn.start({
 
 	// 1. Initial connect: plugin.lua injects agent_id + connection without mutating shared_ctx.
 	waitAck("connected:ok")
-	if _, err := node.sn.Call(t.Context(), ".audit", "flush"); err != nil {
-		t.Fatal(err)
-	}
+	auditLog.flush(t)
 	waitForTimeout(t, 5*time.Second, func() bool {
 		ch := readChan()
 		return ch != nil && ch["state"] == "running" && ch["connected_at_ms"] != nil
@@ -1659,9 +1667,7 @@ bcn.start({
 	// 2. Retryable failure -> state transitions to reconnecting.
 	steps <- "fail_retry"
 	waitAck("fail_retry:ok")
-	if _, err := node.sn.Call(t.Context(), ".audit", "flush"); err != nil {
-		t.Fatal(err)
-	}
+	auditLog.flush(t)
 	waitForTimeout(t, 5*time.Second, func() bool {
 		ch := readChan()
 		return ch != nil && ch["state"] == "reconnecting" && ch["failures"].(int64) == 1
@@ -1673,9 +1679,7 @@ bcn.start({
 	// 3. Non-retryable failure (retry_in_ms = bcn.json.null) -> state transitions to disconnected.
 	steps <- "fail_fatal"
 	waitAck("fail_fatal:ok")
-	if _, err := node.sn.Call(t.Context(), ".audit", "flush"); err != nil {
-		t.Fatal(err)
-	}
+	auditLog.flush(t)
 	waitForTimeout(t, 5*time.Second, func() bool {
 		ch := readChan()
 		return ch != nil && ch["state"] == "disconnected" && ch["failures"].(int64) == 2
@@ -1687,9 +1691,7 @@ bcn.start({
 	// 4. Reconnect -> state returns to running and clears failures/error.
 	steps <- "reconnect"
 	waitAck("reconnect:ok")
-	if _, err := node.sn.Call(t.Context(), ".audit", "flush"); err != nil {
-		t.Fatal(err)
-	}
+	auditLog.flush(t)
 	waitForTimeout(t, 5*time.Second, func() bool {
 		ch := readChan()
 		return ch != nil && ch["state"] == "running" && ch["failures"].(int64) == 0 && ch["error"] == nil
@@ -1708,7 +1710,7 @@ func TestChannelOutboundAuditCarriesSessionTurnAndMessageContext(t *testing.T) {
 	)
 	t.Cleanup(turnWG.Wait)
 
-	h.onStartTurn = func(h *testHarness, inst Instance, peer Peer, session, turn map[any]any, streamID string) (map[string]any, error) {
+	h.onStartTurn = func(h *testHarness, inst bcn.Instance, peer bcn.Peer, session, turn map[any]any, streamID string) (map[string]any, error) {
 		sid, _ := session["id"].(string)
 		tid, _ := turn["id"].(string)
 		pt, _ := session["provider_thread_id"].(string)
@@ -1752,10 +1754,10 @@ func TestChannelOutboundAuditCarriesSessionTurnAndMessageContext(t *testing.T) {
 		return map[string]any{"ok": true}, nil
 	}
 
-	socket, node, _ := startNode(t, &memory{data: []byte(auditTapConfig)},
+	socket, _, _ := startNode(t, &memory{data: []byte(auditTapConfig)},
 		auditLog.plugin(),
-		WithPlugin(ch.plugin("telegram")),
-		WithPlugin(h.plugin("codex")),
+		bcn.WithPlugin(ch.plugin("telegram")),
+		bcn.WithPlugin(h.plugin("codex")),
 	)
 	values := map[string]any{
 		"name":    "OutboundAuditAgent",
@@ -1780,9 +1782,7 @@ func TestChannelOutboundAuditCarriesSessionTurnAndMessageContext(t *testing.T) {
 		"attachments": []any{}, "metadata": map[string]any{"review": "approved"},
 	})
 	waitForTimeout(t, 10*time.Second, func() bool { return h.turnsFinished() == 1 })
-	if _, err := node.sn.Call(t.Context(), ".audit", "flush"); err != nil {
-		t.Fatal(err)
-	}
+	auditLog.flush(t)
 
 	mu.Lock()
 	sid, tid := wantSessionID, wantTurnID

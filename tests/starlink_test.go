@@ -1,4 +1,4 @@
-package bcn
+package tests
 
 import (
 	"bytes"
@@ -21,8 +21,8 @@ import (
 	"time"
 	"uuid"
 
+	bcn "github.com/yuchanns/bazaar-compute-node"
 	"github.com/yuchanns/bazaar-compute-node/internal/actor"
-	"github.com/yuchanns/bazaar-compute-node/internal/audit"
 	"github.com/yuchanns/bazaar-compute-node/internal/conversation"
 	"github.com/yuchanns/bazaar-compute-node/internal/db"
 	"github.com/yuchanns/bazaar-compute-node/internal/dbtest"
@@ -44,8 +44,8 @@ func (g starlinkGrant) Module(name string) error {
 	return fmt.Errorf("module %s denied", name)
 }
 
-func (g starlinkGrant) Dial(Endpoint) error { return nil }
-func (g starlinkGrant) Exec(Command) error  { return errors.New("exec denied") }
+func (g starlinkGrant) Dial(bcn.Endpoint) error { return nil }
+func (g starlinkGrant) Exec(bcn.Command) error  { return errors.New("exec denied") }
 func (g starlinkGrant) Read(path string) error {
 	if g.readRoot != "" {
 		rel, err := filepath.Rel(g.readRoot, path)
@@ -69,11 +69,11 @@ func (g starlinkGrant) Call(service, method string) error {
 }
 
 type grantedStarlink struct {
-	*LuaPlugin
-	grant Grant
+	*bcn.LuaPlugin
+	grant bcn.Grant
 }
 
-func (g grantedStarlink) Grant(Instance) (Grant, error) { return g.grant, nil }
+func (g grantedStarlink) Grant(bcn.Instance) (bcn.Grant, error) { return g.grant, nil }
 
 const testStarlinkLua = `
 local bcn = require "bcn"
@@ -298,11 +298,11 @@ func (p *starlinkPeer) waitReportedEvent(t *testing.T, eventName string) map[str
 	return found
 }
 
-func starlinkTestPlugin(name, rev string, allowAPI ...string) Plugin {
+func starlinkTestPlugin(name, rev string, allowAPI ...string) bcn.Plugin {
 	src := strings.ReplaceAll(testStarlinkLua, "REV_TAG", fmt.Sprintf("%q", rev))
 	return grantedStarlink{
-		LuaPlugin: &LuaPlugin{
-			Manifest: Manifest{Name: name, Version: "0.1.0", Kind: KindStarlink, Main: "main.lua"},
+		LuaPlugin: &bcn.LuaPlugin{
+			Manifest: bcn.Manifest{Name: name, Version: "0.1.0", Kind: bcn.KindStarlink, Main: "main.lua"},
 			Files:    fstest.MapFS{"main.lua": {Data: []byte(src)}},
 			Revision: rev,
 		},
@@ -313,10 +313,10 @@ func starlinkTestPlugin(name, rev string, allowAPI ...string) Plugin {
 	}
 }
 
-func newStarlinkProbeRemote(slowBuf int) (Remote, *atomic.Int32, <-chan struct{}) {
+func newStarlinkProbeRemote(slowBuf int) (bcn.Remote, *atomic.Int32, <-chan struct{}) {
 	var slowInFlight atomic.Int32
 	slowStarted := make(chan struct{}, slowBuf)
-	remote := func(ctx context.Context, r Request) (any, error) {
+	remote := func(ctx context.Context, r bcn.Request) (any, error) {
 		switch r.Method {
 		case "echo":
 			return r.Args, nil
@@ -330,7 +330,7 @@ func newStarlinkProbeRemote(slowBuf int) (Remote, *atomic.Int32, <-chan struct{}
 			<-ctx.Done()
 			return nil, ctx.Err()
 		default:
-			return nil, &RemoteError{Type: "LookupError", Message: "unknown probe." + r.Method}
+			return nil, &bcn.RemoteError{Type: "LookupError", Message: "unknown probe." + r.Method}
 		}
 	}
 	return remote, &slowInFlight, slowStarted
@@ -341,13 +341,13 @@ func TestStarlinkLifecycleCallsAuditReloadAndShutdown(t *testing.T) {
 	t.Setenv("BCN_TEST_STARLINK_TOKEN", secretToken)
 
 	peer := newStarlinkPeer(t, secretToken)
-	makePlugin := func(rev string) Plugin {
+	makePlugin := func(rev string) bcn.Plugin {
 		return starlinkTestPlugin("starlink", rev, "probe.*", "agent-configuration.*", "conversation.*")
 	}
 
 	// Non-starlink plugin must NOT receive bcn.audit.subscribe.
-	channelCheck := &LuaPlugin{
-		Manifest: Manifest{Name: "chk", Version: "0.1.0", Kind: KindChannel, Main: "main.lua"},
+	channelCheck := &bcn.LuaPlugin{
+		Manifest: bcn.Manifest{Name: "chk", Version: "0.1.0", Kind: bcn.KindChannel, Main: "main.lua"},
 		Files: fstest.MapFS{"main.lua": {Data: []byte(`
 local bcn = require "bcn"
 bcn.start({
@@ -365,18 +365,20 @@ bcn.start({
 kind = "starlink"
 server = %q
 token_env = "BCN_TEST_STARLINK_TOKEN"
-`, peer.srv.URL)
+`, peer.srv.URL) + "\n" + testDriverConfig
 	src := &memory{data: []byte(cfg)}
+	driver := newTestDriver()
 
-	node, err := New(
-		WithHome(testHome(t)),
-		WithConfigSource(src),
-		WithPlugin(makePlugin("rev-1"), channelCheck),
-		WithRemote("probe", probeRemote),
+	node, err := bcn.New(
+		bcn.WithHome(testHome(t)),
+		bcn.WithConfigSource(src),
+		bcn.WithPlugin(driver.plugin(), makePlugin("rev-1"), channelCheck, auditPublisherPlugin()),
+		bcn.WithRemote("probe", probeRemote),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
+	registerNodeDriver(t, node, driver)
 	runCtx, cancelRun := context.WithCancel(context.Background())
 	go func() { _ = node.Run(runCtx) }()
 	defer func() {
@@ -386,6 +388,7 @@ token_env = "BCN_TEST_STARLINK_TOKEN"
 
 	// Wait for starlink rev-1 to boot and receive resolved token_env.
 	peer.waitStarted(t, 1, "rev-1", "node/starlink:starlink:0")
+	waitFor(t, func() bool { return driver.peerRef() != nil })
 
 	// Verify channel plugin cannot access bcn.audit.subscribe.
 	chkAddr := startInstance(t, node, "agent-x/channel:0", "chk")
@@ -460,15 +463,13 @@ token_env = "BCN_TEST_STARLINK_TOKEN"
 	}
 
 	// 7. Raw audit subscription receives exact JSON (incl. empty array + defaulted agent_id)
-	aud, ok := audit.From(node.sn.Runtime())
-	if !ok {
-		t.Fatal("audit ext not found")
+	pubStart, err := nodeCall(t, node, ".plugins", "start", "test/audit-pub", "audit-pub", "", "")
+	if err != nil || len(pubStart) < 2 || pubStart[0] != "ok" {
+		t.Fatalf("start audit-pub = %v %v", pubStart, err)
 	}
-	aud.Publish(audit.Event{
-		Name:    "probe.spoke",
-		Context: nil,
-		Payload: map[string]any{"items": []any{}, "empty_obj": map[string]any{}, "n": int64(7)},
-	})
+	if _, err := nodeCall(t, node, pubStart[1].(string), "publish_probe_spoke"); err != nil {
+		t.Fatalf("publish_probe_spoke: %v", err)
+	}
 	foundEv := peer.waitReportedEvent(t, "probe.spoke")
 	if ctxMap, ok := foundEv["context"].(map[string]any); !ok || ctxMap["agent_id"] != "" {
 		t.Fatalf("audit context missing default agent_id: %#v", foundEv["context"])
@@ -485,7 +486,7 @@ token_env = "BCN_TEST_STARLINK_TOKEN"
 	}
 
 	// 8. Node.Apply hot-reloads starlink cleanly to rev-2
-	if err := node.Apply(context.Background(), makePlugin("rev-2"), channelCheck); err != nil {
+	if err := node.Apply(context.Background(), driver.plugin(), makePlugin("rev-2"), channelCheck); err != nil {
 		t.Fatal(err)
 	}
 	peer.waitStarted(t, 2, "rev-2", "node/starlink:starlink:0")
@@ -529,8 +530,8 @@ harness = [{ kind = "dummy-hr" }]
 `, agentID)
 	src := &memory{data: []byte(cfg)}
 
-	dummyCh := &LuaPlugin{
-		Manifest: Manifest{Name: "dummy-ch", Version: "0.1.0", Kind: KindChannel, Main: "main.lua"},
+	dummyCh := &bcn.LuaPlugin{
+		Manifest: bcn.Manifest{Name: "dummy-ch", Version: "0.1.0", Kind: bcn.KindChannel, Main: "main.lua"},
 		Files: fstest.MapFS{"main.lua": {Data: []byte(`
 local bcn = require "bcn"
 bcn.start({
@@ -540,8 +541,8 @@ bcn.start({
 `)}},
 		Revision: "1",
 	}
-	dummyHr := &LuaPlugin{
-		Manifest: Manifest{Name: "dummy-hr", Version: "0.1.0", Kind: KindHarness, Main: "main.lua"},
+	dummyHr := &bcn.LuaPlugin{
+		Manifest: bcn.Manifest{Name: "dummy-hr", Version: "0.1.0", Kind: bcn.KindHarness, Main: "main.lua"},
 		Files: fstest.MapFS{"main.lua": {Data: []byte(`
 local bcn = require "bcn"
 bcn.start({
@@ -616,11 +617,11 @@ bcn.start({
 		t.Fatal(err)
 	}
 
-	node, err := New(
-		WithHome(home),
-		WithConfigSource(src),
-		WithDatabase(fixed{store}, dialect),
-		WithPlugin(dummyCh, dummyHr),
+	node, err := bcn.New(
+		bcn.WithHome(home),
+		bcn.WithConfigSource(src),
+		bcn.WithDatabase(fixed{store}, dialect),
+		bcn.WithPlugin(dummyCh, dummyHr),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -785,17 +786,19 @@ token_env = "BCN_MULTI_SL_TOKEN_B"
 kind = "starlink-alt"
 server = %q
 token_env = "BCN_MULTI_SL_TOKEN_C"
-`, peerA.srv.URL, peerB.srv.URL, peerC.srv.URL)
+`, peerA.srv.URL, peerB.srv.URL, peerC.srv.URL) + "\n" + testDriverConfig
 
-	node, err := New(
-		WithHome(testHome(t)),
-		WithConfigSource(&memory{data: []byte(cfg)}),
-		WithPlugin(starlinkTestPlugin("starlink", "rev-1", "probe.*"), starlinkTestPlugin("starlink-alt", "alt-1", "probe.*")),
-		WithRemote("probe", probeRemote),
+	driver := newTestDriver()
+	node, err := bcn.New(
+		bcn.WithHome(testHome(t)),
+		bcn.WithConfigSource(&memory{data: []byte(cfg)}),
+		bcn.WithPlugin(driver.plugin(), starlinkTestPlugin("starlink", "rev-1", "probe.*"), starlinkTestPlugin("starlink-alt", "alt-1", "probe.*"), auditPublisherPlugin()),
+		bcn.WithRemote("probe", probeRemote),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
+	registerNodeDriver(t, node, driver)
 	runCtx, cancelRun := context.WithCancel(context.Background())
 	go func() { _ = node.Run(runCtx) }()
 	defer func() {
@@ -807,6 +810,7 @@ token_env = "BCN_MULTI_SL_TOKEN_C"
 	peerA.waitStarted(t, 1, "rev-1", "node/starlink:starlink:0")
 	peerB.waitStarted(t, 1, "rev-1", "node/starlink:starlink:1")
 	peerC.waitStarted(t, 1, "alt-1", "node/starlink:starlink-alt:0")
+	waitFor(t, func() bool { return driver.peerRef() != nil })
 
 	// Independent .ipc calls from each starlink return their own results.
 	for i, tc := range []struct {
@@ -825,17 +829,19 @@ token_env = "BCN_MULTI_SL_TOKEN_C"
 	}
 
 	// One published audit event is fanned out to all 3 starlink peers independently.
-	aud, ok := audit.From(node.sn.Runtime())
-	if !ok {
-		t.Fatal("audit ext not found")
+	pubStart, err := nodeCall(t, node, ".plugins", "start", "test/audit-pub", "audit-pub", "", "")
+	if err != nil || len(pubStart) < 2 || pubStart[0] != "ok" {
+		t.Fatalf("start audit-pub = %v %v", pubStart, err)
 	}
-	aud.Publish(audit.Event{Name: "probe.multi", Payload: map[string]any{"ok": true}})
+	if _, err := nodeCall(t, node, pubStart[1].(string), "publish", "probe.multi", nil, map[string]any{"ok": true}, nil, nil); err != nil {
+		t.Fatalf("publish probe.multi: %v", err)
+	}
 	for _, p := range []*starlinkPeer{peerA, peerB, peerC} {
 		p.waitReportedEvent(t, "probe.multi")
 	}
 
 	// Node.Apply updating only "starlink" hot-reloads both :0 and :1 without restarting "starlink-alt".
-	if err := node.Apply(context.Background(), starlinkTestPlugin("starlink", "rev-2", "probe.*"), starlinkTestPlugin("starlink-alt", "alt-1", "probe.*")); err != nil {
+	if err := node.Apply(context.Background(), driver.plugin(), starlinkTestPlugin("starlink", "rev-2", "probe.*"), starlinkTestPlugin("starlink-alt", "alt-1", "probe.*")); err != nil {
 		t.Fatal(err)
 	}
 	peerA.waitStarted(t, 2, "rev-2", "node/starlink:starlink:0")
@@ -906,7 +912,7 @@ func TestConversationRemoteMetadataRouting(t *testing.T) {
 			Target: "dm:cs-" + tag, Body: "hello from tenant " + tag, MessageType: "text", TargetKind: messages.KindDM,
 			Channel: strp("telegram"), ChannelIdentity: strp("bot-1"), ProviderThreadID: strp("chat-" + tag),
 			ProviderMessageID: strp("pm-" + tag), ReceivedAtMs: intp(now),
-			Sender: &messages.Sender{ID: strp("u-" + tag), Name: strp("user-" + tag)},
+			Sender:          &messages.Sender{ID: strp("u-" + tag), Name: strp("user-" + tag)},
 			NotifiesRuntime: true, Metadata: map[string]any{"sender_kind": messages.SenderHuman},
 			Attachments: []messages.Attachment{{
 				AttachmentID: &attID, Name: tag + ".txt", Kind: "file",
@@ -934,11 +940,11 @@ func TestConversationRemoteMetadataRouting(t *testing.T) {
 	thAlpha, attAlpha := seedTenant(dbAlpha, "alpha")
 	thBeta, attBeta := seedTenant(dbBeta, "beta")
 
-	node, err := New(
-		WithHome(home),
-		WithConfigSource(&memory{}),
-		WithDatabase(resolver, dialect),
-		WithBackgroundMetadata(func(string) []map[string]string {
+	node, err := bcn.New(
+		bcn.WithHome(home),
+		bcn.WithConfigSource(&memory{}),
+		bcn.WithDatabase(resolver, dialect),
+		bcn.WithBackgroundMetadata(func(string) []map[string]string {
 			return []map[string]string{{"tenant": "alpha"}, {"tenant": "beta"}}
 		}),
 	)

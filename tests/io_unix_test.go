@@ -1,6 +1,6 @@
 //go:build !windows
 
-package bcn
+package tests
 
 import (
 	"path/filepath"

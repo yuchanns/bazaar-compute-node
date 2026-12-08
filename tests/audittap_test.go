@@ -1,9 +1,11 @@
-package bcn
+package tests
 
 import (
 	"context"
 	"sync/atomic"
+	"testing"
 
+	bcn "github.com/yuchanns/bazaar-compute-node"
 	"github.com/yuchanns/bazaar-compute-node/internal/lualib"
 )
 
@@ -19,16 +21,16 @@ const auditTapConfig = "[[starlink]]\nkind = \"audit-tap\"\n"
 // the node needs auditTapConfig for it to start.
 type auditTap struct {
 	obs        auditObserver
-	peer       Peer
+	peer       bcn.Peer
 	subscribed atomic.Bool
 }
 
 func newAuditTap(obs auditObserver) *auditTap { return &auditTap{obs: obs} }
 
-func (a *auditTap) plugin() Option {
-	return WithPlugin(&GoPlugin{
-		Name: "audit-tap", Kind: KindStarlink, Revision: "1",
-		New: func(_ context.Context, _ Instance, peer Peer) (Handler, error) {
+func (a *auditTap) plugin() bcn.Option {
+	return bcn.WithPlugin(&bcn.GoPlugin{
+		Name: "audit-tap", Kind: bcn.KindStarlink, Revision: "1",
+		New: func(_ context.Context, _ bcn.Instance, peer bcn.Peer) (bcn.Handler, error) {
 			a.peer = peer
 			return a, nil
 		},
@@ -36,6 +38,14 @@ func (a *auditTap) plugin() Option {
 }
 
 func (a *auditTap) ready() bool { return a.subscribed.Load() }
+
+func (a *auditTap) flush(t *testing.T) {
+	t.Helper()
+	waitFor(t, a.ready)
+	if _, err := a.peer.Call(t.Context(), ".audit", "flush"); err != nil {
+		t.Fatalf("audit flush: %v", err)
+	}
+}
 
 func (a *auditTap) Call(ctx context.Context, command string, args []any) ([]any, error) {
 	switch command {

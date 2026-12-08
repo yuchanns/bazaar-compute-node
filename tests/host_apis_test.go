@@ -1,4 +1,4 @@
-package bcn
+package tests
 
 import (
 	"context"
@@ -14,6 +14,7 @@ import (
 	"time"
 	"uuid"
 
+	bcn "github.com/yuchanns/bazaar-compute-node"
 	"github.com/yuchanns/bazaar-compute-node/internal/actor"
 	"github.com/yuchanns/bazaar-compute-node/internal/db"
 	"github.com/yuchanns/bazaar-compute-node/internal/dbtest"
@@ -24,8 +25,8 @@ import (
 func TestAgentConfigurationRevisionAndOptimisticLock(t *testing.T) {
 	ch := &testChannel{prepared: map[string]map[any]any{}}
 	socket, _, _ := startNode(t, &memory{},
-		WithPlugin(ch.plugin("telegram")),
-		WithPlugin(newTestHarness().plugin("codex")),
+		bcn.WithPlugin(ch.plugin("telegram")),
+		bcn.WithPlugin(newTestHarness().plugin("codex")),
 	)
 
 	rev0Raw, err := remote(socket, "agent-configuration", "revision")
@@ -116,16 +117,16 @@ bcn.start({
 	end,
 })
 `
-	inspectPlug := &LuaPlugin{
-		Manifest: Manifest{Name: "mockharness", Version: "1.0.0", Kind: KindHarness, Main: "main.lua"},
+	inspectPlug := &bcn.LuaPlugin{
+		Manifest: bcn.Manifest{Name: "mockharness", Version: "1.0.0", Kind: bcn.KindHarness, Main: "main.lua"},
 		Files:    fstest.MapFS{"main.lua": {Data: []byte(inspectHarnessLua)}},
 		Revision: "1",
 	}
 	ch := &testChannel{prepared: map[string]map[any]any{}}
 	socket, _, _ := startNode(t, &memory{},
-		WithPlugin(ch.plugin("telegram")),
-		WithPlugin(newTestHarness().plugin("codex")),
-		WithPlugin(inspectPlug),
+		bcn.WithPlugin(ch.plugin("telegram")),
+		bcn.WithPlugin(newTestHarness().plugin("codex")),
+		bcn.WithPlugin(inspectPlug),
 	)
 
 	// 1. No agent_id (nil/omitted): inspects an empty temporary workspace, preserves all
@@ -244,12 +245,12 @@ bcn.start({
 	end,
 })
 `
-		plug := &LuaPlugin{
-			Manifest: Manifest{Name: "slowgrace", Version: "1.0.0", Kind: KindHarness, Main: "main.lua"},
+		plug := &bcn.LuaPlugin{
+			Manifest: bcn.Manifest{Name: "slowgrace", Version: "1.0.0", Kind: bcn.KindHarness, Main: "main.lua"},
 			Files:    fstest.MapFS{"main.lua": {Data: []byte(slowGraceLua)}},
 			Revision: "1",
 		}
-		socket, _, _ := startNode(t, &memory{}, WithPlugin(plug))
+		socket, _, _ := startNode(t, &memory{}, bcn.WithPlugin(plug))
 
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 		defer cancel()
@@ -310,15 +311,15 @@ bcn.start({
 })
 `
 		auditLog := &auditEventCollector{}
-		hangPlug := &LuaPlugin{
-			Manifest: Manifest{Name: "hardhang", Version: "1.0.0", Kind: KindHarness, Main: "main.lua"},
+		hangPlug := &bcn.LuaPlugin{
+			Manifest: bcn.Manifest{Name: "hardhang", Version: "1.0.0", Kind: bcn.KindHarness, Main: "main.lua"},
 			Files:    fstest.MapFS{"main.lua": {Data: []byte(hardHangLua)}},
 			Revision: "1",
 		}
 		socket, _, _ := startNode(t, &memory{data: []byte(auditTapConfig)},
 			auditLog.plugin(),
-			WithPlugin(hangPlug),
-			WithPlugin(newTestHarness().plugin("healthy")),
+			bcn.WithPlugin(hangPlug),
+			bcn.WithPlugin(newTestHarness().plugin("healthy")),
 		)
 
 		ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
@@ -473,21 +474,21 @@ fail_connect = true
 [[agents.harness]]
 kind = "codex"
 `
-	node, err := New(
-		WithHome(home),
-		WithConfigSource(&memory{data: []byte(cfgTOML)}),
-		WithDatabase(fixed{storeDB}, dialect),
-		WithPlugin(&LuaPlugin{
-			Manifest: Manifest{Name: "keychan", Version: "1.0.0", Kind: KindChannel, Main: "main.lua"},
+	node, err := bcn.New(
+		bcn.WithHome(home),
+		bcn.WithConfigSource(&memory{data: []byte(cfgTOML)}),
+		bcn.WithDatabase(fixed{storeDB}, dialect),
+		bcn.WithPlugin(&bcn.LuaPlugin{
+			Manifest: bcn.Manifest{Name: "keychan", Version: "1.0.0", Kind: bcn.KindChannel, Main: "main.lua"},
 			Files:    fstest.MapFS{"main.lua": {Data: []byte(keyChanLua)}},
 			Revision: "1",
 		}),
-		WithPlugin(&LuaPlugin{
-			Manifest: Manifest{Name: "nokeychan", Version: "1.0.0", Kind: KindChannel, Main: "main.lua"},
+		bcn.WithPlugin(&bcn.LuaPlugin{
+			Manifest: bcn.Manifest{Name: "nokeychan", Version: "1.0.0", Kind: bcn.KindChannel, Main: "main.lua"},
 			Files:    fstest.MapFS{"main.lua": {Data: []byte(noKeyChanLua)}},
 			Revision: "1",
 		}),
-		WithPlugin(newTestHarness().plugin("codex")),
+		bcn.WithPlugin(newTestHarness().plugin("codex")),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -626,13 +627,13 @@ kind = "codex"
 	// Verify lazy-resident key worker caches configs and hot-reloads on Node.Apply upgrades.
 	keyChanLuaV2 := strings.Replace(keyChanLua, "{ only_ep, target.thread_id }", `{ "v2:" .. only_ep, target.thread_id }`, 1)
 	if err := node.Apply(t.Context(),
-		&LuaPlugin{
-			Manifest: Manifest{Name: "keychan", Version: "1.0.1", Kind: KindChannel, Main: "main.lua"},
+		&bcn.LuaPlugin{
+			Manifest: bcn.Manifest{Name: "keychan", Version: "1.0.1", Kind: bcn.KindChannel, Main: "main.lua"},
 			Files:    fstest.MapFS{"main.lua": {Data: []byte(keyChanLuaV2)}},
 			Revision: "2",
 		},
-		&LuaPlugin{
-			Manifest: Manifest{Name: "nokeychan", Version: "1.0.0", Kind: KindChannel, Main: "main.lua"},
+		&bcn.LuaPlugin{
+			Manifest: bcn.Manifest{Name: "nokeychan", Version: "1.0.0", Kind: bcn.KindChannel, Main: "main.lua"},
 			Files:    fstest.MapFS{"main.lua": {Data: []byte(noKeyChanLua)}},
 			Revision: "1",
 		},
@@ -694,8 +695,8 @@ bcn.start({
 })
 `
 	sl := grantedStarlink{
-		LuaPlugin: &LuaPlugin{
-			Manifest: Manifest{Name: "sl-fs", Version: "1.0.0", Kind: KindStarlink, Main: "main.lua"},
+		LuaPlugin: &bcn.LuaPlugin{
+			Manifest: bcn.Manifest{Name: "sl-fs", Version: "1.0.0", Kind: bcn.KindStarlink, Main: "main.lua"},
 			Files:    fstest.MapFS{"main.lua": {Data: []byte(slLua)}},
 			Revision: "1",
 		},
@@ -703,10 +704,10 @@ bcn.start({
 	}
 
 	cfg := "[[starlink]]\nkind = \"sl-fs\"\ndir = " + jsonString(agentWS) + "\nurl = " + jsonString(srv.URL) + "\n"
-	node, err := New(
-		WithHome(home),
-		WithConfigSource(&memory{data: []byte(cfg)}),
-		WithPlugin(sl),
+	node, err := bcn.New(
+		bcn.WithHome(home),
+		bcn.WithConfigSource(&memory{data: []byte(cfg)}),
+		bcn.WithPlugin(sl),
 	)
 	if err != nil {
 		t.Fatal(err)

@@ -1,4 +1,4 @@
-package bcn
+package tests
 
 import (
 	"context"
@@ -17,7 +17,7 @@ import (
 	"time"
 	"uuid"
 
-	"github.com/yuchanns/bazaar-compute-node/internal/audit"
+	bcn "github.com/yuchanns/bazaar-compute-node"
 	"github.com/yuchanns/bazaar-compute-node/internal/dbtest"
 	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
 	"github.com/yuchanns/spacenet"
@@ -69,12 +69,13 @@ kind = "codex"
 
 	ch := newMultiAgentChannel("bot-act")
 	h := newTestHarness()
-	node, err := New(
-		WithHome(home),
-		WithConfigSource(&memory{data: []byte(cfgTOML)}),
-		WithDatabase(single{storeDB}, dialect),
-		WithPlugin(ch.plugin("telegram")),
-		WithPlugin(h.plugin("codex")),
+	node, err := bcn.New(
+		bcn.WithHome(home),
+		bcn.WithConfigSource(&memory{data: []byte(cfgTOML)}),
+		bcn.WithDatabase(single{storeDB}, dialect),
+		bcn.WithPlugin(ch.plugin("telegram")),
+		bcn.WithPlugin(h.plugin("codex")),
+		bcn.WithPlugin(auditPublisherPlugin()),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -88,20 +89,25 @@ kind = "codex"
 	})
 
 	// N7 + H10: broadcast host notice to both agents non-blockingly.
-	if _, err := node.sn.Call(t.Context(), ".supervisor", "set_notice", "host.banner", "upgrade notice", int64(1)); err != nil {
-		t.Fatalf("supervisor set_notice: %v", err)
-	}
+	node.SetNotice("host.banner", "upgrade notice")
 
-	aud, ok := audit.From(node.sn.Runtime())
-	if !ok {
-		t.Fatal("audit extension missing")
+	peer := ch.peerFor(agentA)
+	pubStart, err := peerCall(t, peer, ".plugins", "start", "test/audit-pub", "audit-pub", "", "")
+	if err != nil || len(pubStart) < 2 || pubStart[0] != "ok" {
+		t.Fatalf("start audit-pub = %v %v", pubStart, err)
+	}
+	pubAddr := pubStart[1].(string)
+	publish := func(name string, evCtx, payload map[string]any, occurredAtMs int64, evErr map[string]any) {
+		t.Helper()
+		if _, err := peerCall(t, peer, pubAddr, "publish", name, evCtx, payload, occurredAtMs, evErr); err != nil {
+			t.Fatalf("publish %s: %v", name, err)
+		}
 	}
 
 	now := time.Now().UnixMilli()
-	aud.Publish(audit.Event{
-		Name:    "harness.usage.updated",
-		Context: map[string]any{"agent_id": agentA},
-		Payload: map[string]any{
+	publish("harness.usage.updated",
+		map[string]any{"agent_id": agentA},
+		map[string]any{
 			"session_id": "sess-a",
 			"payload": map[string]any{
 				"total": map[string]any{
@@ -113,28 +119,24 @@ kind = "codex"
 				"cost_usd": 0.25,
 			},
 		},
-		OccurredAtMs: now,
-	})
-	aud.Publish(audit.Event{
-		Name:         "channel.connection.connected",
-		Context:      map[string]any{"agent_id": agentA, "connection": "telegram:0"},
-		OccurredAtMs: now + 1,
-	})
-	aud.Publish(audit.Event{
-		Name:         "channel.connection.failed",
-		Context:      map[string]any{"agent_id": agentB, "connection": "telegram:0"},
-		Payload:      map[string]any{"retry_in_ms": int64(250)},
-		Error:        &audit.Error{Kind: "network", Message: "boom"},
-		OccurredAtMs: now + 2,
-	})
-	aud.Publish(audit.Event{
-		Name:         "harness.content.delta",
-		Context:      map[string]any{"agent_id": agentB},
-		Payload:      map[string]any{"delta": "only for B"},
-		OccurredAtMs: now + 3,
-	})
+		now, nil,
+	)
+	publish("channel.connection.connected",
+		map[string]any{"agent_id": agentA, "connection": "telegram:0"},
+		nil, now+1, nil,
+	)
+	publish("channel.connection.failed",
+		map[string]any{"agent_id": agentB, "connection": "telegram:0"},
+		map[string]any{"retry_in_ms": int64(250)},
+		now+2, map[string]any{"kind": "network", "message": "boom"},
+	)
+	publish("harness.content.delta",
+		map[string]any{"agent_id": agentB},
+		map[string]any{"delta": "only for B"},
+		now+3, nil,
+	)
 
-	if _, err := node.sn.Call(t.Context(), ".audit", "flush"); err != nil {
+	if _, err := peerCall(t, peer, ".audit", "flush"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -259,9 +261,9 @@ bcn.start({
 	var receivedTurns []map[any]any
 	turn1Done := make(chan struct{}, 1)
 
-	rawCheckChannel := &GoPlugin{
-		Name: "telegram", Kind: KindChannel, Revision: "1",
-		New: func(_ context.Context, instance Instance, peer Peer) (Handler, error) {
+	rawCheckChannel := &bcn.GoPlugin{
+		Name: "telegram", Kind: bcn.KindChannel, Revision: "1",
+		New: func(_ context.Context, instance bcn.Instance, peer bcn.Peer) (bcn.Handler, error) {
 			go func() {
 				time.Sleep(50 * time.Millisecond)
 				msg1 := inbound("m-raw-1", "ping 1")
@@ -325,13 +327,13 @@ kind = "telegram"
 kind = "raw_harness"
 `, agentID, ws)
 
-	node, err := New(
-		WithHome(home),
-		WithConfigSource(&memory{data: []byte(cfgTOML)}),
-		WithDatabase(single{storeDB}, dialect),
-		WithPlugin(rawCheckChannel),
-		WithPlugin(&LuaPlugin{
-			Manifest: Manifest{Name: "raw_harness", Version: "1.0.0", Kind: KindHarness, Main: "main.lua"},
+	node, err := bcn.New(
+		bcn.WithHome(home),
+		bcn.WithConfigSource(&memory{data: []byte(cfgTOML)}),
+		bcn.WithDatabase(single{storeDB}, dialect),
+		bcn.WithPlugin(rawCheckChannel),
+		bcn.WithPlugin(&bcn.LuaPlugin{
+			Manifest: bcn.Manifest{Name: "raw_harness", Version: "1.0.0", Kind: bcn.KindHarness, Main: "main.lua"},
 			Files:    fstest.MapFS{"main.lua": {Data: []byte(harnessProbe)}},
 			Revision: "1",
 		}),
@@ -390,10 +392,10 @@ func TestHostRefactorChannelDeterministicStartupOrder(t *testing.T) {
 
 	var mu sync.Mutex
 	var order []string
-	makePlugin := func(kind string) Plugin {
-		return &GoPlugin{
-			Name: kind, Kind: KindChannel, Revision: "1",
-			New: func(_ context.Context, instance Instance, _ Peer) (Handler, error) {
+	makePlugin := func(kind string) bcn.Plugin {
+		return &bcn.GoPlugin{
+			Name: kind, Kind: bcn.KindChannel, Revision: "1",
+			New: func(_ context.Context, instance bcn.Instance, _ bcn.Peer) (bcn.Handler, error) {
 				return handlerFunc(func(_ context.Context, cmd string, args []any) ([]any, error) {
 					if cmd == "connect" {
 						opts, _ := args[1].(map[any]any)
@@ -441,14 +443,14 @@ kind = "codex"
 `, agentID, ws)
 
 	h := newTestHarness()
-	node, err := New(
-		WithHome(home),
-		WithConfigSource(&memory{data: []byte(cfgTOML)}),
-		WithDatabase(single{storeDB}, dialect),
-		WithPlugin(makePlugin("ch_a")),
-		WithPlugin(makePlugin("ch_b")),
-		WithPlugin(makePlugin("ch_c")),
-		WithPlugin(h.plugin("codex")),
+	node, err := bcn.New(
+		bcn.WithHome(home),
+		bcn.WithConfigSource(&memory{data: []byte(cfgTOML)}),
+		bcn.WithDatabase(single{storeDB}, dialect),
+		bcn.WithPlugin(makePlugin("ch_a")),
+		bcn.WithPlugin(makePlugin("ch_b")),
+		bcn.WithPlugin(makePlugin("ch_c")),
+		bcn.WithPlugin(h.plugin("codex")),
 	)
 	if err != nil {
 		t.Fatal(err)

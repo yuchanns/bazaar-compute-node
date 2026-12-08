@@ -1,4 +1,4 @@
-package bcn
+package tests
 
 import (
 	"context"
@@ -8,20 +8,21 @@ import (
 	"time"
 	"uuid"
 
+	bcn "github.com/yuchanns/bazaar-compute-node"
 	"github.com/yuchanns/bazaar-compute-node/internal/lualib"
 )
 
 // eventTap is a starlink that follows harness.content.delta through bcn.events.
 type eventTap struct {
 	mu     sync.Mutex
-	peer   Peer
+	peer   bcn.Peer
 	events []map[string]any
 }
 
-func (e *eventTap) plugin() Option {
-	return WithPlugin(&GoPlugin{
-		Name: "event-tap", Kind: KindStarlink, Revision: "1",
-		New: func(_ context.Context, _ Instance, peer Peer) (Handler, error) {
+func (e *eventTap) plugin() bcn.Option {
+	return bcn.WithPlugin(&bcn.GoPlugin{
+		Name: "event-tap", Kind: bcn.KindStarlink, Revision: "1",
+		New: func(_ context.Context, _ bcn.Instance, peer bcn.Peer) (bcn.Handler, error) {
 			e.peer = peer
 			return e, nil
 		},
@@ -102,9 +103,9 @@ func TestStreamedHarnessEventsGoToEvents(t *testing.T) {
 	socket, _, _ := startNode(t, &memory{data: []byte(auditTapConfig + "[[starlink]]\nkind = \"event-tap\"\n")},
 		audit.plugin(),
 		events.plugin(),
-		WithPlugin(ch.plugin("telegram")),
-		WithPlugin(&LuaPlugin{
-			Manifest: Manifest{Name: "codex", Version: "1.0.0", Kind: KindHarness, Main: "main.lua"},
+		bcn.WithPlugin(ch.plugin("telegram")),
+		bcn.WithPlugin(&bcn.LuaPlugin{
+			Manifest: bcn.Manifest{Name: "codex", Version: "1.0.0", Kind: bcn.KindHarness, Main: "main.lua"},
 			Files:    fstest.MapFS{"main.lua": {Data: []byte(streamingHarness)}},
 		}),
 	)
@@ -167,9 +168,9 @@ func TestChannelEventsCarryTheirOwnAgent(t *testing.T) {
 	events := &eventTap{}
 	socket, _, _ := startNode(t, &memory{data: []byte("[[starlink]]\nkind = \"event-tap\"\n")},
 		events.plugin(),
-		WithPlugin(&LuaPlugin{Manifest: Manifest{Name: "forger", Version: "1.0.0", Kind: KindChannel, Main: "main.lua"},
+		bcn.WithPlugin(&bcn.LuaPlugin{Manifest: bcn.Manifest{Name: "forger", Version: "1.0.0", Kind: bcn.KindChannel, Main: "main.lua"},
 			Files: fstest.MapFS{"main.lua": {Data: []byte(forgingChannel)}}, Revision: "1"}),
-		WithPlugin(newTestHarness().plugin("claudecode")),
+		bcn.WithPlugin(newTestHarness().plugin("claudecode")),
 	)
 	values := map[string]any{}
 	for k, v := range agentValues {

@@ -1,4 +1,4 @@
-package bcn
+package tests
 
 import (
 	"context"
@@ -19,6 +19,7 @@ import (
 	"github.com/yuchanns/spacenet"
 	"github.com/yuchanns/spacenet/runtime/contrib"
 
+	bcn "github.com/yuchanns/bazaar-compute-node"
 	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
 )
@@ -33,10 +34,10 @@ func isolationAgent(t *testing.T, home, name, providers string) (string, string)
 	return ws, fmt.Sprintf("[[agents]]\nid=%q\nname=%q\nmode=\"session\"\nworkspace=%q\n%s", id, name, ws, providers)
 }
 
-func runIsolationNode(t *testing.T, home, data string, plugins ...Plugin) (*Node, chan error) {
+func runIsolationNode(t *testing.T, home, data string, plugins ...bcn.Plugin) (*bcn.Node, chan error) {
 	t.Helper()
-	n, err := New(WithHome(home), WithConfigSource(&memory{data: []byte(data)}), WithPlugin(plugins...),
-		WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	n, err := bcn.New(bcn.WithHome(home), bcn.WithConfigSource(&memory{data: []byte(data)}), bcn.WithPlugin(plugins...),
+		bcn.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,14 +48,16 @@ func runIsolationNode(t *testing.T, home, data string, plugins ...Plugin) (*Node
 	return n, done
 }
 
-func supervising(n *Node) bool {
-	handles := n.sn.Runtime().Handles()
-	return handles.FindName("supervisor") != 0 && handles.FindName("bcn") != 0
+func supervising(n *bcn.Node) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err := n.Call(ctx, bcn.Request{Service: "agent-configuration", Method: "list"})
+	return err == nil
 }
 
-func flakyChannel(name string, fail int64, attempts *atomic.Int64) Plugin {
+func flakyChannel(name string, fail int64, attempts *atomic.Int64) bcn.Plugin {
 	ok := newBCCTestChannel("bot-" + name)
-	return &GoPlugin{Name: name, Kind: KindChannel, Revision: "1", New: func(ctx context.Context, inst Instance, peer Peer) (Handler, error) {
+	return &bcn.GoPlugin{Name: name, Kind: bcn.KindChannel, Revision: "1", New: func(ctx context.Context, inst bcn.Instance, peer bcn.Peer) (bcn.Handler, error) {
 		ok.mu.Lock()
 		ok.peer, ok.instance = peer, inst
 		ok.mu.Unlock()
@@ -67,9 +70,9 @@ func flakyChannel(name string, fail int64, attempts *atomic.Int64) Plugin {
 	}}
 }
 
-func flakyHarness(name string, fail int64, attempts *atomic.Int64, inner *testHarness) Plugin {
-	return &GoPlugin{Name: name, Kind: KindHarness, Revision: "1", New: func(ctx context.Context, inst Instance, peer Peer) (Handler, error) {
-		h, err := inner.plugin(name).(*GoPlugin).New(ctx, inst, peer)
+func flakyHarness(name string, fail int64, attempts *atomic.Int64, inner *testHarness) bcn.Plugin {
+	return &bcn.GoPlugin{Name: name, Kind: bcn.KindHarness, Revision: "1", New: func(ctx context.Context, inst bcn.Instance, peer bcn.Peer) (bcn.Handler, error) {
+		h, err := inner.plugin(name).(*bcn.GoPlugin).New(ctx, inst, peer)
 		if err != nil {
 			return nil, err
 		}
@@ -92,7 +95,7 @@ func TestProviderFailuresStayIsolatedAndRetry(t *testing.T) {
 			var attempts atomic.Int64
 			healthy := newTestHarness()
 			okChannel := newBCCTestChannel("bot-ok")
-			plugins := []Plugin{healthy.plugin("healthy"), okChannel.plugin("ok-channel")}
+			plugins := []bcn.Plugin{healthy.plugin("healthy"), okChannel.plugin("ok-channel")}
 			var prefix, providers string
 			switch kind {
 			case "missing_channel":
@@ -105,7 +108,7 @@ func TestProviderFailuresStayIsolatedAndRetry(t *testing.T) {
 				plugins = append(plugins, flakyHarness("broken-rt", 1<<62, &attempts, newTestHarness()))
 			case "failing_starlink":
 				prefix = "[[starlink]]\nkind=\"broken-sl\"\n"
-				plugins = append(plugins, &GoPlugin{Name: "broken-sl", Kind: KindStarlink, Revision: "1", New: func(context.Context, Instance, Peer) (Handler, error) {
+				plugins = append(plugins, &bcn.GoPlugin{Name: "broken-sl", Kind: bcn.KindStarlink, Revision: "1", New: func(context.Context, bcn.Instance, bcn.Peer) (bcn.Handler, error) {
 					return &funcHandler{fn: func(_ context.Context, cmd string, _ []any) ([]any, error) {
 						if cmd == "start" {
 							attempts.Add(1)
@@ -322,8 +325,8 @@ func TestRecoveredHarnessWakesPendingUnread(t *testing.T) {
 	h := newTestHarness()
 	var startAttempts, reloadNewCalls atomic.Int64
 	socket, node, _, _ := startNodeDB(t, &memory{},
-		WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
-		WithPlugin(ch.plugin("ok-ch"), flakyHarness("flaky-rt", 1, &startAttempts, h)),
+		bcn.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
+		bcn.WithPlugin(ch.plugin("ok-ch"), flakyHarness("flaky-rt", 1, &startAttempts, h)),
 	)
 	cfg := map[string]any{
 		"name":    "RecoverAgent",
@@ -365,10 +368,10 @@ func TestRecoveredHarnessWakesPendingUnread(t *testing.T) {
 
 	// Phase 2: post-startup replacement fails (leaving no running harness); a new
 	// message arrives during the outage, then resaving the same config restores it.
-	v2 := h.plugin("flaky-rt").(*GoPlugin)
+	v2 := h.plugin("flaky-rt").(*bcn.GoPlugin)
 	v2.Revision = "2"
 	origNew := v2.New
-	v2.New = func(ctx context.Context, inst Instance, peer Peer) (Handler, error) {
+	v2.New = func(ctx context.Context, inst bcn.Instance, peer bcn.Peer) (bcn.Handler, error) {
 		if reloadNewCalls.Add(1) == 1 {
 			return nil, errors.New("transient post-startup outage")
 		}
@@ -399,7 +402,7 @@ func TestCoreServiceFailureAndExplicitClose(t *testing.T) {
 		n, done := runIsolationNode(t, home, data, h.plugin("dup"), h.plugin("dup"))
 		select {
 		case err := <-done:
-			if !errors.Is(err, ErrNodeStopped) || !strings.Contains(err.Error(), "plugins") || !strings.Contains(err.Error(), "dup") {
+			if !errors.Is(err, bcn.ErrNodeStopped) || !strings.Contains(err.Error(), "plugins") || !strings.Contains(err.Error(), "dup") {
 				t.Fatalf("Run = %v, want ErrNodeStopped naming plugins and dup", err)
 			}
 		case <-time.After(10 * time.Second):
@@ -423,7 +426,7 @@ func TestCoreServiceFailureAndExplicitClose(t *testing.T) {
 			_, done := runIsolationNode(t, home, "")
 			select {
 			case err := <-done:
-				if !errors.Is(err, ErrNodeStopped) || !strings.Contains(err.Error(), "ipc") {
+				if !errors.Is(err, bcn.ErrNodeStopped) || !strings.Contains(err.Error(), "ipc") {
 					t.Fatalf("Run = %v, want ErrNodeStopped naming ipc", err)
 				}
 			case <-time.After(10 * time.Second):
@@ -443,22 +446,28 @@ bcn.start({}, function() error("injected %s init failure") end)`, service)
 			}
 			sn, err := spacenet.New(spacenet.WithContrib(cs...),
 				spacenet.WithFS(fstest.MapFS{"service/" + service + ".lua": {Data: []byte(script)}}),
+				spacenet.WithEnv("bcn_native", strings.Join(native, " ")),
 				spacenet.WithEnv(envKey, "on"), spacenet.WithStart("bcn"))
 			if err != nil {
 				t.Fatal(err)
 			}
-			n := &Node{sn: sn, native: native}
 			ctx, cancel := context.WithCancel(t.Context())
-			t.Cleanup(func() { cancel(); _ = n.Close() })
+			t.Cleanup(func() { cancel(); _ = sn.Close() })
+			if err := sn.Start(); err != nil {
+				t.Fatal(err)
+			}
 			done := make(chan error, 1)
-			go func() { done <- n.Run(ctx) }()
+			go func() { done <- sn.Wait(ctx) }()
 			select {
 			case err := <-done:
-				if !errors.Is(err, ErrNodeStopped) || !strings.Contains(err.Error(), "injected "+service+" init failure") {
-					t.Fatalf("Run = %v, want ErrNodeStopped with original %s cause", err, service)
+				if err != nil {
+					t.Fatalf("Wait = %v, want clean abort", err)
+				}
+				if reason, ok := sn.GetEnv("bcn_fatal"); !ok || !strings.Contains(reason, "injected "+service+" init failure") {
+					t.Fatalf("bcn_fatal = %q (%v), want original %s cause", reason, ok, service)
 				}
 			case <-time.After(5 * time.Second):
-				t.Fatalf("Run did not stop on %s init failure", service)
+				t.Fatalf("runtime did not stop on %s init failure", service)
 			}
 		})
 	}
@@ -467,9 +476,9 @@ bcn.start({}, function() error("injected %s init failure") end)`, service)
 		home := testHome(t)
 		healthy := newTestHarness()
 		_, data := isolationAgent(t, home, "CloseOK", "[[agents.channel]]\nkind=\"ok-ch\"\n[[agents.harness]]\nkind=\"healthy\"\n")
-		n, err := New(WithHome(home), WithConfigSource(&memory{data: []byte(data)}),
-			WithPlugin(healthy.plugin("healthy"), newBCCTestChannel("bot-close").plugin("ok-ch")),
-			WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+		n, err := bcn.New(bcn.WithHome(home), bcn.WithConfigSource(&memory{data: []byte(data)}),
+			bcn.WithPlugin(healthy.plugin("healthy"), newBCCTestChannel("bot-close").plugin("ok-ch")),
+			bcn.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -626,11 +635,11 @@ bcn.start({
 end)
 `
 	var failOnceCalls atomic.Int64
-	plugins := []Plugin{
+	plugins := []bcn.Plugin{
 		newBCCTestChannel("bot-healthy").plugin("healthy-ch"),
 		newTestHarness().plugin("healthy-rt"),
 		flakyChannel("fail-once-ch", 1, &failOnceCalls),
-		&GoPlugin{Name: "slow-ch", Kind: KindChannel, Revision: "1", New: func(_ context.Context, _ Instance, _ Peer) (Handler, error) {
+		&bcn.GoPlugin{Name: "slow-ch", Kind: bcn.KindChannel, Revision: "1", New: func(_ context.Context, _ bcn.Instance, _ bcn.Peer) (bcn.Handler, error) {
 			return &funcHandler{fn: func(_ context.Context, cmd string, args []any) ([]any, error) {
 				if cmd == "connect" {
 					time.Sleep(60 * time.Millisecond)

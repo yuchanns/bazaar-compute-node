@@ -1,4 +1,4 @@
-package bcn
+package tests
 
 import (
 	"bytes"
@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	bcn "github.com/yuchanns/bazaar-compute-node"
 	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
 	"github.com/yuchanns/bazaar-compute-node/internal/messages"
 )
@@ -24,8 +25,8 @@ import (
 type bccTestChannel struct {
 	mu           sync.Mutex
 	botID        string
-	peer         Peer
-	instance     Instance
+	peer         bcn.Peer
+	instance     bcn.Instance
 	prepared     map[string]map[any]any
 	nextID       int
 	nextStatus   string // default "confirmed"
@@ -43,10 +44,10 @@ func newBCCTestChannel(botID string) *bccTestChannel {
 	return &bccTestChannel{botID: botID, prepared: map[string]map[any]any{}}
 }
 
-func (c *bccTestChannel) plugin(name string) Plugin {
-	return &GoPlugin{
-		Name: name, Kind: KindChannel, Revision: "1",
-		New: func(ctx context.Context, instance Instance, peer Peer) (Handler, error) {
+func (c *bccTestChannel) plugin(name string) bcn.Plugin {
+	return &bcn.GoPlugin{
+		Name: name, Kind: bcn.KindChannel, Revision: "1",
+		New: func(ctx context.Context, instance bcn.Instance, peer bcn.Peer) (bcn.Handler, error) {
 			c.mu.Lock()
 			c.peer, c.instance = peer, instance
 			c.mu.Unlock()
@@ -61,6 +62,12 @@ func (c *bccTestChannel) ready() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.peer != nil
+}
+
+func (c *bccTestChannel) peerRef() bcn.Peer {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.peer
 }
 
 func (c *bccTestChannel) bring(t *testing.T, msg map[string]any) {
@@ -214,9 +221,9 @@ func TestBCCRealShimEndToEnd(t *testing.T) {
 	bot2 := newBCCTestChannel("bot-2")
 	h := newTestHarness()
 	socket, _, seed := startNode(t, &memory{},
-		WithPlugin(bot1.plugin("telegram")),
-		WithPlugin(bot2.plugin("lark")),
-		WithPlugin(h.plugin("codex")),
+		bcn.WithPlugin(bot1.plugin("telegram")),
+		bcn.WithPlugin(bot2.plugin("lark")),
+		bcn.WithPlugin(h.plugin("codex")),
 	)
 
 	values := map[string]any{
@@ -598,7 +605,7 @@ func TestBCCRealShimEndToEnd(t *testing.T) {
 func TestBCCSessionModeAndBindingIsolation(t *testing.T) {
 	bot := newBCCTestChannel("bot-1")
 	h := newTestHarness()
-	socket, _, seed := startNode(t, &memory{}, WithPlugin(bot.plugin("telegram")), WithPlugin(h.plugin("codex")))
+	socket, _, seed := startNode(t, &memory{}, bcn.WithPlugin(bot.plugin("telegram")), bcn.WithPlugin(h.plugin("codex")))
 	values := map[string]any{
 		"name":    "SessionAgent",
 		"mode":    "session",
@@ -711,7 +718,7 @@ func TestBCCSessionModeAndBindingIsolation(t *testing.T) {
 func TestBCCUnicodeDMAndUnfollowReload(t *testing.T) {
 	bot := newBCCTestChannel("bot-1")
 	h := newTestHarness()
-	socket, _, seed := startNode(t, &memory{}, WithPlugin(bot.plugin("telegram")), WithPlugin(h.plugin("codex")))
+	socket, _, seed := startNode(t, &memory{}, bcn.WithPlugin(bot.plugin("telegram")), bcn.WithPlugin(h.plugin("codex")))
 	values := map[string]any{
 		"name":    "UnicodeAgent",
 		"mode":    "dangerous_individual",
@@ -822,7 +829,7 @@ func TestBCCSendRechecksApprovalInsideQueue(t *testing.T) {
 	bot.releaseBlock = make(chan struct{})
 
 	h := newTestHarness()
-	socket, _, seed := startNode(t, &memory{}, WithPlugin(bot.plugin("telegram")), WithPlugin(h.plugin("codex")))
+	socket, _, seed := startNode(t, &memory{}, bcn.WithPlugin(bot.plugin("telegram")), bcn.WithPlugin(h.plugin("codex")))
 	values := map[string]any{
 		"name":    "QueueAgent",
 		"mode":    "dangerous_individual",
@@ -932,7 +939,7 @@ func TestBCCOpenDMSerializesWithConcurrentInboundAndCheck(t *testing.T) {
 	bot.releaseBlock = make(chan struct{})
 
 	h := newTestHarness()
-	socket, _, seed := startNode(t, &memory{}, WithPlugin(bot.plugin("telegram")), WithPlugin(h.plugin("codex")))
+	socket, _, seed := startNode(t, &memory{}, bcn.WithPlugin(bot.plugin("telegram")), bcn.WithPlugin(h.plugin("codex")))
 	values := map[string]any{
 		"name":    "OpenDMAgent",
 		"mode":    "dangerous_individual",
