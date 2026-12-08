@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 // schema.sql is the reference SQLite schema dump without FTS5 shadow tables
@@ -190,4 +192,49 @@ func TestOpenEscapesURIReservedPathCharacters(t *testing.T) {
 	if _, err := os.Stat(truncated); !os.IsNotExist(err) {
 		t.Fatalf("unexpected truncated database created at %q (err=%v)", truncated, err)
 	}
+}
+
+func TestOpenKeepsIdleConnectionsOpen(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "node.sqlite3")
+
+	synctest.Test(t, func(t *testing.T) {
+		db, err := Open(t.Context(), dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		conns := make([]*sql.Conn, 4)
+		for i := range conns {
+			conns[i], err = db.Conn(t.Context())
+			if err != nil {
+				t.Fatalf("Conn %d: %v", i, err)
+			}
+		}
+		for i, c := range conns {
+			if err := c.Close(); err != nil {
+				t.Fatalf("Close conn %d: %v", i, err)
+			}
+		}
+
+		stats := db.Stats()
+		if stats.Idle != 3 || stats.MaxIdleClosed != 1 {
+			t.Fatalf("after releasing 4 conns: Idle=%d MaxIdleClosed=%d; want Idle=3 MaxIdleClosed=1", stats.Idle, stats.MaxIdleClosed)
+		}
+		if _, err := os.Stat(dbPath + "-wal"); err != nil {
+			t.Fatalf("expected WAL file before idle wait: %v", err)
+		}
+
+		time.Sleep(5 * time.Minute)
+		synctest.Wait()
+
+		stats = db.Stats()
+		if stats.Idle != 3 || stats.OpenConnections != 3 || stats.MaxIdleTimeClosed != 0 {
+			t.Fatalf("after 5m idle: Open=%d Idle=%d MaxIdleTimeClosed=%d; want Open=3 Idle=3 MaxIdleTimeClosed=0",
+				stats.OpenConnections, stats.Idle, stats.MaxIdleTimeClosed)
+		}
+		if _, err := os.Stat(dbPath + "-wal"); err != nil {
+			t.Fatalf("expected WAL file to remain open after idle wait: %v", err)
+		}
+	})
 }

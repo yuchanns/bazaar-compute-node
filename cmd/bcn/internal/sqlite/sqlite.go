@@ -8,7 +8,6 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
-	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -16,10 +15,12 @@ import (
 //go:embed schema.sql
 var schema string
 
-// Open opens path with WAL mode, synchronous NORMAL, 5s busy timeout, and 60s idle
-// connection lifetime, creating any missing table, index, or trigger while leaving
-// existing ones intact. Write transactions begin IMMEDIATE, so they take the write lock
-// up front and wait out the busy timeout instead of failing when a read upgrades to a write.
+// Open opens path with WAL mode, synchronous NORMAL, and a 5s busy timeout, creating
+// any missing table, index, or trigger while leaving existing ones intact. Idle
+// connections (capped at 3) are kept open for the lifetime of the DB so SQLite does
+// not close the last WAL connection and take an exclusive checkpoint lock mid-run.
+// Write transactions begin IMMEDIATE, so they take the write lock up front and wait
+// out the busy timeout instead of failing when a read upgrades to a write.
 func Open(ctx context.Context, path string) (*sql.DB, error) {
 	q := url.Values{"_txlock": {"immediate"}}
 	for _, p := range []string{"journal_mode(WAL)", "synchronous(NORMAL)", "busy_timeout(5000)"} {
@@ -30,7 +31,6 @@ func Open(ctx context.Context, path string) (*sql.DB, error) {
 		return nil, err
 	}
 	db.SetMaxIdleConns(3)
-	db.SetConnMaxIdleTime(60 * time.Second)
 	if _, err := db.ExecContext(ctx, schema); err != nil {
 		db.Close()
 		return nil, err
