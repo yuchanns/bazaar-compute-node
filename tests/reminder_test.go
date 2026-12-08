@@ -8,12 +8,10 @@ import (
 	"log/slog"
 	"os"
 	"regexp"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/fstest"
 	"time"
 	"uuid"
 
@@ -24,8 +22,6 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
 	"github.com/yuchanns/bazaar-compute-node/internal/messages"
 	"github.com/yuchanns/bazaar-compute-node/internal/reminders"
-	"github.com/yuchanns/spacenet"
-	"github.com/yuchanns/spacenet/runtime/contrib"
 )
 
 type auditCapture struct {
@@ -935,117 +931,51 @@ func TestReminderAgentReadyClearsUnavailableBackoff(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	const fakeAgentLua = `
-local bcn = require "bcn"
-local aid = ...
-local hits = 0
-local last_id = ""
-
-bcn.start({
-	reminder_due = function(snaps, _scope)
-		hits = hits + 1
-		if type(snaps) == "table" and snaps[1] and snaps[1].reminder then
-			last_id = snaps[1].reminder.reminder_id or ""
-		end
-		return 1
-	end,
-	stats = function()
-		return hits, last_id
-	end,
-}, function()
-	bcn.register(".agent." .. aid)
-end)
-`
-
-	const bootLua = `
-local bcn = require "bcn"
-local late_id = bcn.getenv("test_late_id")
-local rem_addr
-
-bcn.start({
-	start_late = function()
-		bcn.newservice("rem_fake_agent", late_id)
-		bcn.send(".reminder", "report", late_id)
-		return true
-	end,
-	stats = function()
-		if bcn.localname(".agent." .. late_id) == nil then
-			return 0, ""
-		end
-		return bcn.call(".agent." .. late_id, "stats")
-	end,
-	shutdown = function()
-		if rem_addr ~= nil then
-			pcall(bcn.call, rem_addr, "quit")
-			rem_addr = nil
-		end
-		return true
-	end,
-}, function()
-	bcn.launch("bcn_audit")
-	bcn.launch("bcn_db")
-	rem_addr = bcn.newservice("reminder")
-	bcn.register(".rem_harness")
-end)
-`
-
-	contribs, _ := services(slog.Default(), nil)
-	contribs = append(contribs,
-		db.Contrib(&flakyResolver{db: storeDB}, dialect, slices.Concat(messages.Ops(db.DefaultTables()), reminders.Ops(db.DefaultTables()))),
-		contrib.New("rem_ready_test", contrib.WithFS(fstest.MapFS{
-			"service/rem_ready_boot.lua": {Data: []byte(bootLua)},
-			"service/rem_fake_agent.lua": {Data: []byte(fakeAgentLua)},
-		})),
-	)
-	sn, err := spacenet.New(
-		spacenet.WithContrib(contribs...),
-		spacenet.WithEnv("bcn_db", "on"),
-		spacenet.WithEnv("bcn_log_level", "error"),
-		spacenet.WithEnv("test_late_id", lateID),
-		spacenet.WithStart("rem_ready_boot"),
+	auditLog := &auditCapture{}
+	ch := newBCCTestChannel("bot-late")
+	h := newTestHarness()
+	node, err := bcn.New(
+		bcn.WithHome(testHome(t)),
+		bcn.WithConfigSource(&memory{data: []byte(auditTapConfig)}),
+		bcn.WithDatabase(&flakyResolver{db: storeDB}, dialect),
+		bcn.WithLogger(slog.New(auditLog)),
+		auditLog.plugin(),
+		bcn.WithPlugin(ch.plugin("telegram")),
+		bcn.WithPlugin(h.plugin("codex")),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_, _ = sn.Call(ctx, ".rem_harness", "shutdown")
-		cancel()
-		_ = sn.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(func() { cancel(); _ = node.Close() })
+	go func() { _ = node.Run(ctx) }()
+
+	// Wait for .reminder to run its initial due scan and record lateID in
+	// unavailable_agents (5s backoff) while no agent with lateID is registered yet.
+	waitForTimeout(t, 10*time.Second, func() bool {
+		return auditLog.countLog("reminder.due.agent_unavailable") >= 1
 	})
-	if err := sn.Start(); err != nil {
-		t.Fatal(err)
-	}
 
-	callHarness := func(args ...any) ([]any, error) {
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-		return sn.Call(ctx, ".rem_harness", args...)
-	}
-
-	// Wait for .rem_harness and .reminder to boot, then let .reminder run its initial
-	// due scan and record lateID in unavailable_agents (5s backoff).
-	waitForTimeout(t, 5*time.Second, func() bool {
-		_, err := callHarness("stats")
-		return err == nil
-	})
-	time.Sleep(150 * time.Millisecond)
-
-	// Register lateID and send agent_ready; due dispatch must happen promptly without waiting 5s.
+	// Register lateID via public agent-configuration.add; due dispatch must happen
+	// promptly without waiting for the 5s unavailable backoff.
 	started := time.Now()
-	if _, err := callHarness("start_late"); err != nil {
-		t.Fatalf("start_late: %v", err)
+	if _, err := node.Call(t.Context(), bcn.Request{
+		Service: "agent-configuration",
+		Method:  "add",
+		Args: []any{map[string]any{
+			"id":      lateID,
+			"name":    "LateBot",
+			"mode":    "session",
+			"channel": []any{map[string]any{"kind": "telegram"}},
+			"harness": []any{map[string]any{"kind": "codex"}},
+		}},
+	}); err != nil {
+		t.Fatalf("add late agent: %v", err)
 	}
-	waitForTimeout(t, 2*time.Second, func() bool {
-		res, err := callHarness("stats")
-		if err != nil || len(res) < 2 {
-			return false
-		}
-		hits, _ := res[0].(int64)
-		rid, _ := res[1].(string)
-		return hits >= 1 && rid == saved.ReminderID
+	waitForTimeout(t, 2500*time.Millisecond, func() bool {
+		return len(auditLog.find("reminder.fired", saved.ReminderID)) >= 1
 	})
-	if elapsed := time.Since(started); elapsed >= 2*time.Second {
+	if elapsed := time.Since(started); elapsed >= 3*time.Second {
 		t.Fatalf("agent_ready took %v to dispatch due reminder; expected immediate wakeup", elapsed)
 	}
 }

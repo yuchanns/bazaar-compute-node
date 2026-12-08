@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -14,21 +13,13 @@ import (
 	"testing/fstest"
 	"time"
 
-	"github.com/yuchanns/moelua"
-	"github.com/yuchanns/spacenet/runtime/contrib"
-
 	bcn "github.com/yuchanns/bazaar-compute-node"
 	"github.com/yuchanns/bazaar-compute-node/internal/actor"
-	"github.com/yuchanns/bazaar-compute-node/internal/agentprompt"
-	"github.com/yuchanns/bazaar-compute-node/internal/audit"
 	nodeconfig "github.com/yuchanns/bazaar-compute-node/internal/config"
 	"github.com/yuchanns/bazaar-compute-node/internal/db"
 	"github.com/yuchanns/bazaar-compute-node/internal/dbtest"
-	"github.com/yuchanns/bazaar-compute-node/internal/events"
 	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
-	"github.com/yuchanns/bazaar-compute-node/internal/lualib"
 	"github.com/yuchanns/bazaar-compute-node/internal/messages"
-	"github.com/yuchanns/bazaar-compute-node/internal/reminders"
 )
 
 func repoPath(elem ...string) string {
@@ -45,19 +36,6 @@ func mustReadSchema(name string) string {
 		panic(err)
 	}
 	return string(data)
-}
-
-func services(logger *slog.Logger, background func(job string) []map[string]string) ([]*contrib.Contrib, []string) {
-	return []*contrib.Contrib{
-		contrib.New("bcn", contrib.WithFS(os.DirFS(repoPath("lua"))), contrib.WithPreloads(map[string]moelua.GoFunc{
-			lualib.CoreModule:       lualib.Core,
-			lualib.BackgroundModule: lualib.Background(background),
-			reminders.CoreModule:    reminders.Preload,
-			agentprompt.CoreModule:  agentprompt.Preload,
-		})),
-		audit.Contrib(logger),
-		events.Contrib(),
-	}, []string{audit.ServiceName}
 }
 
 func auditPublisherPlugin() bcn.Plugin {

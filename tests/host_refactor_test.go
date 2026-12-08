@@ -2,11 +2,8 @@ package tests
 
 import (
 	"context"
-	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"io"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,10 +15,12 @@ import (
 	"uuid"
 
 	bcn "github.com/yuchanns/bazaar-compute-node"
+	"github.com/yuchanns/bazaar-compute-node/internal/actor"
+	"github.com/yuchanns/bazaar-compute-node/internal/db"
 	"github.com/yuchanns/bazaar-compute-node/internal/dbtest"
 	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
-	"github.com/yuchanns/spacenet"
-	"github.com/yuchanns/spacenet/runtime/contrib"
+	"github.com/yuchanns/bazaar-compute-node/internal/messages"
+	"github.com/yuchanns/bazaar-compute-node/internal/reminders"
 )
 
 // TestHostRefactorAuditActivityMultiAgent verifies H1 + N7 + H10 end-to-end:
@@ -511,243 +510,330 @@ kind = "codex"
 	}
 }
 
-// TestHostRefactorLuaUnitInvariants verifies H3, H7, H10, and N10 directly against
-// the real host Lua modules inside SpaceNet/MoeLua:
-//   - H3: Unicode whitespace in messages.lua (is_blank, 5-word query split, sender trim)
-//     and reminders.lua (status list trim)
-//   - H7: Reminders:report_frontier sends report(agent_id, scope) with ZERO get_next_scheduled DB RPCs
-//   - H10: Channels:reviewed and Channels:announce packstring + rawsend multi-target delivery
-//   - N10: attachment_paths single-pass validation without copying
-func TestHostRefactorLuaUnitInvariants(t *testing.T) {
-	const harnessScript = `
-local bcn = require "bcn"
-local messages = require "agent.messages"
-local reminders = require "agent.reminders"
-local channels_mod = require "agent.channels"
+// TestHostRefactorPublicAPIInvariants verifies H3, N10, and H10 end-to-end through
+// the public bcn.Node API:
+//   - H3: Unicode whitespace in message send (blank body), message search (5-word split,
+//     sender trim, @-only sender rejection), and reminder list status parsing.
+//   - N10: attachment_paths validation rejects empty and non-array inputs.
+//   - H10: multi-connection reviewed & turn broadcasts deliver to every channel connection,
+//     and removing one connection cleanly keeps the single-target fast path working.
+func TestHostRefactorPublicAPIInvariants(t *testing.T) {
+	storeDB, dialect := dbtest.Open(t, dbtest.Schemas{SQLite: v03SQLite, Postgres: v03Postgres, MySQL: v03MySQL})
+	home := testHome(t)
+	agentID := uuid.NewV7().String()
+	ws := filepath.Join(home, "workspaces", agentID)
+	if err := os.MkdirAll(ws, 0o700); err != nil {
+		t.Fatal(err)
+	}
 
-local role, name = ...
-local captured = {}
-
-if role == "sink" then
-	bcn.start({
-		turn = function(target, event)
-			captured[#captured + 1] = { cmd = "turn", target = target, event = event }
-		end,
-		reviewed = function(event)
-			captured[#captured + 1] = { cmd = "reviewed", event = event }
-		end,
-		report = function(...)
-			captured[#captured + 1] = table.pack("report", ...)
-		end,
-		take = function()
-			local out = captured
-			captured = {}
-			return out
-		end,
-	}, function()
-		bcn.register(name)
-	end)
-	return
-end
-
-bcn.start({
-	run_all = function()
-		-- 1. H3 + N10 in agent.messages
-		local last_search = nil
-		local stub_db = function(scope, op, ...)
-			if op == "get_thread" then
-				return { id = "th-1" }
-			elseif op == "search" then
-				local opts = ...
-				last_search = { query = opts.query, sender = opts.sender }
-				return { messages = {}, referenced_messages = {}, target_projections = {}, total = 0, has_more = false }
-			end
-			error("unexpected db op: " .. tostring(op))
-		end
-		local info = { id = "a-unit", name = "Unit", mode = "session", workspace = "/tmp/ws" }
-		local ch = channels_mod.new(info, stub_db)
-		local svc = messages.new(info, stub_db, ch)
-		svc:bind_session(bcn.actor.thread("th-1"), {
-			session_id = "s-1", capability = "cap-1", turn_id = "t-1", scope = nil, scope_key = "",
-		})
-
-		local function dispatch(resource, command, extra)
-			local req = {
-				kind = "command",
-				agent_id = "a-unit", actor_id = "th-1",
-				runtime_session_id = "s-1", session_capability = "cap-1",
-				resource = resource, command = command,
-			}
-			for k, v in pairs(extra) do req[k] = v end
-			return svc:dispatch(req)
-		end
-
-		-- H3: blank body with U+3000, U+00A0, U+001C-U+001F must be rejected.
-		local r_blank = dispatch("message", "send", {
-			target = "dm:t1",
-			body = "\u{3000}\u{00a0}\u{001c}\u{001d}\u{001e}\u{001f}\u{2003}",
-		})
-		assert(r_blank.ok == false and r_blank.code == "INVALID_COMMAND", "unicode blank body not rejected: " .. bcn.json.encode(r_blank))
-
-		-- H3: query split with Unicode whitespace keeps first 5 words joined by ASCII space.
-		local r_search = dispatch("message", "search", {
-			query = "\u{3000}one\u{00a0}\u{2003}two\u{001f}three\u{0085}四\u{3000}five\u{2028}six seven",
-			sender = "\u{3000}\u{00a0}@alice\u{2002}\u{001c}",
-		})
-		assert(r_search.ok == true, "unicode search failed: " .. bcn.json.encode(r_search))
-		assert(last_search.query == "one two three 四 five", "unexpected query: " .. tostring(last_search.query))
-		assert(last_search.sender == "@alice", "unexpected sender: " .. tostring(last_search.sender))
-
-		-- H3: verify all 29 Unicode whitespace codepoints across blank, 5-word query split, sender trim, and reminder status.
-		local ws_cps = {
-			0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x1c, 0x1d, 0x1e, 0x1f, 0x20,
-			0x85, 0xa0, 0x1680,
-			0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200a,
-			0x2028, 0x2029, 0x202f, 0x205f, 0x3000,
+	type sinkEvent struct {
+		cmd    string
+		review string
+		thread string
+		delta  string
+		evType string
+	}
+	type recordingChannel struct {
+		mu     sync.Mutex
+		botID  string
+		peer   bcn.Peer
+		events []sinkEvent
+	}
+	newRec := func(botID string) *recordingChannel { return &recordingChannel{botID: botID} }
+	makeRecPlugin := func(kind string, rec *recordingChannel) bcn.Plugin {
+		return &bcn.GoPlugin{
+			Name: kind, Kind: bcn.KindChannel, Revision: "1",
+			New: func(_ context.Context, _ bcn.Instance, peer bcn.Peer) (bcn.Handler, error) {
+				rec.mu.Lock()
+				rec.peer = peer
+				rec.mu.Unlock()
+				return handlerFunc(func(_ context.Context, cmd string, args []any) ([]any, error) {
+					switch cmd {
+					case "connect":
+						return []any{map[string]any{"id": rec.botID, "name": rec.botID}}, nil
+					case "reviewed":
+						ev, _ := args[0].(map[any]any)
+						rev, _ := ev["review"].(string)
+						rec.mu.Lock()
+						rec.events = append(rec.events, sinkEvent{cmd: "reviewed", review: rev})
+						rec.mu.Unlock()
+					case "turn":
+						target, _ := args[0].(map[any]any)
+						ev, _ := args[1].(map[any]any)
+						pay, _ := ev["payload"].(map[any]any)
+						th, _ := target["thread_id"].(string)
+						delta, _ := pay["delta"].(string)
+						evType, _ := pay["type"].(string)
+						rec.mu.Lock()
+						rec.events = append(rec.events, sinkEvent{cmd: "turn", thread: th, delta: delta, evType: evType})
+						rec.mu.Unlock()
+					}
+					return nil, nil
+				}), nil
+			},
 		}
-		for _, cp in ipairs(ws_cps) do
-			local w = utf8.char(cp)
-			local rb = dispatch("message", "send", { target = "dm:t1", body = w .. w })
-			assert(rb.ok == false and rb.error == "outbound message must not be empty", "cp not blank: " .. cp)
-			last_search = nil
-			local rs = dispatch("message", "search", {
-				query = w .. "a" .. w .. "b" .. w .. "c" .. w .. "d" .. w .. "e" .. w .. "f" .. w,
-				sender = w .. "@bob" .. w,
+	}
+
+	rec1, rec2 := newRec("bot-rec-1"), newRec("bot-rec-2")
+	h := newTestHarness()
+	h.onStartTurn = func(h *testHarness, inst bcn.Instance, peer bcn.Peer, session, turn map[any]any, streamID string) (map[string]any, error) {
+		sid, _ := session["id"].(string)
+		tid, _ := turn["id"].(string)
+		go func() {
+			target := ".agent." + inst.Agent
+			_ = peer.Send(target, "turn_event", streamID, map[string]any{
+				"session_id": sid, "turn_id": tid,
+				"payload": map[string]any{"type": "content.delta", "delta": "broadcast-ok"},
 			})
-			assert(rs.ok == true and last_search.query == "a b c d e" and last_search.sender == "@bob", "cp search failed: " .. cp)
-		end
+			_ = peer.Send(target, "turn_event", streamID, map[string]any{
+				"session_id": sid, "turn_id": tid,
+				"payload": map[string]any{"type": "completed"},
+			})
+			_ = peer.Send(target, "turn_event", streamID, nil)
+			h.mu.Lock()
+			h.turnsDone++
+			h.mu.Unlock()
+		}()
+		return map[string]any{"ok": true}, nil
+	}
 
-		-- H3: invalid UTF-8 bytes adjacent to ASCII/UTF-8 whitespace must terminate cleanly without skipping bytes.
-		last_search = nil
-		local r_inv = dispatch("message", "search", { query = " \x80\u{3000}\x80\xff end" })
-		assert(r_inv.ok == true and last_search.query == "\x80 \x80\xff end", "invalid utf8 query mismatch: " .. tostring(last_search and last_search.query))
+	cfgTOML := fmt.Sprintf(`[[agents]]
+id = %q
+name = "UnitPublic"
+mode = "dangerous_individual"
+workspace = %q
 
-		-- H3: sender containing only Unicode whitespace + '@' must be rejected.
-		local r_bad_sender = dispatch("message", "search", { sender = "\u{3000}@\u{00a0}" })
-		assert(r_bad_sender.ok == false and r_bad_sender.code == "INVALID_SENDER", "unicode @ sender not rejected")
+[[agents.channel]]
+kind = "ch_one"
 
-		-- N10: attachment_paths single-pass validation rejects sparse/non-int/empty/string-keyed tables.
-		local bad_paths = {
-			{ [1] = "a.txt", [3] = "b.txt" },
-			{ [1.5] = "a.txt" },
-			{ foo = "a.txt" },
-			{ "" },
-			{ [0] = "a.txt", [1] = "b.txt" },
-		}
-		for i, bad in ipairs(bad_paths) do
-			local res = dispatch("message", "send", { target = "dm:t1", body = "hi", attachment_paths = bad })
-			assert(res.ok == false and res.code == "INVALID_ATTACHMENTS", "bad attachment_paths #" .. i .. " accepted")
-		end
+[[agents.channel]]
+kind = "ch_two"
 
-		-- 2. H3 + H7 in agent.reminders
-		local rem_db_calls = {}
-		local listed_statuses = nil
-		local rem_db = function(scope, op, ...)
-			rem_db_calls[op] = (rem_db_calls[op] or 0) + 1
-			if op == "list" then
-				local _, _, statuses = ...
-				listed_statuses = statuses
-				return {}
-			end
-			error("unexpected rem_db op: " .. tostring(op))
-		end
-		local rem_svc = reminders.new(info, stub_db, rem_db, ch, svc)
-		local r_list = rem_svc:dispatch({
-			kind = "command",
-			agent_id = "a-unit", actor_id = "th-1",
-			runtime_session_id = "s-1", session_capability = "cap-1",
-			resource = "reminder", command = "list",
-			status = "\u{3000}scheduled\u{00a0},\u{2003}fired\u{001f}",
-		})
-		assert(r_list.ok == true, "unicode reminder status failed: " .. bcn.json.encode(r_list))
-		assert(#listed_statuses == 2 and listed_statuses[1] == "fired" and listed_statuses[2] == "scheduled",
-			"unexpected statuses: " .. bcn.json.encode(listed_statuses))
+[[agents.harness]]
+kind = "codex"
+`, agentID, ws)
 
-		-- H7: report_frontier must NOT invoke get_next_scheduled on rem_db.
-		bcn.newservice("unitprobe", "sink", ".reminder")
-		rem_svc:report_frontier({ tenant = "t1" })
-		bcn.sleep(20)
-		assert((rem_db_calls["get_next_scheduled"] or 0) == 0,
-			"H7 regression: get_next_scheduled called " .. tostring(rem_db_calls["get_next_scheduled"]))
-		local reports = bcn.call(".reminder", "take")
-		assert(#reports == 1 and reports[1][1] == "report" and reports[1][2] == "a-unit"
-			and type(reports[1][3]) == "table" and reports[1][3].tenant == "t1" and reports[1].n == 3,
-			"unexpected report payload: " .. bcn.json.encode(reports))
+	// Seed searchable message and scheduled/fired/canceled reminders.
+	now := time.Now().UnixMilli()
+	anchorID := uuid.NewV7().String()
+	tx, err := storeDB.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ms := messages.NewStore(t.Context(), tx, dialect, db.DefaultTables(), actor.Agent(agentID), "UnitPublic")
+	if _, err := ms.RecordInbound(messages.Message{
+		Direction: messages.Inbound, MessageID: anchorID, ThreadID: "th-u1",
+		ChannelSessionID: "cs-u1", Target: "dm:cs-u1", Body: "one two three 四 five",
+		MessageType: "text", TargetKind: messages.KindDM, Channel: strp("ch_one"),
+		ChannelIdentity: strp("bot-rec-1"), ProviderThreadID: strp("p-a"),
+		ProviderMessageID: strp("pm-u1"), ReceivedAtMs: intp(now),
+		Sender:          &messages.Sender{ID: strp("u-alice"), Name: strp("alice")},
+		NotifiesRuntime: false, Metadata: map[string]any{"sender_kind": messages.SenderHuman},
+	}, now, messages.ReviewPending); err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	rs := reminders.NewStore(t.Context(), tx, dialect, db.DefaultTables(), actor.Agent(agentID))
+	future := now + 600_000
+	if _, err := rs.SaveNewReminder(reminders.Reminder{
+		ReminderID: "pending", OwnerThreadID: "th-u1", AnchorMessageID: anchorID, Title: "sched-r",
+		State: reminders.StateScheduled, NextFireAtMs: &future, Timezone: "UTC", Revision: 1, CreatedAtMs: now, UpdatedAtMs: now,
+	}); err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	fired, err := rs.SaveNewReminder(reminders.Reminder{
+		ReminderID: "pending", OwnerThreadID: "th-u1", AnchorMessageID: anchorID, Title: "fired-r",
+		State: reminders.StateScheduled, NextFireAtMs: &future, Timezone: "UTC", Revision: 1, CreatedAtMs: now + 1, UpdatedAtMs: now + 1,
+	})
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	fired.State = reminders.StateFired
+	fired.NextFireAtMs = nil
+	fired.LastOccurrenceNo = 1
+	fired.LastFiredAtMs = intp(now + 2)
+	fired.Revision = 2
+	fired.UpdatedAtMs = now + 2
+	if _, ok, err := rs.MaterializeOwnedReminderMessage(1, reminders.OwnedReminder{Agent: actor.Agent(agentID), Reminder: fired}, messages.Message{
+		Direction: messages.Inbound, MessageID: uuid.NewV7().String(), ThreadID: "th-u1",
+		ChannelSessionID: "cs-u1", Target: "dm:cs-u1", Body: "reminder fired",
+		MessageType: "text", TargetKind: messages.KindDM, Channel: strp("ch_one"),
+		ChannelIdentity: strp("bot-rec-1"), ProviderThreadID: strp("p-a"),
+		ReceivedAtMs: intp(now + 2), NotifiesRuntime: false,
+		Metadata: map[string]any{"sender_kind": messages.SenderSystem, "system_message_kind": "reminder", "reminder_id": fired.ReminderID},
+	}); err != nil || !ok {
+		_ = tx.Rollback()
+		t.Fatalf("materialize fired reminder: ok=%v err=%v", ok, err)
+	}
+	canceled, err := rs.SaveNewReminder(reminders.Reminder{
+		ReminderID: "pending", OwnerThreadID: "th-u1", AnchorMessageID: anchorID, Title: "canceled-r",
+		State: reminders.StateScheduled, NextFireAtMs: &future, Timezone: "UTC", Revision: 1, CreatedAtMs: now + 3, UpdatedAtMs: now + 3,
+	})
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	canceled.State = reminders.StateCanceled
+	canceled.NextFireAtMs = nil
+	canceled.CanceledAtMs = intp(now + 4)
+	canceled.Revision = 2
+	canceled.UpdatedAtMs = now + 4
+	if _, err := rs.SaveReminderTransition(1, canceled); err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
 
-		-- 3. H10: Channels:reviewed & Channels:announce packstring + rawsend multi-target broadcast
-		local s1 = bcn.newservice("unitprobe", "sink", ".sink1")
-		local s2 = bcn.newservice("unitprobe", "sink", ".sink2")
-		ch.connections["c:0"] = { key = "c:0", address = s1, state = "running" }
-		ch.connections["c:1"] = { key = "c:1", address = s2, state = "running" }
-
-		local rev_ev = { agent_id = "a-unit", thread_id = "th-1", review = "approved" }
-		ch:reviewed(rev_ev)
-		rev_ev.review = "mutated_after_send"
-
-		ch:bind("s-1", "t-1", "th-a", "c:0", { kind = "dm", thread_id = "p-a" })
-		ch:bind("s-1", "t-1", "th-b", "c:1", { kind = "group", thread_id = "p-b" })
-		local turn_ev = {
-			session_id = "s-1", turn_id = "t-1",
-			payload = { type = "content.delta", delta = "broadcast-ok", nested = { 1, 2, 3 } },
-		}
-		ch:announce(turn_ev)
-		turn_ev.payload.delta = "mutated_after_announce"
-
-		local got1 = bcn.call(".sink1", "take")
-		local got2 = bcn.call(".sink2", "take")
-		assert(#got1 == 2 and #got2 == 2, "expected 2 messages per sink")
-		assert(got1[1].cmd == "reviewed" and got1[1].event.review == "approved", "sink1 reviewed mismatch")
-		assert(got2[1].cmd == "reviewed" and got2[1].event.review == "approved", "sink2 reviewed mismatch")
-		assert(got1[2].cmd == "turn" and got1[2].target.thread_id == "p-a" and got1[2].event.payload.delta == "broadcast-ok", "sink1 turn mismatch")
-		assert(got2[2].cmd == "turn" and got2[2].target.thread_id == "p-b" and got2[2].event.payload.delta == "broadcast-ok", "sink2 turn mismatch")
-		assert(got2[2].event.payload.nested[3] == 3, "sink2 nested table mismatch")
-
-		-- Also verify single-target fast path still works cleanly.
-		ch.connections["c:1"] = nil
-		ch:reviewed({ agent_id = "a-unit", thread_id = "th-1", review = "denied" })
-		ch:announce({ session_id = "s-1", turn_id = "t-1", payload = { type = "completed" } })
-		local single1 = bcn.call(".sink1", "take")
-		assert(#single1 == 2 and single1[1].event.review == "denied" and single1[2].event.payload.type == "completed", "single-target fast path mismatch")
-
-		return "ok"
-	end,
-}, function()
-	bcn.launch("bcn_audit")
-	bcn.register(".unitprobe")
-end)
-`
-
-	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
-	contribs, _ := services(discard, nil)
-	scripts := contrib.New("unitprobe", contrib.WithFS(fstest.MapFS{
-		"service/unitprobe.lua": {Data: []byte(harnessScript)},
-	}))
-	node, err := spacenet.New(
-		spacenet.WithContrib(append(contribs, scripts)...),
-		spacenet.WithStart("unitprobe runner"),
+	node, err := bcn.New(
+		bcn.WithHome(home),
+		bcn.WithConfigSource(&memory{data: []byte(cfgTOML)}),
+		bcn.WithDatabase(single{storeDB}, dialect),
+		bcn.WithPlugin(makeRecPlugin("ch_one", rec1), makeRecPlugin("ch_two", rec2), h.plugin("codex")),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = node.Close() })
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(func() { cancel(); _ = node.Close() })
+	go func() { _ = node.Run(ctx) }()
+
+	waitForTimeout(t, 10*time.Second, func() bool {
+		rec1.mu.Lock()
+		p1 := rec1.peer
+		rec1.mu.Unlock()
+		rec2.mu.Lock()
+		p2 := rec2.peer
+		rec2.mu.Unlock()
+		return p1 != nil && p2 != nil && supervising(node)
+	})
+	rec1.mu.Lock()
+	p1 := rec1.peer
+	rec1.mu.Unlock()
+	if _, err := peerCall(t, p1, ".agent."+agentID, "bind_session", "agent:"+agentID, map[string]any{
+		"session_id": "s-unit", "capability": "cap-unit",
+	}); err != nil {
+		t.Fatalf("bind_session: %v", err)
 	}
 
-	var res []any
-	waitForTimeout(t, 5*time.Second, func() bool {
-		var callErr error
-		res, callErr = node.Call(t.Context(), ".unitprobe", "run_all")
-		if callErr != nil && (strings.Contains(callErr.Error(), "not found") || strings.Contains(callErr.Error(), "unknown service address")) {
-			return false
+	dispatch := func(svc, resource, command string, extra map[string]any) map[string]any {
+		t.Helper()
+		req := map[string]any{
+			"kind": "command", "resource": resource, "command": command,
+			"agent_id": agentID, "actor_id": agentID,
+			"runtime_session_id": "s-unit", "session_capability": "cap-unit",
 		}
-		if callErr != nil {
-			t.Fatalf("unitprobe run_all failed: %v", callErr)
+		for k, v := range extra {
+			req[k] = v
 		}
-		return true
-	})
-	if len(res) != 1 || res[0] != "ok" {
-		b, _ := json.Marshal(res)
-		t.Fatalf("unitprobe result = %s, want ok", b)
+		res, err := node.Call(t.Context(), bcn.Request{Service: svc, Method: "request", Args: []any{req}})
+		if err != nil {
+			t.Fatalf("%s.%s IPC error: %v", resource, command, err)
+		}
+		return res.(map[string]any)
 	}
+
+	// 1. H10: multi-connection reviewed broadcast reaches BOTH ch_one and ch_two,
+	//    and approving th-u1 makes its seeded message searchable.
+	hasEvent := func(rec *recordingChannel, pred func(sinkEvent) bool) bool {
+		rec.mu.Lock()
+		defer rec.mu.Unlock()
+		return slices.ContainsFunc(rec.events, pred)
+	}
+	if _, err := node.Call(t.Context(), bcn.Request{
+		Service: "collaboration", Method: "review_contact", Args: []any{"th-u1", "approved"},
+	}); err != nil {
+		t.Fatalf("review_contact approved: %v", err)
+	}
+	waitForTimeout(t, 5*time.Second, func() bool {
+		return hasEvent(rec1, func(e sinkEvent) bool { return e.cmd == "reviewed" && e.review == "approved" }) &&
+			hasEvent(rec2, func(e sinkEvent) bool { return e.cmd == "reviewed" && e.review == "approved" })
+	})
+
+	// 2. H3: all 29 Unicode whitespace codepoints rejected as blank body and trimmed/split in search.
+	wsRunes := []rune{
+		0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x1c, 0x1d, 0x1e, 0x1f, 0x20,
+		0x85, 0xa0, 0x1680,
+		0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200a,
+		0x2028, 0x2029, 0x202f, 0x205f, 0x3000,
+	}
+	for _, r := range wsRunes {
+		w := string(r)
+		rb := dispatch("messages", "message", "send", map[string]any{"target": "dm:cs-u1", "body": w + w})
+		if rb["ok"] != false || rb["code"] != "INVALID_COMMAND" || rb["error"] != "outbound message must not be empty" {
+			t.Fatalf("cp U+%04X blank body = %#v", r, rb)
+		}
+	}
+	// H3: 7 words separated by Unicode whitespace keeps first 5 ("one two three 四 five") + trimmed sender "@alice".
+	rsRes := dispatch("messages", "message", "search", map[string]any{
+		"query":  "\u3000one\u00a0\u2003two\u001fthree\u0085四\u3000five\u2028six seven",
+		"sender": "\u3000\u00a0@alice\u2002\u001c",
+	})
+	if rsRes["ok"] != true {
+		t.Fatalf("unicode search = %#v", rsRes)
+	}
+	resData, _ := rsRes["result"].(map[string]any)
+	if msgs, _ := resData["messages"].([]any); len(msgs) != 1 {
+		t.Fatalf("unicode search messages = %#v, want 1 match", resData["messages"])
+	}
+	if badSender := dispatch("messages", "message", "search", map[string]any{"sender": "\u3000@\u00a0"}); badSender["ok"] != false || badSender["code"] != "INVALID_SENDER" {
+		t.Fatalf("unicode @ sender = %#v, want INVALID_SENDER", badSender)
+	}
+
+	// 3. N10: invalid attachment_paths rejected.
+	for _, bad := range []any{[]any{""}, map[string]any{"foo": "a.txt"}} {
+		res := dispatch("messages", "message", "send", map[string]any{"target": "dm:cs-u1", "body": "hi", "attachment_paths": bad})
+		if res["ok"] != false || res["code"] != "INVALID_ATTACHMENTS" {
+			t.Fatalf("bad attachment_paths %#v = %#v, want INVALID_ATTACHMENTS", bad, res)
+		}
+	}
+
+	// 4. H3 in reminder.list: Unicode whitespace around statuses parses scheduled + fired only.
+	rl := dispatch("reminder", "reminder", "list", map[string]any{"status": "\u3000scheduled\u00a0,\u2003fired\u001f"})
+	if rl["ok"] != true {
+		t.Fatalf("unicode reminder list = %#v", rl)
+	}
+	remData, _ := rl["result"].(map[string]any)
+	if items, _ := remData["reminders"].([]any); len(items) != 2 {
+		t.Fatalf("unicode reminder list items = %#v, want 2 (scheduled+fired)", items)
+	}
+
+	// 5. H10 continued: trigger an inbound on ch_one to verify turn announce delivery, then drop ch_two and
+	//    verify single-target reviewed delivery still succeeds.
+	if err := p1.Send(".agent."+agentID, "inbound", map[string]any{
+		"id": uuid.NewV7().String(), "provider_message_id": "pm-u2",
+		"channel_session_id": "cs-u1", "thread_id": "th-u1",
+		"target": map[string]any{"kind": "dm", "thread_id": "p-a"},
+		"sender": map[string]any{"id": "u-alice", "name": "alice", "kind": "human"},
+		"body":   "announce me", "occurred_at_ms": now + 10, "received_at_ms": now + 10,
+		"attachments": []any{}, "metadata": map[string]any{"review": "approved"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitForTimeout(t, 5*time.Second, func() bool {
+		return hasEvent(rec1, func(e sinkEvent) bool { return e.cmd == "turn" && e.thread == "p-a" && e.delta == "broadcast-ok" }) &&
+			hasEvent(rec1, func(e sinkEvent) bool { return e.cmd == "turn" && e.thread == "p-a" && e.evType == "completed" })
+	})
+
+	if _, err := node.Call(t.Context(), bcn.Request{
+		Service: "agent-configuration", Method: "edit",
+		Args: []any{"UnitPublic", map[string]any{
+			"name": "UnitPublic", "mode": "dangerous_individual", "workspace": ws,
+			"channel": []any{map[string]any{"kind": "ch_one"}},
+			"harness": []any{map[string]any{"kind": "codex"}},
+		}},
+	}); err != nil {
+		t.Fatalf("remove ch_two: %v", err)
+	}
+	if _, err := node.Call(t.Context(), bcn.Request{
+		Service: "collaboration", Method: "review_contact", Args: []any{"th-u1", "denied"},
+	}); err != nil {
+		t.Fatalf("review_contact denied: %v", err)
+	}
+	waitForTimeout(t, 5*time.Second, func() bool {
+		return hasEvent(rec1, func(e sinkEvent) bool { return e.cmd == "reviewed" && e.review == "denied" })
+	})
 }

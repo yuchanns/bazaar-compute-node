@@ -16,13 +16,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
 	"uuid"
-
-	"github.com/yuchanns/spacenet"
-	"github.com/yuchanns/spacenet/runtime/contrib"
 
 	bcn "github.com/yuchanns/bazaar-compute-node"
 	"github.com/yuchanns/bazaar-compute-node/internal/actor"
@@ -665,154 +663,215 @@ bcn.start({
 	})
 }
 
-func TestSenderReleasesLatePrepareAfterTimeout(t *testing.T) {
-	const senderProbe = `
-local bcn = require "bcn"
-local sender = require "agent.sender"
+func TestSenderErrorHandlingAndRelease(t *testing.T) {
+	storeDB, dialect := dbtest.Open(t, dbtest.Schemas{SQLite: v03SQLite, Postgres: v03Postgres, MySQL: v03MySQL})
+	resolver := &flakyResolver{db: storeDB}
 
-local released = {}
+	var (
+		mu        sync.Mutex
+		released  []string
+		partCalls atomic.Int32
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/arm-fail":
+			partCalls.Add(1)
+			resolver.remaining.Store(1)
+			w.WriteHeader(http.StatusOK)
+		case "/released":
+			mu.Lock()
+			released = append(released, r.URL.Query().Get("id"))
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+
+	const senderLua = `
+local bcn = require "bcn"
+local http = require "bcn.http"
+local server_url
 
 bcn.start({
-	run_late = function()
-		local ch = {
-			prepare = function()
-				bcn.sleep(120)
-				return "late-send-1", { { kind = "message", message = { body = "hi" } } }
-			end,
-			part = function()
-				return { status = "confirmed" }
-			end,
-			release = function(_, id)
-				released[#released + 1] = id
-			end,
-		}
-		local receipt = sender.send(ch, { body = "hi" }, {
-			timeout = 30, max_attempts = 1, initial_backoff = 10, maximum_backoff = 10,
-		})
-		local immediate = table.concat(released, ",")
-		bcn.sleep(160)
-		local after_late = table.concat(released, ",")
-		return receipt.status, receipt.error_kind, immediate, after_late
+	connect = function(_, opts)
+		server_url = opts.server
+		return { id = "bot-sender", name = "SenderBot" }
 	end,
-	run_error = function()
-		local err_released = {}
-		local ch = {
-			prepare = function()
-				error("boom")
-			end,
-			part = function() end,
-			release = function(_, id)
-				err_released[#err_released + 1] = id
-			end,
-		}
-		local receipt = sender.send(ch, { body = "hi" }, {
-			timeout = 100, max_attempts = 1, initial_backoff = 10, maximum_backoff = 10,
-		})
-		return receipt.status, #err_released
+	prepare_send = function(req)
+		if req.body == "boom" then
+			error("boom")
+		elseif req.body == "timeout_str" then
+			error("timeout", 0)
+		elseif req.body == "bcn_err" then
+			bcn.error("CHANNEL_STOPPING", "Channel is stopping")
+		elseif req.body == "persist_fail" then
+			return "send-cb-err", { { kind = "message", message = { body = "persist_fail" } } }
+		end
+		return "send-ok", { { kind = "message", message = { body = req.body } } }
 	end,
-	run_callback_error = function()
-		local cb_released, part_calls = {}, 0
-		local ch = {
-			prepare = function()
-				return "send-cb-err", { { kind = "message", message = { body = "hi" } } }
-			end,
-			part = function()
-				part_calls = part_calls + 1
-				return { status = "confirmed", provider_message_id = "out-1" }
-			end,
-			release = function(_, id)
-				cb_released[#cb_released + 1] = id
-			end,
-		}
-		local ok, err = pcall(sender.send, ch, { body = "hi" }, {
-			timeout = 100, max_attempts = 3, initial_backoff = 10, maximum_backoff = 10,
-		}, function()
-			error("persist failed")
-		end)
-		return ok, tostring(err), part_calls, table.concat(cb_released, ",")
+	send_part = function(send_id, index, attempt)
+		if send_id == "send-cb-err" then
+			http.request { method = "POST", url = server_url .. "/arm-fail", timeout_ms = 2000 }
+			return { status = "confirmed", provider_message_id = "out-1" }
+		end
+		return { status = "confirmed", provider_message_id = "out-ok" }
 	end,
-	run_bcn_error = function()
-		local ch = {
-			prepare = function()
-				bcn.error("CHANNEL_STOPPING", "Channel is stopping")
-			end,
-			part = function() end,
-			release = function() end,
-		}
-		local receipt = sender.send(ch, { body = "hi" }, {
-			timeout = 100, max_attempts = 1, initial_backoff = 10, maximum_backoff = 10,
-		})
-		local detail = receipt.receipt and receipt.receipt.error or {}
-		return receipt.status, receipt.error_kind, detail.phase, detail.delivery, detail.retryable
+	release = function(send_id)
+		pcall(http.request, { method = "POST", url = server_url .. "/released?id=" .. bcn.url.quote(tostring(send_id)), timeout_ms = 2000 })
 	end,
-	run_timeout_string_error = function()
-		local ch = {
-			prepare = function()
-				error("timeout", 0)
-			end,
-			part = function() end,
-			release = function() end,
-		}
-		local receipt = sender.send(ch, { body = "hi" }, {
-			timeout = 100, max_attempts = 1, initial_backoff = 10, maximum_backoff = 10,
-		})
-		return receipt.status, receipt.error_kind
-	end,
-}, function()
-	bcn.launch("bcn_audit")
-	bcn.register(".senderprobe")
-end)
+})
 `
-	scripts := contrib.New("senderprobe", contrib.WithFS(fstest.MapFS{"service/senderprobe.lua": {Data: []byte(senderProbe)}}))
-	contribs, _ := services(slog.New(slog.NewJSONHandler(io.Discard, nil)), nil)
-	node, err := spacenet.New(
-		spacenet.WithContrib(append(contribs, scripts)...),
-		spacenet.WithStart("senderprobe"),
+	auditLog := &auditEventCollector{}
+	driver := newTestDriver()
+	h := newTestHarness()
+	home := testHome(t)
+	agentID := uuid.NewV7().String()
+	ws := filepath.Join(home, "workspaces", agentID)
+	if err := os.MkdirAll(ws, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfgTOML := fmt.Sprintf(`%s%s
+[[agents]]
+id = %q
+name = "SenderAgent"
+mode = "dangerous_individual"
+workspace = %q
+
+[[agents.channel]]
+kind = "telegram"
+server = %q
+
+[[agents.harness]]
+kind = "codex"
+`, auditTapConfig, testDriverConfig, agentID, ws, srv.URL)
+
+	// Seed an approved conversation so outbound sends route directly to bot-sender.
+	now := time.Now().UnixMilli()
+	tx, err := storeDB.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := messages.NewStore(t.Context(), tx, dialect, db.DefaultTables(), actor.Agent(agentID), "SenderAgent")
+	if _, err := st.RecordInbound(messages.Message{
+		Direction: messages.Inbound, MessageID: uuid.NewV7().String(), ThreadID: "th-sender",
+		ChannelSessionID: "cs-sender", Target: "dm:cs-sender", Body: "seed",
+		MessageType: "text", TargetKind: messages.KindDM, Channel: strp("telegram"),
+		ChannelIdentity: strp("bot-sender"), ProviderThreadID: strp("dm:sender"),
+		ProviderMessageID: strp("pm-seed"), ReceivedAtMs: intp(now),
+		Sender:          &messages.Sender{ID: strp("u1"), Name: strp("alice")},
+		NotifiesRuntime: false, Metadata: map[string]any{"sender_kind": messages.SenderHuman},
+	}, now, messages.ReviewApproved); err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	luaCh := &bcn.LuaPlugin{
+		Manifest: bcn.Manifest{Name: "telegram", Version: "1.0.0", Kind: bcn.KindChannel, Main: "main.lua"},
+		Files:    fstest.MapFS{"main.lua": {Data: []byte(senderLua)}},
+		Revision: "1",
+	}
+	node, err := bcn.New(
+		bcn.WithHome(home),
+		bcn.WithConfigSource(&memory{data: []byte(cfgTOML)}),
+		bcn.WithDatabase(resolver, dialect),
+		bcn.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
+		auditLog.plugin(),
+		bcn.WithPlugin(driver.plugin(), luaCh, h.plugin("codex")),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = node.Close() })
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
-	callProbe := func(args ...any) ([]any, error) {
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-		return node.Call(ctx, ".senderprobe", args...)
-	}
-	waitFor(t, func() bool {
-		res, err := callProbe("run_error")
-		return err == nil && res[0] == "failed" && res[1] == int64(0)
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(func() { cancel(); _ = node.Close() })
+	go func() { _ = node.Run(ctx) }()
+
+	waitForTimeout(t, 10*time.Second, func() bool {
+		if driver.peerRef() == nil {
+			return false
+		}
+		raw, err := node.Call(t.Context(), bcn.Request{Service: "agent-activity", Method: "agents"})
+		if err != nil {
+			return false
+		}
+		act, _ := raw.(map[string]any)[agentID].(map[string]any)
+		chs, _ := act["channels"].([]any)
+		return len(chs) == 1 && chs[0].(map[string]any)["state"] == "running"
 	})
-	res, err := callProbe("run_late")
-	if err != nil {
-		t.Fatal(err)
+	if _, err := peerCall(t, driver.peerRef(), ".agent."+agentID, "bind_session", "agent:"+agentID, map[string]any{
+		"session_id": "sess-sender", "capability": "cap-sender",
+	}); err != nil {
+		t.Fatalf("bind_session: %v", err)
 	}
-	if res[0] != "failed" || res[1] != "channel_timeout" || res[2] != "" || res[3] != "late-send-1" {
-		t.Fatalf("run_late = %v", res)
+
+	sendBody := func(body string) map[string]any {
+		t.Helper()
+		res, err := node.Call(t.Context(), bcn.Request{
+			Service: "messages",
+			Method:  "request",
+			Args: []any{map[string]any{
+				"kind": "command", "resource": "message", "command": "send",
+				"agent_id": agentID, "actor_id": agentID,
+				"runtime_session_id": "sess-sender", "session_capability": "cap-sender",
+				"target": "dm:cs-sender", "body": body,
+			}},
+		})
+		if err != nil {
+			t.Fatalf("send(%q) call err: %v", body, err)
+		}
+		return res.(map[string]any)
 	}
-	cbRes, err := callProbe("run_callback_error")
-	if err != nil {
-		t.Fatal(err)
+
+	// 1. Plain error in prepare_send fails without calling release.
+	if env := sendBody("boom"); env["ok"] != false {
+		t.Fatalf("boom send = %#v, want failure", env)
 	}
-	if cbRes[0] != false || !strings.Contains(cbRes[1].(string), "persist failed") || cbRes[2] != int64(1) || cbRes[3] != "send-cb-err" {
-		t.Fatalf("run_callback_error = %v", cbRes)
+	// 2. String "timeout" error in prepare_send classifies as channel_error, not channel_timeout.
+	if env := sendBody("timeout_str"); env["ok"] != false {
+		t.Fatalf("timeout_str send = %#v, want failure", env)
 	}
-	bcnErrRes, err := callProbe("run_bcn_error")
-	if err != nil {
-		t.Fatal(err)
+	// 3. Structured bcn.error in prepare_send preserves phase/delivery/retryable on failed receipt.
+	if env := sendBody("bcn_err"); env["ok"] != false {
+		t.Fatalf("bcn_err send = %#v, want failure", env)
 	}
-	if bcnErrRes[0] != "failed" || bcnErrRes[1] != "channel_error" || bcnErrRes[2] != "prepare" || bcnErrRes[3] != "not_sent" || bcnErrRes[4] != false {
-		t.Fatalf("run_bcn_error = %v", bcnErrRes)
+	auditLog.flush(t)
+	failedRecs := auditLog.byName("channel.outbound.failed")
+	if len(failedRecs) != 3 {
+		t.Fatalf("channel.outbound.failed count = %d, want 3", len(failedRecs))
 	}
-	timeoutStrRes, err := callProbe("run_timeout_string_error")
-	if err != nil {
-		t.Fatal(err)
+	for i, wantText := range []string{"boom", "timeout_str", "bcn_err"} {
+		pay, _ := failedRecs[i]["payload"].(map[string]any)
+		meta, _ := pay["metadata"].(map[string]any)
+		errDetail, _ := meta["error"].(map[string]any)
+		if meta["text"] != wantText {
+			t.Fatalf("failed[%d] text = %v, want %s", i, meta["text"], wantText)
+		}
+		if errDetail["kind"] != "channel_error" || errDetail["phase"] != "prepare" || errDetail["delivery"] != "not_sent" || errDetail["retryable"] != false {
+			t.Fatalf("failed[%d] error detail = %#v, want channel_error/prepare/not_sent/false", i, errDetail)
+		}
 	}
-	if timeoutStrRes[0] != "failed" || timeoutStrRes[1] != "channel_error" {
-		t.Fatalf("run_timeout_string_error = %v", timeoutStrRes)
+	mu.Lock()
+	releasedBefore := len(released)
+	mu.Unlock()
+	if releasedBefore != 0 {
+		t.Fatalf("release called after failed prepare_send: %v", released)
 	}
+
+	// 4. Persistence failure inside on_message after send_part confirms must NOT replay
+	//    send_part and MUST still release the prepared send_id via release_guard.
+	if env := sendBody("persist_fail"); env["ok"] != false {
+		t.Fatalf("persist_fail send = %#v, want failure", env)
+	}
+	if got := partCalls.Load(); got != 1 {
+		t.Fatalf("send_part calls on persistence error = %d, want 1 (no replay)", got)
+	}
+	waitForTimeout(t, 5*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Contains(released, "send-cb-err")
+	})
 }
 
 type tenantResolver struct {

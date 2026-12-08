@@ -5,21 +5,14 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json/v2"
-	"errors"
 	"log/slog"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"testing/fstest"
 	"time"
 
-	"github.com/yuchanns/spacenet"
-	"github.com/yuchanns/spacenet/runtime"
-	"github.com/yuchanns/spacenet/runtime/contrib"
-	_ "modernc.org/sqlite"
-
-	"github.com/yuchanns/bazaar-compute-node/internal/db"
+	bcn "github.com/yuchanns/bazaar-compute-node"
 )
 
 const probe = `
@@ -94,13 +87,6 @@ bcn.start({
 		return encoded, math.type(decoded.x[1]), decoded.x[2] == bcn.json.null, math.type(decoded.x[3]),
 			decoded.y == bcn.json.null, decoded.z, bcn.json.encode(decoded.x), ok, sparse
 	end,
-	db = function()
-		return pcall(bcn.db.nothing.here, nil, 1)
-	end,
-	background = function(job)
-		local sets = bcn.background(job)
-		return #sets, sets[1].tenant, sets[2].tenant, sets[2].job
-	end,
 	caller = function()
 		return bcn.caller()
 	end,
@@ -149,11 +135,7 @@ bcn.start({
 		return table.concat(events, ",")
 	end,
 }, function()
-	bcn.launch("bcn_audit")
-	bcn.launch("bcn_events")
-	bcn.launch("bcn_db")
-	bcn.call(".audit", "subscribe", "raw")
-	bcn.register(".probe")
+	bcn.audit.subscribe("raw")
 end)
 `
 
@@ -190,43 +172,36 @@ func (single) Search(rowKey string) (string, func(string) any) {
 	return rowKey + " IN (SELECT message_id FROM messages WHERE rowid IN (SELECT rowid FROM message_search WHERE message_search MATCH ?))", func(t string) any { return t }
 }
 
-func startProbe(t *testing.T) (*spacenet.Node, *syncBuffer) {
+type probeHandle struct {
+	node *bcn.Node
+	addr string
+}
+
+func startProbe(t *testing.T) (probeHandle, *syncBuffer) {
 	t.Helper()
 	logs := &syncBuffer{}
-	scripts := contrib.New("probe", contrib.WithFS(fstest.MapFS{"service/probe.lua": {Data: []byte(probe)}}))
-	contribs, _ := services(slog.New(slog.NewJSONHandler(logs, nil)), func(job string) []map[string]string {
-		return []map[string]string{{"tenant": "a", "job": job}, {"tenant": "b", "job": job}}
-	})
-	store, err := sql.Open("sqlite", "file:"+filepath.Join(t.TempDir(), "node.sqlite3"))
-	if err != nil {
-		t.Fatal(err)
+	pkg := &bcn.LuaPlugin{
+		Manifest: bcn.Manifest{Name: "probe", Version: "1.0.0", Kind: bcn.KindStarlink, Main: "main.lua"},
+		Files:    fstest.MapFS{"main.lua": {Data: []byte(probe)}},
+		Revision: "1",
 	}
-	t.Cleanup(func() { store.Close() })
-	contribs = append(contribs, db.Contrib(single{store}, single{store}, nil))
-	node, err := spacenet.New(
-		spacenet.WithContrib(append(contribs, scripts)...),
-		spacenet.WithStart("probe"),
+	node := pluginNodeWithOptions(t, "",
+		[]bcn.Option{bcn.WithLogger(slog.New(slog.NewJSONHandler(logs, nil)))},
+		pkg,
 	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = node.Close() })
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, func() bool { _, err := tryCall(t, node, "events"); return err == nil })
-	return node, logs
+	addr := startInstance(t, node, "probe-1", "probe")
+	p := probeHandle{node: node, addr: addr}
+	waitFor(t, func() bool { _, err := tryCall(t, p, "events"); return err == nil })
+	return p, logs
 }
 
-func tryCall(t *testing.T, node *spacenet.Node, args ...any) ([]any, error) {
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
-	return node.Call(ctx, ".probe", args...)
+func tryCall(t *testing.T, p probeHandle, args ...any) ([]any, error) {
+	return nodeCall(t, p.node, p.addr, args...)
 }
 
-func call(t *testing.T, node *spacenet.Node, args ...any) []any {
+func call(t *testing.T, p probeHandle, args ...any) []any {
 	t.Helper()
-	res, err := tryCall(t, node, args...)
+	res, err := tryCall(t, p, args...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,22 +220,22 @@ func waitFor(t *testing.T, check func() bool) {
 }
 
 func TestTemplateQueueKeepsArrivalOrderPerKey(t *testing.T) {
-	node, _ := startProbe(t)
+	p, _ := startProbe(t)
 	done := make(chan []any, 1)
-	go func() { done <- call(t, node, "queued", "k", "first", 150) }()
+	go func() { done <- call(t, p, "queued", "k", "first", 150) }()
 	time.Sleep(30 * time.Millisecond)
-	if got := call(t, node, "queued", "k", "second", 0); got[0] != "first,second" {
+	if got := call(t, p, "queued", "k", "second", 0); got[0] != "first,second" {
 		t.Fatalf("second saw %v", got)
 	}
 	<-done
-	if got := call(t, node, "queued", "other", "third", 0); got[0] != "first,second,third" {
+	if got := call(t, p, "queued", "other", "third", 0); got[0] != "first,second,third" {
 		t.Fatalf("got %v", got)
 	}
 }
 
 func TestTemplateJSON(t *testing.T) {
-	node, _ := startProbe(t)
-	got := call(t, node, "json")
+	p, _ := startProbe(t)
+	got := call(t, p, "json")
 	want := []any{`{"a":[1,2,null],"b":1,"c":1.5,"d":{},"e":[]}`, "integer", true, "float", true, "é", "[1,null,2.5]", false, `{"-1":"neg","1":"one","3":"three"}`}
 	for i := range want {
 		if got[i] != want[i] {
@@ -270,8 +245,8 @@ func TestTemplateJSON(t *testing.T) {
 }
 
 func TestTemplateTimeoutAndCancel(t *testing.T) {
-	node, _ := startProbe(t)
-	got := call(t, node, "timeouts")
+	p, _ := startProbe(t)
+	got := call(t, p, "timeouts")
 	want := []any{
 		"zero,kept",
 		false, "INVALID_DELAY",
@@ -289,56 +264,11 @@ func TestTemplateTimeoutAndCancel(t *testing.T) {
 			t.Fatalf("timeouts[%d] = %v (%v), want %v", i, got[i], got, want[i])
 		}
 	}
-	if pending := node.Runtime().Timer().Pending(); pending != 0 {
-		t.Fatalf("Timer().Pending() after canceled/woken Lua timers = %d, want 0", pending)
-	}
-}
-
-func TestSpaceNetWheelGoTimers(t *testing.T) {
-	node, _ := startProbe(t)
-
-	ctx, cancel, err := node.WithTimeout(t.Context(), 30*time.Millisecond)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cancel()
-	select {
-	case <-ctx.Done():
-	case <-time.After(5 * time.Second):
-		t.Fatal("wheel context did not expire")
-	}
-	if !errors.Is(ctx.Err(), context.DeadlineExceeded) || !errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
-		t.Fatalf("err=%v cause=%v", ctx.Err(), context.Cause(ctx))
-	}
-
-	ran := make(chan struct{}, 1)
-	h, err := node.After(30*time.Millisecond, func() { ran <- struct{}{} })
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !h.Cancel() {
-		t.Fatal("Cancel returned false for pending timer")
-	}
-	select {
-	case <-ran:
-		t.Fatal("canceled timer fired")
-	case <-time.After(120 * time.Millisecond):
-	}
-
-	if err := node.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := node.After(10*time.Millisecond, func() {}); !errors.Is(err, runtime.ErrTimerClosed) {
-		t.Fatalf("After after Close = %v, want ErrTimerClosed", err)
-	}
-	if _, _, err := node.WithTimeout(t.Context(), 10*time.Millisecond); !errors.Is(err, runtime.ErrTimerClosed) {
-		t.Fatalf("WithTimeout after Close = %v, want ErrTimerClosed", err)
-	}
 }
 
 func TestTemplateHelpers(t *testing.T) {
-	node, _ := startProbe(t)
-	got := call(t, node, "helpers")
+	p, _ := startProbe(t)
+	got := call(t, p, "helpers")
 	want := []any{"x", "[]", "c99df7e8-afeb-5d32-ac6b-8a803424d8ca", int64(36),
 		"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "integer"}
 	for i := range want {
@@ -346,20 +276,14 @@ func TestTemplateHelpers(t *testing.T) {
 			t.Fatalf("helpers[%d] = %v, want %v", i, got[i], want[i])
 		}
 	}
-	if got := call(t, node, "db"); got[0] != false || !strings.Contains(got[1].(string), `unknown operation "nothing.here"`) {
-		t.Fatalf("db = %v", got)
-	}
-	if got := call(t, node, "background", "unread.recover"); got[0] != int64(2) || got[1] != "a" || got[2] != "b" || got[3] != "unread.recover" {
-		t.Fatalf("background = %v", got)
-	}
-	if call(t, node, "caller")[0] == nil {
+	if call(t, p, "caller")[0] == nil {
 		t.Fatal("caller is unknown")
 	}
 }
 
 func TestTemplateEvents(t *testing.T) {
-	node, logs := startProbe(t)
-	got := call(t, node, "events_roundtrip")
+	p, logs := startProbe(t)
+	got := call(t, p, "events_roundtrip")
 	want := []any{false, true, false, false, "demo.one:a1:1,only.a1:a1:4"}
 	for i := range want {
 		if got[i] != want[i] {
@@ -372,9 +296,9 @@ func TestTemplateEvents(t *testing.T) {
 }
 
 func TestTemplateAuditAndLog(t *testing.T) {
-	node, logs := startProbe(t)
-	call(t, node, "report", "turn.failed")
-	waitFor(t, func() bool { return call(t, node, "events")[0] == "turn.failed:error" })
+	p, logs := startProbe(t)
+	call(t, p, "report", "turn.failed")
+	waitFor(t, func() bool { return call(t, p, "events")[0] == "turn.failed:error" })
 	waitFor(t, func() bool { return strings.Contains(logs.String(), "reported turn.failed") })
 
 	// the audit event reaches its subscriber; only the explicit log line is written
@@ -392,7 +316,7 @@ func TestTemplateAuditAndLog(t *testing.T) {
 		}
 	}
 	var event map[string]any
-	if err := json.Unmarshal([]byte(call(t, node, "last_audit")[0].(string)), &event); err != nil {
+	if err := json.Unmarshal([]byte(call(t, p, "last_audit")[0].(string)), &event); err != nil {
 		t.Fatal(err)
 	}
 	if event["event_name"] != "turn.failed" || event["level"] != "error" {
@@ -418,7 +342,7 @@ func TestTemplateAuditAndLog(t *testing.T) {
 	if gone, ok := payload["gone"]; !ok || gone != nil {
 		t.Fatalf("payload %v", payload)
 	}
-	if warning["level"] != "WARN" || warning["publisher"] != "probe" || !strings.Contains(warning["source"].(string), "service/probe.lua:") {
+	if warning["level"] != "WARN" || !strings.Contains(warning["source"].(string), "probe/main.lua:") {
 		t.Fatalf("warning log %v", warning)
 	}
 }

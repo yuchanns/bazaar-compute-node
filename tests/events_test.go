@@ -23,7 +23,9 @@ func (e *eventTap) plugin() bcn.Option {
 	return bcn.WithPlugin(&bcn.GoPlugin{
 		Name: "event-tap", Kind: bcn.KindStarlink, Revision: "1",
 		New: func(_ context.Context, _ bcn.Instance, peer bcn.Peer) (bcn.Handler, error) {
+			e.mu.Lock()
 			e.peer = peer
+			e.mu.Unlock()
 			return e, nil
 		},
 	})
@@ -32,8 +34,11 @@ func (e *eventTap) plugin() bcn.Option {
 func (e *eventTap) Call(ctx context.Context, command string, args []any) ([]any, error) {
 	switch command {
 	case "start":
+		e.mu.Lock()
+		peer := e.peer
+		e.mu.Unlock()
 		for _, pattern := range []string{"harness.content.delta", "test."} {
-			if _, err := e.peer.Call(ctx, ".events", "subscribe", pattern); err != nil {
+			if _, err := peer.Call(ctx, ".events", "subscribe", pattern); err != nil {
 				return nil, err
 			}
 		}
