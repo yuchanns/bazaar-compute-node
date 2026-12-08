@@ -1,16 +1,19 @@
-package bcn
+package tests
 
 import (
 	"context"
 	"database/sql"
-	_ "embed"
 	"errors"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
+	"testing/fstest"
 	"time"
 
+	bcn "github.com/yuchanns/bazaar-compute-node"
 	"github.com/yuchanns/bazaar-compute-node/internal/actor"
 	nodeconfig "github.com/yuchanns/bazaar-compute-node/internal/config"
 	"github.com/yuchanns/bazaar-compute-node/internal/db"
@@ -19,13 +22,51 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/messages"
 )
 
+func repoPath(elem ...string) string {
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		panic("cannot determine test source path")
+	}
+	return filepath.Join(append([]string{filepath.Dir(filepath.Dir(file))}, elem...)...)
+}
+
+func mustReadSchema(name string) string {
+	data, err := os.ReadFile(repoPath("internal", "messages", "testdata", name))
+	if err != nil {
+		panic(err)
+	}
+	return string(data)
+}
+
+func auditPublisherPlugin() bcn.Plugin {
+	const src = `
+local bcn = require "bcn"
+bcn.start({
+	publish = function(name, ctx, payload, occurred_at_ms, err)
+		bcn.audit.publish(name, ctx, payload, occurred_at_ms, err)
+		return true
+	end,
+	publish_probe_spoke = function()
+		bcn.audit.publish("probe.spoke", nil, {
+			items = bcn.json.array({}),
+			empty_obj = {},
+			n = 7,
+		})
+		return true
+	end,
+})
+`
+	return &bcn.LuaPlugin{
+		Manifest: bcn.Manifest{Name: "audit-pub", Version: "1.0.0", Kind: bcn.KindStarlink, Main: "main.lua"},
+		Files:    fstest.MapFS{"main.lua": {Data: []byte(src)}},
+		Revision: "1",
+	}
+}
+
 var (
-	//go:embed internal/messages/testdata/v03_schema.sql
-	v03SQLite string
-	//go:embed internal/messages/testdata/v03_schema_postgres.sql
-	v03Postgres string
-	//go:embed internal/messages/testdata/v03_schema_mysql.sql
-	v03MySQL string
+	v03SQLite   = mustReadSchema("v03_schema.sql")
+	v03Postgres = mustReadSchema("v03_schema_postgres.sql")
+	v03MySQL    = mustReadSchema("v03_schema_mysql.sql")
 )
 
 // memory is a configuration source kept in memory; refuse makes Save fail.
@@ -66,14 +107,14 @@ type fixed struct{ db *sql.DB }
 
 func (f fixed) Resolve(context.Context, map[string]string) (*sql.DB, error) { return f.db, nil }
 
-func startNode(t *testing.T, source *memory, options ...Option) (string, *Node, func(fn func(*messages.Store))) {
+func startNode(t *testing.T, source *memory, options ...bcn.Option) (string, *bcn.Node, func(fn func(*messages.Store))) {
 	t.Helper()
 	socket, node, seed, _ := startNodeDB(t, source, options...)
 	return socket, node, seed
 }
 
 // startNodeDB is startNode that also hands back the node's database.
-func startNodeDB(t *testing.T, source *memory, options ...Option) (string, *Node, func(fn func(*messages.Store)), *sql.DB) {
+func startNodeDB(t *testing.T, source *memory, options ...bcn.Option) (string, *bcn.Node, func(fn func(*messages.Store)), *sql.DB) {
 	t.Helper()
 	home, err := os.MkdirTemp("", "bcn")
 	if err != nil {
@@ -81,7 +122,7 @@ func startNodeDB(t *testing.T, source *memory, options ...Option) (string, *Node
 	}
 	t.Cleanup(func() { os.RemoveAll(home) })
 	store, dialect := dbtest.Open(t, dbtest.Schemas{SQLite: v03SQLite, Postgres: v03Postgres, MySQL: v03MySQL})
-	node, err := New(append([]Option{WithHome(home), WithConfigSource(source), WithDatabase(fixed{store}, dialect)}, options...)...)
+	node, err := bcn.New(append([]bcn.Option{bcn.WithHome(home), bcn.WithConfigSource(source), bcn.WithDatabase(fixed{store}, dialect)}, options...)...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,8 +185,8 @@ var agentValues = map[string]any{
 func TestAgentsAreConfiguredThroughTheSocket(t *testing.T) {
 	source := &memory{}
 	socket, _, _ := startNode(t, source,
-		WithPlugin((&testChannel{prepared: map[string]map[any]any{}}).plugin("telegram")),
-		WithPlugin(newTestHarness().plugin("claudecode")),
+		bcn.WithPlugin((&testChannel{prepared: map[string]map[any]any{}}).plugin("telegram")),
+		bcn.WithPlugin(newTestHarness().plugin("claudecode")),
 	)
 
 	added, err := remote(socket, "agent-configuration", "add", agentValues)
@@ -192,8 +233,8 @@ func TestAgentsAreConfiguredThroughTheSocket(t *testing.T) {
 
 func TestContactsAreReviewedThroughTheSocket(t *testing.T) {
 	socket, _, seed := startNode(t, &memory{},
-		WithPlugin((&testChannel{prepared: map[string]map[any]any{}}).plugin("telegram")),
-		WithPlugin(newTestHarness().plugin("claudecode")),
+		bcn.WithPlugin((&testChannel{prepared: map[string]map[any]any{}}).plugin("telegram")),
+		bcn.WithPlugin(newTestHarness().plugin("claudecode")),
 	)
 	if _, err := remote(socket, "agent-configuration", "add", agentValues); err != nil {
 		t.Fatal(err)
@@ -236,9 +277,9 @@ func TestContactsAreReviewedThroughTheSocket(t *testing.T) {
 func TestRemoteKwargsIntegerOptionsAndEditRevision(t *testing.T) {
 	source := &memory{}
 	socket, _, seed := startNode(t, source,
-		WithPlugin((&testChannel{prepared: map[string]map[any]any{}}).plugin("telegram")),
-		WithPlugin(newTestHarness().plugin("claudecode")),
-		WithPlugin(newTestHarness().plugin("codex")),
+		bcn.WithPlugin((&testChannel{prepared: map[string]map[any]any{}}).plugin("telegram")),
+		bcn.WithPlugin(newTestHarness().plugin("claudecode")),
+		bcn.WithPlugin(newTestHarness().plugin("codex")),
 	)
 
 	const bigInt int64 = 9007199254740993 // 2^53 + 1: loses precision if decoded as float64
@@ -436,8 +477,8 @@ func TestActivityAgentsEmptyMapAndStructuredRemoteErrors(t *testing.T) {
 	ch := newBCCTestChannel("bot-empty-act")
 	h := newTestHarness()
 	socket, _, _ := startNode(t, &memory{},
-		WithPlugin(ch.plugin("telegram")),
-		WithPlugin(h.plugin("codex")),
+		bcn.WithPlugin(ch.plugin("telegram")),
+		bcn.WithPlugin(h.plugin("codex")),
 	)
 
 	// With zero configured agents, agent-activity.agents must encode as JSON object {} (map[string]any), never [].
@@ -505,9 +546,9 @@ func TestActivityAgentsEmptyMapAndStructuredRemoteErrors(t *testing.T) {
 func TestMessagesAndReminderIPCRequestsPreserveEmptyArrays(t *testing.T) {
 	ch := newBCCTestChannel("bot-ipc-arrays")
 	h := newTestHarness()
-	socket, node, _ := startNode(t, &memory{},
-		WithPlugin(ch.plugin("telegram")),
-		WithPlugin(h.plugin("codex")),
+	socket, _, _ := startNode(t, &memory{},
+		bcn.WithPlugin(ch.plugin("telegram")),
+		bcn.WithPlugin(h.plugin("codex")),
 	)
 	if _, err := remote(socket, "agent-configuration", "add", map[string]any{
 		"name":    "ipc-empty-arrays",
@@ -518,7 +559,8 @@ func TestMessagesAndReminderIPCRequestsPreserveEmptyArrays(t *testing.T) {
 		t.Fatalf("add agent: %v", err)
 	}
 	id := agentIDFor(t, socket)
-	if _, err := nodeCall(t, node, ".agent."+id, "bind_session", "agent:"+id, map[string]any{
+	waitFor(t, ch.ready)
+	if _, err := peerCall(t, ch.peerRef(), ".agent."+id, "bind_session", "agent:"+id, map[string]any{
 		"session_id": "sess-empty-arrays",
 		"capability": "cap-empty-arrays",
 	}); err != nil {

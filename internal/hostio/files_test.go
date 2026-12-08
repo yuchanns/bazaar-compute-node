@@ -24,6 +24,62 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
 )
 
+func startHostIOTestNode(t *testing.T, callTimeout time.Duration, pkgs ...plugin.Plugin) func(addr string, args ...any) ([]any, error) {
+	t.Helper()
+	node, err := spacenet.New(
+		spacenet.WithContrib(
+			contrib.New("bcn", contrib.WithFS(os.DirFS("../../lua")), contrib.WithPreloads(map[string]moelua.GoFunc{
+				lualib.CoreModule:       lualib.Core,
+				lualib.BackgroundModule: lualib.Background(nil),
+			})),
+			audit.Contrib(slog.New(slog.NewJSONHandler(io.Discard, nil))),
+			events.Contrib(),
+			plugin.Contrib(pkgs, "", nil),
+			Contrib(),
+		),
+		spacenet.WithEnv("bcn_supervisor", "off"),
+		spacenet.WithStart("bcn"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = node.Close() })
+	if err := node.Start(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for node.Runtime().Handles().FindName("boot") == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal(".boot did not register")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	for _, name := range []string{audit.ServiceName, plugin.ServiceName, ServiceName} {
+		if _, err := node.Launch(name, ""); err != nil {
+			t.Fatalf("launch %s: %v", name, err)
+		}
+	}
+	call := func(addr string, args ...any) ([]any, error) {
+		ctx, cancel := context.WithTimeout(t.Context(), callTimeout)
+		defer cancel()
+		return node.Call(ctx, addr, args...)
+	}
+	if _, err := call(".boot", "boot"); err != nil {
+		t.Fatalf("boot: %v", err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		if _, err := call(".plugins", "stop", "none"); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal(".plugins did not start")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return call
+}
+
 func TestInspectStampExpiresAfterTTL(t *testing.T) {
 	prev := stampTTL
 	stampTTL = 80 * time.Millisecond
@@ -64,45 +120,7 @@ bcn.start({
 		Files:    fstest.MapFS{"main.lua": {Data: []byte(script)}},
 		Revision: "1",
 	}
-	native := strings.Join([]string{audit.ServiceName, plugin.ServiceName, ServiceName}, " ")
-	node, err := spacenet.New(
-		spacenet.WithContrib(
-			contrib.New("bcn", contrib.WithFS(os.DirFS("../../lua")), contrib.WithPreloads(map[string]moelua.GoFunc{
-				lualib.CoreModule:       lualib.Core,
-				lualib.BackgroundModule: lualib.Background(nil),
-			})),
-			audit.Contrib(slog.New(slog.NewJSONHandler(io.Discard, nil))),
-			events.Contrib(),
-			plugin.Contrib([]plugin.Plugin{pkg}, "", nil),
-			Contrib(),
-		),
-		spacenet.WithEnv("bcn_native", native),
-		spacenet.WithEnv("bcn_supervisor", "off"),
-		spacenet.WithStart("bcn"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = node.Close() })
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
-
-	call := func(addr string, args ...any) ([]any, error) {
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-		return node.Call(ctx, addr, args...)
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if _, err := call(".plugins", "stop", "none"); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal(".plugins did not start")
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	call := startHostIOTestNode(t, 5*time.Second, pkg)
 
 	started, err := call(".plugins", "start", "agent-1/channel:ttl", "ttl", "agent-1", workspace)
 	if err != nil || started[0] != "ok" {
@@ -167,44 +185,7 @@ bcn.start({
 		Files:    fstest.MapFS{"main.lua": {Data: []byte(script)}},
 		Revision: "1",
 	}
-	native := strings.Join([]string{audit.ServiceName, plugin.ServiceName, ServiceName}, " ")
-	node, err := spacenet.New(
-		spacenet.WithContrib(
-			contrib.New("bcn", contrib.WithFS(os.DirFS("../../lua")), contrib.WithPreloads(map[string]moelua.GoFunc{
-				lualib.CoreModule:       lualib.Core,
-				lualib.BackgroundModule: lualib.Background(nil),
-			})),
-			audit.Contrib(slog.New(slog.NewJSONHandler(io.Discard, nil))),
-			events.Contrib(),
-			plugin.Contrib([]plugin.Plugin{pkg}, "", nil),
-			Contrib(),
-		),
-		spacenet.WithEnv("bcn_native", native),
-		spacenet.WithEnv("bcn_supervisor", "off"),
-		spacenet.WithStart("bcn"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = node.Close() })
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
-	call := func(addr string, args ...any) ([]any, error) {
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-		return node.Call(ctx, addr, args...)
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if _, err := call(".plugins", "stop", "none"); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal(".plugins did not start")
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	call := startHostIOTestNode(t, 5*time.Second, pkg)
 	started, err := call(".plugins", "start", "agent-1/channel:sym", "sym", "agent-1", linkWS)
 	if err != nil || started[0] != "ok" {
 		t.Fatalf("start = %v %v", started, err)
@@ -320,44 +301,7 @@ bcn.start({
 		},
 		grant: wsOnlyGrant{root: realWS},
 	}
-	native := strings.Join([]string{audit.ServiceName, plugin.ServiceName, ServiceName}, " ")
-	node, err := spacenet.New(
-		spacenet.WithContrib(
-			contrib.New("bcn", contrib.WithFS(os.DirFS("../../lua")), contrib.WithPreloads(map[string]moelua.GoFunc{
-				lualib.CoreModule:       lualib.Core,
-				lualib.BackgroundModule: lualib.Background(nil),
-			})),
-			audit.Contrib(slog.New(slog.NewJSONHandler(io.Discard, nil))),
-			events.Contrib(),
-			plugin.Contrib([]plugin.Plugin{pkg}, "", nil),
-			Contrib(),
-		),
-		spacenet.WithEnv("bcn_native", native),
-		spacenet.WithEnv("bcn_supervisor", "off"),
-		spacenet.WithStart("bcn"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = node.Close() })
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
-	call := func(addr string, args ...any) ([]any, error) {
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-		return node.Call(ctx, addr, args...)
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if _, err := call(".plugins", "stop", "none"); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal(".plugins did not start")
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	call := startHostIOTestNode(t, 5*time.Second, pkg)
 	started, err := call(".plugins", "start", "node/starlink:fslist", "fslist", "", "")
 	if err != nil || started[0] != "ok" {
 		t.Fatalf("start = %v %v", started, err)

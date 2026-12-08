@@ -4,14 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
-	"context"
 	"crypto/sha1"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"fmt"
 	"io"
-	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -23,13 +21,8 @@ import (
 	"testing/fstest"
 	"time"
 
-	"github.com/yuchanns/moelua"
 	"github.com/yuchanns/spacenet"
-	"github.com/yuchanns/spacenet/runtime/contrib"
 
-	"github.com/yuchanns/bazaar-compute-node/internal/audit"
-	"github.com/yuchanns/bazaar-compute-node/internal/events"
-	"github.com/yuchanns/bazaar-compute-node/internal/lualib"
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
 )
 
@@ -41,44 +34,7 @@ func startHostIOTestPlugin(t *testing.T, script string) (string, string, func(ad
 		Files:    fstest.MapFS{"main.lua": {Data: []byte(script)}},
 		Revision: "1",
 	}
-	native := strings.Join([]string{audit.ServiceName, plugin.ServiceName, ServiceName}, " ")
-	node, err := spacenet.New(
-		spacenet.WithContrib(
-			contrib.New("bcn", contrib.WithFS(os.DirFS("../../lua")), contrib.WithPreloads(map[string]moelua.GoFunc{
-				lualib.CoreModule:       lualib.Core,
-				lualib.BackgroundModule: lualib.Background(nil),
-			})),
-			audit.Contrib(slog.New(slog.NewJSONHandler(io.Discard, nil))),
-			events.Contrib(),
-			plugin.Contrib([]plugin.Plugin{pkg}, "", nil),
-			Contrib(),
-		),
-		spacenet.WithEnv("bcn_native", native),
-		spacenet.WithEnv("bcn_supervisor", "off"),
-		spacenet.WithStart("bcn"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = node.Close() })
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
-	call := func(addr string, args ...any) ([]any, error) {
-		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-		defer cancel()
-		return node.Call(ctx, addr, args...)
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if _, err := call(".plugins", "stop", "none"); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal(".plugins did not start")
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	call := startHostIOTestNode(t, 10*time.Second, pkg)
 	started, err := call(".plugins", "start", "agent-1/channel:iotest", "iotest", "agent-1", workspace)
 	if err != nil || started[0] != "ok" {
 		t.Fatalf("start = %v %v", started, err)

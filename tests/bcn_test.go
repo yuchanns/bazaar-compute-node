@@ -1,4 +1,4 @@
-package bcn
+package tests
 
 import (
 	"context"
@@ -13,6 +13,7 @@ import (
 	"time"
 	"uuid"
 
+	bcn "github.com/yuchanns/bazaar-compute-node"
 	"github.com/yuchanns/bazaar-compute-node/internal/dbtest"
 	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
 )
@@ -28,7 +29,12 @@ func testHome(t *testing.T) string {
 }
 
 func TestNodeAnswersAfterStart(t *testing.T) {
-	node, err := New(WithHome(testHome(t)))
+	node, err := bcn.New(
+		bcn.WithHome(testHome(t)),
+		bcn.WithRemote("health", func(context.Context, bcn.Request) (any, error) {
+			return "pong", nil
+		}),
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,10 +47,10 @@ func TestNodeAnswersAfterStart(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		callCtx, callCancel := context.WithTimeout(t.Context(), time.Second)
-		res, err := node.sn.Call(callCtx, ".bcn", "ping")
+		res, err := node.Call(callCtx, bcn.Request{Service: "health", Method: "ping"})
 		callCancel()
 		if err == nil {
-			if len(res) != 1 || res[0] != "pong" {
+			if res != "pong" {
 				t.Fatalf("ping = %v", res)
 			}
 			return
@@ -57,7 +63,7 @@ func TestNodeAnswersAfterStart(t *testing.T) {
 }
 
 func TestNodeCloseWithoutRun(t *testing.T) {
-	node, err := New(WithHome(testHome(t)))
+	node, err := bcn.New(bcn.WithHome(testHome(t)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,15 +128,15 @@ bcn.start({
 	end,
 })
 `
-	luaHarness := &LuaPlugin{
-		Manifest: Manifest{Name: "codex", Version: "1.0.0", Kind: KindHarness, Main: "main.lua"},
+	luaHarness := &bcn.LuaPlugin{
+		Manifest: bcn.Manifest{Name: "codex", Version: "1.0.0", Kind: bcn.KindHarness, Main: "main.lua"},
 		Files:    fstest.MapFS{"main.lua": {Data: []byte(luaHarnessSrc)}},
 	}
 
 	socket, node, _ := startNode(t, &memory{data: []byte(auditTapConfig)},
 		auditLog.plugin(),
-		WithPlugin(ch.plugin("telegram")),
-		WithPlugin(luaHarness),
+		bcn.WithPlugin(ch.plugin("telegram")),
+		bcn.WithPlugin(luaHarness),
 	)
 	if _, err := remote(socket, "agent-configuration", "add", map[string]any{
 		"name": "GracefulBot", "mode": "session",
@@ -224,15 +230,15 @@ bcn.start({
 	end,
 })
 `
-	luaHarness := &LuaPlugin{
-		Manifest: Manifest{Name: "codex", Version: "1.0.0", Kind: KindHarness, Main: "main.lua"},
+	luaHarness := &bcn.LuaPlugin{
+		Manifest: bcn.Manifest{Name: "codex", Version: "1.0.0", Kind: bcn.KindHarness, Main: "main.lua"},
 		Files:    fstest.MapFS{"main.lua": {Data: []byte(luaHarnessSrc)}},
 	}
 
 	socket, node, _ := startNode(t, &memory{data: []byte(auditTapConfig)},
 		auditLog.plugin(),
-		WithPlugin(ch.plugin("telegram")),
-		WithPlugin(luaHarness),
+		bcn.WithPlugin(ch.plugin("telegram")),
+		bcn.WithPlugin(luaHarness),
 	)
 	if _, err := remote(socket, "agent-configuration", "add", map[string]any{
 		"name": "ActiveBot", "mode": "session",
@@ -273,25 +279,52 @@ bcn.start({
 }
 
 func TestNodeClosePropagatesQuitFailure(t *testing.T) {
-	node, err := New(WithHome(testHome(t)))
+	driver := newTestDriver()
+	quitter := newTestDriver()
+	quitterPlugin := &bcn.GoPlugin{
+		Name: "quitter", Kind: bcn.KindStarlink, Revision: "1",
+		New: func(_ context.Context, _ bcn.Instance, peer bcn.Peer) (bcn.Handler, error) {
+			quitter.mu.Lock()
+			quitter.peer = peer
+			quitter.mu.Unlock()
+			return handlerFunc(func(context.Context, string, []any) ([]any, error) { return nil, nil }), nil
+		},
+	}
+	node, err := bcn.New(
+		bcn.WithHome(testHome(t)),
+		bcn.WithConfigSource(&memory{data: []byte(testDriverConfig)}),
+		bcn.WithPlugin(driver.plugin(), quitterPlugin),
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
+	t.Cleanup(func() { _ = node.Close() })
 	go func() { _ = node.Run(ctx) }()
 
-	waitFor(t, func() bool {
+	waitForTimeout(t, 15*time.Second, func() bool {
+		peer := driver.peerRef()
+		if peer == nil {
+			return false
+		}
 		c, done := context.WithTimeout(t.Context(), time.Second)
 		defer done()
-		res, err := node.sn.Call(c, ".bcn", "ping")
+		res, err := peer.Call(c, ".bcn", "ping")
 		return err == nil && len(res) == 1 && res[0] == "pong"
 	})
+
+	// Launch a detached GoPlugin not owned by .supervisor so it stays alive while
+	// .bcn quits .supervisor and finishes exiting ahead of Node.Close.
+	if res, err := peerCall(t, driver.peerRef(), ".plugins", "start", "aux/quitter", "quitter", "", ""); err != nil || len(res) < 1 || res[0] != "ok" {
+		t.Fatalf("start quitter = %v %v", res, err)
+	}
+	waitFor(t, func() bool { return quitter.peerRef() != nil })
 
 	// Stop .bcn ahead of Node.Close so graceful quit fails inside Close.
 	qCtx, qCancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer qCancel()
-	if _, err := node.sn.Call(qCtx, ".bcn", "quit"); err != nil {
+	if _, err := quitter.peerRef().Call(qCtx, ".bcn", "quit"); err != nil {
 		t.Fatalf("pre-quit .bcn: %v", err)
 	}
 	err = node.Close()
@@ -325,11 +358,11 @@ kind = "codex"
 	ch := newBCCTestChannel("bot-defhome")
 	h := newTestHarness()
 	// Omit WithHome so New must resolve ~/.bcn via os.UserHomeDir and wire IPC + BCC + workspaces.
-	node, err := New(
-		WithConfigSource(&memory{data: []byte(cfgTOML)}),
-		WithDatabase(&flakyResolver{db: storeDB}, dialect),
-		WithPlugin(ch.plugin("telegram")),
-		WithPlugin(h.plugin("codex")),
+	node, err := bcn.New(
+		bcn.WithConfigSource(&memory{data: []byte(cfgTOML)}),
+		bcn.WithDatabase(&flakyResolver{db: storeDB}, dialect),
+		bcn.WithPlugin(ch.plugin("telegram")),
+		bcn.WithPlugin(h.plugin("codex")),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -369,7 +402,7 @@ kind = "codex"
 		"target_presentation": map[string]any{"handle": "alice"},
 		"sender":              map[string]any{"id": "u1", "name": "alice", "kind": "human"},
 		"body":                "hello default home", "occurred_at_ms": now, "received_at_ms": now,
-		"attachments":         []any{}, "metadata": map[string]any{"review": "approved"},
+		"attachments": []any{}, "metadata": map[string]any{"review": "approved"},
 	})
 	waitForTimeout(t, 15*time.Second, func() bool { return h.turnsFinished() >= 1 })
 
@@ -391,10 +424,10 @@ kind = "codex"
 }
 
 func TestWithTablePrefixValidation(t *testing.T) {
-	if _, err := New(WithHome(testHome(t)), WithTablePrefix("bad-prefix")); err == nil {
+	if _, err := bcn.New(bcn.WithHome(testHome(t)), bcn.WithTablePrefix("bad-prefix")); err == nil {
 		t.Fatal("expected invalid table prefix to fail New")
 	}
-	if _, err := New(WithHome(testHome(t)), WithTablePrefix("123_")); err == nil {
+	if _, err := bcn.New(bcn.WithHome(testHome(t)), bcn.WithTablePrefix("123_")); err == nil {
 		t.Fatal("expected digit-leading table prefix to fail New")
 	}
 }
@@ -414,16 +447,16 @@ func TestNodeCallCustomAgentIDAndTablePrefixEndToEnd(t *testing.T) {
 	home := testHome(t)
 	ch := newBCCTestChannel("bot-pref")
 	h := newTestHarness()
-	node, err := New(
-		WithHome(home),
-		WithConfigSource(&memory{}),
-		WithDatabase(&flakyResolver{db: storeDB}, dialect),
-		WithTablePrefix(prefix),
-		WithPlugin(ch.plugin("telegram")),
-		WithPlugin(h.plugin("codex")),
-		WithRemote("echo", func(_ context.Context, r Request) (any, error) {
+	node, err := bcn.New(
+		bcn.WithHome(home),
+		bcn.WithConfigSource(&memory{}),
+		bcn.WithDatabase(&flakyResolver{db: storeDB}, dialect),
+		bcn.WithTablePrefix(prefix),
+		bcn.WithPlugin(ch.plugin("telegram")),
+		bcn.WithPlugin(h.plugin("codex")),
+		bcn.WithRemote("echo", func(_ context.Context, r bcn.Request) (any, error) {
 			if r.Method == "fail" {
-				return nil, &RemoteError{Type: "CustomError", Message: "boom"}
+				return nil, &bcn.RemoteError{Type: "CustomError", Message: "boom"}
 			}
 			return map[string]any{"method": r.Method, "args": r.Args}, nil
 		}),
@@ -433,7 +466,7 @@ func TestNodeCallCustomAgentIDAndTablePrefixEndToEnd(t *testing.T) {
 	}
 
 	// Node.Call before Run fails cleanly without panicking.
-	if _, err := node.Call(t.Context(), Request{Service: "echo", Method: "ping"}); err == nil {
+	if _, err := node.Call(t.Context(), bcn.Request{Service: "echo", Method: "ping"}); err == nil {
 		t.Fatal("Node.Call before Run succeeded, want error")
 	}
 
@@ -447,22 +480,22 @@ func TestNodeCallCustomAgentIDAndTablePrefixEndToEnd(t *testing.T) {
 
 	// Wait until supervisor is up using Node.Call (in-process, not bcn.sock).
 	waitFor(t, func() bool {
-		_, err := node.Call(t.Context(), Request{Service: "agent-configuration", Method: "list"})
+		_, err := node.Call(t.Context(), bcn.Request{Service: "agent-configuration", Method: "list"})
 		return err == nil
 	})
 
 	// 1. WithRemote handler and RemoteError work through Node.Call in-process.
-	echoVal, err := node.Call(t.Context(), Request{Service: "echo", Method: "hi", Args: []any{"world"}})
+	echoVal, err := node.Call(t.Context(), bcn.Request{Service: "echo", Method: "hi", Args: []any{"world"}})
 	if err != nil {
 		t.Fatalf("Node.Call echo: %v", err)
 	}
 	if m, ok := echoVal.(map[string]any); !ok || m["method"] != "hi" {
 		t.Fatalf("Node.Call echo = %#v", echoVal)
 	}
-	if _, err := node.Call(t.Context(), Request{Service: "echo", Method: "fail"}); err == nil {
+	if _, err := node.Call(t.Context(), bcn.Request{Service: "echo", Method: "fail"}); err == nil {
 		t.Fatal("Node.Call echo fail succeeded")
 	} else {
-		var re *RemoteError
+		var re *bcn.RemoteError
 		if !errors.As(err, &re) || re.Type != "CustomError" || re.Message != "boom" {
 			t.Fatalf("Node.Call RemoteError = %T %v", err, err)
 		}
@@ -471,7 +504,7 @@ func TestNodeCallCustomAgentIDAndTablePrefixEndToEnd(t *testing.T) {
 	// 2. Omitting ID still auto-generates a UUIDv7, while custom AgentID is preserved
 	//    and duplicate/invalid IDs fail. Test auto-ID first and remove it before adding
 	//    customID so the test channel's single active peer belongs to customID.
-	autoAdded, err := node.Call(t.Context(), Request{
+	autoAdded, err := node.Call(t.Context(), bcn.Request{
 		Service: "agent-configuration",
 		Method:  "add",
 		Args: []any{map[string]any{
@@ -488,7 +521,7 @@ func TestNodeCallCustomAgentIDAndTablePrefixEndToEnd(t *testing.T) {
 	if _, err := uuid.Parse(autoID); err != nil {
 		t.Fatalf("auto-generated id %q is not a UUID: %v", autoID, err)
 	}
-	if _, err := node.Call(t.Context(), Request{
+	if _, err := node.Call(t.Context(), bcn.Request{
 		Service: "agent-configuration",
 		Method:  "remove",
 		Args:    []any{autoID},
@@ -497,7 +530,7 @@ func TestNodeCallCustomAgentIDAndTablePrefixEndToEnd(t *testing.T) {
 	}
 
 	const customID = "conv-42"
-	added, err := node.Call(t.Context(), Request{
+	added, err := node.Call(t.Context(), bcn.Request{
 		Service: "agent-configuration",
 		Method:  "add",
 		Args: []any{map[string]any{
@@ -515,7 +548,7 @@ func TestNodeCallCustomAgentIDAndTablePrefixEndToEnd(t *testing.T) {
 	if !ok || addedMap["id"] != customID {
 		t.Fatalf("added agent = %#v, want id %q", added, customID)
 	}
-	if _, err := node.Call(t.Context(), Request{
+	if _, err := node.Call(t.Context(), bcn.Request{
 		Service: "agent-configuration",
 		Method:  "add",
 		Args: []any{map[string]any{
@@ -528,7 +561,7 @@ func TestNodeCallCustomAgentIDAndTablePrefixEndToEnd(t *testing.T) {
 	}); err == nil {
 		t.Fatal("duplicate custom id was accepted")
 	}
-	if _, err := node.Call(t.Context(), Request{
+	if _, err := node.Call(t.Context(), bcn.Request{
 		Service: "agent-configuration",
 		Method:  "add",
 		Args: []any{map[string]any{
@@ -559,7 +592,7 @@ func TestNodeCallCustomAgentIDAndTablePrefixEndToEnd(t *testing.T) {
 		"target_presentation": map[string]any{"handle": "alice"},
 		"sender":              map[string]any{"id": "u-alice", "name": "alice", "kind": "human"},
 		"body":                literalBody, "occurred_at_ms": now, "received_at_ms": now,
-		"attachments":         []any{}, "metadata": map[string]any{"review": "approved"},
+		"attachments": []any{}, "metadata": map[string]any{"review": "approved"},
 	})
 	waitForTimeout(t, 15*time.Second, func() bool { return h.turnsFinished() >= 1 })
 
@@ -594,7 +627,7 @@ func TestNodeCallCustomAgentIDAndTablePrefixEndToEnd(t *testing.T) {
 		_ = storeDB.QueryRow(dialect.Rebind(`SELECT COUNT(*) FROM app_messages WHERE agent_id = ? AND body LIKE '%prefixed ping%'`), customID).Scan(&count)
 		return count >= 1
 	})
-	rawConv, err := nodeCall(t, node, ".db", "conversation.page", map[string]any{}, customID, "approved", int64(0), int64(10))
+	rawConv, err := peerCall(t, ch.peerRef(), ".db", "conversation.page", map[string]any{}, customID, "approved", int64(0), int64(10))
 	if err != nil || len(rawConv) < 2 || rawConv[0] != "ok" {
 		t.Fatalf("prefixed conversation.page = %v, %v", rawConv, err)
 	}
@@ -611,7 +644,7 @@ func TestNodeCallCustomAgentIDAndTablePrefixEndToEnd(t *testing.T) {
 	if err := node.Close(); err != nil {
 		t.Fatalf("node.Close: %v", err)
 	}
-	if _, err := node.Call(t.Context(), Request{Service: "echo", Method: "after-close"}); err == nil {
+	if _, err := node.Call(t.Context(), bcn.Request{Service: "echo", Method: "after-close"}); err == nil {
 		t.Fatal("Node.Call after Close succeeded, want error")
 	}
 }

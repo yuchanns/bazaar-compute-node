@@ -54,14 +54,5 @@ bcn.start({
 		return "ok"
 	end,
 }, function()
-	local native = bcn.getenv("bcn_native")
-	if native ~= nil then
-		for name in string.gmatch(native, "%S+") do
-			bcn.launch(name)
-		end
-		bcn.register(".bcn")
-		start_child()
-		return
-	end
 	bcn.register(".boot")
 end)

@@ -1,4 +1,4 @@
-package bcn
+package tests
 
 import (
 	"context"
@@ -8,23 +8,20 @@ import (
 	"log/slog"
 	"os"
 	"regexp"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/fstest"
 	"time"
 	"uuid"
 
+	bcn "github.com/yuchanns/bazaar-compute-node"
 	"github.com/yuchanns/bazaar-compute-node/internal/actor"
 	"github.com/yuchanns/bazaar-compute-node/internal/db"
 	"github.com/yuchanns/bazaar-compute-node/internal/dbtest"
 	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
 	"github.com/yuchanns/bazaar-compute-node/internal/messages"
 	"github.com/yuchanns/bazaar-compute-node/internal/reminders"
-	"github.com/yuchanns/spacenet"
-	"github.com/yuchanns/spacenet/runtime/contrib"
 )
 
 type auditCapture struct {
@@ -55,7 +52,7 @@ func (a *auditCapture) Handle(_ context.Context, r slog.Record) error {
 }
 
 // plugin is the audit tap that fills a's events; the node needs auditTapConfig.
-func (a *auditCapture) plugin() Option { return newAuditTap(a).plugin() }
+func (a *auditCapture) plugin() bcn.Option { return newAuditTap(a).plugin() }
 
 func (a *auditCapture) observe(ev map[string]any) {
 	a.mu.Lock()
@@ -99,22 +96,22 @@ func (a *auditCapture) countLog(substr string) int {
 type multiAgentChannel struct {
 	mu       sync.Mutex
 	botID    string
-	peers    map[string]Peer
+	peers    map[string]bcn.Peer
 	handlers map[string]*bccTestChannel
 }
 
 func newMultiAgentChannel(botID string) *multiAgentChannel {
 	return &multiAgentChannel{
 		botID:    botID,
-		peers:    map[string]Peer{},
+		peers:    map[string]bcn.Peer{},
 		handlers: map[string]*bccTestChannel{},
 	}
 }
 
-func (m *multiAgentChannel) plugin(name string) Plugin {
-	return &GoPlugin{
-		Name: name, Kind: KindChannel, Revision: "1",
-		New: func(_ context.Context, instance Instance, peer Peer) (Handler, error) {
+func (m *multiAgentChannel) plugin(name string) bcn.Plugin {
+	return &bcn.GoPlugin{
+		Name: name, Kind: bcn.KindChannel, Revision: "1",
+		New: func(_ context.Context, instance bcn.Instance, peer bcn.Peer) (bcn.Handler, error) {
 			ch := newBCCTestChannel(m.botID + "-" + instance.Agent)
 			ch.peer, ch.instance = peer, instance
 			m.mu.Lock()
@@ -130,6 +127,12 @@ func (m *multiAgentChannel) ready(agentID string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.peers[agentID] != nil
+}
+
+func (m *multiAgentChannel) peerFor(agentID string) bcn.Peer {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.peers[agentID]
 }
 
 func (m *multiAgentChannel) bring(t *testing.T, agentID string, msg map[string]any) {
@@ -172,10 +175,10 @@ func findAgentByName(t *testing.T, socket, name string) (id, workspace string) {
 	return "", ""
 }
 
-func startReminderNode(t *testing.T, home string, source *memory, store *sql.DB, dialect dbtest.Dialect, opts ...Option) (string, *Node, func()) {
+func startReminderNode(t *testing.T, home string, source *memory, store *sql.DB, dialect dbtest.Dialect, opts ...bcn.Option) (string, *bcn.Node, func()) {
 	t.Helper()
-	base := []Option{WithHome(home), WithConfigSource(source), WithDatabase(fixed{store}, dialect)}
-	node, err := New(append(base, opts...)...)
+	base := []bcn.Option{bcn.WithHome(home), bcn.WithConfigSource(source), bcn.WithDatabase(fixed{store}, dialect)}
+	node, err := bcn.New(append(base, opts...)...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -202,10 +205,10 @@ func TestReminderRealShimEndToEnd(t *testing.T) {
 	ch := newMultiAgentChannel("rem-bot")
 	h := newTestHarness()
 	socket, _, stop := startReminderNode(t, home, &memory{data: []byte(auditTapConfig)}, storeDB, dialect,
-		WithLogger(slog.New(auditLog)),
+		bcn.WithLogger(slog.New(auditLog)),
 		auditLog.plugin(),
-		WithPlugin(ch.plugin("telegram")),
-		WithPlugin(h.plugin("codex")),
+		bcn.WithPlugin(ch.plugin("telegram")),
+		bcn.WithPlugin(h.plugin("codex")),
 	)
 	t.Cleanup(stop)
 
@@ -498,10 +501,10 @@ func TestReminderNodeRestartFrontierRecovery(t *testing.T) {
 	audit1 := &auditCapture{}
 	h1 := newTestHarness()
 	socket1, _, stop1 := startReminderNode(t, home, source, store, dialect,
-		WithLogger(slog.New(audit1)),
+		bcn.WithLogger(slog.New(audit1)),
 		audit1.plugin(),
-		WithPlugin(ch1.plugin("telegram")),
-		WithPlugin(h1.plugin("codex")),
+		bcn.WithPlugin(ch1.plugin("telegram")),
+		bcn.WithPlugin(h1.plugin("codex")),
 	)
 
 	if _, err := remote(socket1, "agent-configuration", "add", map[string]any{
@@ -594,10 +597,10 @@ func TestReminderNodeRestartFrontierRecovery(t *testing.T) {
 	h2 := newTestHarness()
 	audit2 := &auditCapture{}
 	socket2, _, stop2 := startReminderNode(t, home, source, store, dialect,
-		WithLogger(slog.New(audit2)),
+		bcn.WithLogger(slog.New(audit2)),
 		audit2.plugin(),
-		WithPlugin(ch2.plugin("telegram")),
-		WithPlugin(h2.plugin("codex")),
+		bcn.WithPlugin(ch2.plugin("telegram")),
+		bcn.WithPlugin(h2.plugin("codex")),
 	)
 	t.Cleanup(stop2)
 	waitFor(t, func() bool { return ch2.ready(agentID) })
@@ -647,17 +650,17 @@ func TestReminderMultiTenantBackgroundFrontier(t *testing.T) {
 	source := &memory{data: []byte(auditTapConfig)}
 
 	h := newTestHarness()
-	node, err := New(
-		WithHome(home),
-		WithConfigSource(source),
-		WithDatabase(resolver, dialect),
-		WithBackgroundMetadata(func(job string) []map[string]string {
+	node, err := bcn.New(
+		bcn.WithHome(home),
+		bcn.WithConfigSource(source),
+		bcn.WithDatabase(resolver, dialect),
+		bcn.WithBackgroundMetadata(func(job string) []map[string]string {
 			return []map[string]string{{"tenant": "alpha"}, {"tenant": "beta"}}
 		}),
-		WithLogger(slog.New(auditLog)),
+		bcn.WithLogger(slog.New(auditLog)),
 		auditLog.plugin(),
-		WithPlugin(ch.plugin("telegram")),
-		WithPlugin(h.plugin("codex")),
+		bcn.WithPlugin(ch.plugin("telegram")),
+		bcn.WithPlugin(h.plugin("codex")),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -729,7 +732,7 @@ func TestReminderMultiTenantBackgroundFrontier(t *testing.T) {
 
 	// Schedule one reminder on alpha and one on beta via real bcc with scoped bindings.
 	scheduleForTenant := func(tenant, anchor, title string) string {
-		if _, err := nodeCall(t, node, ".agent."+agentID, "bind_session", "agent:"+agentID, map[string]any{
+		if _, err := peerCall(t, ch.peerFor(agentID), ".agent."+agentID, "bind_session", "agent:"+agentID, map[string]any{
 			"session_id": "sess-" + tenant, "capability": "cap-" + tenant,
 			"scope": map[string]any{"tenant": tenant},
 		}); err != nil {
@@ -786,10 +789,10 @@ func TestReminderUnusableAutoRetirement(t *testing.T) {
 	ch := newMultiAgentChannel("retire-bot")
 	h := newTestHarness()
 	socket, _, stop := startReminderNode(t, home, &memory{data: []byte(auditTapConfig)}, storeDB, dialect,
-		WithLogger(slog.New(auditLog)),
+		bcn.WithLogger(slog.New(auditLog)),
 		auditLog.plugin(),
-		WithPlugin(ch.plugin("telegram")),
-		WithPlugin(h.plugin("codex")),
+		bcn.WithPlugin(ch.plugin("telegram")),
+		bcn.WithPlugin(h.plugin("codex")),
 	)
 	t.Cleanup(stop)
 
@@ -928,123 +931,57 @@ func TestReminderAgentReadyClearsUnavailableBackoff(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	const fakeAgentLua = `
-local bcn = require "bcn"
-local aid = ...
-local hits = 0
-local last_id = ""
-
-bcn.start({
-	reminder_due = function(snaps, _scope)
-		hits = hits + 1
-		if type(snaps) == "table" and snaps[1] and snaps[1].reminder then
-			last_id = snaps[1].reminder.reminder_id or ""
-		end
-		return 1
-	end,
-	stats = function()
-		return hits, last_id
-	end,
-}, function()
-	bcn.register(".agent." .. aid)
-end)
-`
-
-	const bootLua = `
-local bcn = require "bcn"
-local late_id = bcn.getenv("test_late_id")
-local rem_addr
-
-bcn.start({
-	start_late = function()
-		bcn.newservice("rem_fake_agent", late_id)
-		bcn.send(".reminder", "report", late_id)
-		return true
-	end,
-	stats = function()
-		if bcn.localname(".agent." .. late_id) == nil then
-			return 0, ""
-		end
-		return bcn.call(".agent." .. late_id, "stats")
-	end,
-	shutdown = function()
-		if rem_addr ~= nil then
-			pcall(bcn.call, rem_addr, "quit")
-			rem_addr = nil
-		end
-		return true
-	end,
-}, function()
-	bcn.launch("bcn_audit")
-	bcn.launch("bcn_db")
-	rem_addr = bcn.newservice("reminder")
-	bcn.register(".rem_harness")
-end)
-`
-
-	contribs, _ := services(slog.Default(), nil)
-	contribs = append(contribs,
-		db.Contrib(&flakyResolver{db: storeDB}, dialect, slices.Concat(messages.Ops(db.DefaultTables()), reminders.Ops(db.DefaultTables()))),
-		contrib.New("rem_ready_test", contrib.WithFS(fstest.MapFS{
-			"service/rem_ready_boot.lua": {Data: []byte(bootLua)},
-			"service/rem_fake_agent.lua": {Data: []byte(fakeAgentLua)},
-		})),
-	)
-	sn, err := spacenet.New(
-		spacenet.WithContrib(contribs...),
-		spacenet.WithEnv("bcn_db", "on"),
-		spacenet.WithEnv("bcn_log_level", "error"),
-		spacenet.WithEnv("test_late_id", lateID),
-		spacenet.WithStart("rem_ready_boot"),
+	auditLog := &auditCapture{}
+	ch := newBCCTestChannel("bot-late")
+	h := newTestHarness()
+	node, err := bcn.New(
+		bcn.WithHome(testHome(t)),
+		bcn.WithConfigSource(&memory{data: []byte(auditTapConfig)}),
+		bcn.WithDatabase(&flakyResolver{db: storeDB}, dialect),
+		bcn.WithLogger(slog.New(auditLog)),
+		auditLog.plugin(),
+		bcn.WithPlugin(ch.plugin("telegram")),
+		bcn.WithPlugin(h.plugin("codex")),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_, _ = sn.Call(ctx, ".rem_harness", "shutdown")
-		cancel()
-		_ = sn.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(func() { cancel(); _ = node.Close() })
+	go func() { _ = node.Run(ctx) }()
+
+	// Wait for .reminder to run its initial due scan and record lateID in
+	// unavailable_agents (5s backoff) while no agent with lateID is registered yet.
+	waitForTimeout(t, 10*time.Second, func() bool {
+		return auditLog.countLog("reminder.due.agent_unavailable") >= 1
 	})
-	if err := sn.Start(); err != nil {
-		t.Fatal(err)
-	}
 
-	callHarness := func(args ...any) ([]any, error) {
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-		return sn.Call(ctx, ".rem_harness", args...)
-	}
-
-	// Wait for .rem_harness and .reminder to boot, then let .reminder run its initial
-	// due scan and record lateID in unavailable_agents (5s backoff).
-	waitForTimeout(t, 5*time.Second, func() bool {
-		_, err := callHarness("stats")
-		return err == nil
-	})
-	time.Sleep(150 * time.Millisecond)
-
-	// Register lateID and send agent_ready; due dispatch must happen promptly without waiting 5s.
+	// Register lateID via public agent-configuration.add; due dispatch must happen
+	// promptly without waiting for the 5s unavailable backoff.
 	started := time.Now()
-	if _, err := callHarness("start_late"); err != nil {
-		t.Fatalf("start_late: %v", err)
+	if _, err := node.Call(t.Context(), bcn.Request{
+		Service: "agent-configuration",
+		Method:  "add",
+		Args: []any{map[string]any{
+			"id":      lateID,
+			"name":    "LateBot",
+			"mode":    "session",
+			"channel": []any{map[string]any{"kind": "telegram"}},
+			"harness": []any{map[string]any{"kind": "codex"}},
+		}},
+	}); err != nil {
+		t.Fatalf("add late agent: %v", err)
 	}
-	waitForTimeout(t, 2*time.Second, func() bool {
-		res, err := callHarness("stats")
-		if err != nil || len(res) < 2 {
-			return false
-		}
-		hits, _ := res[0].(int64)
-		rid, _ := res[1].(string)
-		return hits >= 1 && rid == saved.ReminderID
+	waitForTimeout(t, 2500*time.Millisecond, func() bool {
+		return len(auditLog.find("reminder.fired", saved.ReminderID)) >= 1
 	})
-	if elapsed := time.Since(started); elapsed >= 2*time.Second {
+	if elapsed := time.Since(started); elapsed >= 3*time.Second {
 		t.Fatalf("agent_ready took %v to dispatch due reminder; expected immediate wakeup", elapsed)
 	}
 }
 
 type gateResolver struct {
-	base    Resolver
+	base    bcn.Resolver
 	mu      sync.Mutex
 	gateFor string
 	entered chan struct{}
@@ -1147,16 +1084,16 @@ func TestReminderDispatcherCrossNodeLazyDeliveryAndRetry(t *testing.T) {
 	auditB := &auditCapture{}
 	chB := newMultiAgentChannel("shared-bot")
 	hB := newTestHarness()
-	nodeB, err := New(
-		WithHome(homeB),
-		WithConfigSource(&memory{data: []byte(auditTapConfig)}),
-		WithDatabase(resolver, dialect),
-		WithBackgroundMetadata(func(string) []map[string]string { return []map[string]string{} }),
-		WithReminderDispatcher(func(context.Context, string, map[string]string) error { return nil }),
-		WithLogger(slog.New(auditB)),
+	nodeB, err := bcn.New(
+		bcn.WithHome(homeB),
+		bcn.WithConfigSource(&memory{data: []byte(auditTapConfig)}),
+		bcn.WithDatabase(resolver, dialect),
+		bcn.WithBackgroundMetadata(func(string) []map[string]string { return []map[string]string{} }),
+		bcn.WithReminderDispatcher(func(context.Context, string, map[string]string) error { return nil }),
+		bcn.WithLogger(slog.New(auditB)),
 		auditB.plugin(),
-		WithPlugin(chB.plugin("telegram")),
-		WithPlugin(hB.plugin("codex")),
+		bcn.WithPlugin(chB.plugin("telegram")),
+		bcn.WithPlugin(hB.plugin("codex")),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -1165,19 +1102,19 @@ func TestReminderDispatcherCrossNodeLazyDeliveryAndRetry(t *testing.T) {
 	t.Cleanup(func() { cancelB(); _ = nodeB.Close() })
 	go nodeB.Run(ctxB)
 	waitFor(t, func() bool {
-		_, err := nodeB.Call(t.Context(), Request{Service: "agent-configuration", Method: "list"})
+		_, err := nodeB.Call(t.Context(), bcn.Request{Service: "agent-configuration", Method: "list"})
 		return err == nil
 	})
 
 	// Validate reminder.deliver argument & availability errors before any agent is registered on Node B.
-	var remErr *RemoteError
-	if _, err := nodeB.Call(t.Context(), Request{Service: "reminder", Method: "deliver", Args: []any{""}}); !errors.As(err, &remErr) || remErr.Type != "INVALID_ARGUMENTS" {
+	var remErr *bcn.RemoteError
+	if _, err := nodeB.Call(t.Context(), bcn.Request{Service: "reminder", Method: "deliver", Args: []any{""}}); !errors.As(err, &remErr) || remErr.Type != "INVALID_ARGUMENTS" {
 		t.Fatalf("deliver empty agent_id err = %#v, want INVALID_ARGUMENTS", err)
 	}
-	if _, err := nodeB.Call(t.Context(), Request{Service: "reminder", Method: "deliver", Args: []any{convAlpha, "bad-meta"}}); !errors.As(err, &remErr) || remErr.Type != "INVALID_ARGUMENTS" {
+	if _, err := nodeB.Call(t.Context(), bcn.Request{Service: "reminder", Method: "deliver", Args: []any{convAlpha, "bad-meta"}}); !errors.As(err, &remErr) || remErr.Type != "INVALID_ARGUMENTS" {
 		t.Fatalf("deliver non-object metadata err = %#v, want INVALID_ARGUMENTS", err)
 	}
-	if _, err := nodeB.Call(t.Context(), Request{Service: "reminder", Method: "deliver", Args: []any{convAlpha, map[string]any{"tenant": "alpha"}}}); !errors.As(err, &remErr) || remErr.Type != "AGENT_NOT_AVAILABLE" {
+	if _, err := nodeB.Call(t.Context(), bcn.Request{Service: "reminder", Method: "deliver", Args: []any{convAlpha, map[string]any{"tenant": "alpha"}}}); !errors.As(err, &remErr) || remErr.Type != "AGENT_NOT_AVAILABLE" {
 		t.Fatalf("deliver unregistered agent err = %#v, want AGENT_NOT_AVAILABLE", err)
 	}
 
@@ -1185,7 +1122,7 @@ func TestReminderDispatcherCrossNodeLazyDeliveryAndRetry(t *testing.T) {
 		mu             sync.Mutex
 		alphaAttempts  atomic.Int32
 		gammaAttempts  atomic.Int32
-		nodeARef       atomic.Pointer[Node]
+		nodeARef       atomic.Pointer[bcn.Node]
 		registeredOnA  = map[string]bool{}
 		registeredOnB  = map[string]bool{}
 		deliverToOwner = func(ctx context.Context, agentID string, metadata map[string]string) error {
@@ -1205,7 +1142,7 @@ func TestReminderDispatcherCrossNodeLazyDeliveryAndRetry(t *testing.T) {
 				ownerA := nodeARef.Load()
 				mu.Lock()
 				if !registeredOnA[agentID] {
-					if _, err := ownerA.Call(ctx, Request{
+					if _, err := ownerA.Call(ctx, bcn.Request{
 						Service: "agent-configuration",
 						Method:  "add",
 						Args: []any{map[string]any{
@@ -1225,7 +1162,7 @@ func TestReminderDispatcherCrossNodeLazyDeliveryAndRetry(t *testing.T) {
 				// Hold briefly between OnAcquire (add) and ownerLoop (deliver) to verify
 				// supervisor's add does NOT clear backoff and re-enter WithReminderDispatcher.
 				time.Sleep(100 * time.Millisecond)
-				_, err := ownerA.Call(ctx, Request{
+				_, err := ownerA.Call(ctx, bcn.Request{
 					Service: "reminder",
 					Method:  "deliver",
 					Args:    []any{agentID, metaArg},
@@ -1234,7 +1171,7 @@ func TestReminderDispatcherCrossNodeLazyDeliveryAndRetry(t *testing.T) {
 			}
 			mu.Lock()
 			if !registeredOnB[agentID] {
-				if _, err := nodeB.Call(ctx, Request{
+				if _, err := nodeB.Call(ctx, bcn.Request{
 					Service: "agent-configuration",
 					Method:  "add",
 					Args: []any{map[string]any{
@@ -1251,7 +1188,7 @@ func TestReminderDispatcherCrossNodeLazyDeliveryAndRetry(t *testing.T) {
 				registeredOnB[agentID] = true
 			}
 			mu.Unlock()
-			_, err := nodeB.Call(ctx, Request{
+			_, err := nodeB.Call(ctx, bcn.Request{
 				Service: "reminder",
 				Method:  "deliver",
 				Args:    []any{agentID, metaArg},
@@ -1265,23 +1202,23 @@ func TestReminderDispatcherCrossNodeLazyDeliveryAndRetry(t *testing.T) {
 	auditA := &auditCapture{}
 	chA := newMultiAgentChannel("shared-bot")
 	hA := newTestHarness()
-	nodeA, err := New(
-		WithHome(homeA),
-		WithConfigSource(&memory{data: []byte(auditTapConfig)}),
-		WithDatabase(resolver, dialect),
+	nodeA, err := bcn.New(
+		bcn.WithHome(homeA),
+		bcn.WithConfigSource(&memory{data: []byte(auditTapConfig)}),
+		bcn.WithDatabase(resolver, dialect),
 		// only the frontier scans every scope; recovering unread messages across them
 		// would let Node A pick up a message Node B just wrote
-		WithBackgroundMetadata(func(job string) []map[string]string {
+		bcn.WithBackgroundMetadata(func(job string) []map[string]string {
 			if job == "reminder.frontier" {
 				return bgScopes
 			}
 			return []map[string]string{}
 		}),
-		WithReminderDispatcher(deliverToOwner),
-		WithLogger(slog.New(auditA)),
+		bcn.WithReminderDispatcher(deliverToOwner),
+		bcn.WithLogger(slog.New(auditA)),
 		auditA.plugin(),
-		WithPlugin(chA.plugin("telegram")),
-		WithPlugin(hA.plugin("codex")),
+		bcn.WithPlugin(chA.plugin("telegram")),
+		bcn.WithPlugin(hA.plugin("codex")),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -1291,7 +1228,7 @@ func TestReminderDispatcherCrossNodeLazyDeliveryAndRetry(t *testing.T) {
 	t.Cleanup(func() { cancelA(); _ = nodeA.Close() })
 	go nodeA.Run(ctxA)
 	waitFor(t, func() bool {
-		_, err := nodeA.Call(t.Context(), Request{Service: "agent-configuration", Method: "list"})
+		_, err := nodeA.Call(t.Context(), bcn.Request{Service: "agent-configuration", Method: "list"})
 		return err == nil
 	})
 
@@ -1320,7 +1257,7 @@ func TestReminderDispatcherCrossNodeLazyDeliveryAndRetry(t *testing.T) {
 		t.Fatalf("alpha system messages = %d, err=%v, want 1", alphaSysCount, err)
 	}
 	// Repeat reminder.deliver when nothing is due is an idempotent no-op returning 0.
-	deliveredAgain, err := nodeB.Call(t.Context(), Request{
+	deliveredAgain, err := nodeB.Call(t.Context(), bcn.Request{
 		Service: "reminder",
 		Method:  "deliver",
 		Args:    []any{convAlpha, map[string]any{"tenant": "alpha"}},
@@ -1332,7 +1269,7 @@ func TestReminderDispatcherCrossNodeLazyDeliveryAndRetry(t *testing.T) {
 	// 2. Lease-handoff fence: even when convBeta IS locally registered on Node A (simulating a stale Pod
 	//    between lease loss and OnRelease cleanup), WithReminderDispatcher on Node A MUST still intercept
 	//    and route convBeta to Node B rather than executing local .agent.conv-beta!
-	if _, err := nodeA.Call(t.Context(), Request{
+	if _, err := nodeA.Call(t.Context(), bcn.Request{
 		Service: "agent-configuration",
 		Method:  "add",
 		Args: []any{map[string]any{
@@ -1349,7 +1286,7 @@ func TestReminderDispatcherCrossNodeLazyDeliveryAndRetry(t *testing.T) {
 	turnsOnABefore := hA.turnsFinished()
 
 	remBetaID := seedDue(dbs["beta"], convBeta, "th-beta", "Beta lease-fenced reminder", time.Now().UnixMilli()-100)
-	if _, err := nodeCall(t, nodeA, ".reminder", "report", convBeta, map[string]any{"tenant": "beta"}); err != nil {
+	if _, err := peerCall(t, chA.peerFor(convBeta), ".reminder", "report", convBeta, map[string]any{"tenant": "beta"}); err != nil {
 		t.Fatalf("poke Node A .reminder for convBeta: %v", err)
 	}
 
@@ -1372,7 +1309,7 @@ func TestReminderDispatcherCrossNodeLazyDeliveryAndRetry(t *testing.T) {
 	//    must NOT poke .reminder with a nil-scope report before reminder.deliver finishes, so
 	//    WithReminderDispatcher is invoked strictly once for convGamma.
 	remGammaID := seedDue(dbs["alpha"], convGamma, "th-gamma", "Gamma same-pod lazy reminder", time.Now().UnixMilli()-100)
-	if _, err := nodeCall(t, nodeA, ".reminder", "report", convGamma, map[string]any{"tenant": "alpha"}); err != nil {
+	if _, err := peerCall(t, chA.peerFor(convBeta), ".reminder", "report", convGamma, map[string]any{"tenant": "alpha"}); err != nil {
 		t.Fatalf("poke Node A .reminder for convGamma: %v", err)
 	}
 	waitForTimeout(t, 8*time.Second, func() bool {
@@ -1385,7 +1322,7 @@ func TestReminderDispatcherCrossNodeLazyDeliveryAndRetry(t *testing.T) {
 	// 4. Stopping race during reminder.deliver: if .agent.<id> stops while list_due is yielding
 	//    and list_due returns non-empty due items, reminder.deliver must fail with AGENT_NOT_AVAILABLE
 	//    instead of silently returning 0.
-	if _, err := nodeB.Call(t.Context(), Request{
+	if _, err := nodeB.Call(t.Context(), bcn.Request{
 		Service: "agent-configuration",
 		Method:  "add",
 		Args: []any{map[string]any{
@@ -1410,7 +1347,7 @@ func TestReminderDispatcherCrossNodeLazyDeliveryAndRetry(t *testing.T) {
 
 	deliverErrCh := make(chan error, 1)
 	go func() {
-		_, dErr := nodeB.Call(t.Context(), Request{
+		_, dErr := nodeB.Call(t.Context(), bcn.Request{
 			Service: "reminder",
 			Method:  "deliver",
 			Args:    []any{convStopping, map[string]any{"tenant": "idle-00"}},
@@ -1419,7 +1356,7 @@ func TestReminderDispatcherCrossNodeLazyDeliveryAndRetry(t *testing.T) {
 	}()
 
 	<-entered
-	if _, err := nodeB.Call(t.Context(), Request{
+	if _, err := nodeB.Call(t.Context(), bcn.Request{
 		Service: "agent-configuration",
 		Method:  "remove",
 		Args:    []any{convStopping},

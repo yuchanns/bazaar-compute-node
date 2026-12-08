@@ -1,7 +1,6 @@
-package bcn
+package tests
 
 import (
-	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +12,8 @@ import (
 	"uuid"
 
 	"github.com/yuchanns/moelua"
+
+	bcn "github.com/yuchanns/bazaar-compute-node"
 )
 
 // Exercise the public plugin sandbox, including its exports and actual .io path.
@@ -64,7 +65,7 @@ bcn.start({
   return result.relative_path
  end,
 })`
-	pkg := &LuaPlugin{Manifest: Manifest{Name: "support", Kind: KindChannel, Main: "main.lua"}, Files: fstest.MapFS{"main.lua": {Data: []byte(script)}}}
+	pkg := &bcn.LuaPlugin{Manifest: bcn.Manifest{Name: "support", Kind: bcn.KindChannel, Main: "main.lua"}, Files: fstest.MapFS{"main.lua": {Data: []byte(script)}}}
 	n := pluginNode(t, pkg)
 	workspace := t.TempDir()
 	started, err := nodeCall(t, n, ".plugins", "start", "support-1", "support", "agent-1", workspace)
@@ -95,41 +96,27 @@ bcn.start({
 
 }
 
-type languageSource struct{ lang string }
-
-func (s languageSource) Load(context.Context) ([]byte, string, error) {
-	return []byte("lang = \"" + s.lang + "\"\n"), "", nil
-}
-func (languageSource) Save(context.Context, []byte, string) (string, error) { return "", nil }
-
 func TestPluginLanguageAndPackReload(t *testing.T) {
-	pkg := &LuaPlugin{Manifest: Manifest{Name: "localized", Kind: KindChannel, Main: "main.lua", Locales: map[string]string{"en": "en.json", "zh-CN": "zh-CN.json"}}, Files: fstest.MapFS{
+	pkg := &bcn.LuaPlugin{Manifest: bcn.Manifest{Name: "localized", Kind: bcn.KindChannel, Main: "main.lua", Locales: map[string]string{"en": "en.json", "zh-CN": "zh-CN.json"}}, Files: fstest.MapFS{
 		"main.lua":   {Data: []byte(`local bcn = require "bcn"; bcn.start({text=function() return bcn.locale.current(), bcn.locale.t("hello", {Name="小明"}), bcn.locale.t("fallback"), bcn.locale.t("approval.approve") end})`)},
 		"en.json":    {Data: []byte(`{"hello":"Hello {{.Name}}", "fallback":"English fallback"}`)},
 		"zh-CN.json": {Data: []byte(`{"hello":"你好，{{.Name}}"}`)},
 	}}
-	n, err := New(WithHome(testHome(t)), WithConfigSource(languageSource{"zh-CN"}), WithPlugin(pkg))
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	t.Cleanup(func() { cancel(); n.Close() })
-	go n.Run(ctx)
-	waitFor(t, func() bool { _, err := nodeCall(t, n, ".plugins", "stop", "none"); return err == nil })
+	n := pluginNodeWithOptions(t, "lang = \"zh-CN\"\n", nil, pkg)
 	address := startInstance(t, n, "localized-1", "localized")
 	out, err := nodeCall(t, n, address, "text")
 	if err != nil || len(out) != 4 || out[0] != "zh-CN" || out[1] != "你好，小明" || out[2] != "English fallback" || out[3] != "允许" {
 		t.Fatalf("text=%v %v", out, err)
 	}
-	pack := &LuaPlugin{Manifest: Manifest{Name: "locale-pack", Kind: KindLocale, Locales: map[string]string{"zh-CN": "zh-CN.json"}}, Files: fstest.MapFS{"zh-CN.json": {Data: []byte(`{"approval.approve":"同意"}`)}}}
-	if err := n.Apply(t.Context(), pkg, pack); err != nil {
+	pack := &bcn.LuaPlugin{Manifest: bcn.Manifest{Name: "locale-pack", Kind: bcn.KindLocale, Locales: map[string]string{"zh-CN": "zh-CN.json"}}, Files: fstest.MapFS{"zh-CN.json": {Data: []byte(`{"approval.approve":"同意"}`)}}}
+	if err := n.Apply(t.Context(), driverPluginFor(n), pkg, pack); err != nil {
 		t.Fatal(err)
 	}
 	out, err = nodeCall(t, n, address, "text")
 	if err != nil || out[3] != "同意" {
 		t.Fatalf("after language pack: %v %v", out, err)
 	}
-	if err := n.Apply(t.Context(), pkg); err != nil {
+	if err := n.Apply(t.Context(), driverPluginFor(n), pkg); err != nil {
 		t.Fatal(err)
 	}
 	out, err = nodeCall(t, n, address, "text")
@@ -144,27 +131,20 @@ func TestPluginInjectedLuaModule(t *testing.T) {
 		inject, deny bool
 	}{{"absent", false, false}, {"injected", true, false}, {"denied", true, true}} {
 		t.Run(tc.name, func(t *testing.T) {
-			pkg := &LuaPlugin{Manifest: Manifest{Name: "module-user", Kind: KindChannel, Main: "main.lua"}, Files: fstest.MapFS{
+			pkg := &bcn.LuaPlugin{Manifest: bcn.Manifest{Name: "module-user", Kind: bcn.KindChannel, Main: "main.lua"}, Files: fstest.MapFS{
 				"main.lua": {Data: []byte(`local bcn = require "bcn"; bcn.start({load=function() local ok, value = pcall(require, "fixture.codec"); return ok, ok and value or "unavailable" end})`)},
 			}}
-			var supplied Plugin = pkg
+			var supplied bcn.Plugin = pkg
 			if tc.deny {
 				supplied = denied{pkg, []string{"fixture.codec"}}
 			}
-			opts := []Option{WithHome(testHome(t)), WithPlugin(supplied)}
+			var opts []bcn.Option
 			if tc.inject {
-				opts = append(opts, WithLuaModule("fixture.codec", func(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+				opts = append(opts, bcn.WithLuaModule("fixture.codec", func(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 					return []moelua.Value{moelua.Int(42)}, nil
 				}))
 			}
-			n, err := New(opts...)
-			if err != nil {
-				t.Fatal(err)
-			}
-			ctx, cancel := context.WithCancel(t.Context())
-			t.Cleanup(func() { cancel(); n.Close() })
-			go n.Run(ctx)
-			waitFor(t, func() bool { _, err := nodeCall(t, n, ".plugins", "stop", "none"); return err == nil })
+			n := pluginNodeWithOptions(t, "", opts, supplied)
 			address := startInstance(t, n, "module-1", "module-user")
 			out, err := nodeCall(t, n, address, "load")
 			want := tc.inject && !tc.deny

@@ -1,12 +1,15 @@
-package bcn
+package tests
 
 import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
 	"time"
+
+	bcn "github.com/yuchanns/bazaar-compute-node"
 )
 
 const sandboxed = `
@@ -57,9 +60,9 @@ bcn.start({
 })
 `
 
-func luaPackage(name, revision string) *LuaPlugin {
-	return &LuaPlugin{
-		Manifest: Manifest{Name: name, Version: "1.0.0", Kind: KindChannel, Main: "main.lua"},
+func luaPackage(name, revision string) *bcn.LuaPlugin {
+	return &bcn.LuaPlugin{
+		Manifest: bcn.Manifest{Name: name, Version: "1.0.0", Kind: bcn.KindChannel, Main: "main.lua"},
 		Files: fstest.MapFS{
 			"main.lua":       {Data: []byte(sandboxed)},
 			"lib/helper.lua": {Data: []byte(`return { greet = function(who) return "hello " .. who end }`)},
@@ -69,13 +72,13 @@ func luaPackage(name, revision string) *LuaPlugin {
 }
 
 type denied struct {
-	*LuaPlugin
+	*bcn.LuaPlugin
 	modules []string
 }
 
 type denyModules []string
 
-func (d denied) Grant(Instance) (Grant, error) { return denyModules(d.modules), nil }
+func (d denied) Grant(bcn.Instance) (bcn.Grant, error) { return denyModules(d.modules), nil }
 
 func (d denyModules) Module(name string) error {
 	for _, m := range d {
@@ -85,8 +88,8 @@ func (d denyModules) Module(name string) error {
 	}
 	return nil
 }
-func (denyModules) Dial(Endpoint) error       { return nil }
-func (denyModules) Exec(Command) error        { return nil }
+func (denyModules) Dial(bcn.Endpoint) error   { return nil }
+func (denyModules) Exec(bcn.Command) error    { return nil }
 func (denyModules) Read(string) error         { return nil }
 func (denyModules) Call(string, string) error { return nil }
 func (denyModules) Env(string) error          { return nil }
@@ -98,30 +101,110 @@ func (f handlerFunc) Call(ctx context.Context, command string, args []any) ([]an
 }
 func (handlerFunc) Close() error { return nil }
 
-func pluginNode(t *testing.T, plugins ...Plugin) *Node {
+const testDriverConfig = "[[starlink]]\nkind = \"__test_driver__\"\n"
+
+type testDriver struct {
+	mu   sync.Mutex
+	peer bcn.Peer
+}
+
+func newTestDriver() *testDriver { return &testDriver{} }
+
+func (d *testDriver) plugin() bcn.Plugin {
+	return &bcn.GoPlugin{
+		Name: "__test_driver__", Kind: bcn.KindStarlink, Revision: "1",
+		New: func(_ context.Context, _ bcn.Instance, peer bcn.Peer) (bcn.Handler, error) {
+			d.mu.Lock()
+			d.peer = peer
+			d.mu.Unlock()
+			return handlerFunc(func(context.Context, string, []any) ([]any, error) { return nil, nil }), nil
+		},
+	}
+}
+
+func (d *testDriver) peerRef() bcn.Peer {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.peer
+}
+
+var (
+	nodeDriversMu sync.Mutex
+	nodeDrivers   = map[*bcn.Node]*testDriver{}
+)
+
+func registerNodeDriver(t *testing.T, node *bcn.Node, d *testDriver) {
 	t.Helper()
-	node, err := New(WithHome(testHome(t)), WithPlugin(plugins...))
+	nodeDriversMu.Lock()
+	nodeDrivers[node] = d
+	nodeDriversMu.Unlock()
+	t.Cleanup(func() {
+		nodeDriversMu.Lock()
+		delete(nodeDrivers, node)
+		nodeDriversMu.Unlock()
+	})
+}
+
+func driverPluginFor(node *bcn.Node) bcn.Plugin {
+	nodeDriversMu.Lock()
+	d := nodeDrivers[node]
+	nodeDriversMu.Unlock()
+	return d.plugin()
+}
+
+func pluginNodeWithOptions(t *testing.T, cfgTOML string, extraOpts []bcn.Option, plugins ...bcn.Plugin) *bcn.Node {
+	t.Helper()
+	driver := newTestDriver()
+	allPlugins := append([]bcn.Plugin{driver.plugin()}, plugins...)
+	opts := []bcn.Option{
+		bcn.WithHome(testHome(t)),
+		bcn.WithConfigSource(&memory{data: []byte(cfgTOML + "\n" + testDriverConfig)}),
+		bcn.WithPlugin(allPlugins...),
+	}
+	opts = append(opts, extraOpts...)
+	node, err := bcn.New(opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
+	registerNodeDriver(t, node, driver)
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(func() { cancel(); _ = node.Close() })
 	go func() { _ = node.Run(ctx) }()
-	waitFor(t, func() bool { _, err := nodeCall(t, node, ".plugins", "stop", "none"); return err == nil })
-	waitFor(t, func() bool {
+	waitForTimeout(t, 15*time.Second, func() bool { return driver.peerRef() != nil })
+	waitForTimeout(t, 15*time.Second, func() bool { _, err := nodeCall(t, node, ".plugins", "stop", "none"); return err == nil })
+	waitForTimeout(t, 15*time.Second, func() bool {
 		res, err := nodeCall(t, node, ".bcn", "ping")
 		return err == nil && len(res) == 1 && res[0] == "pong"
 	})
 	return node
 }
 
-func nodeCall(t *testing.T, node *Node, address string, args ...any) ([]any, error) {
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
-	return node.sn.Call(ctx, address, args...)
+func pluginNode(t *testing.T, plugins ...bcn.Plugin) *bcn.Node {
+	t.Helper()
+	return pluginNodeWithOptions(t, "", nil, plugins...)
 }
 
-func startInstance(t *testing.T, node *Node, id, name string) string {
+func peerCall(t *testing.T, peer bcn.Peer, address string, args ...any) ([]any, error) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	return peer.Call(ctx, address, args...)
+}
+
+func nodeCall(t *testing.T, node *bcn.Node, address string, args ...any) ([]any, error) {
+	nodeDriversMu.Lock()
+	d := nodeDrivers[node]
+	nodeDriversMu.Unlock()
+	if d == nil {
+		t.Fatalf("no test driver registered for node")
+	}
+	peer := d.peerRef()
+	if peer == nil {
+		return nil, errors.New("test driver peer not ready")
+	}
+	return peerCall(t, peer, address, args...)
+}
+
+func startInstance(t *testing.T, node *bcn.Node, id, name string) string {
 	t.Helper()
 	res, err := nodeCall(t, node, ".plugins", "start", id, name, "agent-1", "/work/agent-1")
 	if err != nil || res[0] != "ok" {
@@ -166,7 +249,7 @@ func TestLuaPluginMemoryIsCapped(t *testing.T) {
 		t.Fatalf("echo after the cap = %v %v", res, err)
 	}
 
-	greedy := &LuaPlugin{Manifest: Manifest{Name: "greedy", Version: "1.0.0", Kind: KindChannel, Main: "main.lua"},
+	greedy := &bcn.LuaPlugin{Manifest: bcn.Manifest{Name: "greedy", Version: "1.0.0", Kind: bcn.KindChannel, Main: "main.lua"},
 		Files: fstest.MapFS{"main.lua": {Data: []byte(`local big = string.rep("x", 128 << 20)`)}}, Revision: "1"}
 	node = pluginNode(t, greedy)
 	res, err := nodeCall(t, node, ".plugins", "start", "a/greedy", "greedy", "agent-1", "/work")
@@ -190,8 +273,8 @@ func TestGrantRefusesHostModule(t *testing.T) {
 }
 
 func TestGoPluginAnswersAndReachesNode(t *testing.T) {
-	native := &GoPlugin{Name: "native", Kind: KindChannel, Revision: "1",
-		New: func(ctx context.Context, instance Instance, peer Peer) (Handler, error) {
+	native := &bcn.GoPlugin{Name: "native", Kind: bcn.KindChannel, Revision: "1",
+		New: func(ctx context.Context, instance bcn.Instance, peer bcn.Peer) (bcn.Handler, error) {
 			return handlerFunc(func(ctx context.Context, command string, args []any) ([]any, error) {
 				switch command {
 				case "who":
@@ -217,8 +300,8 @@ func TestGoPluginAnswersAndReachesNode(t *testing.T) {
 
 func TestApplyRestartsChangedPlugins(t *testing.T) {
 	notices := make(chan []any, 4)
-	starter := &GoPlugin{Name: "starter", Kind: KindStarlink, Revision: "1",
-		New: func(ctx context.Context, instance Instance, peer Peer) (Handler, error) {
+	starter := &bcn.GoPlugin{Name: "starter", Kind: bcn.KindStarlink, Revision: "1",
+		New: func(ctx context.Context, instance bcn.Instance, peer bcn.Peer) (bcn.Handler, error) {
 			return handlerFunc(func(ctx context.Context, command string, args []any) ([]any, error) {
 				switch command {
 				case "start":
@@ -240,7 +323,7 @@ func TestApplyRestartsChangedPlugins(t *testing.T) {
 	}
 	echo, kept := started("a/echo", "echo"), started("a/kept", "kept")
 
-	if err := node.Apply(t.Context(), starter, luaPackage("echo", "2"), luaPackage("kept", "1")); err != nil {
+	if err := node.Apply(t.Context(), driverPluginFor(node), starter, luaPackage("echo", "2"), luaPackage("kept", "1")); err != nil {
 		t.Fatal(err)
 	}
 	notice := <-notices
@@ -252,7 +335,7 @@ func TestApplyRestartsChangedPlugins(t *testing.T) {
 		t.Fatalf("an unchanged plugin restarted: %v", err)
 	}
 
-	if err := node.Apply(t.Context(), starter); err != nil {
+	if err := node.Apply(t.Context(), driverPluginFor(node), starter); err != nil {
 		t.Fatal(err)
 	}
 	gone := map[any]any{}
@@ -299,8 +382,8 @@ end
 func TestApplyLetsQuitFinishBeforeTheSuccessorStarts(t *testing.T) {
 	notices := make(chan []any, 4)
 	closed := make(chan struct{})
-	starter := &GoPlugin{Name: "starter", Kind: KindStarlink, Revision: "1",
-		New: func(ctx context.Context, instance Instance, peer Peer) (Handler, error) {
+	starter := &bcn.GoPlugin{Name: "starter", Kind: bcn.KindStarlink, Revision: "1",
+		New: func(ctx context.Context, instance bcn.Instance, peer bcn.Peer) (bcn.Handler, error) {
 			return closer{handlerFunc(func(ctx context.Context, command string, args []any) ([]any, error) {
 				switch command {
 				case "start":
@@ -311,8 +394,8 @@ func TestApplyLetsQuitFinishBeforeTheSuccessorStarts(t *testing.T) {
 				return nil, nil
 			}), closed}, nil
 		}}
-	slow := func(revision string) *LuaPlugin {
-		return &LuaPlugin{Manifest: Manifest{Name: "slow", Version: "1.0.0", Kind: KindChannel, Main: "main.lua"},
+	slow := func(revision string) *bcn.LuaPlugin {
+		return &bcn.LuaPlugin{Manifest: bcn.Manifest{Name: "slow", Version: "1.0.0", Kind: bcn.KindChannel, Main: "main.lua"},
 			Files: fstest.MapFS{"main.lua": {Data: []byte(graceful)}}, Revision: revision}
 	}
 	node := pluginNode(t, starter, slow("1"))
@@ -333,7 +416,7 @@ func TestApplyLetsQuitFinishBeforeTheSuccessorStarts(t *testing.T) {
 		worked <- res
 	}()
 	time.Sleep(50 * time.Millisecond)
-	if err := node.Apply(t.Context(), starter, slow("2")); err != nil {
+	if err := node.Apply(t.Context(), driverPluginFor(node), starter, slow("2")); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -349,7 +432,7 @@ func TestApplyLetsQuitFinishBeforeTheSuccessorStarts(t *testing.T) {
 		t.Fatalf("notice = %v", notice)
 	}
 
-	if err := node.Apply(t.Context(), slow("2")); err != nil {
+	if err := node.Apply(t.Context(), driverPluginFor(node), slow("2")); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -370,7 +453,7 @@ func (c closer) Close() error {
 }
 
 func TestStartFailsWhenThePluginCannotComeUp(t *testing.T) {
-	broken := &LuaPlugin{Manifest: Manifest{Name: "broken", Version: "1.0.0", Kind: KindChannel, Main: "main.lua"},
+	broken := &bcn.LuaPlugin{Manifest: bcn.Manifest{Name: "broken", Version: "1.0.0", Kind: bcn.KindChannel, Main: "main.lua"},
 		Files: fstest.MapFS{"main.lua": {Data: []byte(`error("no token")`)}}, Revision: "1"}
 	node := pluginNode(t, broken)
 	res, err := nodeCall(t, node, ".plugins", "start", "a/broken", "broken", "agent-1", "/work")
@@ -380,19 +463,19 @@ func TestStartFailsWhenThePluginCannotComeUp(t *testing.T) {
 }
 
 type allowCalls struct {
-	*LuaPlugin
+	*bcn.LuaPlugin
 	allowed map[string]bool
 }
 
 type callGrant map[string]bool
 
-func (a allowCalls) Grant(Instance) (Grant, error) { return callGrant(a.allowed), nil }
+func (a allowCalls) Grant(bcn.Instance) (bcn.Grant, error) { return callGrant(a.allowed), nil }
 
-func (callGrant) Module(string) error { return nil }
-func (callGrant) Dial(Endpoint) error { return nil }
-func (callGrant) Exec(Command) error  { return nil }
-func (callGrant) Read(string) error   { return nil }
-func (callGrant) Env(string) error    { return nil }
+func (callGrant) Module(string) error     { return nil }
+func (callGrant) Dial(bcn.Endpoint) error { return nil }
+func (callGrant) Exec(bcn.Command) error  { return nil }
+func (callGrant) Read(string) error       { return nil }
+func (callGrant) Env(string) error        { return nil }
 func (g callGrant) Call(service, method string) error {
 	if g[service+"."+method] || g[service+".*"] {
 		return nil
@@ -439,8 +522,8 @@ bcn.start({
 })
 `
 	pkg := allowCalls{
-		LuaPlugin: &LuaPlugin{
-			Manifest: Manifest{Name: "restricted", Version: "1.0.0", Kind: KindChannel, Main: "main.lua"},
+		LuaPlugin: &bcn.LuaPlugin{
+			Manifest: bcn.Manifest{Name: "restricted", Version: "1.0.0", Kind: bcn.KindChannel, Main: "main.lua"},
 			Files:    fstest.MapFS{"main.lua": {Data: []byte(script)}},
 			Revision: "1",
 		},
@@ -480,8 +563,8 @@ bcn.start({
 
 func TestRepeatedApplyWhileRemovedInstanceIsQuitting(t *testing.T) {
 	notices := make(chan []any, 8)
-	starter := &GoPlugin{Name: "starter", Kind: KindStarlink, Revision: "1",
-		New: func(ctx context.Context, instance Instance, peer Peer) (Handler, error) {
+	starter := &bcn.GoPlugin{Name: "starter", Kind: bcn.KindStarlink, Revision: "1",
+		New: func(ctx context.Context, instance bcn.Instance, peer bcn.Peer) (bcn.Handler, error) {
 			return handlerFunc(func(ctx context.Context, command string, args []any) ([]any, error) {
 				switch command {
 				case "start":
@@ -492,8 +575,8 @@ func TestRepeatedApplyWhileRemovedInstanceIsQuitting(t *testing.T) {
 				return nil, nil
 			}), nil
 		}}
-	slow := func(revision string) *LuaPlugin {
-		return &LuaPlugin{Manifest: Manifest{Name: "slow", Version: "1.0.0", Kind: KindChannel, Main: "main.lua"},
+	slow := func(revision string) *bcn.LuaPlugin {
+		return &bcn.LuaPlugin{Manifest: bcn.Manifest{Name: "slow", Version: "1.0.0", Kind: bcn.KindChannel, Main: "main.lua"},
 			Files: fstest.MapFS{"main.lua": {Data: []byte(graceful)}}, Revision: revision}
 	}
 	node := pluginNode(t, starter, slow("1"))
@@ -519,10 +602,10 @@ func TestRepeatedApplyWhileRemovedInstanceIsQuitting(t *testing.T) {
 		worked1 <- res
 	}()
 	time.Sleep(50 * time.Millisecond)
-	if err := node.Apply(t.Context(), starter); err != nil {
+	if err := node.Apply(t.Context(), driverPluginFor(node), starter); err != nil {
 		t.Fatal(err)
 	}
-	if err := node.Apply(t.Context(), starter); err != nil {
+	if err := node.Apply(t.Context(), driverPluginFor(node), starter); err != nil {
 		t.Fatal(err)
 	}
 	if res := <-worked1; res[0] != "done" {
@@ -534,7 +617,7 @@ func TestRepeatedApplyWhileRemovedInstanceIsQuitting(t *testing.T) {
 	}
 
 	// Case 2: remove slow then re-add rev 2 while it is still quitting -> restarts rev 2 after exit.
-	if err := node.Apply(t.Context(), starter, slow("1")); err != nil {
+	if err := node.Apply(t.Context(), driverPluginFor(node), starter, slow("1")); err != nil {
 		t.Fatal(err)
 	}
 	old2 := startSlow("b/slow")
@@ -547,10 +630,10 @@ func TestRepeatedApplyWhileRemovedInstanceIsQuitting(t *testing.T) {
 		worked2 <- res
 	}()
 	time.Sleep(50 * time.Millisecond)
-	if err := node.Apply(t.Context(), starter); err != nil {
+	if err := node.Apply(t.Context(), driverPluginFor(node), starter); err != nil {
 		t.Fatal(err)
 	}
-	if err := node.Apply(t.Context(), starter, slow("2")); err != nil {
+	if err := node.Apply(t.Context(), driverPluginFor(node), starter, slow("2")); err != nil {
 		t.Fatal(err)
 	}
 	if res := <-worked2; res[0] != "done" {

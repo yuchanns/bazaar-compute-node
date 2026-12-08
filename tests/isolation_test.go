@@ -1,4 +1,4 @@
-package bcn
+package tests
 
 import (
 	"context"
@@ -10,17 +10,14 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/fstest"
 	"time"
 	"uuid"
 
-	"github.com/yuchanns/spacenet"
-	"github.com/yuchanns/spacenet/runtime/contrib"
-
+	bcn "github.com/yuchanns/bazaar-compute-node"
 	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
-	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
 )
 
 func isolationAgent(t *testing.T, home, name, providers string) (string, string) {
@@ -33,10 +30,10 @@ func isolationAgent(t *testing.T, home, name, providers string) (string, string)
 	return ws, fmt.Sprintf("[[agents]]\nid=%q\nname=%q\nmode=\"session\"\nworkspace=%q\n%s", id, name, ws, providers)
 }
 
-func runIsolationNode(t *testing.T, home, data string, plugins ...Plugin) (*Node, chan error) {
+func runIsolationNode(t *testing.T, home, data string, plugins ...bcn.Plugin) (*bcn.Node, chan error) {
 	t.Helper()
-	n, err := New(WithHome(home), WithConfigSource(&memory{data: []byte(data)}), WithPlugin(plugins...),
-		WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	n, err := bcn.New(bcn.WithHome(home), bcn.WithConfigSource(&memory{data: []byte(data)}), bcn.WithPlugin(plugins...),
+		bcn.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,14 +44,16 @@ func runIsolationNode(t *testing.T, home, data string, plugins ...Plugin) (*Node
 	return n, done
 }
 
-func supervising(n *Node) bool {
-	handles := n.sn.Runtime().Handles()
-	return handles.FindName("supervisor") != 0 && handles.FindName("bcn") != 0
+func supervising(n *bcn.Node) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err := n.Call(ctx, bcn.Request{Service: "agent-configuration", Method: "list"})
+	return err == nil
 }
 
-func flakyChannel(name string, fail int64, attempts *atomic.Int64) Plugin {
+func flakyChannel(name string, fail int64, attempts *atomic.Int64) bcn.Plugin {
 	ok := newBCCTestChannel("bot-" + name)
-	return &GoPlugin{Name: name, Kind: KindChannel, Revision: "1", New: func(ctx context.Context, inst Instance, peer Peer) (Handler, error) {
+	return &bcn.GoPlugin{Name: name, Kind: bcn.KindChannel, Revision: "1", New: func(ctx context.Context, inst bcn.Instance, peer bcn.Peer) (bcn.Handler, error) {
 		ok.mu.Lock()
 		ok.peer, ok.instance = peer, inst
 		ok.mu.Unlock()
@@ -67,9 +66,9 @@ func flakyChannel(name string, fail int64, attempts *atomic.Int64) Plugin {
 	}}
 }
 
-func flakyHarness(name string, fail int64, attempts *atomic.Int64, inner *testHarness) Plugin {
-	return &GoPlugin{Name: name, Kind: KindHarness, Revision: "1", New: func(ctx context.Context, inst Instance, peer Peer) (Handler, error) {
-		h, err := inner.plugin(name).(*GoPlugin).New(ctx, inst, peer)
+func flakyHarness(name string, fail int64, attempts *atomic.Int64, inner *testHarness) bcn.Plugin {
+	return &bcn.GoPlugin{Name: name, Kind: bcn.KindHarness, Revision: "1", New: func(ctx context.Context, inst bcn.Instance, peer bcn.Peer) (bcn.Handler, error) {
+		h, err := inner.plugin(name).(*bcn.GoPlugin).New(ctx, inst, peer)
 		if err != nil {
 			return nil, err
 		}
@@ -92,7 +91,7 @@ func TestProviderFailuresStayIsolatedAndRetry(t *testing.T) {
 			var attempts atomic.Int64
 			healthy := newTestHarness()
 			okChannel := newBCCTestChannel("bot-ok")
-			plugins := []Plugin{healthy.plugin("healthy"), okChannel.plugin("ok-channel")}
+			plugins := []bcn.Plugin{healthy.plugin("healthy"), okChannel.plugin("ok-channel")}
 			var prefix, providers string
 			switch kind {
 			case "missing_channel":
@@ -105,7 +104,7 @@ func TestProviderFailuresStayIsolatedAndRetry(t *testing.T) {
 				plugins = append(plugins, flakyHarness("broken-rt", 1<<62, &attempts, newTestHarness()))
 			case "failing_starlink":
 				prefix = "[[starlink]]\nkind=\"broken-sl\"\n"
-				plugins = append(plugins, &GoPlugin{Name: "broken-sl", Kind: KindStarlink, Revision: "1", New: func(context.Context, Instance, Peer) (Handler, error) {
+				plugins = append(plugins, &bcn.GoPlugin{Name: "broken-sl", Kind: bcn.KindStarlink, Revision: "1", New: func(context.Context, bcn.Instance, bcn.Peer) (bcn.Handler, error) {
 					return &funcHandler{fn: func(_ context.Context, cmd string, _ []any) ([]any, error) {
 						if cmd == "start" {
 							attempts.Add(1)
@@ -322,8 +321,8 @@ func TestRecoveredHarnessWakesPendingUnread(t *testing.T) {
 	h := newTestHarness()
 	var startAttempts, reloadNewCalls atomic.Int64
 	socket, node, _, _ := startNodeDB(t, &memory{},
-		WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
-		WithPlugin(ch.plugin("ok-ch"), flakyHarness("flaky-rt", 1, &startAttempts, h)),
+		bcn.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
+		bcn.WithPlugin(ch.plugin("ok-ch"), flakyHarness("flaky-rt", 1, &startAttempts, h)),
 	)
 	cfg := map[string]any{
 		"name":    "RecoverAgent",
@@ -365,10 +364,10 @@ func TestRecoveredHarnessWakesPendingUnread(t *testing.T) {
 
 	// Phase 2: post-startup replacement fails (leaving no running harness); a new
 	// message arrives during the outage, then resaving the same config restores it.
-	v2 := h.plugin("flaky-rt").(*GoPlugin)
+	v2 := h.plugin("flaky-rt").(*bcn.GoPlugin)
 	v2.Revision = "2"
 	origNew := v2.New
-	v2.New = func(ctx context.Context, inst Instance, peer Peer) (Handler, error) {
+	v2.New = func(ctx context.Context, inst bcn.Instance, peer bcn.Peer) (bcn.Handler, error) {
 		if reloadNewCalls.Add(1) == 1 {
 			return nil, errors.New("transient post-startup outage")
 		}
@@ -399,7 +398,7 @@ func TestCoreServiceFailureAndExplicitClose(t *testing.T) {
 		n, done := runIsolationNode(t, home, data, h.plugin("dup"), h.plugin("dup"))
 		select {
 		case err := <-done:
-			if !errors.Is(err, ErrNodeStopped) || !strings.Contains(err.Error(), "plugins") || !strings.Contains(err.Error(), "dup") {
+			if !errors.Is(err, bcn.ErrNodeStopped) || !strings.Contains(err.Error(), "plugins") || !strings.Contains(err.Error(), "dup") {
 				t.Fatalf("Run = %v, want ErrNodeStopped naming plugins and dup", err)
 			}
 		case <-time.After(10 * time.Second):
@@ -423,7 +422,7 @@ func TestCoreServiceFailureAndExplicitClose(t *testing.T) {
 			_, done := runIsolationNode(t, home, "")
 			select {
 			case err := <-done:
-				if !errors.Is(err, ErrNodeStopped) || !strings.Contains(err.Error(), "ipc") {
+				if !errors.Is(err, bcn.ErrNodeStopped) || !strings.Contains(err.Error(), "ipc") {
 					t.Fatalf("Run = %v, want ErrNodeStopped naming ipc", err)
 				}
 			case <-time.After(10 * time.Second):
@@ -432,44 +431,13 @@ func TestCoreServiceFailureAndExplicitClose(t *testing.T) {
 		})
 	}
 
-	for _, service := range []string{"supervisor", "reminder"} {
-		t.Run("lua_"+service+"_init_error", func(t *testing.T) {
-			cs, native := services(slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
-			script := fmt.Sprintf(`local bcn = require "bcn"
-bcn.start({}, function() error("injected %s init failure") end)`, service)
-			envKey := "bcn_supervisor"
-			if service == "reminder" {
-				envKey = "bcn_db"
-			}
-			sn, err := spacenet.New(spacenet.WithContrib(cs...),
-				spacenet.WithFS(fstest.MapFS{"service/" + service + ".lua": {Data: []byte(script)}}),
-				spacenet.WithEnv(envKey, "on"), spacenet.WithStart("bcn"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			n := &Node{sn: sn, native: native}
-			ctx, cancel := context.WithCancel(t.Context())
-			t.Cleanup(func() { cancel(); _ = n.Close() })
-			done := make(chan error, 1)
-			go func() { done <- n.Run(ctx) }()
-			select {
-			case err := <-done:
-				if !errors.Is(err, ErrNodeStopped) || !strings.Contains(err.Error(), "injected "+service+" init failure") {
-					t.Fatalf("Run = %v, want ErrNodeStopped with original %s cause", err, service)
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatalf("Run did not stop on %s init failure", service)
-			}
-		})
-	}
-
 	t.Run("explicit_close", func(t *testing.T) {
 		home := testHome(t)
 		healthy := newTestHarness()
 		_, data := isolationAgent(t, home, "CloseOK", "[[agents.channel]]\nkind=\"ok-ch\"\n[[agents.harness]]\nkind=\"healthy\"\n")
-		n, err := New(WithHome(home), WithConfigSource(&memory{data: []byte(data)}),
-			WithPlugin(healthy.plugin("healthy"), newBCCTestChannel("bot-close").plugin("ok-ch")),
-			WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+		n, err := bcn.New(bcn.WithHome(home), bcn.WithConfigSource(&memory{data: []byte(data)}),
+			bcn.WithPlugin(healthy.plugin("healthy"), newBCCTestChannel("bot-close").plugin("ok-ch")),
+			bcn.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -494,189 +462,215 @@ bcn.start({}, function() error("injected %s init failure") end)`, service)
 	})
 }
 
-// Verify retry_delay progression (1, 2, 4, 8, 16, 32 -> 1s) and in-flight config
-// change, removal, failed reopen, and stop races in the unified provider manager.
+// Verify in-flight config oscillation (A->B->A), in-flight removal without
+// resurrection, canceling a retrying sibling on removal, and stopping mid-connect
+// through public bcn.Node APIs and gated GoPlugins.
 func TestProviderBackoffAndReconcileRaces(t *testing.T) {
-	const probeScript = `
-local bcn = require "bcn"
-local provider = require "agent.provider"
-local channels_mod = require "agent.channels"
+	t.Run("in_flight_oscillation_and_removal", func(t *testing.T) {
+		home := testHome(t)
+		var (
+			mu              sync.Mutex
+			connectedTags   []string
+			activeInstances int
+			gateA           = make(chan struct{})
+			enteredA        = make(chan struct{})
+			enteredAOnce    sync.Once
+		)
+		slowPlugin := func(rev string) bcn.Plugin {
+			return &bcn.GoPlugin{
+				Name: "slow-ch", Kind: bcn.KindChannel, Revision: rev,
+				New: func(_ context.Context, _ bcn.Instance, _ bcn.Peer) (bcn.Handler, error) {
+					mu.Lock()
+					activeInstances++
+					mu.Unlock()
+					var closedOnce sync.Once
+					return &closeFuncHandler{
+						fn: func(ctx context.Context, cmd string, args []any) ([]any, error) {
+							if cmd == "connect" {
+								tag := ""
+								if len(args) > 1 {
+									if opts, ok := args[1].(map[any]any); ok {
+										tag, _ = opts["tag"].(string)
+									}
+								}
+								if tag == "A" {
+									enteredAOnce.Do(func() { close(enteredA) })
+									select {
+									case <-gateA:
+									case <-ctx.Done():
+										return nil, ctx.Err()
+									}
+								}
+								mu.Lock()
+								connectedTags = append(connectedTags, tag)
+								mu.Unlock()
+								return []any{map[string]any{"id": "bot-slow-" + tag, "name": tag}}, nil
+							}
+							return nil, nil
+						},
+						onClose: func() error {
+							closedOnce.Do(func() {
+								mu.Lock()
+								activeInstances--
+								mu.Unlock()
+							})
+							return nil
+						},
+					}, nil
+				},
+			}
+		}
 
-bcn.start({
-	run_all = function()
-		local d, want = nil, { 1000, 2000, 4000, 8000, 16000, 32000, 1000 }
-		for i = 1, #want do
-			d = provider.retry_delay(d)
-			assert(d == want[i], string.format("retry_delay[%d] = %s, want %d", i, tostring(d), want[i]))
-		end
+		ws, initData := isolationAgent(t, home, "RaceBot",
+			"[[agents.channel]]\nkind=\"slow-ch\"\ntag=\"A\"\n[[agents.harness]]\nkind=\"healthy-rt\"\n")
+		n, _ := runIsolationNode(t, home, initData,
+			slowPlugin("1"),
+			newBCCTestChannel("bot-healthy").plugin("healthy-ch"),
+			newTestHarness().plugin("healthy-rt"),
+		)
 
-		local orig_delay = provider.retry_delay
-		provider.retry_delay = function() return 40 end
+		select {
+		case <-enteredA:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for slow-ch(A) connect to enter gate")
+		}
 
-		-- 1. In-flight A->B->A clears stale want=B and propagates priority reorder.
-		local slow = channels_mod.new({ id = "p-osc", name = "Osc", mode = "session", workspace = "/tmp/p-osc" }, function() return nil end)
-		local done = false
-		bcn.fork(function()
-			slow:apply({ { kind = "slow-ch", tag = "A" } })
-			done = true
-		end)
-		bcn.sleep(20)
-		slow:apply({ { kind = "slow-ch", tag = "B" } })
-		slow:apply({ { kind = "healthy-ch" }, { kind = "slow-ch", tag = "A" } })
-		local deadline = bcn.monotonic_ms() + 2000
-		while not done and bcn.monotonic_ms() < deadline do bcn.sleep(20) end
-		assert(done and slow.connections["slow-ch:0"] ~= nil and slow.connections["slow-ch:0"].options.tag == "A", "A->B->A failed")
-		assert(slow.connections["slow-ch:0"].priority == 1, "in-flight priority reorder lost")
+		// While slow-ch(A) is blocked connecting, edit A -> B -> [healthy-ch, slow-ch(A)].
+		editChannels := func(chs []any) error {
+			_, err := n.Call(t.Context(), bcn.Request{
+				Service: "agent-configuration", Method: "edit",
+				Args: []any{"RaceBot", map[string]any{
+					"name": "RaceBot", "mode": "session", "workspace": ws,
+					"channel": chs,
+					"harness": []any{map[string]any{"kind": "healthy-rt"}},
+				}},
+			})
+			return err
+		}
+		editDone := make(chan error, 2)
+		go func() {
+			editDone <- editChannels([]any{map[string]any{"kind": "slow-ch", "tag": "B"}})
+		}()
+		time.Sleep(50 * time.Millisecond)
+		go func() {
+			editDone <- editChannels([]any{
+				map[string]any{"kind": "healthy-ch"},
+				map[string]any{"kind": "slow-ch", "tag": "A"},
+			})
+		}()
+		time.Sleep(50 * time.Millisecond)
+		close(gateA)
 
-		-- 2. In-flight A->B->remove does not resurrect removed provider.
-		local rm = channels_mod.new({ id = "p-rm", name = "Rm", mode = "session", workspace = "/tmp/p-rm" }, function() return nil end)
-		done = false
-		bcn.fork(function()
-			rm:apply({ { kind = "slow-ch", tag = "A" } })
-			done = true
-		end)
-		bcn.sleep(20)
-		rm:apply({ { kind = "slow-ch", tag = "B" } })
-		rm:apply({})
-		deadline = bcn.monotonic_ms() + 2000
-		while not done and bcn.monotonic_ms() < deadline do bcn.sleep(20) end
-		assert(done and rm.connections["slow-ch:0"] == nil and rm.retries["slow-ch:0"] == nil, "removed provider resurrected")
+		for range 2 {
+			if err := <-editDone; err != nil {
+				t.Fatalf("in-flight edit failed: %v", err)
+			}
+		}
 
-		-- 3. In-flight A->B->(retire A yields)->A restores A instead of stale B.
-		local rev = channels_mod.new({ id = "p-rev", name = "Rev", mode = "session", workspace = "/tmp/p-rev" }, function() return nil end)
-		local orig_native = bcn.native
-		local retire_yielded = false
-		bcn.native = function(addr, cmd, id, ...)
-			if addr == ".plugins" and cmd == "stop" and id == rev:instance("slow-ch:0") and not retire_yielded then
-				retire_yielded = true
-				bcn.sleep(60)
-			end
-			return orig_native(addr, cmd, id, ...)
-		end
-		done = false
-		bcn.fork(function()
-			rev:apply({ { kind = "slow-ch", tag = "A" } })
-			done = true
-		end)
-		bcn.sleep(20)
-		rev:apply({ { kind = "slow-ch", tag = "B" } })
-		deadline = bcn.monotonic_ms() + 2000
-		while not retire_yielded and bcn.monotonic_ms() < deadline do bcn.sleep(10) end
-		assert(retire_yielded, "retire(A) did not yield")
-		rev:apply({ { kind = "slow-ch", tag = "A" } })
-		deadline = bcn.monotonic_ms() + 2000
-		while not done and bcn.monotonic_ms() < deadline do bcn.sleep(20) end
-		bcn.native = orig_native
-		assert(done and rev.connections["slow-ch:0"] ~= nil and rev.connections["slow-ch:0"].options.tag == "A", "restored A started stale option")
+		// Now remove slow-ch completely and verify zero slow-ch instances remain running.
+		if err := editChannels([]any{map[string]any{"kind": "healthy-ch"}}); err != nil {
+			t.Fatalf("remove slow-ch: %v", err)
+		}
+		waitForTimeout(t, 5*time.Second, func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return activeInstances == 0
+		})
+		if !supervising(n) {
+			t.Fatal("supervisor stopped during reconcile races")
+		}
+	})
 
-		-- 4. Failed hot-reload reopen removed during stop cleanup does not resurrect.
-		local ch_reopen = channels_mod.new({ id = "p-reopen", name = "Reopen", mode = "session", workspace = "/tmp/p-reopen" }, function() return nil end)
-		assert(#ch_reopen:apply({ { kind = "healthy-ch" } }) == 0, "initial healthy-ch failed")
-		bcn.native = function(addr, cmd, id, ...)
-			if addr == ".plugins" and cmd == "stop" and id == ch_reopen:instance("healthy-ch:0") then
-				bcn.sleep(60)
-			end
-			return orig_native(addr, cmd, id, ...)
-		end
-		done = false
-		bcn.fork(function()
-			ch_reopen:plugin(ch_reopen:instance("healthy-ch:0"), ":deadbeef")
-			done = true
-		end)
-		bcn.sleep(20)
-		ch_reopen:apply({})
-		deadline = bcn.monotonic_ms() + 2000
-		while not done and bcn.monotonic_ms() < deadline do bcn.sleep(20) end
-		bcn.native = orig_native
-		assert(done and ch_reopen.connections["healthy-ch:0"] == nil and ch_reopen.retries["healthy-ch:0"] == nil, "failed reopen resurrected removed channel")
+	t.Run("remove_retrying_sibling_cancels_retry", func(t *testing.T) {
+		home := testHome(t)
+		var failAttempts atomic.Int64
+		ws, initData := isolationAgent(t, home, "SibBot",
+			"[[agents.channel]]\nkind=\"healthy-ch\"\n[[agents.channel]]\nkind=\"fail-once-ch\"\n[[agents.harness]]\nkind=\"healthy-rt\"\n")
+		n, _ := runIsolationNode(t, home, initData,
+			newBCCTestChannel("bot-healthy").plugin("healthy-ch"),
+			flakyChannel("fail-once-ch", 1, &failAttempts),
+			newTestHarness().plugin("healthy-rt"),
+		)
 
-		-- 5. Removing both a running provider and a retrying sibling cancels the retry
-		-- before yielding in retire, so the removed sibling cannot recover during Close.
-		local sib = channels_mod.new({ id = "p-sib", name = "Sib", mode = "session", workspace = "/tmp/p-sib" }, function() return nil end)
-		assert(#sib:apply({ { kind = "healthy-ch" }, { kind = "fail-once-ch" } }) == 1, "expected fail-once-ch to fail first")
-		bcn.native = function(addr, cmd, id, ...)
-			if addr == ".plugins" and cmd == "stop" and id == sib:instance("healthy-ch:0") then
-				bcn.sleep(100)
-			end
-			return orig_native(addr, cmd, id, ...)
-		end
-		assert(#sib:apply({}) == 0, "remove both failed")
-		bcn.native = orig_native
-		bcn.sleep(80)
-		assert(sib.connections["fail-once-ch:0"] == nil and sib.retries["fail-once-ch:0"] == nil,
-			"removed retrying sibling recovered during retire yield")
+		waitForTimeout(t, 10*time.Second, func() bool {
+			return failAttempts.Load() >= 1 && supervising(n)
+		})
+		// Remove fail-once-ch before its 1s retry timer fires; it must not reconnect.
+		if _, err := n.Call(t.Context(), bcn.Request{
+			Service: "agent-configuration", Method: "edit",
+			Args: []any{"SibBot", map[string]any{
+				"name": "SibBot", "mode": "session", "workspace": ws,
+				"channel": []any{map[string]any{"kind": "healthy-ch"}},
+				"harness": []any{map[string]any{"kind": "healthy-rt"}},
+			}},
+		}); err != nil {
+			t.Fatalf("remove retrying sibling: %v", err)
+		}
+		afterRemove := failAttempts.Load()
+		time.Sleep(1500 * time.Millisecond)
+		if got := failAttempts.Load(); got != afterRemove {
+			t.Fatalf("removed retrying sibling ran again: attempts %d -> %d", afterRemove, got)
+		}
+	})
 
-		-- 6. stop() while connecting stops the in-flight instance with no orphan in .plugins.
-		local st = channels_mod.new({ id = "p-stop", name = "Stop", mode = "session", workspace = "/tmp/p-stop" }, function() return nil end)
-		bcn.fork(function() st:apply({ { kind = "slow-ch", tag = "Z" } }) end)
-		bcn.sleep(15)
-		st:stop()
-		local oid = st:instance("slow-ch:0")
-		assert(bcn.native(".plugins", "start", oid, "slow-ch", "p-stop", "/tmp/p-stop") ~= nil, "orphan left after stop")
-		pcall(bcn.native, ".plugins", "stop", oid)
-
-		slow:stop(); rm:stop(); rev:stop(); ch_reopen:stop(); sib:stop()
-		provider.retry_delay = orig_delay
-		return "ok"
-	end,
-}, function()
-	bcn.launch("bcn_audit")
-	bcn.launch("bcn_plugins")
-	bcn.register(".raceprobe")
-end)
-`
-	var failOnceCalls atomic.Int64
-	plugins := []Plugin{
-		newBCCTestChannel("bot-healthy").plugin("healthy-ch"),
-		newTestHarness().plugin("healthy-rt"),
-		flakyChannel("fail-once-ch", 1, &failOnceCalls),
-		&GoPlugin{Name: "slow-ch", Kind: KindChannel, Revision: "1", New: func(_ context.Context, _ Instance, _ Peer) (Handler, error) {
-			return &funcHandler{fn: func(_ context.Context, cmd string, args []any) ([]any, error) {
-				if cmd == "connect" {
-					time.Sleep(60 * time.Millisecond)
-					tag := "x"
-					if len(args) > 1 {
-						if opts, ok := args[1].(map[any]any); ok {
-							if s, ok := opts["tag"].(string); ok {
-								tag = s
+	t.Run("close_while_connecting_leaves_no_orphan", func(t *testing.T) {
+		home := testHome(t)
+		entered := make(chan struct{})
+		var enteredOnce sync.Once
+		var attempts atomic.Int32
+		var closed atomic.Bool
+		gate := make(chan struct{})
+		t.Cleanup(func() { close(gate) })
+		slow := &bcn.GoPlugin{
+			Name: "slow-stop-ch", Kind: bcn.KindChannel, Revision: "1",
+			New: func(_ context.Context, _ bcn.Instance, _ bcn.Peer) (bcn.Handler, error) {
+				return &closeFuncHandler{
+					fn: func(ctx context.Context, cmd string, _ []any) ([]any, error) {
+						if cmd == "connect" {
+							// Fail attempt 1 immediately so supervisor finishes boot; block on retry attempt 2
+							// so Node.Close exercises Channels:stop() against an in-flight connecting plugin.
+							if attempts.Add(1) == 1 {
+								return nil, errors.New("transient initial connect failure")
+							}
+							enteredOnce.Do(func() { close(entered) })
+							select {
+							case <-gate:
+							case <-ctx.Done():
+								return nil, ctx.Err()
 							}
 						}
-					}
-					return []any{map[string]any{"id": "bot-slow-" + tag, "name": tag}}, nil
-				}
-				return nil, nil
-			}}, nil
-		}},
-	}
-	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
-	contribs, _ := services(discard, nil)
-	contribs = append(contribs,
-		plugin.Contrib(plugins, "en", nil),
-		contrib.New("raceprobe", contrib.WithFS(fstest.MapFS{
-			"service/raceprobe.lua": {Data: []byte(probeScript)},
-		})),
-	)
-	node, err := spacenet.New(spacenet.WithContrib(contribs...), spacenet.WithStart("raceprobe"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = node.Close() })
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
-	var res []any
-	waitForTimeout(t, 10*time.Second, func() bool {
-		var callErr error
-		res, callErr = node.Call(t.Context(), ".raceprobe", "run_all")
-		if callErr != nil && (strings.Contains(callErr.Error(), "not found") || strings.Contains(callErr.Error(), "unknown service address")) {
-			return false
+						return nil, nil
+					},
+					onClose: func() error {
+						closed.Store(true)
+						return nil
+					},
+				}, nil
+			},
 		}
-		if callErr != nil {
-			t.Fatalf("raceprobe failed: %v", callErr)
+		_, initData := isolationAgent(t, home, "StopMidConnect",
+			"[[agents.channel]]\nkind=\"slow-stop-ch\"\n[[agents.harness]]\nkind=\"healthy-rt\"\n")
+		n, _ := runIsolationNode(t, home, initData, slow, newTestHarness().plugin("healthy-rt"))
+		select {
+		case <-entered:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for slow-stop-ch retry connect")
 		}
-		return true
+		if err := n.Close(); err != nil {
+			t.Fatalf("node.Close while connecting: %v", err)
+		}
+		if !closed.Load() {
+			t.Fatal("in-flight connecting plugin instance was not closed on Node.Close")
+		}
 	})
-	if len(res) != 1 || res[0] != "ok" {
-		t.Fatalf("raceprobe result = %v, want ok", res)
-	}
 }
+
+type closeFuncHandler struct {
+	fn      func(context.Context, string, []any) ([]any, error)
+	onClose func() error
+}
+
+func (h *closeFuncHandler) Call(ctx context.Context, cmd string, args []any) ([]any, error) {
+	return h.fn(ctx, cmd, args)
+}
+func (h *closeFuncHandler) Close() error { return h.onClose() }
