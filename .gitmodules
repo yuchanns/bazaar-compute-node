@@ -1,0 +1,3 @@
+[submodule "plans"]
+	path = plans
+	url = https://github.com/yuchanns/bazaar-contrib-docs.git
