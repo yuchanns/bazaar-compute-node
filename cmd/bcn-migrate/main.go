@@ -13,9 +13,14 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/yuchanns/bazaar-compute-node/cmd/internal/configwrite"
+	cmdver "github.com/yuchanns/bazaar-compute-node/cmd/internal/version"
 )
 
-var version = "dev"
+var version = ""
+
+func init() {
+	version = cmdver.Resolve(version)
+}
 
 func main() {
 	if err := command().ExecuteContext(context.Background()); err != nil {

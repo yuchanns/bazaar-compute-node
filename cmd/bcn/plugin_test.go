@@ -4,11 +4,24 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/spf13/cobra"
+
+	bcn "github.com/yuchanns/bazaar-compute-node"
+	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/plugins"
+	cmdver "github.com/yuchanns/bazaar-compute-node/cmd/internal/version"
 )
 
 func pluginZip(t *testing.T, dir, version, exec string) string {
@@ -203,5 +216,297 @@ description = "Bot token EN"
 	}
 	if _, err := n.remote(t.Context(), "plugins", "providers", "en", "extra"); err == nil {
 		t.Fatal("plugins.providers accepted extra arg")
+	}
+}
+
+func makeZipBytes(t *testing.T, files map[string]string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	w := zip.NewWriter(&buf)
+	for f, body := range files {
+		entry, err := w.Create(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := entry.Write([]byte(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func seedInstalledPlugin(t *testing.T, store plugins.Store, r plugins.Receipt, files map[string]string) {
+	t.Helper()
+	data := makeZipBytes(t, files)
+	sum := sha256.Sum256(data)
+	r.SHA256 = hex.EncodeToString(sum[:])
+	dir := filepath.Join(store.Dir, r.Name)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, r.SHA256+".zip"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "receipt.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCLIVersionIsNeverBareDev(t *testing.T) {
+	if version == "" || version == "dev" {
+		t.Fatalf("CLI version = %q, must not be empty or bare dev", version)
+	}
+	if got := cmdver.Resolve("v0.5.0-alpha.9"); got != "0.5.0-alpha.9" {
+		t.Fatalf("cmdver.Resolve(v0.5.0-alpha.9) = %q", got)
+	}
+	if got := cmdver.Resolve(""); got == "" || got == "dev" {
+		t.Fatalf("cmdver.Resolve(\"\") = %q", got)
+	}
+}
+
+func TestPluginCLICompatibilityInstallListShowInspectAndRuntimeIsolation(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	t.Setenv("LANG", "en_US.UTF-8")
+	t.Setenv("LC_ALL", "en_US.UTF-8")
+	home, err := os.MkdirTemp("", "bcn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(home) })
+	n := &node{home: home}
+	dir := t.TempDir()
+
+	// 1. Install rejects incompatible plugin before permission prompts (even without --approve).
+	incompatZip := filepath.Join(dir, "future-harness.zip")
+	incompatFiles := map[string]string{
+		"plugin.toml": `
+name = "future-harness"
+version = "2.0.0"
+kind = "harness"
+api_version = 1
+min_bcn_version = "99.0.0"
+description = "Future harness"
+future_field = "ignored-in-phase-1"
+main = "main.lua"
+[permissions]
+exec = ["future"]
+`,
+		"main.lua": "local bcn = require 'bcn'\nbcn.start({})\n",
+	}
+	if err := os.WriteFile(incompatZip, makeZipBytes(t, incompatFiles), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := bcnCommand(t, n, "plugin", "install", incompatZip); !errors.Is(err, bcn.ErrIncompatible) || strings.Contains(out, "It asks to") {
+		t.Fatalf("install incompatible = out:%q err:%v, want ErrIncompatible without permission prompt", out, err)
+	}
+
+	// 2. Install rejects package with Lua syntax error before permission prompts.
+	badLuaZip := filepath.Join(dir, "bad-lua.zip")
+	if err := os.WriteFile(badLuaZip, makeZipBytes(t, map[string]string{
+		"plugin.toml": "name = \"badlua\"\nversion = \"1.0.0\"\nkind = \"channel\"\nmain = \"main.lua\"\n",
+		"main.lua":    "function broken( end",
+	}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bcnCommand(t, n, "plugin", "install", badLuaZip, "--approve"); err == nil {
+		t.Fatal("install accepted plugin with Lua syntax error")
+	}
+
+	// 3. Install a compatible channel plugin and seed an already-installed incompatible harness.
+	goodZip := filepath.Join(dir, "good-chan.zip")
+	if err := os.WriteFile(goodZip, makeZipBytes(t, map[string]string{
+		"plugin.toml": `
+name = "good-chan"
+version = "1.0.0"
+kind = "channel"
+api_version = 1
+min_bcn_version = "0.5.0-alpha.9"
+description = "Good channel"
+main = "main.lua"
+`,
+		"main.lua": "local bcn = require 'bcn'\nbcn.start({})\n",
+	}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bcnCommand(t, n, "plugin", "install", goodZip, "--approve"); err != nil {
+		t.Fatalf("install good-chan: %v", err)
+	}
+	seedInstalledPlugin(t, n.plugins(), plugins.Receipt{
+		Name:    "future-harness",
+		Version: "2.0.0",
+		Kind:    bcn.KindHarness,
+		Source:  "github.com/o/future-harness",
+	}, incompatFiles)
+
+	// 4. `bcn plugin list` shows incompatible reason in State column.
+	listOut, err := bcnCommand(t, n, "plugin", "list")
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if !strings.Contains(listOut, "incompatible: requires BCN >= 99.0.0") || !strings.Contains(listOut, "good-chan") {
+		t.Fatalf("list output = %q", listOut)
+	}
+
+	// 5. `bcn plugin show` displays API version, Min BCN version, and Compatibility for both.
+	showGood, err := bcnCommand(t, n, "plugin", "show", "good-chan")
+	if err != nil {
+		t.Fatalf("show good-chan: %v", err)
+	}
+	if !strings.Contains(showGood, "API version: 1") || !strings.Contains(showGood, "Min BCN version: 0.5.0-alpha.9") || !strings.Contains(showGood, "Compatibility: compatible") {
+		t.Fatalf("show good-chan = %q", showGood)
+	}
+	showBad, err := bcnCommand(t, n, "plugin", "show", "future-harness")
+	if err != nil {
+		t.Fatalf("show future-harness: %v", err)
+	}
+	if !strings.Contains(showBad, "API version: 1") || !strings.Contains(showBad, "Min BCN version: 99.0.0") || !strings.Contains(showBad, "Compatibility: incompatible (requires BCN >= 99.0.0") {
+		t.Fatalf("show future-harness = %q", showBad)
+	}
+
+	// 6. `bcn run` boots cleanly with the incompatible plugin isolated, serves `plugins.inspect`,
+	// omits it from `plugins.providers`, and reports structured incompatibility in `agent-configuration.inspect`.
+	ctx, cancel := context.WithCancel(t.Context())
+	stopped := make(chan error, 1)
+	go func() { stopped <- run(ctx, n) }()
+	t.Cleanup(func() { cancel(); <-stopped })
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := n.remote(t.Context(), "agent-configuration", "list"); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("node did not come up with incompatible installed plugin")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	rawProv, err := n.remote(t.Context(), "plugins", "providers")
+	if err != nil {
+		t.Fatalf("plugins.providers: %v", err)
+	}
+	provMap := rawProv.(map[string]any)
+	if len(provMap["channel"].([]any)) != 1 || len(provMap["harness"].([]any)) != 0 {
+		t.Fatalf("providers = %#v, want only compatible channel", provMap)
+	}
+
+	rawInsp, err := n.remote(t.Context(), "plugins", "inspect")
+	if err != nil {
+		t.Fatalf("plugins.inspect: %v", err)
+	}
+	inspMap := rawInsp.(map[string]any)
+	if inspMap["host_version"] != bcn.Version {
+		t.Fatalf("inspect host_version = %#v, want %q", inspMap["host_version"], bcn.Version)
+	}
+	inspPlugins := inspMap["plugins"].([]any)
+	if len(inspPlugins) != 2 {
+		t.Fatalf("inspect plugins = %#v, want 2", inspPlugins)
+	}
+	byName := map[string]map[string]any{}
+	for _, entry := range inspPlugins {
+		em := entry.(map[string]any)
+		byName[em["name"].(string)] = em
+	}
+	badCompat := byName["future-harness"]["compatibility"].(map[string]any)
+	if badCompat["compatible"] != false || badCompat["code"] != string(bcn.PluginCompatibilityBCNVersion) || badCompat["required_version"] != "99.0.0" {
+		t.Fatalf("plugins.inspect future-harness compat = %#v", badCompat)
+	}
+
+	rawHarnessInsp, err := n.remote(t.Context(), "agent-configuration", "inspect", "future-harness")
+	if err != nil {
+		t.Fatalf("agent-configuration.inspect(future-harness): %v", err)
+	}
+	hInsp := rawHarnessInsp.(map[string]any)
+	if hInsp["available"] != false || hInsp["compatible"] != false || hInsp["version"] != "2.0.0" {
+		t.Fatalf("agent-configuration.inspect = %#v", hInsp)
+	}
+	if errStr, _ := hInsp["error"].(string); !strings.Contains(errStr, "99.0.0") {
+		t.Fatalf("agent-configuration.inspect error = %q", errStr)
+	}
+}
+
+func TestPluginUpdateSkipsIncompatibleAndUpdatesOthers(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	home := t.TempDir()
+	n := &node{home: home}
+
+	alphaV1 := map[string]string{
+		"plugin.toml": "name = \"alpha\"\nversion = \"1.0.0\"\nkind = \"channel\"\nmain = \"main.lua\"\n",
+		"main.lua":    "return true",
+	}
+	alphaV2Incompat := makeZipBytes(t, map[string]string{
+		"plugin.toml": "name = \"alpha\"\nversion = \"2.0.0\"\nkind = \"channel\"\napi_version = 1\nmin_bcn_version = \"99.0.0\"\nmain = \"main.lua\"\n",
+		"main.lua":    "return true",
+	})
+	betaV1 := map[string]string{
+		"plugin.toml": "name = \"beta\"\nversion = \"1.0.0\"\nkind = \"channel\"\nmain = \"main.lua\"\n",
+		"main.lua":    "return true",
+	}
+	betaV2Compat := makeZipBytes(t, map[string]string{
+		"plugin.toml": "name = \"beta\"\nversion = \"1.1.0\"\nkind = \"channel\"\napi_version = 1\nmin_bcn_version = \"0.5.0-alpha.9\"\nmain = \"main.lua\"\n",
+		"main.lua":    "return true",
+	})
+
+	seedInstalledPlugin(t, n.plugins(), plugins.Receipt{
+		Name: "alpha", Version: "1.0.0", Kind: bcn.KindChannel, Source: "github.com/o/plugin-alpha",
+	}, alphaV1)
+	seedInstalledPlugin(t, n.plugins(), plugins.Receipt{
+		Name: "beta", Version: "1.0.0", Kind: bcn.KindChannel, Source: "github.com/o/plugin-beta",
+	}, betaV1)
+
+	digestOf := func(b []byte) string {
+		s := sha256.Sum256(b)
+		return "sha256:" + hex.EncodeToString(s[:])
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/o/plugin-alpha/releases":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `[{"tag_name":"v2.0.0","draft":false,"prerelease":false,"assets":[{"id":1,"name":"plugin.zip","digest":%q}]}]`, digestOf(alphaV2Incompat))
+		case "/repos/o/plugin-alpha/releases/assets/1":
+			_, _ = w.Write(alphaV2Incompat)
+		case "/repos/o/plugin-beta/releases":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `[{"tag_name":"v1.1.0","draft":false,"prerelease":false,"assets":[{"id":2,"name":"plugin.zip","digest":%q}]}]`, digestOf(betaV2Compat))
+		case "/repos/o/plugin-beta/releases/assets/2":
+			_, _ = w.Write(betaV2Compat)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	var stderr bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetContext(t.Context())
+	cmd.SetErr(&stderr)
+	cmd.SetOut(&stderr)
+	gh := plugins.GitHub{API: srv.URL, Client: srv.Client()}
+	install := func(_ *cobra.Command, pkg *plugins.Package, source string) error {
+		_, err := n.plugins().Install(pkg, source, true)
+		return err
+	}
+	if err := updatePlugins(cmd, n, gh, nil, false, install); err != nil {
+		t.Fatalf("updatePlugins: %v", err)
+	}
+	if !strings.Contains(stderr.String(), "Skipped alpha 2.0.0") || !strings.Contains(stderr.String(), "keeping 1.0.0") {
+		t.Fatalf("update stderr = %q, want skip message for alpha", stderr.String())
+	}
+	if strings.Contains(stderr.String(), "Plugins are up to date") {
+		t.Fatalf("update stderr unexpectedly printed up to date: %q", stderr.String())
+	}
+	gotAlpha, err := n.plugins().Get("alpha")
+	if err != nil || gotAlpha.Version != "1.0.0" {
+		t.Fatalf("alpha after update = %+v err=%v, want preserved 1.0.0", gotAlpha, err)
+	}
+	gotBeta, err := n.plugins().Get("beta")
+	if err != nil || gotBeta.Version != "1.1.0" {
+		t.Fatalf("beta after update = %+v err=%v, want upgraded 1.1.0", gotBeta, err)
 	}
 }

@@ -34,7 +34,7 @@ func startHostIOTestNode(t *testing.T, callTimeout time.Duration, pkgs ...plugin
 			})),
 			audit.Contrib(slog.New(slog.NewJSONHandler(io.Discard, nil))),
 			events.Contrib(),
-			plugin.Contrib(pkgs, "", nil),
+			plugin.Contrib(pkgs, "", nil, "0.5.0"),
 			Contrib(),
 		),
 		spacenet.WithEnv("bcn_supervisor", "off"),
