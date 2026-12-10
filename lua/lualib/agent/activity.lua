@@ -4,8 +4,6 @@
 local bcn = require "bcn"
 local core = require "bcn.agent.core"
 
-local QUOTA_TIMEOUT_MS <const> = 60000
-
 local activity = {}
 
 local Activity = {}
@@ -111,7 +109,7 @@ function Activity:observe(event_name, occurred_at_ms, a, b, c, d, e, f)
 	self.last_event_at_ms = occurred_at_ms
 end
 
-function Activity:snapshot(include_quota)
+function Activity:snapshot()
 	local said_at_ms = bcn.now()
 	if said_at_ms >= self.day_end_ms then
 		self:roll_ms(said_at_ms)
@@ -162,34 +160,9 @@ function Activity:snapshot(include_quota)
 	end
 
 	local selected = self.runtimes:select()
-	local quota_by_key = {}
 	local configured_runtimes = self.runtimes.configured
-	if include_quota and #configured_runtimes > 0 then
-		local req <close> = bcn.request()
-		local calls = {}
-		for i = 1, #configured_runtimes do
-			local entry = configured_runtimes[i]
-			local runtime = self.runtimes.runtimes[entry.key]
-			if runtime ~= nil and runtime.state == "running" and runtime.capabilities and runtime.capabilities.quota then
-				calls[req:add(runtime.address, "read_quota", QUOTA_TIMEOUT_MS)] = entry.key
-			end
-		end
-		if next(calls) ~= nil then
-			local ok, err = pcall(function()
-				for call, answer in req:select() do
-					local key = calls[call]
-					if answer ~= false and type(answer) == "table" and answer[1] ~= nil then
-						quota_by_key[key] = answer[1]
-					end
-				end
-			end)
-			if not ok then
-				bcn.log.warning("runtime quota read failed for agent %s: %s", self.agent.id, tostring(err))
-			end
-		end
-	end
-
 	local runtime_statuses = table.create(#configured_runtimes)
+	local quota_targets = nil
 	for i = 1, #configured_runtimes do
 		local entry = configured_runtimes[i]
 		local runtime = self.runtimes.runtimes[entry.key]
@@ -198,13 +171,28 @@ function Activity:snapshot(include_quota)
 		if runtime ~= nil and (runtime.banned_until_ms or 0) > now_mono then
 			banned_remaining = runtime.banned_until_ms - now_mono
 		end
+		if runtime ~= nil and runtime.state == "running" and runtime.capabilities and runtime.capabilities.quota then
+			local qk = runtime.capabilities.quota_key
+			if type(qk) ~= "string" or qk == "" then
+				qk = nil
+			end
+			if quota_targets == nil then
+				quota_targets = {}
+			end
+			quota_targets[#quota_targets + 1] = {
+				index = i,
+				kind = entry.kind,
+				key = entry.key,
+				address = runtime.address,
+				quota_key = qk,
+			}
+		end
 		runtime_statuses[i] = {
 			kind = entry.kind,
 			connection = entry.key,
 			state = state,
 			in_use = runtime ~= nil and runtime == selected,
 			banned_until_ms = banned_remaining > 0 and (said_at_ms + banned_remaining) or nil,
-			quota = quota_by_key[entry.key],
 		}
 	end
 
@@ -219,11 +207,11 @@ function Activity:snapshot(include_quota)
 		event_at_ms = self.last_event_at_ms,
 		started_at_ms = self.actor_loop.started_at_ms,
 		working = working,
-		turns = bcn.json.array(turns),
+		turns = turns,
 		said_at_ms = said_at_ms,
-		channels = bcn.json.array(channel_statuses),
-		runtimes = bcn.json.array(runtime_statuses),
-	}
+		channels = channel_statuses,
+		runtimes = runtime_statuses,
+	}, quota_targets
 end
 
 return activity
