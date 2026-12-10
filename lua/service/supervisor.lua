@@ -467,24 +467,28 @@ local function fetch_quota_flight(scope_key, kind, address, flight)
 	wake_quota_waiters(flight)
 end
 
-local function start_or_join_quota(scope_key, kind, address, now_mono)
+local function start_or_join_quota(scope_key, kind, address, now_mono, snap_gen, snap_kind_gen)
 	local cached = quota_cache[scope_key]
 	if cached ~= nil and cached.expires_at > now_mono then
 		return true, cached.value
 	end
 	local flight = quota_inflight[scope_key]
-	if flight == nil then
-		flight = {
-			kind = kind,
-			gen = quota_gen,
-			kind_gen = quota_kind_gen[kind] or 0,
-			done = false,
-			value = nil,
-			waiters = {},
-		}
-		quota_inflight[scope_key] = flight
-		bcn.fork(fetch_quota_flight, scope_key, kind, address, flight)
+	if flight ~= nil then
+		return false, flight
 	end
+	local fresh <const> = quota_gen == snap_gen and (quota_kind_gen[kind] or 0) == snap_kind_gen
+	flight = {
+		kind = kind,
+		gen = snap_gen,
+		kind_gen = snap_kind_gen,
+		done = false,
+		value = nil,
+		waiters = {},
+	}
+	if fresh then
+		quota_inflight[scope_key] = flight
+	end
+	bcn.fork(fetch_quota_flight, scope_key, kind, address, flight)
 	return false, flight
 end
 
@@ -800,6 +804,14 @@ local remotes = {
 			raw_json = true,
 			fn = function()
 				local result = {}
+				local snap_gen <const> = quota_gen
+				local snap_kind_gen = nil
+				if next(quota_kind_gen) ~= nil then
+					snap_kind_gen = {}
+					for k, v in pairs(quota_kind_gen) do
+						snap_kind_gen[k] = v
+					end
+				end
 				local req <close> = bcn.request()
 				local calls = {}
 				for id, running in pairs(agents) do
@@ -852,7 +864,8 @@ local remotes = {
 					local resolved = {}
 					local pending = nil
 					for scope_key, rep in pairs(scopes) do
-						local hit, val_or_flight = start_or_join_quota(scope_key, rep.kind, rep.address, now_mono)
+						local kind_gen = snap_kind_gen ~= nil and (snap_kind_gen[rep.kind] or 0) or 0
+						local hit, val_or_flight = start_or_join_quota(scope_key, rep.kind, rep.address, now_mono, snap_gen, kind_gen)
 						if hit then
 							resolved[scope_key] = val_or_flight
 						else
