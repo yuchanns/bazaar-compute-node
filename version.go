@@ -10,7 +10,7 @@ import (
 // defaultVersion is the baseline SDK semantic version used when Go build info
 // does not carry a module version (for example in local go.work or go test builds).
 // release.yml verifies that this matches the tag being cut when releasing the SDK.
-const defaultVersion = "0.5.0-alpha.9"
+const defaultVersion = "0.5.0-alpha.10"
 
 // Version is the kernel version reported by this Bazaar Compute Node build.
 // Tagged Go module builds detect it automatically from Go build info; builds may

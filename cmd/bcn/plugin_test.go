@@ -24,23 +24,40 @@ import (
 	cmdver "github.com/yuchanns/bazaar-compute-node/cmd/internal/version"
 )
 
-func pluginZip(t *testing.T, dir, version, exec string) string {
+func zipBytes(t *testing.T, files map[string]string) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	w := zip.NewWriter(&buf)
-	for name, body := range map[string]string{
-		"plugin.toml": "name = \"echo\"\nversion = \"" + version + "\"\nkind = \"harness\"\nmain = \"main.lua\"\n[permissions]\nexec = [" + exec + "]\n",
-		"main.lua":    "local bcn = require \"bcn\"\nbcn.start({ echo = function(...) return ... end })\n",
-	} {
-		f, _ := w.Create(name)
-		f.Write([]byte(body))
+	for name, body := range files {
+		entry, err := w.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := entry.Write([]byte(body)); err != nil {
+			t.Fatal(err)
+		}
 	}
-	w.Close()
-	path := filepath.Join(dir, "echo-"+version+".zip")
-	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func writePluginZip(t *testing.T, dir, name string, files map[string]string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, zipBytes(t, files), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return path
+}
+
+func pluginZip(t *testing.T, dir, version, exec string) string {
+	t.Helper()
+	return writePluginZip(t, dir, "echo-"+version+".zip", map[string]string{
+		"plugin.toml": "name = \"echo\"\nversion = \"" + version + "\"\nkind = \"harness\"\nmain = \"main.lua\"\n[permissions]\nexec = [" + exec + "]\n",
+		"main.lua":    "local bcn = require \"bcn\"\nbcn.start({ echo = function(...) return ... end })\n",
+	})
 }
 
 func bcnCommand(t *testing.T, n *node, args ...string) (string, error) {
@@ -134,22 +151,7 @@ func TestPluginsProvidersRemote(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	writeZip := func(name string, files map[string]string) string {
-		var buf bytes.Buffer
-		w := zip.NewWriter(&buf)
-		for f, body := range files {
-			entry, _ := w.Create(f)
-			_, _ = entry.Write([]byte(body))
-		}
-		_ = w.Close()
-		p := filepath.Join(dir, name)
-		if err := os.WriteFile(p, buf.Bytes(), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		return p
-	}
-
-	chanZip := writeZip("tg.zip", map[string]string{
+	chanZip := writePluginZip(t, dir, "tg.zip", map[string]string{
 		"plugin.toml": `
 name = "telegram"
 version = "1.0.0"
@@ -219,28 +221,9 @@ description = "Bot token EN"
 	}
 }
 
-func makeZipBytes(t *testing.T, files map[string]string) []byte {
-	t.Helper()
-	var buf bytes.Buffer
-	w := zip.NewWriter(&buf)
-	for f, body := range files {
-		entry, err := w.Create(f)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := entry.Write([]byte(body)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return buf.Bytes()
-}
-
 func seedInstalledPlugin(t *testing.T, store plugins.Store, r plugins.Receipt, files map[string]string) {
 	t.Helper()
-	data := makeZipBytes(t, files)
+	data := zipBytes(t, files)
 	sum := sha256.Sum256(data)
 	r.SHA256 = hex.EncodeToString(sum[:])
 	dir := filepath.Join(store.Dir, r.Name)
@@ -284,7 +267,6 @@ func TestPluginCLICompatibilityInstallListShowInspectAndRuntimeIsolation(t *test
 	dir := t.TempDir()
 
 	// 1. Install rejects incompatible plugin before permission prompts (even without --approve).
-	incompatZip := filepath.Join(dir, "future-harness.zip")
 	incompatFiles := map[string]string{
 		"plugin.toml": `
 name = "future-harness"
@@ -300,28 +282,22 @@ exec = ["future"]
 `,
 		"main.lua": "local bcn = require 'bcn'\nbcn.start({})\n",
 	}
-	if err := os.WriteFile(incompatZip, makeZipBytes(t, incompatFiles), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	incompatZip := writePluginZip(t, dir, "future-harness.zip", incompatFiles)
 	if out, err := bcnCommand(t, n, "plugin", "install", incompatZip); !errors.Is(err, bcn.ErrIncompatible) || strings.Contains(out, "It asks to") {
 		t.Fatalf("install incompatible = out:%q err:%v, want ErrIncompatible without permission prompt", out, err)
 	}
 
 	// 2. Install rejects package with Lua syntax error before permission prompts.
-	badLuaZip := filepath.Join(dir, "bad-lua.zip")
-	if err := os.WriteFile(badLuaZip, makeZipBytes(t, map[string]string{
+	badLuaZip := writePluginZip(t, dir, "bad-lua.zip", map[string]string{
 		"plugin.toml": "name = \"badlua\"\nversion = \"1.0.0\"\nkind = \"channel\"\nmain = \"main.lua\"\n",
 		"main.lua":    "function broken( end",
-	}), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	})
 	if _, err := bcnCommand(t, n, "plugin", "install", badLuaZip, "--approve"); err == nil {
 		t.Fatal("install accepted plugin with Lua syntax error")
 	}
 
 	// 3. Install a compatible channel plugin and seed an already-installed incompatible harness.
-	goodZip := filepath.Join(dir, "good-chan.zip")
-	if err := os.WriteFile(goodZip, makeZipBytes(t, map[string]string{
+	goodZip := writePluginZip(t, dir, "good-chan.zip", map[string]string{
 		"plugin.toml": `
 name = "good-chan"
 version = "1.0.0"
@@ -332,9 +308,7 @@ description = "Good channel"
 main = "main.lua"
 `,
 		"main.lua": "local bcn = require 'bcn'\nbcn.start({})\n",
-	}), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	})
 	if _, err := bcnCommand(t, n, "plugin", "install", goodZip, "--approve"); err != nil {
 		t.Fatalf("install good-chan: %v", err)
 	}
@@ -440,7 +414,7 @@ func TestPluginUpdateSkipsIncompatibleAndUpdatesOthers(t *testing.T) {
 		"plugin.toml": "name = \"alpha\"\nversion = \"1.0.0\"\nkind = \"channel\"\nmain = \"main.lua\"\n",
 		"main.lua":    "return true",
 	}
-	alphaV2Incompat := makeZipBytes(t, map[string]string{
+	alphaV2Incompat := zipBytes(t, map[string]string{
 		"plugin.toml": "name = \"alpha\"\nversion = \"2.0.0\"\nkind = \"channel\"\napi_version = 1\nmin_bcn_version = \"99.0.0\"\nmain = \"main.lua\"\n",
 		"main.lua":    "return true",
 	})
@@ -448,7 +422,7 @@ func TestPluginUpdateSkipsIncompatibleAndUpdatesOthers(t *testing.T) {
 		"plugin.toml": "name = \"beta\"\nversion = \"1.0.0\"\nkind = \"channel\"\nmain = \"main.lua\"\n",
 		"main.lua":    "return true",
 	}
-	betaV2Compat := makeZipBytes(t, map[string]string{
+	betaV2Compat := zipBytes(t, map[string]string{
 		"plugin.toml": "name = \"beta\"\nversion = \"1.1.0\"\nkind = \"channel\"\napi_version = 1\nmin_bcn_version = \"0.5.0-alpha.9\"\nmain = \"main.lua\"\n",
 		"main.lua":    "return true",
 	})

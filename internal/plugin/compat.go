@@ -82,14 +82,6 @@ func CheckCompatibility(m Manifest, hostVersion string) Compatibility {
 				Detail:     fmt.Sprintf("min_bcn_version %q must be a canonical semantic version without a leading v or build metadata", minVer),
 			}
 		}
-		if !validHostVersion(hostVersion) {
-			return Compatibility{
-				Compatible:      false,
-				Code:            CompatibilityBCNVersion,
-				RequiredVersion: minVer,
-				Detail:          fmt.Sprintf("requires BCN >= %s (current host version %q is not a valid semantic version)", minVer, hostVersion),
-			}
-		}
 		if semver.Compare("v"+hostVersion, "v"+minVer) < 0 {
 			return Compatibility{
 				Compatible:      false,
@@ -120,31 +112,24 @@ func validMinVersion(version string) bool {
 	return semver.IsValid(v) && semver.Build(v) == "" && semver.Canonical(v) == v
 }
 
-func validHostVersion(version string) bool {
-	if version == "" || strings.HasPrefix(version, "v") {
-		return false
-	}
-	v := "v" + version
-	return semver.IsValid(v) && semver.Canonical(v) == strings.TrimSuffix(v, semver.Build(v))
-}
-
-// Validate checks list for nil entries, duplicate plugin names, and incompatible Lua
-// plugins against hostVersion. Go plugins are not compatibility-checked.
+// Validate checks that every Lua plugin in list is compatible with hostVersion.
+// Go plugins are not compatibility-checked; duplicate plugin names are enforced
+// when .plugins initializes or applies a plugin set.
 func Validate(list []Plugin, hostVersion string) error {
-	_, err := index(list, hostVersion)
-	return err
+	for _, p := range list {
+		if b := p.base(); b.lua != nil {
+			if compat := CheckCompatibility(b.lua.Manifest, hostVersion); !compat.Compatible {
+				return fmt.Errorf("plugins: %s: %w", b.name, compat.Err())
+			}
+		}
+	}
+	return nil
 }
 
 func index(list []Plugin, hostVersion string) (map[string]Plugin, error) {
 	plugins := make(map[string]Plugin, len(list))
 	for _, p := range list {
-		if p == nil {
-			return nil, errors.New("plugins: nil plugin")
-		}
 		b := p.base()
-		if b.name == "" {
-			return nil, errors.New("plugins: plugin name must not be empty")
-		}
 		if _, ok := plugins[b.name]; ok {
 			return nil, fmt.Errorf("plugins: %s is given twice", b.name)
 		}
@@ -152,9 +137,6 @@ func index(list []Plugin, hostVersion string) (map[string]Plugin, error) {
 			if compat := CheckCompatibility(b.lua.Manifest, hostVersion); !compat.Compatible {
 				return nil, fmt.Errorf("plugins: %s: %w", b.name, compat.Err())
 			}
-		}
-		if b.incompatible != nil && b.incompatible.Compatibility.Compatible {
-			return nil, fmt.Errorf("plugins: %s: incompatible entry must not be marked compatible", b.name)
 		}
 		plugins[b.name] = p
 	}
