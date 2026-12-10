@@ -476,7 +476,9 @@ local function start_or_join_quota(scope_key, kind, address, now_mono, snap_gen,
 	if flight ~= nil then
 		return false, flight
 	end
-	local fresh <const> = quota_gen == snap_gen and (quota_kind_gen[kind] or 0) == snap_kind_gen
+	if quota_gen ~= snap_gen or (quota_kind_gen[kind] or 0) ~= snap_kind_gen then
+		return true, nil
+	end
 	flight = {
 		kind = kind,
 		gen = snap_gen,
@@ -485,9 +487,7 @@ local function start_or_join_quota(scope_key, kind, address, now_mono, snap_gen,
 		value = nil,
 		waiters = {},
 	}
-	if fresh then
-		quota_inflight[scope_key] = flight
-	end
+	quota_inflight[scope_key] = flight
 	bcn.fork(fetch_quota_flight, scope_key, kind, address, flight)
 	return false, flight
 end
@@ -815,7 +815,7 @@ local remotes = {
 				local req <close> = bcn.request()
 				local calls = {}
 				for id, running in pairs(agents) do
-					calls[req:add(running.address, "activity", false)] = id
+					calls[req:add(running.address, "activity")] = id
 				end
 				if next(calls) == nil then
 					return bcn.json.encode(result)
@@ -824,36 +824,27 @@ local remotes = {
 				local bindings = nil
 				for call, answer in req:select() do
 					local id = calls[call]
-					if answer ~= false and type(answer) == "table" and answer[1] ~= nil then
+					if answer ~= false and answer[1] ~= nil then
 						local snap = answer[1]
 						local targets = answer[2]
-						if type(snap) == "table" then
-							if type(snap.turns) == "table" then bcn.json.array(snap.turns) end
-							if type(snap.channels) == "table" then bcn.json.array(snap.channels) end
-							if type(snap.runtimes) == "table" then
-								bcn.json.array(snap.runtimes)
-								if type(targets) == "table" then
-									for i = 1, #targets do
-										local target = targets[i]
-										local rt = snap.runtimes[target.index]
-										if type(rt) == "table" and target.address ~= nil then
-											local scope_key
-											if type(target.quota_key) == "string" and target.quota_key ~= "" then
-												scope_key = "s\0" .. target.kind .. "\0" .. target.quota_key
-											else
-												scope_key = "i\0" .. id .. "\0" .. target.key
-											end
-											if scopes == nil then
-												scopes = {}
-												bindings = {}
-											end
-											if scopes[scope_key] == nil then
-												scopes[scope_key] = { kind = target.kind, address = target.address }
-											end
-											bindings[#bindings + 1] = { rt = rt, scope_key = scope_key }
-										end
-									end
+						-- SpaceNet RPC strips Lua metatables across actors; re-mark arrays for JSON encoding.
+						bcn.json.array(snap.turns)
+						bcn.json.array(snap.channels)
+						bcn.json.array(snap.runtimes)
+						if targets ~= nil then
+							for i = 1, #targets do
+								local target = targets[i]
+								local scope_key = target.quota_key ~= nil
+									and ("s\0" .. target.kind .. "\0" .. target.quota_key)
+									or ("i\0" .. id .. "\0" .. target.key)
+								if scopes == nil then
+									scopes = {}
+									bindings = {}
 								end
+								if scopes[scope_key] == nil then
+									scopes[scope_key] = { kind = target.kind, address = target.address }
+								end
+								bindings[#bindings + 1] = { rt = snap.runtimes[target.index], scope_key = scope_key }
 							end
 						end
 						result[id] = snap
@@ -1101,13 +1092,7 @@ bcn.start({
 			end
 		end)
 	end,
-	invalidate_quota = function(kind)
-		if type(kind) == "string" and kind ~= "" then
-			invalidate_quota_cache(kind)
-		else
-			invalidate_quota_cache()
-		end
-	end,
+	invalidate_quota = invalidate_quota_cache,
 	-- plugin(id, address) is .plugins reporting that a node-level plugin instance
 	-- (starlink or a lazy-resident conversation-key worker) stopped or restarted after Node.Apply.
 	plugin = function(id, address)

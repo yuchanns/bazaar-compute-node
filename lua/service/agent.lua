@@ -328,12 +328,12 @@ bcn.start({
 			activity:observe(event_name, occurred_at_ms, a, b, c, d, e, f)
 		end
 	end,
-	-- activity returns this agent's current activity snapshot
-	activity = function(include_quota)
+	-- activity returns this agent's current activity snapshot and quota targets
+	activity = function()
 		if activity == nil then
 			return nil
 		end
-		return activity:snapshot(include_quota ~= false)
+		return activity:snapshot()
 	end,
 	plugin = function(instance, address)
 		if runtimes and runtimes:plugin(instance, address, function(runtime, new_addr)
