@@ -340,6 +340,7 @@ bcn.start({
 			if actor_loop then
 				actor_loop:on_runtime_replaced(runtime, new_addr)
 			end
+			pcall(bcn.send, ".supervisor", "invalidate_quota", runtime.kind)
 		end) then
 			return
 		end

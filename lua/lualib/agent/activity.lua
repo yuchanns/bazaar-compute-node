@@ -190,6 +190,7 @@ function Activity:snapshot(include_quota)
 	end
 
 	local runtime_statuses = table.create(#configured_runtimes)
+	local quota_targets = nil
 	for i = 1, #configured_runtimes do
 		local entry = configured_runtimes[i]
 		local runtime = self.runtimes.runtimes[entry.key]
@@ -197,6 +198,22 @@ function Activity:snapshot(include_quota)
 		local banned_remaining = 0
 		if runtime ~= nil and (runtime.banned_until_ms or 0) > now_mono then
 			banned_remaining = runtime.banned_until_ms - now_mono
+		end
+		if not include_quota and runtime ~= nil and runtime.state == "running" and runtime.capabilities and runtime.capabilities.quota then
+			local qk = runtime.capabilities.quota_key
+			if type(qk) ~= "string" or qk == "" then
+				qk = nil
+			end
+			if quota_targets == nil then
+				quota_targets = {}
+			end
+			quota_targets[#quota_targets + 1] = {
+				index = i,
+				kind = entry.kind,
+				key = entry.key,
+				address = runtime.address,
+				quota_key = qk,
+			}
 		end
 		runtime_statuses[i] = {
 			kind = entry.kind,
@@ -223,7 +240,7 @@ function Activity:snapshot(include_quota)
 		said_at_ms = said_at_ms,
 		channels = bcn.json.array(channel_statuses),
 		runtimes = bcn.json.array(runtime_statuses),
-	}
+	}, quota_targets
 end
 
 return activity

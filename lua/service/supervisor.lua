@@ -19,12 +19,53 @@ local active_ephemerals = {}
 
 local INSPECT_TIMEOUT_MS <const> = 15000
 local INSPECT_GUARD_MS <const> = 6000
+local QUOTA_TIMEOUT_MS <const> = 60000
+local QUOTA_GUARD_MS <const> = 5000
+local QUOTA_CACHE_TTL_MS <const> = 300000
 local CONVERSATION_KEY_TIMEOUT_MS <const> = 5000
 local KEY_WORKER_PREFIX <const> = "node/conversation-key:"
 local EMPTY_LIST <const> = {}
 
 local changes = bcn.queue("configuration")
 local agent_retries = {}
+local quota_cache = {}    -- scope_key -> { kind = string, value = table|nil, expires_at = int }
+local quota_inflight = {} -- scope_key -> { kind = string, gen = int, kind_gen = int, done = bool, value = table|nil, waiters = { co, ... } }
+local quota_gen = 0
+local quota_kind_gen = {} -- kind -> int
+
+local function invalidate_quota_cache(kind)
+	if kind == nil then
+		quota_gen = quota_gen + 1
+		for k in pairs(quota_cache) do
+			quota_cache[k] = nil
+		end
+		for k in pairs(quota_inflight) do
+			quota_inflight[k] = nil
+		end
+		return
+	end
+	quota_kind_gen[kind] = (quota_kind_gen[kind] or 0) + 1
+	for k, entry in pairs(quota_cache) do
+		if entry.kind == kind then
+			quota_cache[k] = nil
+		end
+	end
+	for k, flight in pairs(quota_inflight) do
+		if flight.kind == kind then
+			quota_inflight[k] = nil
+		end
+	end
+end
+
+local function wake_quota_waiters(flight)
+	local waiters = flight.waiters
+	if waiters ~= nil then
+		flight.waiters = nil
+		for i = 1, #waiters do
+			bcn.wakeup(waiters[i])
+		end
+	end
+end
 
 local function invalidate_key_configs(id)
 	for _, worker in pairs(key_workers) do
@@ -66,6 +107,7 @@ local function apply_agent(id, agent, agent_json)
 	running.config = agent
 	running.json = agent_json
 	invalidate_key_configs(id)
+	invalidate_quota_cache()
 	if is_new then
 		agents[id] = running
 		if reminder_addr ~= nil and not has_reminder_dispatch then
@@ -118,6 +160,7 @@ local function apply(list, json_by_id, target_id)
 		if not wanted[id] then
 			agents[id] = nil
 			invalidate_key_configs(id)
+			invalidate_quota_cache()
 			pcall(bcn.call, running.address, "quit")
 		end
 	end
@@ -396,6 +439,53 @@ local function call_with_timeout(address, timeout_ms, ...)
 		return true, table.unpack(resp, 1, resp.n)
 	end
 	return false, "timeout"
+end
+
+local function fetch_quota_flight(scope_key, kind, address, flight)
+	local call_ok, ok, val = pcall(call_with_timeout, address, QUOTA_TIMEOUT_MS + QUOTA_GUARD_MS, "read_quota", QUOTA_TIMEOUT_MS)
+	local result = nil
+	if call_ok and ok and type(val) == "table" then
+		if type(val.windows) == "table" then
+			bcn.json.array(val.windows)
+		end
+		result = val
+	elseif (not call_ok or not ok) and not stopped then
+		bcn.log.warning("runtime quota read failed for %s: %s", kind, tostring(call_ok and val or ok))
+	end
+	flight.value = result
+	flight.done = true
+	if quota_inflight[scope_key] == flight then
+		quota_inflight[scope_key] = nil
+	end
+	if not stopped and quota_gen == flight.gen and (quota_kind_gen[kind] or 0) == flight.kind_gen then
+		quota_cache[scope_key] = {
+			kind = kind,
+			value = result,
+			expires_at = bcn.monotonic_ms() + QUOTA_CACHE_TTL_MS,
+		}
+	end
+	wake_quota_waiters(flight)
+end
+
+local function start_or_join_quota(scope_key, kind, address, now_mono)
+	local cached = quota_cache[scope_key]
+	if cached ~= nil and cached.expires_at > now_mono then
+		return true, cached.value
+	end
+	local flight = quota_inflight[scope_key]
+	if flight == nil then
+		flight = {
+			kind = kind,
+			gen = quota_gen,
+			kind_gen = quota_kind_gen[kind] or 0,
+			done = false,
+			value = nil,
+			waiters = {},
+		}
+		quota_inflight[scope_key] = flight
+		bcn.fork(fetch_quota_flight, scope_key, kind, address, flight)
+	end
+	return false, flight
 end
 
 local function inspect_harness(kind, agent_id)
@@ -713,28 +803,81 @@ local remotes = {
 				local req <close> = bcn.request()
 				local calls = {}
 				for id, running in pairs(agents) do
-					calls[req:add(running.address, "activity", true)] = id
+					calls[req:add(running.address, "activity", false)] = id
 				end
 				if next(calls) == nil then
 					return bcn.json.encode(result)
 				end
+				local scopes = nil
+				local bindings = nil
 				for call, answer in req:select() do
 					local id = calls[call]
 					if answer ~= false and type(answer) == "table" and answer[1] ~= nil then
 						local snap = answer[1]
+						local targets = answer[2]
 						if type(snap) == "table" then
 							if type(snap.turns) == "table" then bcn.json.array(snap.turns) end
 							if type(snap.channels) == "table" then bcn.json.array(snap.channels) end
 							if type(snap.runtimes) == "table" then
 								bcn.json.array(snap.runtimes)
-								for _, rt in ipairs(snap.runtimes) do
-									if type(rt) == "table" and type(rt.quota) == "table" and type(rt.quota.windows) == "table" then
-										bcn.json.array(rt.quota.windows)
+								if type(targets) == "table" then
+									for i = 1, #targets do
+										local target = targets[i]
+										local rt = snap.runtimes[target.index]
+										if type(rt) == "table" and target.address ~= nil then
+											local scope_key
+											if type(target.quota_key) == "string" and target.quota_key ~= "" then
+												scope_key = "s\0" .. target.kind .. "\0" .. target.quota_key
+											else
+												scope_key = "i\0" .. id .. "\0" .. target.key
+											end
+											if scopes == nil then
+												scopes = {}
+												bindings = {}
+											end
+											if scopes[scope_key] == nil then
+												scopes[scope_key] = { kind = target.kind, address = target.address }
+											end
+											bindings[#bindings + 1] = { rt = rt, scope_key = scope_key }
+										end
 									end
 								end
 							end
 						end
 						result[id] = snap
+					end
+				end
+				if scopes ~= nil then
+					local now_mono = bcn.monotonic_ms()
+					local resolved = {}
+					local pending = nil
+					for scope_key, rep in pairs(scopes) do
+						local hit, val_or_flight = start_or_join_quota(scope_key, rep.kind, rep.address, now_mono)
+						if hit then
+							resolved[scope_key] = val_or_flight
+						else
+							if pending == nil then
+								pending = {}
+							end
+							pending[#pending + 1] = { scope_key = scope_key, flight = val_or_flight }
+						end
+					end
+					if pending ~= nil then
+						local co = coroutine.running()
+						for i = 1, #pending do
+							local item = pending[i]
+							local flight = item.flight
+							while not flight.done and not stopped do
+								local waiters = flight.waiters
+								waiters[#waiters + 1] = co
+								bcn.wait(co)
+							end
+							resolved[item.scope_key] = flight.value
+						end
+					end
+					for i = 1, #bindings do
+						local b = bindings[i]
+						b.rt.quota = resolved[b.scope_key]
 					end
 				end
 				return bcn.json.encode(result)
@@ -823,6 +966,13 @@ bcn.quit = function()
 	changes(function()
 		stopped = true
 		ready = false
+		for k, flight in pairs(quota_inflight) do
+			quota_inflight[k] = nil
+			flight.done = true
+			flight.value = nil
+			wake_quota_waiters(flight)
+		end
+		invalidate_quota_cache()
 		for id in pairs(agent_retries) do
 			cancel_agent_retry(id)
 		end
@@ -937,6 +1087,13 @@ bcn.start({
 				pcall(bcn.send, first_addr, "set_notice", key, text, seq)
 			end
 		end)
+	end,
+	invalidate_quota = function(kind)
+		if type(kind) == "string" and kind ~= "" then
+			invalidate_quota_cache(kind)
+		else
+			invalidate_quota_cache()
+		end
 	end,
 	-- plugin(id, address) is .plugins reporting that a node-level plugin instance
 	-- (starlink or a lazy-resident conversation-key worker) stopped or restarted after Node.Apply.
