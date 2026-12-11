@@ -58,6 +58,11 @@ func (s *service) client(c caller) *ownerClient {
 	dialer := &net.Dialer{}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
+	// Detect silent HTTP/2 failures without tying connection lifetime to a request.
+	transport.HTTP2 = &http.HTTP2Config{
+		SendPingTimeout: 30 * time.Second,
+		PingTimeout:     15 * time.Second,
+	}
 	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
 		dialCtx := ctx
 		guard := phaseGuardFromContext(ctx)
