@@ -143,6 +143,37 @@ type Manifest = plugin.Manifest
 // LuaPlugin's commands receive.
 type GoPlugin = plugin.Go
 
+// IncompatiblePlugin records an installed plugin that was skipped because it is
+// incompatible with this host, so start and inspect report the incompatibility
+// rather than treating it as missing.
+type IncompatiblePlugin = plugin.Incompatible
+
+// PluginAPIVersion is the Lua plugin host protocol version supported by this SDK.
+const PluginAPIVersion = plugin.APIVersion
+
+// ErrIncompatible reports that a Lua plugin is incompatible with this host.
+var ErrIncompatible = plugin.ErrIncompatible
+
+// PluginCompatibilityCode classifies a plugin compatibility check outcome.
+type PluginCompatibilityCode = plugin.CompatibilityCode
+
+const (
+	PluginCompatibilityCompatible      = plugin.CompatibilityCompatible
+	PluginCompatibilityProtocol        = plugin.CompatibilityProtocol
+	PluginCompatibilityBCNVersion      = plugin.CompatibilityBCNVersion
+	PluginCompatibilityUnsupportedKind = plugin.CompatibilityUnsupportedKind
+	PluginCompatibilityInvalidManifest = plugin.CompatibilityInvalidManifest
+)
+
+// PluginCompatibility describes whether a Lua plugin can run on a BCN host.
+type PluginCompatibility = plugin.Compatibility
+
+// CheckPluginCompatibility evaluates whether m is compatible with hostVersion.
+// Pass bcn.Version to check against the running SDK.
+func CheckPluginCompatibility(m Manifest, hostVersion string) PluginCompatibility {
+	return plugin.CheckCompatibility(m, hostVersion)
+}
+
 // Kind is what a plugin is to an agent: a channel, a harness, or starlink.
 type Kind = plugin.Kind
 
@@ -247,6 +278,10 @@ func New(opts ...Option) (*Node, error) {
 	for _, opt := range opts {
 		opt(&cfg)
 	}
+	hostVersion := Version
+	if err := plugin.Validate(cfg.plugins, hostVersion); err != nil {
+		return nil, err
+	}
 	tables, err := db.NewTables(cfg.tablePrefix)
 	if err != nil {
 		return nil, err
@@ -297,7 +332,7 @@ func New(opts ...Option) (*Node, error) {
 		contribs = append(contribs, nodeconfig.Contrib(cfg.source, initial, workspaces))
 		native, supervisor = append(native, nodeconfig.ServiceName), "on"
 	}
-	contribs = append(contribs, plugin.Contrib(cfg.plugins, cfg.language, cfg.modules))
+	contribs = append(contribs, plugin.Contrib(cfg.plugins, cfg.language, cfg.modules, hostVersion))
 	node := &Node{native: native, hasSupervisor: supervisor == "on"}
 	ipcOpts := []ipc.ServerOption{
 		ipc.WithHTTP(func(invoke ipc.Invoke) http.Handler { return bcc.HTTPHandler(bcc.Invoker(invoke), Version) }),

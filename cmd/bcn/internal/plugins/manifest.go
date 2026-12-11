@@ -19,14 +19,38 @@ import (
 
 // Manifest is a package's plugin.toml.
 type Manifest struct {
-	Name        string            `toml:"name" json:"name"`
-	Version     string            `toml:"version" json:"version"`
-	Kind        bcn.Kind          `toml:"kind" json:"kind"`
-	Main        string            `toml:"main" json:"main"`
-	Description string            `toml:"description" json:"description,omitempty"`
-	Permissions Permissions       `toml:"permissions" json:"permissions"`
-	Options     map[string]Option `toml:"options" json:"options,omitempty"`
-	Locales     map[string]string `toml:"locales" json:"locales,omitempty"`
+	Name          string            `toml:"name" json:"name"`
+	Version       string            `toml:"version" json:"version"`
+	Kind          bcn.Kind          `toml:"kind" json:"kind"`
+	APIVersion    *int              `toml:"api_version" json:"api_version,omitempty"`
+	MinBCNVersion *string           `toml:"min_bcn_version" json:"min_bcn_version,omitempty"`
+	Main          string            `toml:"main" json:"main"`
+	Description   string            `toml:"description" json:"description,omitempty"`
+	Permissions   Permissions       `toml:"permissions" json:"permissions"`
+	Options       map[string]Option `toml:"options" json:"options,omitempty"`
+	Locales       map[string]string `toml:"locales" json:"locales,omitempty"`
+}
+
+// SDK returns the runtime manifest subset consumed by the BCN SDK.
+func (m Manifest) SDK() bcn.Manifest {
+	return bcn.Manifest{
+		Name:          m.Name,
+		Version:       m.Version,
+		Kind:          m.Kind,
+		APIVersion:    m.APIVersion,
+		MinBCNVersion: m.MinBCNVersion,
+		Main:          m.Main,
+		Locales:       m.Locales,
+	}
+}
+
+type manifestHeader struct {
+	Name          string   `toml:"name"`
+	Version       string   `toml:"version"`
+	Kind          bcn.Kind `toml:"kind"`
+	APIVersion    *int     `toml:"api_version"`
+	MinBCNVersion *string  `toml:"min_bcn_version"`
+	Description   string   `toml:"description"`
 }
 
 // Option is one option an agent's configuration gives the plugin.
@@ -67,40 +91,78 @@ var (
 	execPattern   = regexp.MustCompile(`^[A-Za-z0-9._+-]+$`)
 )
 
-// ParseManifest reads plugin.toml, refusing keys it does not know and permissions the
-// kind may not ask for.
-func ParseManifest(data []byte) (Manifest, error) {
+// InspectManifest decodes plugin.toml in two phases against hostVersion:
+//
+//  1. Lenient header decode (ignoring unknown keys) checks identity and host
+//     compatibility via bcn.CheckPluginCompatibility so future manifests with
+//     unknown keys still surface a clear version/protocol incompatibility.
+//  2. Strict full decode runs only when the header is compatible, rejecting
+//     unknown keys, invalid paths, and permissions not allowed for the kind.
+func InspectManifest(data []byte, hostVersion string) (Manifest, bcn.PluginCompatibility, error) {
+	var h manifestHeader
+	if _, err := toml.Decode(string(data), &h); err != nil {
+		return Manifest{}, bcn.PluginCompatibility{}, fmt.Errorf("plugin.toml: %w", err)
+	}
+	switch {
+	case !namePattern.MatchString(h.Name):
+		return Manifest{}, bcn.PluginCompatibility{}, fmt.Errorf("plugin.toml: name %q must be lower case letters, digits and hyphens", h.Name)
+	case !semverPattern.MatchString(h.Version):
+		return Manifest{}, bcn.PluginCompatibility{}, fmt.Errorf("plugin.toml: version %q is not semantic", h.Version)
+	}
+	header := Manifest{
+		Name:          h.Name,
+		Version:       h.Version,
+		Kind:          h.Kind,
+		APIVersion:    h.APIVersion,
+		MinBCNVersion: h.MinBCNVersion,
+		Description:   h.Description,
+	}
+	compat := bcn.CheckPluginCompatibility(header.SDK(), hostVersion)
+	if !compat.Compatible {
+		return header, compat, nil
+	}
+
 	var m Manifest
 	meta, err := toml.Decode(string(data), &m)
 	if err != nil {
-		return m, fmt.Errorf("plugin.toml: %w", err)
+		return m, bcn.PluginCompatibility{}, fmt.Errorf("plugin.toml: %w", err)
 	}
 	if undecoded := meta.Undecoded(); len(undecoded) > 0 {
-		return m, fmt.Errorf("plugin.toml: unknown key %s", undecoded[0])
+		return m, bcn.PluginCompatibility{}, fmt.Errorf("plugin.toml: unknown key %s", undecoded[0])
 	}
 	switch {
-	case !namePattern.MatchString(m.Name):
-		return m, fmt.Errorf("plugin.toml: name %q must be lower case letters, digits and hyphens", m.Name)
-	case !semverPattern.MatchString(m.Version):
-		return m, fmt.Errorf("plugin.toml: version %q is not semantic", m.Version)
-	case !slices.Contains([]bcn.Kind{bcn.KindChannel, bcn.KindHarness, bcn.KindStarlink, bcn.KindLocale}, m.Kind):
-		return m, fmt.Errorf("plugin.toml: kind %q is not channel, harness, starlink or locale", m.Kind)
 	case m.Kind == bcn.KindLocale && (m.Main != "" || len(m.Locales) == 0 || len(m.Options) != 0):
-		return m, fmt.Errorf("plugin.toml: locale packages require catalogs and cannot declare main or options")
+		return m, bcn.PluginCompatibility{}, fmt.Errorf("plugin.toml: locale packages require catalogs and cannot declare main or options")
 	case m.Kind != bcn.KindLocale && (!fs.ValidPath(m.Main) || path.Ext(m.Main) != ".lua"):
-		return m, fmt.Errorf("plugin.toml: main %q must be a .lua file in the package", m.Main)
+		return m, bcn.PluginCompatibility{}, fmt.Errorf("plugin.toml: main %q must be a .lua file in the package", m.Main)
 	}
 	for _, name := range m.Locales {
 		if !fs.ValidPath(name) || path.Ext(name) != ".json" {
-			return m, fmt.Errorf("plugin.toml: locale %q must be a JSON file in the package", name)
+			return m, bcn.PluginCompatibility{}, fmt.Errorf("plugin.toml: locale %q must be a JSON file in the package", name)
 		}
 	}
 	for _, field := range m.Permissions.Env {
 		if _, ok := m.Options[field]; !ok {
-			return m, fmt.Errorf("plugin.toml: env %q is not one of its options", field)
+			return m, bcn.PluginCompatibility{}, fmt.Errorf("plugin.toml: env %q is not one of its options", field)
 		}
 	}
-	return m, m.Permissions.allowedFor(m.Kind)
+	if err := m.Permissions.allowedFor(m.Kind); err != nil {
+		return m, bcn.PluginCompatibility{}, err
+	}
+	return m, compat, nil
+}
+
+// ParseManifest reads plugin.toml against the running SDK version, refusing
+// incompatible manifests, unknown keys, and permissions the kind may not ask for.
+func ParseManifest(data []byte) (Manifest, error) {
+	m, compat, err := InspectManifest(data, bcn.Version)
+	if err != nil {
+		return Manifest{}, err
+	}
+	if !compat.Compatible {
+		return Manifest{}, fmt.Errorf("plugin.toml: %w", compat.Err())
+	}
+	return m, nil
 }
 
 // allowedFor refuses what kind has no use for: only a harness starts processes, only

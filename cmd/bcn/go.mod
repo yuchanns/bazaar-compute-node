@@ -14,6 +14,7 @@ require (
 	github.com/spf13/cobra v1.10.2
 	github.com/yuchanns/bazaar-compute-node v0.5.0-alpha.10
 	github.com/yuchanns/bazaar-compute-node/contrib/protobuf v0.5.0-alpha.1
+	github.com/yuchanns/moelua v0.1.7-alpha.1
 	golang.org/x/mod v0.43.0
 	modernc.org/sqlite v1.63.0
 )
@@ -53,7 +54,6 @@ require (
 	github.com/tklauser/go-sysconf v0.4.0 // indirect
 	github.com/tklauser/numcpus v0.12.0 // indirect
 	github.com/xo/terminfo v0.0.0-20220910002029-abceb7e1c41e // indirect
-	github.com/yuchanns/moelua v0.1.7-alpha.1 // indirect
 	github.com/yuchanns/spacenet v0.0.0-20261207140603-bce114b73049 // indirect
 	github.com/yusufpapurcu/wmi v1.2.4 // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect

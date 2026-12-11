@@ -21,7 +21,9 @@ import (
 // and its packages named by their sha256: the running one, and an upgrade waiting for
 // approval. A package is written once and never changed, so an instance still
 // reading the one it started from is not disturbed by an upgrade.
-type Store struct{ Dir string }
+type Store struct {
+	Dir string
+}
 
 // Receipt is what was installed from where, and what was approved.
 type Receipt struct {
@@ -51,7 +53,10 @@ var ErrNotInstalled = errors.New("plugin is not installed")
 
 func (s Store) dir(name string) string { return filepath.Join(s.Dir, name) }
 
-// Get reads one installed plugin, checking its package against the receipt.
+// Get reads one installed plugin, checking its package digest against the receipt.
+// Incompatible installed packages remain readable so list, show, prune, update, and
+// remove can operate without deadlocking; approved permissions are verified for
+// compatible packages.
 func (s Store) Get(name string) (Installed, error) {
 	data, err := os.ReadFile(filepath.Join(s.dir(name), "receipt.json"))
 	if errors.Is(err, fs.ErrNotExist) {
@@ -71,7 +76,7 @@ func (s Store) Get(name string) (Installed, error) {
 	switch {
 	case pkg.SHA256 != r.SHA256:
 		return Installed{}, fmt.Errorf("%s: its package changed since it was installed", name)
-	case pkg.Manifest.Permissions.Hash() != r.Approved.Hash():
+	case pkg.Compatibility.Compatible && pkg.Manifest.Permissions.Hash() != r.Approved.Hash():
 		return Installed{}, fmt.Errorf("%s: its permissions are not the approved ones", name)
 	}
 	return Installed{r, pkg}, nil
@@ -93,6 +98,7 @@ func (s Store) lock() (func(), error) {
 // Stage copies a package from r into the store, ready for Install to take.
 // It creates the staging archive and acquires its per-stage file lock under
 // .store.lock so Prune never races with an un-locked newly created archive.
+// Compatible packages also pass a streaming Lua compile check before Stage returns.
 func (s Store) Stage(r io.Reader) (*Package, error) {
 	dir := filepath.Join(s.Dir, ".staging")
 	unlock, err := s.lock()
@@ -134,6 +140,13 @@ func (s Store) Stage(r io.Reader) (*Package, error) {
 		os.Remove(f.Name())
 		releaseLock()
 		return nil, err
+	}
+	if pkg.Compatibility.Compatible {
+		if err := pkg.CompileLua(); err != nil {
+			os.Remove(f.Name())
+			releaseLock()
+			return nil, err
+		}
 	}
 	pkg.stageLock = stageLock
 	return pkg, nil
@@ -207,6 +220,9 @@ func (s Store) Install(pkg *Package, source string, approve bool) (Receipt, erro
 
 func (s Store) install(pkg *Package, source string, approve bool) (Receipt, error) {
 	m := pkg.Manifest
+	if !pkg.Compatibility.Compatible {
+		return Receipt{}, fmt.Errorf("%s %s: %w", m.Name, m.Version, pkg.Compatibility.Err())
+	}
 	current, err := s.Get(m.Name)
 	if errors.Is(err, ErrNotInstalled) {
 		if !approve {
@@ -233,7 +249,8 @@ func (s Store) install(pkg *Package, source string, approve bool) (Receipt, erro
 	return r, s.write(r, pkg)
 }
 
-// Approve runs the upgrade waiting for approval.
+// Approve runs the upgrade waiting for approval after re-verifying host compatibility
+// and Lua compilation against the current host.
 func (s Store) Approve(name string) (Receipt, error) {
 	unlock, err := s.lock()
 	if err != nil {
@@ -253,6 +270,12 @@ func (s Store) Approve(name string) (Receipt, error) {
 	}
 	if pkg.SHA256 != current.Pending.SHA256 {
 		return Receipt{}, fmt.Errorf("%s: its waiting package changed since it was downloaded", name)
+	}
+	if !pkg.Compatibility.Compatible {
+		return Receipt{}, fmt.Errorf("%s %s: %w", name, current.Pending.Version, pkg.Compatibility.Err())
+	}
+	if err := pkg.CompileLua(); err != nil {
+		return Receipt{}, err
 	}
 	return s.install(pkg, current.Source, true)
 }
@@ -460,7 +483,8 @@ type Providers struct {
 	Harness []Provider `json:"harness"`
 }
 
-// Providers returns localized metadata for every installed channel and harness plugin.
+// Providers returns localized metadata for every compatible installed channel and
+// harness plugin. Incompatible plugins are omitted.
 func (s Store) Providers(preferred string) (Providers, error) {
 	installed, err := s.List()
 	if err != nil {
@@ -471,6 +495,9 @@ func (s Store) Providers(preferred string) (Providers, error) {
 		Harness: []Provider{},
 	}
 	for _, p := range installed {
+		if !p.Package.Compatibility.Compatible {
+			continue
+		}
 		if p.Kind != bcn.KindChannel && p.Kind != bcn.KindHarness {
 			continue
 		}
@@ -495,24 +522,102 @@ func (s Store) Providers(preferred string) (Providers, error) {
 	return out, nil
 }
 
-// Plugins are the installed packages for the node to run.
-func (s Store) Plugins() ([]bcn.Plugin, error) {
+// PendingSummary describes an installed plugin's upgrade waiting for approval.
+type PendingSummary struct {
+	Version string `json:"version"`
+}
+
+// InspectedPlugin describes one installed plugin and its compatibility with this host.
+type InspectedPlugin struct {
+	Name          string                  `json:"name"`
+	Version       string                  `json:"version"`
+	Kind          bcn.Kind                `json:"kind"`
+	Source        string                  `json:"source"`
+	Description   string                  `json:"description,omitempty"`
+	APIVersion    *int                    `json:"api_version,omitempty"`
+	MinBCNVersion *string                 `json:"min_bcn_version,omitempty"`
+	Compatibility bcn.PluginCompatibility `json:"compatibility"`
+	Pending       *PendingSummary         `json:"pending,omitempty"`
+}
+
+// Inspection reports host version metadata and compatibility for every installed plugin.
+type Inspection struct {
+	HostVersion string            `json:"host_version"`
+	APIVersion  int               `json:"api_version"`
+	Plugins     []InspectedPlugin `json:"plugins"`
+}
+
+// Inspect returns metadata and structured compatibility for every installed plugin.
+func (s Store) Inspect(preferred string) (Inspection, error) {
 	installed, err := s.List()
 	if err != nil {
-		return nil, err
+		return Inspection{}, err
+	}
+	out := Inspection{
+		HostVersion: bcn.Version,
+		APIVersion:  bcn.PluginAPIVersion,
+		Plugins:     make([]InspectedPlugin, 0, len(installed)),
+	}
+	for _, p := range installed {
+		m := p.Package.Manifest
+		if p.Package.Compatibility.Compatible {
+			localized, err := p.Package.Localized(preferred)
+			if err != nil {
+				return Inspection{}, fmt.Errorf("%s: %w", p.Name, err)
+			}
+			m = localized
+		}
+		item := InspectedPlugin{
+			Name:          p.Name,
+			Version:       p.Version,
+			Kind:          p.Kind,
+			Source:        p.Source,
+			Description:   m.Description,
+			APIVersion:    m.APIVersion,
+			MinBCNVersion: m.MinBCNVersion,
+			Compatibility: p.Package.Compatibility,
+		}
+		if p.Pending != nil {
+			item.Pending = &PendingSummary{Version: p.Pending.Version}
+		}
+		out.Plugins = append(out.Plugins, item)
+	}
+	return out, nil
+}
+
+// Plugins returns the installed packages ready for the node along with any
+// incompatible installed packages that were isolated instead of loaded.
+// Incompatible packages are represented in the returned plugin slice as
+// *bcn.IncompatiblePlugin markers so the node reports their incompatibility on
+// start and inspect instead of treating them as missing.
+func (s Store) Plugins() ([]bcn.Plugin, []Installed, error) {
+	installed, err := s.List()
+	if err != nil {
+		return nil, nil, err
 	}
 	var bcnHome string
 	if dataDir := filepath.Dir(filepath.Clean(s.Dir)); filepath.Base(dataDir) == ".bcn" {
 		bcnHome = filepath.Dir(dataDir)
 	}
-	out := make([]bcn.Plugin, len(installed))
-	for i, p := range installed {
+	out := make([]bcn.Plugin, 0, len(installed))
+	var skipped []Installed
+	for _, p := range installed {
+		if !p.Package.Compatibility.Compatible {
+			out = append(out, &bcn.IncompatiblePlugin{
+				Name:          p.Name,
+				Version:       p.Version,
+				Kind:          p.Kind,
+				Compatibility: p.Package.Compatibility,
+			})
+			skipped = append(skipped, p)
+			continue
+		}
 		m := p.Package.Manifest
-		out[i] = approved{&bcn.LuaPlugin{
-			Manifest: bcn.Manifest{Name: m.Name, Version: m.Version, Kind: m.Kind, Main: m.Main, Locales: m.Locales},
+		out = append(out, approved{&bcn.LuaPlugin{
+			Manifest: m.SDK(),
 			Files:    p.Package.Files,
 			Revision: p.SHA256,
-		}, p.Approved, bcnHome}
+		}, p.Approved, bcnHome})
 	}
-	return out, nil
+	return out, skipped, nil
 }

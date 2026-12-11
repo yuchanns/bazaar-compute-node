@@ -121,9 +121,9 @@ func TestStoreApprovesWideningUpgrades(t *testing.T) {
 	if entries, _ := os.ReadDir(filepath.Join(store.Dir, "echo")); len(entries) != 2 {
 		t.Fatalf("after prune: %v", entries)
 	}
-	plugins, err := store.Plugins()
-	if err != nil || len(plugins) != 1 {
-		t.Fatalf("plugins = %v %v", plugins, err)
+	plugins, skipped, err := store.Plugins()
+	if err != nil || len(plugins) != 1 || len(skipped) != 0 {
+		t.Fatalf("plugins = %v skipped = %v err = %v", plugins, skipped, err)
 	}
 	if _, ok := plugins[0].(bcn.Granter); !ok {
 		t.Fatal("an installed plugin runs unchecked")
@@ -516,5 +516,327 @@ zh-CN = "zh-CN.json"
 	}
 	if !strings.Contains(string(encoded), `"default":false`) || !strings.Contains(string(encoded), `"default":0`) {
 		t.Fatalf("Providers JSON omitted falsy defaults: %s", encoded)
+	}
+}
+
+func TestTwoPhaseManifestInspectAndCompatibility(t *testing.T) {
+	// Future manifest with unknown keys reports protocol/version incompatibility instead of unknown key.
+	futureAPI := []byte(`
+name = "future-api"
+version = "2.0.0"
+kind = "channel"
+api_version = 2
+future_only_field = true
+main = "main.lua"
+`)
+	m, compat, err := InspectManifest(futureAPI, "0.5.0-alpha.9")
+	if err != nil {
+		t.Fatalf("InspectManifest(futureAPI) unexpected error: %v", err)
+	}
+	if compat.Compatible || compat.Code != bcn.PluginCompatibilityProtocol {
+		t.Fatalf("futureAPI compat = %+v, want protocol incompatibility", compat)
+	}
+	if m.Name != "future-api" || m.Version != "2.0.0" {
+		t.Fatalf("futureAPI header manifest = %+v", m)
+	}
+	if _, err := ParseManifest(futureAPI); !errors.Is(err, bcn.ErrIncompatible) {
+		t.Fatalf("ParseManifest(futureAPI) = %v, want ErrIncompatible", err)
+	}
+
+	futureBCN := []byte(`
+name = "future-bcn"
+version = "1.5.0"
+kind = "harness"
+api_version = 1
+min_bcn_version = "99.0.0"
+future_nested = { enabled = true }
+main = "main.lua"
+`)
+	_, compat, err = InspectManifest(futureBCN, "0.5.0-alpha.9")
+	if err != nil {
+		t.Fatalf("InspectManifest(futureBCN) unexpected error: %v", err)
+	}
+	if compat.Compatible || compat.Code != bcn.PluginCompatibilityBCNVersion || compat.RequiredVersion != "99.0.0" {
+		t.Fatalf("futureBCN compat = %+v, want bcn_version 99.0.0", compat)
+	}
+
+	// Compatible manifest with unknown key still fails strict Phase 2 decoding.
+	badUnknown := []byte(`
+name = "compat-unknown"
+version = "1.0.0"
+kind = "channel"
+api_version = 1
+min_bcn_version = "0.5.0-alpha.9"
+unknown_key = true
+main = "main.lua"
+`)
+	if _, _, err := InspectManifest(badUnknown, "0.5.0-alpha.9"); err == nil || !strings.Contains(err.Error(), "unknown key") {
+		t.Fatalf("InspectManifest(badUnknown) = %v, want unknown key error", err)
+	}
+
+	// Explicitly invalid compatibility fields return invalid_manifest.
+	badMin := []byte(`
+name = "bad-min"
+version = "1.0.0"
+kind = "channel"
+min_bcn_version = "v0.5.0"
+main = "main.lua"
+`)
+	_, compat, err = InspectManifest(badMin, "0.5.0")
+	if err != nil || compat.Compatible || compat.Code != bcn.PluginCompatibilityInvalidManifest {
+		t.Fatalf("InspectManifest(badMin) = compat:%+v err:%v, want invalid_manifest", compat, err)
+	}
+}
+
+func TestStageStreamsLuaCompileCheck(t *testing.T) {
+	store := Store{Dir: t.TempDir()}
+
+	// Valid multi-file Lua compiles without executing top-level code (error() would fail if executed).
+	okPkg, err := open(t, store, map[string]string{
+		"plugin.toml":    manifest("1.0.0", ""),
+		"main.lua":       "local h = require 'lib.helper'\nerror('must not execute during compile')\nreturn h",
+		"lib/helper.lua": "return { ok = true }",
+		"README.txt":     "not lua %%% syntax",
+	})
+	if err != nil || !okPkg.Compatibility.Compatible {
+		t.Fatalf("valid multi-file Lua failed Stage: pkg=%+v err=%v", okPkg, err)
+	}
+
+	// Syntax error in main.lua is rejected and leaves no staging artifacts behind.
+	if _, err := store.Stage(bytes.NewReader(zipped(t, map[string]string{
+		"plugin.toml": manifest("1.0.0", ""),
+		"main.lua":    "function broken( end",
+	}))); err == nil {
+		t.Fatal("Stage accepted syntax error in main.lua")
+	}
+
+	// Syntax error in nested module is also caught by streaming compile check.
+	if _, err := store.Stage(bytes.NewReader(zipped(t, map[string]string{
+		"plugin.toml": manifest("1.0.0", ""),
+		"main.lua":    "return true",
+		"lib/bad.lua": "local x = [==[unterminated",
+	}))); err == nil {
+		t.Fatal("Stage accepted syntax error in lib/bad.lua")
+	}
+
+	// Binary Lua bytecode is rejected by moelua.CompileReader.
+	if _, err := store.Stage(bytes.NewReader(zipped(t, map[string]string{
+		"plugin.toml": manifest("1.0.0", ""),
+		"main.lua":    "\x1bLua\x55\x00binary-chunk",
+	}))); err == nil {
+		t.Fatal("Stage accepted binary Lua bytecode")
+	}
+
+	// Rejections clean up their staging files (only okPkg remains until test cleanup).
+	store.Discard(okPkg)
+	if entries, _ := os.ReadDir(filepath.Join(store.Dir, ".staging")); len(entries) != 0 {
+		t.Fatalf("staging left files after rejected Stage calls: %v", entries)
+	}
+}
+
+func writeInstalledRaw(t *testing.T, store Store, r Receipt, files map[string]string) {
+	t.Helper()
+	data := zipped(t, files)
+	sum := sha256.Sum256(data)
+	r.SHA256 = hex.EncodeToString(sum[:])
+	dir := store.dir(r.Name)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(store.file(r.Name, r.SHA256), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "receipt.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStoreIsolatesIncompatibleInstalledPluginsAndGuardsInstallApprove(t *testing.T) {
+	store := Store{Dir: filepath.Join(t.TempDir(), "plugins")}
+
+	// 1. Install rejects an incompatible package and cleans up staging.
+	incompatFiles := map[string]string{
+		"plugin.toml": `
+name = "future-plug"
+version = "2.0.0"
+kind = "harness"
+api_version = 1
+min_bcn_version = "99.0.0"
+description = "Future harness"
+future_flag = true
+main = "main.lua"
+`,
+		"main.lua": "return true",
+	}
+	staged, err := store.Stage(bytes.NewReader(zipped(t, incompatFiles)))
+	if err != nil {
+		t.Fatalf("Stage(incompatible) = %v", err)
+	}
+	if staged.Compatibility.Compatible || staged.Compatibility.Code != bcn.PluginCompatibilityBCNVersion {
+		t.Fatalf("staged compat = %+v", staged.Compatibility)
+	}
+	if _, err := store.Install(staged, "github.com/o/future-plug", true); !errors.Is(err, bcn.ErrIncompatible) {
+		t.Fatalf("Install(incompatible) = %v, want ErrIncompatible", err)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(store.Dir, ".staging")); len(entries) != 0 {
+		t.Fatalf("staging kept files after rejected Install: %v", entries)
+	}
+
+	// 2. Install one compatible channel plugin normally, and seed an already-installed incompatible harness on disk.
+	healthyPkg, err := open(t, store, map[string]string{
+		"plugin.toml": `
+name = "healthy-chan"
+version = "1.0.0"
+kind = "channel"
+api_version = 1
+min_bcn_version = "0.5.0-alpha.9"
+description = "Healthy channel"
+main = "main.lua"
+`,
+		"main.lua": "return true",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Install(healthyPkg, "github.com/o/healthy-chan", true); err != nil {
+		t.Fatal(err)
+	}
+	writeInstalledRaw(t, store, Receipt{
+		Name:    "future-plug",
+		Version: "2.0.0",
+		Kind:    bcn.KindHarness,
+		Source:  "github.com/o/future-plug",
+	}, incompatFiles)
+
+	// Get, List, and Prune succeed without deadlocking.
+	gotIncompat, err := store.Get("future-plug")
+	if err != nil || gotIncompat.Package.Compatibility.Compatible {
+		t.Fatalf("Get(future-plug) = %+v err=%v", gotIncompat, err)
+	}
+	if list, err := store.List(); err != nil || len(list) != 2 {
+		t.Fatalf("List = %d err=%v, want 2", len(list), err)
+	}
+	if err := store.Prune(); err != nil {
+		t.Fatalf("Prune with incompatible plugin failed: %v", err)
+	}
+
+	// Plugins isolates the incompatible plugin into an *bcn.IncompatiblePlugin marker and skipped slice.
+	loaded, skipped, err := store.Plugins()
+	if err != nil {
+		t.Fatalf("Plugins: %v", err)
+	}
+	if len(loaded) != 2 || len(skipped) != 1 || skipped[0].Name != "future-plug" {
+		t.Fatalf("Plugins = loaded:%d skipped:%+v", len(loaded), skipped)
+	}
+	foundMarker := false
+	for _, p := range loaded {
+		if m, ok := p.(*bcn.IncompatiblePlugin); ok && m.Name == "future-plug" && m.Compatibility.Code == bcn.PluginCompatibilityBCNVersion {
+			foundMarker = true
+		}
+	}
+	if !foundMarker {
+		t.Fatalf("expected *bcn.IncompatiblePlugin marker for future-plug in %#v", loaded)
+	}
+
+	// Providers omits the incompatible harness while keeping the healthy channel.
+	providers, err := store.Providers("en")
+	if err != nil {
+		t.Fatalf("Providers: %v", err)
+	}
+	if len(providers.Channel) != 1 || providers.Channel[0].Name != "healthy-chan" || len(providers.Harness) != 0 {
+		t.Fatalf("Providers = %+v, want only healthy-chan", providers)
+	}
+
+	// Inspect includes both compatible and incompatible plugins with host version metadata.
+	insp, err := store.Inspect("en")
+	if err != nil {
+		t.Fatalf("Inspect: %v", err)
+	}
+	if insp.HostVersion != bcn.Version || insp.APIVersion != bcn.PluginAPIVersion || len(insp.Plugins) != 2 {
+		t.Fatalf("Inspect = %+v", insp)
+	}
+	byName := map[string]InspectedPlugin{}
+	for _, item := range insp.Plugins {
+		byName[item.Name] = item
+	}
+	if !byName["healthy-chan"].Compatibility.Compatible {
+		t.Fatalf("healthy-chan inspect = %+v", byName["healthy-chan"])
+	}
+	if byName["future-plug"].Compatibility.Compatible || byName["future-plug"].Compatibility.Code != bcn.PluginCompatibilityBCNVersion {
+		t.Fatalf("future-plug inspect = %+v", byName["future-plug"])
+	}
+
+	// 3. Approve re-verifies pending package compatibility and Lua compilation.
+	pendingBytes := zipped(t, map[string]string{
+		"plugin.toml": `
+name = "healthy-chan"
+version = "2.0.0"
+kind = "channel"
+api_version = 2
+main = "main.lua"
+`,
+		"main.lua": "return true",
+	})
+	pendingSum := sha256.Sum256(pendingBytes)
+	pendingSHA := hex.EncodeToString(pendingSum[:])
+	if err := os.WriteFile(store.file("healthy-chan", pendingSHA), pendingBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cur, err := store.Get("healthy-chan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur.Receipt.Pending = &Pending{Version: "2.0.0", SHA256: pendingSHA}
+	rawReceipt, _ := json.Marshal(cur.Receipt)
+	if err := os.WriteFile(filepath.Join(store.dir("healthy-chan"), "receipt.json"), rawReceipt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Approve("healthy-chan"); !errors.Is(err, bcn.ErrIncompatible) {
+		t.Fatalf("Approve(incompatible pending) = %v, want ErrIncompatible", err)
+	}
+
+	// Pending package with Lua syntax error is also rejected on Approve.
+	badLuaBytes := zipped(t, map[string]string{
+		"plugin.toml": `
+name = "healthy-chan"
+version = "2.0.1"
+kind = "channel"
+api_version = 1
+main = "main.lua"
+`,
+		"main.lua": "function broken( end",
+	})
+	badLuaSum := sha256.Sum256(badLuaBytes)
+	badLuaSHA := hex.EncodeToString(badLuaSum[:])
+	if err := os.WriteFile(store.file("healthy-chan", badLuaSHA), badLuaBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cur.Receipt.Pending = &Pending{Version: "2.0.1", SHA256: badLuaSHA}
+	rawReceipt, _ = json.Marshal(cur.Receipt)
+	if err := os.WriteFile(filepath.Join(store.dir("healthy-chan"), "receipt.json"), rawReceipt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Approve("healthy-chan"); err == nil {
+		t.Fatal("Approve accepted pending package with Lua syntax error")
+	}
+
+	// Tampered incompatible archive is still caught by SHA-256 check in Get.
+	if err := os.WriteFile(store.file("future-plug", gotIncompat.SHA256), zipped(t, map[string]string{
+		"plugin.toml": incompatFiles["plugin.toml"],
+		"main.lua":    "-- tampered",
+	}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Get("future-plug"); err == nil {
+		t.Fatal("Get trusted a tampered incompatible archive")
+	}
+
+	// Remove still cleans up receipt cleanly.
+	if err := store.Remove("future-plug"); err != nil {
+		t.Fatalf("Remove(future-plug): %v", err)
 	}
 }
