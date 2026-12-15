@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 )
@@ -111,16 +112,7 @@ func extractNormalizedAssets(files fs.FS, norm []string, targetDir string) error
 
 	// Harden subdirectories deepest-first before rename, then lock the root directory
 	// after rename (macOS rename(2) requires write permission on the moved directory).
-	slices.SortFunc(dirs, func(a, b string) int {
-		switch {
-		case len(a) > len(b):
-			return -1
-		case len(a) < len(b):
-			return 1
-		default:
-			return strings.Compare(a, b)
-		}
-	})
+	sortDirsDeepest(dirs)
 	for _, d := range dirs {
 		if d == tmpDir {
 			continue
@@ -139,6 +131,19 @@ func extractNormalizedAssets(files fs.FS, norm []string, targetDir string) error
 		return err
 	}
 	return nil
+}
+
+func sortDirsDeepest(dirs []string) {
+	slices.SortFunc(dirs, func(a, b string) int {
+		switch {
+		case len(a) > len(b):
+			return -1
+		case len(a) < len(b):
+			return 1
+		default:
+			return strings.Compare(a, b)
+		}
+	})
 }
 
 func copyPackageFile(files fs.FS, rel, dst string) error {
@@ -177,22 +182,136 @@ func VerifyAssets(assetDir string, assets []string) error {
 }
 
 func verifyNormalizedAssets(assetDir string, norm []string) error {
+	return walkDeclaredAssets(assetDir, norm, nil, nil)
+}
+
+// VerifyCachedAssets verifies structure, symlinks, file contents (via checkFile), and
+// read-only permissions for an already-normalized asset list in a single Lstat pass per
+// unique directory and file. It returns modeDrift=true when structure and contents match
+// but any cached directory or file lost its read-only mode.
+func VerifyCachedAssets(assetDir string, normalizedAssets []string, checkFile func(rel, path string) error) (modeDrift bool, err error) {
+	err = walkDeclaredAssets(assetDir, normalizedAssets,
+		func(_ string, info fs.FileInfo) error {
+			if runtime.GOOS != "windows" && info.Mode().Perm() != 0o500 {
+				modeDrift = true
+			}
+			return nil
+		},
+		func(rel, full string, info fs.FileInfo) error {
+			if runtime.GOOS == "windows" {
+				if info.Mode().Perm()&0o222 != 0 {
+					modeDrift = true
+				}
+			} else if info.Mode().Perm() != 0o400 {
+				modeDrift = true
+			}
+			if checkFile != nil {
+				return checkFile(rel, full)
+			}
+			return nil
+		},
+	)
+	return modeDrift, err
+}
+
+// HardenAssets restores read-only permissions on a Store-managed asset cache whose
+// normalized asset files and directories have already been verified.
+func HardenAssets(assetDir string, normalizedAssets []string) error {
+	if len(normalizedAssets) == 0 {
+		return nil
+	}
+	cleanRoot := filepath.Clean(assetDir)
+	for _, rel := range normalizedAssets {
+		if err := os.Chmod(filepath.Join(cleanRoot, filepath.FromSlash(rel)), 0o400); err != nil {
+			return err
+		}
+	}
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	dirs := make([]string, 0, len(normalizedAssets)+1)
+	seen := map[string]bool{cleanRoot: true}
+	dirs = append(dirs, cleanRoot)
+	for _, rel := range normalizedAssets {
+		for cur := filepath.Dir(filepath.Join(cleanRoot, filepath.FromSlash(rel))); cur != cleanRoot && !seen[cur]; cur = filepath.Dir(cur) {
+			seen[cur] = true
+			dirs = append(dirs, cur)
+		}
+	}
+	sortDirsDeepest(dirs)
+	for _, d := range dirs {
+		if err := os.Chmod(d, 0o500); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func walkDeclaredAssets(assetDir string, norm []string, visitDir func(string, fs.FileInfo) error, visitFile func(string, string, fs.FileInfo) error) error {
 	if len(norm) == 0 {
 		return nil
 	}
 	if !filepath.IsAbs(assetDir) {
 		return fmt.Errorf("asset directory %q must be absolute", assetDir)
 	}
-	info, err := os.Lstat(assetDir)
+	cleanRoot := filepath.Clean(assetDir)
+	rootInfo, err := os.Lstat(cleanRoot)
 	if err != nil {
 		return err
 	}
-	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+	if !rootInfo.IsDir() || rootInfo.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("asset directory %q must be a real directory", assetDir)
 	}
-	for _, rel := range norm {
-		if _, err := resolveRegularUnder(assetDir, rel); err != nil {
+	if visitDir != nil {
+		if err := visitDir(cleanRoot, rootInfo); err != nil {
 			return err
+		}
+	}
+	seenDirs := map[string]bool{cleanRoot: true}
+	for _, rel := range norm {
+		cur := cleanRoot
+		rest := rel
+		for {
+			sep := strings.IndexByte(rest, '/')
+			if sep < 0 {
+				cur = filepath.Join(cur, rest)
+				info, err := os.Lstat(cur)
+				if err != nil {
+					return fmt.Errorf("asset %q: %w", rel, err)
+				}
+				if info.Mode()&os.ModeSymlink != 0 {
+					return fmt.Errorf("asset %q cannot traverse a symbolic link", rel)
+				}
+				if !info.Mode().IsRegular() {
+					return fmt.Errorf("asset %q is not a regular file", rel)
+				}
+				if visitFile != nil {
+					if err := visitFile(rel, cur, info); err != nil {
+						return err
+					}
+				}
+				break
+			}
+			cur = filepath.Join(cur, rest[:sep])
+			if !seenDirs[cur] {
+				info, err := os.Lstat(cur)
+				if err != nil {
+					return fmt.Errorf("asset %q: %w", rel, err)
+				}
+				if info.Mode()&os.ModeSymlink != 0 {
+					return fmt.Errorf("asset %q cannot traverse a symbolic link", rel)
+				}
+				if !info.IsDir() {
+					return fmt.Errorf("asset %q parent is not a directory", rel)
+				}
+				seenDirs[cur] = true
+				if visitDir != nil {
+					if err := visitDir(cur, info); err != nil {
+						return err
+					}
+				}
+			}
+			rest = rest[sep+1:]
 		}
 	}
 	return nil

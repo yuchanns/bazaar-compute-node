@@ -82,96 +82,21 @@ func (s Store) Get(name string) (Installed, error) {
 func (s Store) file(name, sha string) string      { return filepath.Join(s.dir(name), sha+".zip") }
 func (s Store) assetsDir(name, sha string) string { return filepath.Join(s.dir(name), sha+".assets") }
 
-func (s Store) verifyCachedAssetContents(dir string, perms Permissions) error {
-	if err := plugin.VerifyAssets(dir, perms.Assets); err != nil {
-		return err
-	}
-	for _, asset := range perms.Assets {
-		want := perms.AssetDigests[asset]
+func (s Store) verifyCachedAssets(dir string, perms Permissions) (bool, error) {
+	return plugin.VerifyCachedAssets(dir, perms.Assets, func(rel, full string) error {
+		want := perms.AssetDigests[rel]
 		if want == "" {
-			return fmt.Errorf("cached asset %q missing expected digest", asset)
+			return fmt.Errorf("cached asset %q missing expected digest", rel)
 		}
-		got, err := hashFile(filepath.Join(dir, filepath.FromSlash(asset)))
+		got, err := hashFile(full)
 		if err != nil {
 			return err
 		}
 		if got != want {
-			return fmt.Errorf("cached asset %q digest mismatch", asset)
+			return fmt.Errorf("cached asset %q digest mismatch", rel)
 		}
-	}
-	return nil
-}
-
-func assetCacheDirs(root string, assets []string) []string {
-	cleanRoot := filepath.Clean(root)
-	dirs := make([]string, 0, len(assets)+1)
-	seen := map[string]bool{cleanRoot: true}
-	dirs = append(dirs, cleanRoot)
-	for _, asset := range assets {
-		for cur := filepath.Dir(filepath.Join(cleanRoot, filepath.FromSlash(asset))); cur != cleanRoot && !seen[cur]; cur = filepath.Dir(cur) {
-			seen[cur] = true
-			dirs = append(dirs, cur)
-		}
-	}
-	slices.SortFunc(dirs, func(a, b string) int {
-		switch {
-		case len(a) > len(b):
-			return -1
-		case len(a) < len(b):
-			return 1
-		default:
-			return strings.Compare(a, b)
-		}
+		return nil
 	})
-	return dirs
-}
-
-func verifyCachedAssetModes(dir string, assets []string) error {
-	for _, asset := range assets {
-		info, err := os.Lstat(filepath.Join(dir, filepath.FromSlash(asset)))
-		if err != nil {
-			return err
-		}
-		if runtime.GOOS == "windows" {
-			if info.Mode().Perm()&0o222 != 0 {
-				return fmt.Errorf("cached asset %q is writable", asset)
-			}
-			continue
-		}
-		if info.Mode().Perm() != 0o400 {
-			return fmt.Errorf("cached asset %q mode %o != 400", asset, info.Mode().Perm())
-		}
-	}
-	if runtime.GOOS == "windows" {
-		return nil
-	}
-	for _, d := range assetCacheDirs(dir, assets) {
-		info, err := os.Lstat(d)
-		if err != nil {
-			return err
-		}
-		if info.Mode().Perm() != 0o500 {
-			return fmt.Errorf("cached asset dir %q mode %o != 500", d, info.Mode().Perm())
-		}
-	}
-	return nil
-}
-
-func hardenCachedAssetModes(dir string, assets []string) error {
-	for _, asset := range assets {
-		if err := os.Chmod(filepath.Join(dir, filepath.FromSlash(asset)), 0o400); err != nil {
-			return err
-		}
-	}
-	if runtime.GOOS == "windows" {
-		return nil
-	}
-	for _, d := range assetCacheDirs(dir, assets) {
-		if err := os.Chmod(d, 0o500); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func (s Store) materializeAssets(name, sha string, pkg *Package) (string, error) {
@@ -183,11 +108,11 @@ func (s Store) materializeAssets(name, sha string, pkg *Package) (string, error)
 	if err != nil {
 		return "", err
 	}
-	if s.verifyCachedAssetContents(dir, perms) == nil {
-		if verifyCachedAssetModes(dir, perms.Assets) == nil {
+	if modeDrift, err := s.verifyCachedAssets(dir, perms); err == nil {
+		if !modeDrift {
 			return dir, nil
 		}
-		if err := hardenCachedAssetModes(dir, perms.Assets); err == nil && verifyCachedAssetModes(dir, perms.Assets) == nil {
+		if err := plugin.HardenAssets(dir, perms.Assets); err == nil {
 			return dir, nil
 		}
 	}
@@ -214,7 +139,7 @@ func (s Store) ensureAssets(name, sha string, pkg *Package) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if s.verifyCachedAssetContents(dir, perms) == nil && verifyCachedAssetModes(dir, perms.Assets) == nil {
+	if modeDrift, err := s.verifyCachedAssets(dir, perms); err == nil && !modeDrift {
 		return dir, nil
 	}
 	unlock, err := s.lock()

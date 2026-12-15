@@ -9,29 +9,35 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
 )
 
-func pluginZip(t *testing.T, dir, version, exec string) string {
+func writePluginZip(t *testing.T, dir, name string, files map[string]string) string {
 	t.Helper()
 	var buf bytes.Buffer
 	w := zip.NewWriter(&buf)
-	for name, body := range map[string]string{
-		"plugin.toml": "name = \"echo\"\nversion = \"" + version + "\"\nkind = \"harness\"\nmain = \"main.lua\"\n[permissions]\nexec = [" + exec + "]\n",
-		"main.lua":    "local bcn = require \"bcn\"\nbcn.start({ echo = function(...) return ... end })\n",
-	} {
-		f, _ := w.Create(name)
-		f.Write([]byte(body))
+	for entryName, body := range files {
+		f, _ := w.Create(entryName)
+		_, _ = f.Write([]byte(body))
 	}
-	w.Close()
-	path := filepath.Join(dir, "echo-"+version+".zip")
+	_ = w.Close()
+	path := filepath.Join(dir, name)
 	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return path
+}
+
+func pluginZip(t *testing.T, dir, version, exec string) string {
+	t.Helper()
+	return writePluginZip(t, dir, "echo-"+version+".zip", map[string]string{
+		"plugin.toml": "name = \"echo\"\nversion = \"" + version + "\"\nkind = \"harness\"\nmain = \"main.lua\"\n[permissions]\nexec = [" + exec + "]\n",
+		"main.lua":    "local bcn = require \"bcn\"\nbcn.start({ echo = function(...) return ... end })\n",
+	})
 }
 
 func bcnCommand(t *testing.T, n *node, args ...string) (string, error) {
@@ -46,24 +52,38 @@ func bcnCommand(t *testing.T, n *node, args ...string) (string, error) {
 	return out.String(), err
 }
 
-func TestPluginInstallReachesRunningNode(t *testing.T) {
-	t.Setenv("NO_COLOR", "1")
+func newTestHome(t *testing.T) string {
+	t.Helper()
 	// a short home: the socket path must fit AF_UNIX
 	home, err := os.MkdirTemp("", "bcn")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { os.RemoveAll(home) })
-	n := &node{home: home}
+	t.Cleanup(func() {
+		_ = plugin.RemoveReadOnlyTree(filepath.Join(home, "plugins"))
+		_ = os.RemoveAll(home)
+	})
+	return home
+}
+
+func startRunningNode(t *testing.T, n *node) func() {
+	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	stopped := make(chan error, 1)
 	go func() { stopped <- run(ctx, n) }()
-	t.Cleanup(func() { cancel(); <-stopped })
+	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			cancel()
+			<-stopped
+		})
+	}
+	t.Cleanup(stop)
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		_, err := n.remote(t.Context(), "agent-configuration", "list")
 		if err == nil {
-			break
+			return stop
 		}
 		// the socket is served before .supervisor registers; both must be up
 		if time.Now().After(deadline) {
@@ -71,6 +91,12 @@ func TestPluginInstallReachesRunningNode(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+}
+
+func TestPluginInstallReachesRunningNode(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	n := &node{home: newTestHome(t)}
+	startRunningNode(t, n)
 	dir := t.TempDir()
 
 	if _, err := bcnCommand(t, n, "plugin", "install", pluginZip(t, dir, "1.0.0", `"codex"`)); err == nil || !strings.Contains(err.Error(), "--approve") {
@@ -103,44 +129,12 @@ func TestPluginsProvidersRemote(t *testing.T) {
 	t.Setenv("NO_COLOR", "1")
 	t.Setenv("LANG", "en_US.UTF-8")
 	t.Setenv("LC_ALL", "en_US.UTF-8")
-	home, err := os.MkdirTemp("", "bcn")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(home) })
+	home := newTestHome(t)
 	n := &node{home: home}
-	ctx, cancel := context.WithCancel(t.Context())
-	stopped := make(chan error, 1)
-	go func() { stopped <- run(ctx, n) }()
-	t.Cleanup(func() { cancel(); <-stopped })
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		if _, err := n.remote(t.Context(), "agent-configuration", "list"); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("node did not come up")
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	startRunningNode(t, n)
 
 	dir := t.TempDir()
-	writeZip := func(name string, files map[string]string) string {
-		var buf bytes.Buffer
-		w := zip.NewWriter(&buf)
-		for f, body := range files {
-			entry, _ := w.Create(f)
-			_, _ = entry.Write([]byte(body))
-		}
-		_ = w.Close()
-		p := filepath.Join(dir, name)
-		if err := os.WriteFile(p, buf.Bytes(), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		return p
-	}
-
-	chanZip := writeZip("tg.zip", map[string]string{
+	chanZip := writePluginZip(t, dir, "tg.zip", map[string]string{
 		"plugin.toml": `
 name = "telegram"
 version = "1.0.0"
@@ -212,60 +206,20 @@ description = "Bot token EN"
 
 func TestDuplicateRunDoesNotPruneActiveAssets(t *testing.T) {
 	t.Setenv("NO_COLOR", "1")
-	home, err := os.MkdirTemp("", "bcn")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_ = plugin.RemoveReadOnlyTree(filepath.Join(home, "plugins"))
-		_ = os.RemoveAll(home)
-	})
+	home := newTestHome(t)
 	n := &node{home: home}
-	ctx, cancel := context.WithCancel(t.Context())
-	stopped := make(chan error, 1)
-	go func() { stopped <- run(ctx, n) }()
-	stopNode := func() {
-		cancel()
-		<-stopped
-	}
-	stoppedOnce := false
-	t.Cleanup(func() {
-		if !stoppedOnce {
-			stopNode()
-		}
-	})
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		if _, err := n.remote(t.Context(), "agent-configuration", "list"); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("node did not come up")
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	stopNode := startRunningNode(t, n)
 
 	dir := t.TempDir()
-	writeAssetZip := func(version, body string) string {
-		var buf bytes.Buffer
-		w := zip.NewWriter(&buf)
-		for name, data := range map[string]string{
+	assetZip := func(version, body string) string {
+		return writePluginZip(t, dir, "assetp-"+version+".zip", map[string]string{
 			"plugin.toml":     "name = \"assetp\"\nversion = \"" + version + "\"\nkind = \"harness\"\nmain = \"main.lua\"\n[permissions]\nassets = [\"assets/note.txt\"]\n",
 			"main.lua":        "local bcn = require \"bcn\"\nbcn.start({})\n",
 			"assets/note.txt": body,
-		} {
-			f, _ := w.Create(name)
-			_, _ = f.Write([]byte(data))
-		}
-		_ = w.Close()
-		p := filepath.Join(dir, "assetp-"+version+".zip")
-		if err := os.WriteFile(p, buf.Bytes(), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		return p
+		})
 	}
 
-	if _, err := bcnCommand(t, n, "plugin", "install", writeAssetZip("1.0.0", "first\n"), "--approve"); err != nil {
+	if _, err := bcnCommand(t, n, "plugin", "install", assetZip("1.0.0", "first\n"), "--approve"); err != nil {
 		t.Fatalf("install v1: %v", err)
 	}
 	r1, err := n.plugins().Get("assetp")
@@ -279,7 +233,7 @@ func TestDuplicateRunDoesNotPruneActiveAssets(t *testing.T) {
 	}
 
 	// Upgrade to v2 and approve: v1's zip and assets dir remain on disk for running instances.
-	if _, err := bcnCommand(t, n, "plugin", "install", writeAssetZip("2.0.0", "second\n")); err != nil {
+	if _, err := bcnCommand(t, n, "plugin", "install", assetZip("2.0.0", "second\n")); err != nil {
 		t.Fatalf("install v2: %v", err)
 	}
 	if _, err := bcnCommand(t, n, "plugin", "approve", "assetp"); err != nil {
@@ -290,8 +244,7 @@ func TestDuplicateRunDoesNotPruneActiveAssets(t *testing.T) {
 	}
 
 	// Starting a second node against the same home must fail before pruning old v1 files.
-	dupErr := run(t.Context(), &node{home: home})
-	if dupErr == nil {
+	if dupErr := run(t.Context(), &node{home: home}); dupErr == nil {
 		t.Fatal("duplicate run succeeded, want failure")
 	}
 	if _, err := os.Stat(oldZip); err != nil {
@@ -303,21 +256,7 @@ func TestDuplicateRunDoesNotPruneActiveAssets(t *testing.T) {
 
 	// After the first node exits cleanly, the next exclusive run prunes v1's zip and assets.
 	stopNode()
-	stoppedOnce = true
-	ctx2, cancel2 := context.WithCancel(t.Context())
-	stopped2 := make(chan error, 1)
-	go func() { stopped2 <- run(ctx2, n) }()
-	t.Cleanup(func() { cancel2(); <-stopped2 })
-	deadline2 := time.Now().Add(10 * time.Second)
-	for {
-		if _, err := n.remote(t.Context(), "agent-configuration", "list"); err == nil {
-			break
-		}
-		if time.Now().After(deadline2) {
-			t.Fatal("restarted node did not come up")
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	startRunningNode(t, n)
 	if _, err := os.Stat(oldZip); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("old zip should be pruned on clean restart, stat err = %v", err)
 	}
