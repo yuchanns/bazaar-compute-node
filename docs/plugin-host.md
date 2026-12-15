@@ -192,11 +192,15 @@ terminates the process tree on timeout or owner exit; `Process:write_line(data)`
 read grant to the resolved path. Relative paths still use the agent workspace.
 
 `bcn.asset_path(name)` returns the absolute on-disk path of a package-owned file
-declared under `permissions.assets` (or `Manifest.Assets` in the SDK). Declared assets
-are unpacked read-only with their relative directory layout intact, so external tools
-spawned through `bcn.process` can load sibling files (such as a patch config referencing
-`./bridge.mjs`) without granting write access or extra executables. Undeclared paths and
-path traversal raise Lua errors.
+declared under `permissions.assets` (harness plugins only in `plugin.toml`, or
+`Manifest.Assets` in the SDK). Declared assets are unpacked read-only with their
+relative directory layout intact, so external tools spawned through `bcn.process` can
+load sibling files (such as a patch config referencing `./bridge.mjs`) without granting
+write access or extra executables. Under the CLI store, approved packages own
+`<sha256>.assets/` caches that remain readable for running instances until the next
+prune; when an SDK embedder leaves `LuaPlugin.AssetDir` empty, the host unpacks into a
+private read-only temp directory kept alive until the last instance on that revision
+exits. Undeclared paths, symlinks, and path traversal raise Lua errors.
 
 ```lua
 local fs = require "bcn.fs"

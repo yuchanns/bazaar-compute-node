@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -197,7 +198,7 @@ func (s *service) prepareAssets(next map[string]Plugin) (map[string]string, map[
 		}
 		if lua.AssetDir != "" {
 			cleanDir := filepath.Clean(lua.AssetDir)
-			if err := VerifyAssets(cleanDir, norm); err != nil {
+			if err := verifyNormalizedAssets(cleanDir, norm); err != nil {
 				cleanup()
 				return nil, nil, fmt.Errorf("plugins: %s: %w", name, err)
 			}
@@ -210,7 +211,7 @@ func (s *service) prepareAssets(next map[string]Plugin) (map[string]string, map[
 			if prevDir := s.assetDirs[name]; prevLua != nil && prevDir != "" && s.managed[prevDir] > 0 &&
 				prevLua.Revision == lua.Revision && prevLua.Revision != "" {
 				if prevNorm, err := NormalizeAssets(prevLua.Manifest.Assets); err == nil &&
-					sameStrings(prevNorm, norm) && VerifyAssets(prevDir, norm) == nil {
+					slices.Equal(prevNorm, norm) && verifyNormalizedAssets(prevDir, norm) == nil {
 					dirs[name] = prevDir
 					continue
 				}
@@ -221,9 +222,15 @@ func (s *service) prepareAssets(next map[string]Plugin) (map[string]string, map[
 			cleanup()
 			return nil, nil, fmt.Errorf("plugins: %s: %w", name, err)
 		}
-		target := filepath.Join(parent, "assets")
-		if err := ExtractAssets(lua.Files, norm, target); err != nil {
+		absParent, err := filepath.Abs(parent)
+		if err != nil {
 			_ = RemoveReadOnlyTree(parent)
+			cleanup()
+			return nil, nil, fmt.Errorf("plugins: %s: %w", name, err)
+		}
+		target := filepath.Join(absParent, "assets")
+		if err := extractNormalizedAssets(lua.Files, norm, target); err != nil {
+			_ = RemoveReadOnlyTree(absParent)
 			cleanup()
 			return nil, nil, fmt.Errorf("plugins: %s: %w", name, err)
 		}
@@ -232,18 +239,6 @@ func (s *service) prepareAssets(next map[string]Plugin) (map[string]string, map[
 		created[target] = true
 	}
 	return dirs, created, nil
-}
-
-func sameStrings(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }
 
 func (s *service) retainManaged(dirs map[string]string, created map[string]bool) {

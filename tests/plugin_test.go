@@ -679,6 +679,14 @@ bcn.start({
 		}
 	}
 
+	// Prepare a short relative temp dir before starting node so node.Close() cleans managed
+	// read-only subdirs before t.Cleanup removes relTmp (LIFO order).
+	relTmp, err := os.MkdirTemp(".", ".rel-asset-tmp-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(relTmp) })
+
 	// 1. SDK-managed extraction (AssetDir == ""), strict declaration checks, and cleanup on upgrade.
 	node := pluginNode(t, makePkg("1", "rev1", ""))
 	addr1 := startInstance(t, node, "agent-1/harness:0", "asset-harness")
@@ -688,6 +696,9 @@ bcn.start({
 		t.Fatalf("asset(steer-patch.yml) = %v %v", res, err)
 	}
 	patch1 := res[1].(string)
+	if !filepath.IsAbs(patch1) {
+		t.Fatalf("asset(steer-patch.yml) = %q, want absolute path", patch1)
+	}
 	res, err = nodeCall(t, node, addr1, "asset", "assets/bridge.mjs")
 	if err != nil || res[0] != true {
 		t.Fatalf("asset(bridge.mjs) = %v %v", res, err)
@@ -706,9 +717,36 @@ bcn.start({
 		}
 	}
 
-	// Upgrade to rev 2 with a host-managed AssetDir; old SDK-managed temp dir must be cleaned up,
-	// while the host-managed AssetDir must remain intact after removal.
-	hostDir := t.TempDir()
+	// 2. SDK-managed extraction under a relative TMPDIR must still produce absolute asset paths.
+	t.Setenv("TMPDIR", relTmp)
+	t.Setenv("TEMP", relTmp)
+	t.Setenv("TMP", relTmp)
+	if err := node.Apply(t.Context(), driverPluginFor(node), makePkg("2", "rev2-rel", "")); err != nil {
+		t.Fatalf("Apply rev 2 under relative TMPDIR: %v", err)
+	}
+	waitFor(t, func() bool {
+		_, err := os.Stat(bridge1)
+		return errors.Is(err, os.ErrNotExist)
+	})
+	addr2Rel := startInstance(t, node, "agent-1/harness:1", "asset-harness")
+	res, err = nodeCall(t, node, addr2Rel, "asset", "assets/bridge.mjs")
+	if err != nil || res[0] != true {
+		t.Fatalf("rev2 rel asset(bridge.mjs) = %v %v", res, err)
+	}
+	bridge2 := res[1].(string)
+	if !filepath.IsAbs(bridge2) {
+		t.Fatalf("rev2 asset(bridge.mjs) under relative TMPDIR = %q, want absolute path", bridge2)
+	}
+	if got, err := os.ReadFile(bridge2); err != nil || string(got) != "rev2-rel" {
+		t.Fatalf("read bridge2 = %q %v", got, err)
+	}
+
+	// 3. Upgrade to rev 3 with a host-managed AssetDir (always absolute); old SDK-managed temp
+	// dir must be cleaned up, while the host-managed AssetDir must remain intact after removal.
+	hostDir, err := filepath.Abs(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	hostAssets := filepath.Join(hostDir, "assets")
 	if err := os.MkdirAll(hostAssets, 0o700); err != nil {
 		t.Fatal(err)
@@ -716,23 +754,23 @@ bcn.start({
 	if err := os.WriteFile(filepath.Join(hostAssets, "steer-patch.yml"), []byte("plugins:\n  ./bridge.mjs: {}\n"), 0o400); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(hostAssets, "bridge.mjs"), []byte("rev2-host"), 0o400); err != nil {
+	if err := os.WriteFile(filepath.Join(hostAssets, "bridge.mjs"), []byte("rev3-host"), 0o400); err != nil {
 		t.Fatal(err)
 	}
-	if err := node.Apply(t.Context(), driverPluginFor(node), makePkg("2", "rev2-host", hostDir)); err != nil {
-		t.Fatalf("Apply rev 2: %v", err)
+	if err := node.Apply(t.Context(), driverPluginFor(node), makePkg("3", "rev3-host", hostDir)); err != nil {
+		t.Fatalf("Apply rev 3: %v", err)
 	}
 	waitFor(t, func() bool {
-		_, err := os.Stat(bridge1)
+		_, err := os.Stat(bridge2)
 		return errors.Is(err, os.ErrNotExist)
 	})
-	addr2 := startInstance(t, node, "agent-1/harness:1", "asset-harness")
-	res, err = nodeCall(t, node, addr2, "asset", "assets/bridge.mjs")
+	addr3 := startInstance(t, node, "agent-1/harness:2", "asset-harness")
+	res, err = nodeCall(t, node, addr3, "asset", "assets/bridge.mjs")
 	if err != nil || res[0] != true {
-		t.Fatalf("rev2 asset(bridge.mjs) = %v %v", res, err)
+		t.Fatalf("rev3 asset(bridge.mjs) = %v %v", res, err)
 	}
-	if got, err := os.ReadFile(res[1].(string)); err != nil || string(got) != "rev2-host" {
-		t.Fatalf("read bridge2 = %q %v", got, err)
+	if got, err := os.ReadFile(res[1].(string)); err != nil || string(got) != "rev3-host" {
+		t.Fatalf("read bridge3 = %q %v", got, err)
 	}
 	if err := node.Apply(t.Context(), driverPluginFor(node)); err != nil {
 		t.Fatalf("Apply remove: %v", err)

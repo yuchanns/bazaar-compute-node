@@ -55,6 +55,10 @@ func ExtractAssets(files fs.FS, assets []string, targetDir string) error {
 	if err != nil {
 		return err
 	}
+	return extractNormalizedAssets(files, norm, targetDir)
+}
+
+func extractNormalizedAssets(files fs.FS, norm []string, targetDir string) error {
 	if len(norm) == 0 {
 		return nil
 	}
@@ -128,7 +132,7 @@ func ExtractAssets(files fs.FS, assets []string, targetDir string) error {
 
 	if err := os.Rename(tmpDir, absTarget); err != nil {
 		// Another concurrent writer may have already published the same content-addressed directory.
-		if VerifyAssets(absTarget, norm) == nil {
+		if verifyNormalizedAssets(absTarget, norm) == nil {
 			return nil
 		}
 		return err
@@ -173,6 +177,10 @@ func VerifyAssets(assetDir string, assets []string) error {
 	if err != nil {
 		return err
 	}
+	return verifyNormalizedAssets(assetDir, norm)
+}
+
+func verifyNormalizedAssets(assetDir string, norm []string) error {
 	if len(norm) == 0 {
 		return nil
 	}

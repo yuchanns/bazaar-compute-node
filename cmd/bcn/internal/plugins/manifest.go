@@ -52,6 +52,9 @@ type Permissions struct {
 	Exec []string `toml:"exec" json:"exec,omitempty"`
 	// Assets are package-relative regular file paths unpacked read-only for a harness.
 	Assets []string `toml:"assets" json:"assets,omitempty"`
+	// AssetDigests maps each declared asset path to its SHA-256 hex digest in plugin.zip
+	// so upgrades that alter an existing asset's bytes require re-approval.
+	AssetDigests map[string]string `toml:"-" json:"asset_digests,omitempty"`
 	// FSRead are paths outside the workspace a harness or starlink plugin may read.
 	FSRead []string `toml:"fs_read" json:"fs_read,omitempty"`
 	// Env are option fields the user may configure as field_env, naming the
@@ -148,16 +151,28 @@ func (p Permissions) normalized() Permissions {
 		slices.Sort(out)
 		return slices.Compact(out)
 	}
+	assets := sorted(p.Assets)
+	var digests map[string]string
+	if len(assets) > 0 && len(p.AssetDigests) > 0 {
+		for _, a := range assets {
+			if d := p.AssetDigests[a]; d != "" {
+				if digests == nil {
+					digests = make(map[string]string, len(assets))
+				}
+				digests[a] = d
+			}
+		}
+	}
 	return Permissions{
 		Network: sorted(p.Network), PrivateHosts: sorted(p.PrivateHosts), Exec: sorted(p.Exec),
-		Assets: sorted(p.Assets), FSRead: sorted(p.FSRead), Env: sorted(p.Env),
+		Assets: assets, AssetDigests: digests, FSRead: sorted(p.FSRead), Env: sorted(p.Env),
 		Attachments: p.Attachments, HostAPI: sorted(p.HostAPI),
 	}
 }
 
 // Hash identifies a set of permissions regardless of order; approving records it.
 func (p Permissions) Hash() string {
-	data, _ := json.Marshal(p.normalized())
+	data, _ := json.Marshal(p.normalized(), json.Deterministic(true))
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
 }
@@ -173,9 +188,23 @@ func (p Permissions) Added(next Permissions) Permissions {
 		}
 		return out
 	}
+	var addedAssets []string
+	var addedDigests map[string]string
+	for _, a := range next.Assets {
+		wantDigest := next.AssetDigests[a]
+		if !slices.Contains(p.Assets, a) || p.AssetDigests[a] != wantDigest {
+			addedAssets = append(addedAssets, a)
+			if wantDigest != "" {
+				if addedDigests == nil {
+					addedDigests = make(map[string]string)
+				}
+				addedDigests[a] = wantDigest
+			}
+		}
+	}
 	return Permissions{
 		Network: missing(p.Network, next.Network), PrivateHosts: missing(p.PrivateHosts, next.PrivateHosts),
-		Exec: missing(p.Exec, next.Exec), Assets: missing(p.Assets, next.Assets),
+		Exec: missing(p.Exec, next.Exec), Assets: addedAssets, AssetDigests: addedDigests,
 		FSRead: missing(p.FSRead, next.FSRead), Env: missing(p.Env, next.Env),
 		Attachments: next.Attachments && !p.Attachments,
 		HostAPI:     missing(p.HostAPI, next.HostAPI),
@@ -185,7 +214,7 @@ func (p Permissions) Added(next Permissions) Permissions {
 // Empty reports whether p asks for nothing.
 func (p Permissions) Empty() bool {
 	return len(p.Network) == 0 && len(p.PrivateHosts) == 0 && len(p.Exec) == 0 && len(p.Assets) == 0 &&
-		len(p.FSRead) == 0 && len(p.Env) == 0 && !p.Attachments && len(p.HostAPI) == 0
+		len(p.AssetDigests) == 0 && len(p.FSRead) == 0 && len(p.Env) == 0 && !p.Attachments && len(p.HostAPI) == 0
 }
 
 // Lines describes p for a person deciding whether to approve it.
@@ -196,7 +225,25 @@ func (p Permissions) Lines() []string {
 		list  []string
 	}{
 		{"connect to", p.Network}, {"reach private addresses", p.PrivateHosts}, {"run", p.Exec},
-		{"unpack read-only package asset", p.Assets},
+	} {
+		for _, v := range item.list {
+			out = append(out, item.label+" "+v)
+		}
+	}
+	for _, a := range p.Assets {
+		line := "unpack read-only package asset " + a
+		if d := p.AssetDigests[a]; d != "" {
+			if len(d) > 12 {
+				d = d[:12]
+			}
+			line += " (sha256:" + d + ")"
+		}
+		out = append(out, line)
+	}
+	for _, item := range []struct {
+		label string
+		list  []string
+	}{
 		{"read outside the workspace", p.FSRead}, {"call node services", p.HostAPI},
 		{"take from an environment variable you name the option", p.Env},
 	} {

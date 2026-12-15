@@ -74,14 +74,34 @@ func OpenFile(file string) (*Package, error) {
 	if err := localize.New("en").Add(zr, m.Locales); err != nil {
 		return nil, fmt.Errorf("plugin.zip: %w", err)
 	}
-	for _, asset := range m.Permissions.Assets {
-		info, err := fs.Stat(zr, asset)
-		if err != nil {
-			return nil, fmt.Errorf("plugin.zip: asset %s is not in the package", asset)
+	if len(m.Permissions.Assets) > 0 {
+		digests := make(map[string]string, len(m.Permissions.Assets))
+		for _, asset := range m.Permissions.Assets {
+			f, err := zr.Open(asset)
+			if err != nil {
+				return nil, fmt.Errorf("plugin.zip: asset %s is not in the package", asset)
+			}
+			info, statErr := f.Stat()
+			if statErr != nil {
+				f.Close()
+				return nil, fmt.Errorf("plugin.zip: asset %s: %w", asset, statErr)
+			}
+			if !info.Mode().IsRegular() {
+				f.Close()
+				return nil, fmt.Errorf("plugin.zip: asset %s is not a plain file", asset)
+			}
+			h := sha256.New()
+			_, copyErr := io.Copy(h, f)
+			closeErr := f.Close()
+			if copyErr != nil {
+				return nil, fmt.Errorf("plugin.zip: asset %s: %w", asset, copyErr)
+			}
+			if closeErr != nil {
+				return nil, fmt.Errorf("plugin.zip: asset %s: %w", asset, closeErr)
+			}
+			digests[asset] = hex.EncodeToString(h.Sum(nil))
 		}
-		if !info.Mode().IsRegular() {
-			return nil, fmt.Errorf("plugin.zip: asset %s is not a plain file", asset)
-		}
+		m.Permissions.AssetDigests = digests
 	}
 	return &Package{Manifest: m, Files: archive(file), SHA256: sum, path: file}, nil
 }

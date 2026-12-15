@@ -1,6 +1,7 @@
 package plugins
 
 import (
+	"archive/zip"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -95,7 +96,16 @@ func (s Store) materializeAssets(name, sha string, pkg *Package) (string, error)
 	if err := plugin.RemoveReadOnlyTree(dir); err != nil {
 		return "", err
 	}
-	if err := plugin.ExtractAssets(pkg.Files, pkg.Manifest.Permissions.Assets, dir); err != nil {
+	files := pkg.Files
+	if pkg.path != "" {
+		zr, err := zip.OpenReader(pkg.path)
+		if err != nil {
+			return "", err
+		}
+		defer zr.Close()
+		files = zr
+	}
+	if err := plugin.ExtractAssets(files, pkg.Manifest.Permissions.Assets, dir); err != nil {
 		return "", err
 	}
 	return dir, nil
