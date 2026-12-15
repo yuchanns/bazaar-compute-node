@@ -82,6 +82,26 @@ func (s Store) Get(name string) (Installed, error) {
 func (s Store) file(name, sha string) string      { return filepath.Join(s.dir(name), sha+".zip") }
 func (s Store) assetsDir(name, sha string) string { return filepath.Join(s.dir(name), sha+".assets") }
 
+func (s Store) verifyCachedAssets(dir string, perms Permissions) error {
+	if err := plugin.VerifyAssets(dir, perms.Assets); err != nil {
+		return err
+	}
+	for _, asset := range perms.Assets {
+		want := perms.AssetDigests[asset]
+		if want == "" {
+			continue
+		}
+		got, err := hashFile(filepath.Join(dir, filepath.FromSlash(asset)))
+		if err != nil {
+			return err
+		}
+		if got != want {
+			return fmt.Errorf("cached asset %q digest mismatch", asset)
+		}
+	}
+	return nil
+}
+
 func (s Store) materializeAssets(name, sha string, pkg *Package) (string, error) {
 	if len(pkg.Manifest.Permissions.Assets) == 0 {
 		return "", nil
@@ -90,7 +110,7 @@ func (s Store) materializeAssets(name, sha string, pkg *Package) (string, error)
 	if err != nil {
 		return "", err
 	}
-	if plugin.VerifyAssets(dir, pkg.Manifest.Permissions.Assets) == nil {
+	if s.verifyCachedAssets(dir, pkg.Manifest.Permissions) == nil {
 		return dir, nil
 	}
 	if err := plugin.RemoveReadOnlyTree(dir); err != nil {
@@ -119,7 +139,7 @@ func (s Store) ensureAssets(name, sha string, pkg *Package) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if plugin.VerifyAssets(dir, pkg.Manifest.Permissions.Assets) == nil {
+	if s.verifyCachedAssets(dir, pkg.Manifest.Permissions) == nil {
 		return dir, nil
 	}
 	unlock, err := s.lock()

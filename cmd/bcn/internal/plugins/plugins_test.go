@@ -676,6 +676,19 @@ assets = ["assets/steer-patch.yml", "assets/bridge.mjs"]
 	if _, err := os.Stat(bridgePath); err != nil {
 		t.Fatalf("bridge asset not restored after self-heal: %v", err)
 	}
+	// Truncating a cached asset while keeping it a regular file must also trigger rebuild.
+	if err := os.Chmod(bridgePath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bridgePath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Plugins(); err != nil {
+		t.Fatalf("content-repair Plugins(): %v", err)
+	}
+	if got, err := os.ReadFile(bridgePath); err != nil || string(got) != "export const v = 1\n" {
+		t.Fatalf("bridge asset not repaired after truncation: %q %v", got, err)
+	}
 
 	// Upgrading only Lua code while keeping asset paths and bytes identical auto-approves.
 	v11Files := map[string]string{
