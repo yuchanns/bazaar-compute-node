@@ -112,7 +112,7 @@ func ParseManifest(data []byte) (Manifest, error) {
 // allowedFor refuses what kind has no use for: only a harness starts processes, only
 // a harness or starlink plugin reads outside a workspace, only a channel moves
 // attachments, only starlink calls node services.
-func (p Permissions) allowedFor(kind bcn.Kind) error {
+func (p *Permissions) allowedFor(kind bcn.Kind) error {
 	refuse := func(name string) error {
 		return fmt.Errorf("plugin.toml: a %s plugin cannot ask for %s", kind, name)
 	}
@@ -139,9 +139,11 @@ func (p Permissions) allowedFor(kind bcn.Kind) error {
 			return fmt.Errorf("plugin.toml: exec %q must be a bare executable name", name)
 		}
 	}
-	if _, err := plugin.NormalizeAssets(p.Assets); err != nil {
+	norm, err := plugin.NormalizeAssets(p.Assets)
+	if err != nil {
 		return fmt.Errorf("plugin.toml: %w", err)
 	}
+	p.Assets = norm
 	return nil
 }
 

@@ -131,10 +131,6 @@ func extractNormalizedAssets(files fs.FS, norm []string, targetDir string) error
 	}
 
 	if err := os.Rename(tmpDir, absTarget); err != nil {
-		// Another concurrent writer may have already published the same content-addressed directory.
-		if verifyNormalizedAssets(absTarget, norm) == nil {
-			return nil
-		}
 		return err
 	}
 	cleanupTmp = false

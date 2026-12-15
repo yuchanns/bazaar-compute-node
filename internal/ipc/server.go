@@ -105,7 +105,7 @@ func (s *server) Init(actor *runtime.Actor, _ string) error {
 	s.luaCalls = map[uint32]map[uint64]*luaCall{}
 	s.node.Command(actor, "REG", ".ipc")
 	if s.endpoint != "" {
-		l, err := listen(s.endpoint)
+		l, err := takeOrListen(s.endpoint)
 		if err != nil {
 			s.cancel()
 			return fmt.Errorf("ipc: %w", err)

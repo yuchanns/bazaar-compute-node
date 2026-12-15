@@ -4,11 +4,15 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
 )
 
 func pluginZip(t *testing.T, dir, version, exec string) string {
@@ -203,5 +207,121 @@ description = "Bot token EN"
 	}
 	if _, err := n.remote(t.Context(), "plugins", "providers", "en", "extra"); err == nil {
 		t.Fatal("plugins.providers accepted extra arg")
+	}
+}
+
+func TestDuplicateRunDoesNotPruneActiveAssets(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	home, err := os.MkdirTemp("", "bcn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = plugin.RemoveReadOnlyTree(filepath.Join(home, "plugins"))
+		_ = os.RemoveAll(home)
+	})
+	n := &node{home: home}
+	ctx, cancel := context.WithCancel(t.Context())
+	stopped := make(chan error, 1)
+	go func() { stopped <- run(ctx, n) }()
+	stopNode := func() {
+		cancel()
+		<-stopped
+	}
+	stoppedOnce := false
+	t.Cleanup(func() {
+		if !stoppedOnce {
+			stopNode()
+		}
+	})
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := n.remote(t.Context(), "agent-configuration", "list"); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("node did not come up")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	dir := t.TempDir()
+	writeAssetZip := func(version, body string) string {
+		var buf bytes.Buffer
+		w := zip.NewWriter(&buf)
+		for name, data := range map[string]string{
+			"plugin.toml":     "name = \"assetp\"\nversion = \"" + version + "\"\nkind = \"harness\"\nmain = \"main.lua\"\n[permissions]\nassets = [\"assets/note.txt\"]\n",
+			"main.lua":        "local bcn = require \"bcn\"\nbcn.start({})\n",
+			"assets/note.txt": body,
+		} {
+			f, _ := w.Create(name)
+			_, _ = f.Write([]byte(data))
+		}
+		_ = w.Close()
+		p := filepath.Join(dir, "assetp-"+version+".zip")
+		if err := os.WriteFile(p, buf.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	if _, err := bcnCommand(t, n, "plugin", "install", writeAssetZip("1.0.0", "first\n"), "--approve"); err != nil {
+		t.Fatalf("install v1: %v", err)
+	}
+	r1, err := n.plugins().Get("assetp")
+	if err != nil {
+		t.Fatalf("Get v1: %v", err)
+	}
+	oldZip := filepath.Join(home, "plugins", "assetp", r1.SHA256+".zip")
+	oldAssets := filepath.Join(home, "plugins", "assetp", r1.SHA256+".assets")
+	if _, err := os.Stat(oldAssets); err != nil {
+		t.Fatalf("v1 assets dir missing: %v", err)
+	}
+
+	// Upgrade to v2 and approve: v1's zip and assets dir remain on disk for running instances.
+	if _, err := bcnCommand(t, n, "plugin", "install", writeAssetZip("2.0.0", "second\n")); err != nil {
+		t.Fatalf("install v2: %v", err)
+	}
+	if _, err := bcnCommand(t, n, "plugin", "approve", "assetp"); err != nil {
+		t.Fatalf("approve v2: %v", err)
+	}
+	if _, err := os.Stat(oldAssets); err != nil {
+		t.Fatalf("v1 assets dir should still exist after hot upgrade: %v", err)
+	}
+
+	// Starting a second node against the same home must fail before pruning old v1 files.
+	dupErr := run(t.Context(), &node{home: home})
+	if dupErr == nil {
+		t.Fatal("duplicate run succeeded, want failure")
+	}
+	if _, err := os.Stat(oldZip); err != nil {
+		t.Fatalf("duplicate run deleted old zip: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(oldAssets, "assets", "note.txt")); err != nil || string(got) != "first\n" {
+		t.Fatalf("duplicate run disturbed old assets dir: %q %v", got, err)
+	}
+
+	// After the first node exits cleanly, the next exclusive run prunes v1's zip and assets.
+	stopNode()
+	stoppedOnce = true
+	ctx2, cancel2 := context.WithCancel(t.Context())
+	stopped2 := make(chan error, 1)
+	go func() { stopped2 <- run(ctx2, n) }()
+	t.Cleanup(func() { cancel2(); <-stopped2 })
+	deadline2 := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := n.remote(t.Context(), "agent-configuration", "list"); err == nil {
+			break
+		}
+		if time.Now().After(deadline2) {
+			t.Fatal("restarted node did not come up")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if _, err := os.Stat(oldZip); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("old zip should be pruned on clean restart, stat err = %v", err)
+	}
+	if _, err := os.Stat(oldAssets); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("old assets dir should be pruned on clean restart, stat err = %v", err)
 	}
 }

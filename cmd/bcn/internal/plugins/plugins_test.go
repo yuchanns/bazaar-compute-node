@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -610,29 +611,66 @@ func TestAssetsManifestValidationAndPermissionsHashCompatibility(t *testing.T) {
 
 func TestStoreAssetsInstallUpgradePruneAndSelfHeal(t *testing.T) {
 	store := Store{Dir: t.TempDir()}
-	v1Files := map[string]string{
-		"plugin.toml": `
-name = "dsh"
-version = "0.1.0"
-kind = "harness"
-main = "main.lua"
-
-[permissions]
-exec = ["dsh"]
-assets = ["assets/steer-patch.yml", "assets/bridge.mjs"]
-`,
-		"main.lua":               "return",
-		"assets/steer-patch.yml": "plugins:\n  ./bridge.mjs: {}\n",
-		"assets/bridge.mjs":      "export const v = 1\n",
-		"undeclared.txt":         "do not unpack",
+	t.Cleanup(func() { _ = plugin.RemoveReadOnlyTree(store.Dir) })
+	makeFiles := func(version, lua, bridge, extra string, extraDecl ...string) map[string]string {
+		assets := append([]string{"assets/steer-patch.yml", "assets/bridge.mjs"}, extraDecl...)
+		quoted := make([]string, len(assets))
+		for i, a := range assets {
+			quoted[i] = `"` + a + `"`
+		}
+		files := map[string]string{
+			"plugin.toml":            "name = \"dsh\"\nversion = \"" + version + "\"\nkind = \"harness\"\nmain = \"main.lua\"\n\n[permissions]\nexec = [\"dsh\"]\nassets = [" + strings.Join(quoted, ", ") + "]\n",
+			"main.lua":               lua,
+			"assets/steer-patch.yml": "plugins:\n  ./bridge.mjs: {}\n",
+			"assets/bridge.mjs":      bridge,
+		}
+		if extra != "" {
+			files["assets/extra.mjs"] = extra
+		}
+		return files
 	}
+	assertReadOnly := func(t *testing.T, assetDir string, files ...string) {
+		t.Helper()
+		for _, f := range files {
+			info, err := os.Lstat(f)
+			if err != nil {
+				t.Fatalf("stat %s: %v", f, err)
+			}
+			if runtime.GOOS == "windows" {
+				if info.Mode().Perm()&0o222 != 0 {
+					t.Fatalf("asset file %s should be read-only: mode=%v", f, info.Mode())
+				}
+			} else if info.Mode().Perm() != 0o400 {
+				t.Fatalf("asset file %s mode = %o, want 400", f, info.Mode().Perm())
+			}
+		}
+		if runtime.GOOS != "windows" {
+			for _, d := range []string{assetDir, filepath.Join(assetDir, "assets")} {
+				info, err := os.Lstat(d)
+				if err != nil {
+					t.Fatalf("stat dir %s: %v", d, err)
+				}
+				if info.Mode().Perm() != 0o500 {
+					t.Fatalf("asset dir %s mode = %o, want 500", d, info.Mode().Perm())
+				}
+			}
+		}
+	}
+
+	// Duplicate asset declarations must be normalized once without repeating approval lines.
+	v1Files := makeFiles("0.1.0", "return", "export const v = 1\n", "", "assets/bridge.mjs")
+	v1Files["undeclared.txt"] = "do not unpack"
 	pkg1, err := open(t, store, v1Files)
 	if err != nil {
 		t.Fatalf("stage v1: %v", err)
 	}
+	if len(pkg1.Manifest.Permissions.Assets) != 2 {
+		t.Fatalf("normalized assets = %v, want 2 entries", pkg1.Manifest.Permissions.Assets)
+	}
 	lines := pkg1.Manifest.Permissions.Lines()
-	if !strings.Contains(strings.Join(lines, "\n"), "unpack read-only package asset assets/bridge.mjs") {
-		t.Fatalf("Lines() missing asset approval line: %v", lines)
+	joined := strings.Join(lines, "\n")
+	if strings.Count(joined, "unpack read-only package asset assets/bridge.mjs") != 1 {
+		t.Fatalf("Lines() should list assets/bridge.mjs once: %v", lines)
 	}
 	r1, err := store.Install(pkg1, "github.com/open-bazaar/plugin-harness-dsh", true)
 	if err != nil {
@@ -658,13 +696,43 @@ assets = ["assets/steer-patch.yml", "assets/bridge.mjs"]
 	if _, err := os.Stat(filepath.Join(ap.AssetDir, "undeclared.txt")); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("undeclared file should not be unpacked, stat err = %v", err)
 	}
-	info, err := os.Stat(bridgePath)
+	assertReadOnly(t, ap.AssetDir, patchPath, bridgePath)
+
+	// Restoring intact bytes with writable permissions (e.g. from a backup) must re-harden
+	// on both Plugins() load and reinstalling the same package.
+	makeWritable := func() {
+		for _, d := range []string{ap.AssetDir, filepath.Join(ap.AssetDir, "assets")} {
+			if err := os.Chmod(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, f := range []string{patchPath, bridgePath} {
+			if err := os.Chmod(f, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	makeWritable()
+	if _, err := store.Plugins(); err != nil {
+		t.Fatalf("re-harden Plugins(): %v", err)
+	}
+	assertReadOnly(t, ap.AssetDir, patchPath, bridgePath)
+
+	makeWritable()
+	sameZip, err := os.Open(store.file("dsh", r1.SHA256))
 	if err != nil {
-		t.Fatalf("stat bridge asset: %v", err)
+		t.Fatalf("open v1 zip: %v", err)
 	}
-	if info.Mode().Perm()&0o222 != 0 {
-		t.Fatalf("asset file should be read-only: mode=%v", info.Mode())
+	pkg1Again, err := store.Stage(sameZip)
+	_ = sameZip.Close()
+	if err != nil {
+		t.Fatalf("stage v1 reinstall: %v", err)
 	}
+	r1Again, err := store.Install(pkg1Again, "github.com/open-bazaar/plugin-harness-dsh", false)
+	if err != nil || r1Again.SHA256 != r1.SHA256 {
+		t.Fatalf("reinstall v1 = %+v %v, want sha %s", r1Again, err, r1.SHA256)
+	}
+	assertReadOnly(t, ap.AssetDir, patchPath, bridgePath)
 
 	// Deleting the cached .assets dir rebuilds it on next Plugins() load from the intact zip.
 	if err := plugin.RemoveReadOnlyTree(ap.AssetDir); err != nil {
@@ -689,24 +757,10 @@ assets = ["assets/steer-patch.yml", "assets/bridge.mjs"]
 	if got, err := os.ReadFile(bridgePath); err != nil || string(got) != "export const v = 1\n" {
 		t.Fatalf("bridge asset not repaired after truncation: %q %v", got, err)
 	}
+	assertReadOnly(t, ap.AssetDir, patchPath, bridgePath)
 
 	// Upgrading only Lua code while keeping asset paths and bytes identical auto-approves.
-	v11Files := map[string]string{
-		"plugin.toml": `
-name = "dsh"
-version = "0.1.1"
-kind = "harness"
-main = "main.lua"
-
-[permissions]
-exec = ["dsh"]
-assets = ["assets/steer-patch.yml", "assets/bridge.mjs"]
-`,
-		"main.lua":               "-- updated lua\nreturn",
-		"assets/steer-patch.yml": "plugins:\n  ./bridge.mjs: {}\n",
-		"assets/bridge.mjs":      "export const v = 1\n",
-	}
-	pkg11, err := open(t, store, v11Files)
+	pkg11, err := open(t, store, makeFiles("0.1.1", "-- updated lua\nreturn", "export const v = 1\n", ""))
 	if err != nil {
 		t.Fatalf("stage v0.1.1: %v", err)
 	}
@@ -716,22 +770,7 @@ assets = ["assets/steer-patch.yml", "assets/bridge.mjs"]
 	}
 
 	// Upgrading with the same asset paths but modified asset bytes must hold in Pending.
-	v12Files := map[string]string{
-		"plugin.toml": `
-name = "dsh"
-version = "0.1.2"
-kind = "harness"
-main = "main.lua"
-
-[permissions]
-exec = ["dsh"]
-assets = ["assets/steer-patch.yml", "assets/bridge.mjs"]
-`,
-		"main.lua":               "return",
-		"assets/steer-patch.yml": "plugins:\n  ./bridge.mjs: {}\n",
-		"assets/bridge.mjs":      "export const v = 12\n",
-	}
-	pkg12, err := open(t, store, v12Files)
+	pkg12, err := open(t, store, makeFiles("0.1.2", "return", "export const v = 12\n", ""))
 	if err != nil {
 		t.Fatalf("stage v0.1.2: %v", err)
 	}
@@ -758,23 +797,7 @@ assets = ["assets/steer-patch.yml", "assets/bridge.mjs"]
 	}
 
 	// Upgrading with an added asset without approval must hold in Pending.
-	v2Files := map[string]string{
-		"plugin.toml": `
-name = "dsh"
-version = "0.2.0"
-kind = "harness"
-main = "main.lua"
-
-[permissions]
-exec = ["dsh"]
-assets = ["assets/steer-patch.yml", "assets/bridge.mjs", "assets/extra.mjs"]
-`,
-		"main.lua":               "return",
-		"assets/steer-patch.yml": "plugins:\n  ./bridge.mjs: {}\n",
-		"assets/bridge.mjs":      "export const v = 12\n",
-		"assets/extra.mjs":       "export const extra = true\n",
-	}
-	pkg2, err := open(t, store, v2Files)
+	pkg2, err := open(t, store, makeFiles("0.2.0", "return", "export const v = 12\n", "export const extra = true\n", "assets/extra.mjs"))
 	if err != nil {
 		t.Fatalf("stage v2: %v", err)
 	}

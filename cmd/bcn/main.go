@@ -20,6 +20,7 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/systemservice"
 	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/upgrade"
 	"github.com/yuchanns/bazaar-compute-node/contrib/protobuf"
+	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
 )
 
 var version = "dev"
@@ -79,6 +80,13 @@ func run(ctx context.Context, n *node) error {
 	if err := os.MkdirAll(n.home, 0o700); err != nil {
 		return err
 	}
+	// Claim exclusive ownership of this home's IPC endpoint before opening state or
+	// pruning old plugin packages/assets that an already-running node may still read.
+	releaseEndpoint, err := ipc.Claim(n.socket())
+	if err != nil {
+		return fmt.Errorf("ipc: %w", err)
+	}
+	defer releaseEndpoint()
 	source := n.source()
 	data, _, err := source.Load(ctx)
 	if err != nil {
