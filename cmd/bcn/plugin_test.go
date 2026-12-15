@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
+	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/plugins"
 )
 
 func writePluginZip(t *testing.T, dir, name string, files map[string]string) string {
@@ -60,7 +60,7 @@ func newTestHome(t *testing.T) string {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_ = plugin.RemoveReadOnlyTree(filepath.Join(home, "plugins"))
+		_ = plugins.RemoveReadOnlyTree(filepath.Join(home, "plugins"))
 		_ = os.RemoveAll(home)
 	})
 	return home

@@ -652,14 +652,53 @@ func TestPluginAssetPathAndLifecycle(t *testing.T) {
 	const script = `
 local bcn = require "bcn"
 
+local busy, idle = 0, nil
+
 bcn.start({
 	asset = function(name)
 		local ok, val = pcall(bcn.asset_path, name)
 		return ok, val
 	end,
+	hold = function(ms, name)
+		busy = busy + 1
+		bcn.sleep(ms)
+		local ok, val = pcall(bcn.asset_path, name)
+		busy = busy - 1
+		if busy == 0 and idle then
+			bcn.wakeup(idle)
+		end
+		return ok, val
+	end,
 })
+
+local quit = bcn.quit
+bcn.quit = function()
+	if busy > 0 then
+		idle = {}
+		bcn.wait(idle)
+	end
+	quit()
+end
 `
-	makePkg := func(rev, bridgeBody, assetDir string) *bcn.LuaPlugin {
+	makeAssetDir := func(t *testing.T, bridgeBody string) string {
+		t.Helper()
+		dir, err := filepath.Abs(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		sub := filepath.Join(dir, "assets")
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sub, "steer-patch.yml"), []byte("plugins:\n  ./bridge.mjs: {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sub, "bridge.mjs"), []byte(bridgeBody), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	makePkg := func(rev, assetDir string) *bcn.LuaPlugin {
 		return &bcn.LuaPlugin{
 			Manifest: bcn.Manifest{
 				Name:    "asset-harness",
@@ -668,47 +707,71 @@ bcn.start({
 				Main:    "main.lua",
 				Assets:  []string{"assets/steer-patch.yml", "assets/bridge.mjs"},
 			},
-			Files: fstest.MapFS{
-				"main.lua":               {Data: []byte(script)},
-				"assets/steer-patch.yml": {Data: []byte("plugins:\n  ./bridge.mjs: {}\n")},
-				"assets/bridge.mjs":      {Data: []byte(bridgeBody)},
-				"undeclared.txt":         {Data: []byte("secret")},
-			},
+			Files:    fstest.MapFS{"main.lua": {Data: []byte(script)}},
 			AssetDir: assetDir,
 			Revision: rev,
 		}
 	}
 
-	// Prepare a short relative temp dir before starting node so node.Close() cleans managed
-	// read-only subdirs before t.Cleanup removes relTmp (LIFO order).
-	relTmp, err := os.MkdirTemp(".", ".rel-asset-tmp-*")
+	dir1 := makeAssetDir(t, "rev1")
+	dir2 := makeAssetDir(t, "rev2")
+	bridge1Path := filepath.Join(dir1, "assets", "bridge.mjs")
+	bridge1Before, err := os.Lstat(bridge1Path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(relTmp) })
 
-	// 1. SDK-managed extraction (AssetDir == ""), strict declaration checks, and cleanup on upgrade.
-	node := pluginNode(t, makePkg("1", "rev1", ""))
+	// 1. Declaring assets with empty/relative AssetDir or on a locale package is rejected on startup.
+	for _, tc := range []struct {
+		name string
+		pkg  *bcn.LuaPlugin
+		want string
+	}{
+		{"missing AssetDir", makePkg("0", ""), "without AssetDir"},
+		{"relative AssetDir", makePkg("0", "relative/assets"), "must be absolute"},
+		{"locale with assets", &bcn.LuaPlugin{
+			Manifest: bcn.Manifest{Name: "loc", Version: "1.0.0", Kind: bcn.KindLocale, Locales: map[string]string{"en": "en.json"}, Assets: []string{"a.txt"}},
+			Files:    fstest.MapFS{"en.json": {Data: []byte(`{}`)}},
+			AssetDir: dir1,
+			Revision: "0",
+		}, "locale package"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n, err := bcn.New(
+				bcn.WithHome(testHome(t)),
+				bcn.WithConfigSource(&memory{data: []byte(testDriverConfig)}),
+				bcn.WithPlugin(newTestDriver().plugin(), tc.pkg),
+			)
+			if err != nil {
+				if !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("bcn.New error = %v, want %q", err, tc.want)
+				}
+				return
+			}
+			runErr := n.Run(t.Context())
+			_ = n.Close()
+			if runErr == nil || !strings.Contains(runErr.Error(), tc.want) {
+				t.Fatalf("node.Run error = %v, want %q", runErr, tc.want)
+			}
+		})
+	}
+
+	// 2. Valid caller-managed AssetDir resolves declared paths and refuses undeclared/traversal paths.
+	//    Plugins without Manifest.Assets still work with empty AssetDir.
+	node := pluginNode(t, makePkg("1", dir1), luaPackage("plain", "1"))
 	addr1 := startInstance(t, node, "agent-1/harness:0", "asset-harness")
+	plainAddr := startInstance(t, node, "agent-1/channel:0", "plain")
+	if res, err := nodeCall(t, node, plainAddr, "echo", "ok"); err != nil || res[0] != "ok" {
+		t.Fatalf("plain plugin without AssetDir failed: %v %v", res, err)
+	}
 
 	res, err := nodeCall(t, node, addr1, "asset", "assets/steer-patch.yml")
-	if err != nil || res[0] != true {
+	if err != nil || res[0] != true || res[1] != filepath.Join(dir1, "assets", "steer-patch.yml") {
 		t.Fatalf("asset(steer-patch.yml) = %v %v", res, err)
 	}
-	patch1 := res[1].(string)
-	if !filepath.IsAbs(patch1) {
-		t.Fatalf("asset(steer-patch.yml) = %q, want absolute path", patch1)
-	}
 	res, err = nodeCall(t, node, addr1, "asset", "assets/bridge.mjs")
-	if err != nil || res[0] != true {
+	if err != nil || res[0] != true || res[1] != bridge1Path {
 		t.Fatalf("asset(bridge.mjs) = %v %v", res, err)
-	}
-	bridge1 := res[1].(string)
-	if filepath.Dir(patch1) != filepath.Dir(bridge1) {
-		t.Fatalf("sibling assets not in same directory: %q vs %q", patch1, bridge1)
-	}
-	if got, err := os.ReadFile(bridge1); err != nil || string(got) != "rev1" {
-		t.Fatalf("read bridge1 = %q %v", got, err)
 	}
 	for _, bad := range []string{"undeclared.txt", "../main.lua", "plugin.toml", "/etc/passwd"} {
 		res, err := nodeCall(t, node, addr1, "asset", bad)
@@ -717,65 +780,49 @@ bcn.start({
 		}
 	}
 
-	// 2. SDK-managed extraction under a relative TMPDIR must still produce absolute asset paths.
-	t.Setenv("TMPDIR", relTmp)
-	t.Setenv("TEMP", relTmp)
-	t.Setenv("TMP", relTmp)
-	if err := node.Apply(t.Context(), driverPluginFor(node), makePkg("2", "rev2-rel", "")); err != nil {
-		t.Fatalf("Apply rev 2 under relative TMPDIR: %v", err)
+	// 3. A failing Apply (empty AssetDir) must leave running rev 1 undisturbed.
+	if err := node.Apply(t.Context(), driverPluginFor(node), makePkg("bad", "")); err == nil || !strings.Contains(err.Error(), "without AssetDir") {
+		t.Fatalf("Apply without AssetDir = %v, want error", err)
 	}
-	waitFor(t, func() bool {
-		_, err := os.Stat(bridge1)
-		return errors.Is(err, os.ErrNotExist)
-	})
-	addr2Rel := startInstance(t, node, "agent-1/harness:1", "asset-harness")
-	res, err = nodeCall(t, node, addr2Rel, "asset", "assets/bridge.mjs")
-	if err != nil || res[0] != true {
-		t.Fatalf("rev2 rel asset(bridge.mjs) = %v %v", res, err)
-	}
-	bridge2 := res[1].(string)
-	if !filepath.IsAbs(bridge2) {
-		t.Fatalf("rev2 asset(bridge.mjs) under relative TMPDIR = %q, want absolute path", bridge2)
-	}
-	if got, err := os.ReadFile(bridge2); err != nil || string(got) != "rev2-rel" {
-		t.Fatalf("read bridge2 = %q %v", got, err)
+	if res, err := nodeCall(t, node, addr1, "asset", "assets/bridge.mjs"); err != nil || res[0] != true || res[1] != bridge1Path {
+		t.Fatalf("rev 1 after failed Apply = %v %v, want %q", res, err, bridge1Path)
 	}
 
-	// 3. Upgrade to rev 3 with a host-managed AssetDir (always absolute); old SDK-managed temp
-	// dir must be cleaned up, while the host-managed AssetDir must remain intact after removal.
-	hostDir, err := filepath.Abs(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
+	// 4. Two revisions concurrently active: quitting rev 1 keeps reading dir1 while new rev 2 reads dir2.
+	held := make(chan []any, 1)
+	go func() {
+		r, callErr := nodeCall(t, node, addr1, "hold", int64(300), "assets/bridge.mjs")
+		if callErr != nil {
+			r = []any{false, callErr.Error()}
+		}
+		held <- r
+	}()
+	time.Sleep(50 * time.Millisecond)
+	if err := node.Apply(t.Context(), driverPluginFor(node), makePkg("2", dir2)); err != nil {
+		t.Fatalf("Apply rev 2: %v", err)
 	}
-	hostAssets := filepath.Join(hostDir, "assets")
-	if err := os.MkdirAll(hostAssets, 0o700); err != nil {
-		t.Fatal(err)
+	addr2 := startInstance(t, node, "agent-1/harness:1", "asset-harness")
+	res2, err := nodeCall(t, node, addr2, "asset", "assets/bridge.mjs")
+	if err != nil || res2[0] != true || res2[1] != filepath.Join(dir2, "assets", "bridge.mjs") {
+		t.Fatalf("rev 2 asset(bridge.mjs) = %v %v", res2, err)
 	}
-	if err := os.WriteFile(filepath.Join(hostAssets, "steer-patch.yml"), []byte("plugins:\n  ./bridge.mjs: {}\n"), 0o400); err != nil {
-		t.Fatal(err)
+	res1 := <-held
+	if res1[0] != true || res1[1] != bridge1Path {
+		t.Fatalf("quitting rev 1 asset(bridge.mjs) = %v, want %q", res1, bridge1Path)
 	}
-	if err := os.WriteFile(filepath.Join(hostAssets, "bridge.mjs"), []byte("rev3-host"), 0o400); err != nil {
-		t.Fatal(err)
-	}
-	if err := node.Apply(t.Context(), driverPluginFor(node), makePkg("3", "rev3-host", hostDir)); err != nil {
-		t.Fatalf("Apply rev 3: %v", err)
-	}
-	waitFor(t, func() bool {
-		_, err := os.Stat(bridge2)
-		return errors.Is(err, os.ErrNotExist)
-	})
-	addr3 := startInstance(t, node, "agent-1/harness:2", "asset-harness")
-	res, err = nodeCall(t, node, addr3, "asset", "assets/bridge.mjs")
-	if err != nil || res[0] != true {
-		t.Fatalf("rev3 asset(bridge.mjs) = %v %v", res, err)
-	}
-	if got, err := os.ReadFile(res[1].(string)); err != nil || string(got) != "rev3-host" {
-		t.Fatalf("read bridge3 = %q %v", got, err)
-	}
+
+	// 5. Removing the plugin and closing the node must not alter permissions or delete caller AssetDirs.
 	if err := node.Apply(t.Context(), driverPluginFor(node)); err != nil {
 		t.Fatalf("Apply remove: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(hostAssets, "bridge.mjs")); err != nil {
-		t.Fatalf("host-managed AssetDir must not be deleted by SDK: %v", err)
+	bridge1After, err := os.Lstat(bridge1Path)
+	if err != nil {
+		t.Fatalf("caller AssetDir file disappeared: %v", err)
+	}
+	if bridge1After.Mode() != bridge1Before.Mode() {
+		t.Fatalf("caller AssetDir mode changed: %v -> %v", bridge1Before.Mode(), bridge1After.Mode())
+	}
+	if got, err := os.ReadFile(bridge1Path); err != nil || string(got) != "rev1" {
+		t.Fatalf("caller AssetDir content changed: %q %v", got, err)
 	}
 }

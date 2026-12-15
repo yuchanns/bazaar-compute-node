@@ -49,9 +49,9 @@ type Manifest struct {
 type Lua struct {
 	Manifest Manifest
 	Files    fs.FS
-	// AssetDir is an optional host-managed read-only directory containing Manifest.Assets.
-	// When empty and Manifest.Assets is non-empty, the plugin service unpacks declared
-	// assets into a private read-only directory for the lifetime of the loaded revision.
+	// AssetDir is the caller-managed absolute directory containing Manifest.Assets;
+	// required when Manifest.Assets is non-empty. The node resolves declared paths
+	// under AssetDir without opening, modifying, or deleting files in it.
 	AssetDir string
 	Revision string
 }

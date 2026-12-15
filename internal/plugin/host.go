@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -143,7 +142,6 @@ type service struct {
 	handle    uint32
 	plugins   map[string]Plugin
 	assetDirs map[string]string
-	managed   map[string]int
 	running   map[string]*instance
 }
 
@@ -159,12 +157,10 @@ func (s *service) Init(actor *runtime.Actor, _ string) error {
 	if err != nil {
 		return err
 	}
-	s.managed = map[string]int{}
-	assetDirs, created, err := s.prepareAssets(plugins)
+	assetDirs, err := prepareAssets(plugins)
 	if err != nil {
 		return err
 	}
-	s.retainManaged(assetDirs, created)
 	s.reg.catalogs.Store(catalogs)
 	s.plugins, s.assetDirs, s.running = plugins, assetDirs, map[string]*instance{}
 	s.node.Command(actor, "REG", ".plugins")
@@ -174,95 +170,28 @@ func (s *service) Init(actor *runtime.Actor, _ string) error {
 	return nil
 }
 
-func (s *service) prepareAssets(next map[string]Plugin) (map[string]string, map[string]bool, error) {
+func prepareAssets(next map[string]Plugin) (map[string]string, error) {
 	dirs := make(map[string]string)
-	created := make(map[string]bool)
-	cleanup := func() {
-		for dir := range created {
-			_ = RemoveReadOnlyTree(filepath.Dir(dir))
-		}
-	}
 	for name, p := range next {
 		lua := p.base().lua
 		if lua == nil || len(lua.Manifest.Assets) == 0 {
 			continue
 		}
 		if lua.Manifest.Kind == Locale {
-			cleanup()
-			return nil, nil, fmt.Errorf("plugins: %s is a locale package and cannot declare assets", name)
+			return nil, fmt.Errorf("plugins: %s is a locale package and cannot declare assets", name)
 		}
-		norm, err := NormalizeAssets(lua.Manifest.Assets)
-		if err != nil {
-			cleanup()
-			return nil, nil, fmt.Errorf("plugins: %s: %w", name, err)
+		if _, err := NormalizeAssets(lua.Manifest.Assets); err != nil {
+			return nil, fmt.Errorf("plugins: %s: %w", name, err)
 		}
-		if lua.AssetDir != "" {
-			cleanDir := filepath.Clean(lua.AssetDir)
-			if err := verifyNormalizedAssets(cleanDir, norm); err != nil {
-				cleanup()
-				return nil, nil, fmt.Errorf("plugins: %s: %w", name, err)
-			}
-			dirs[name] = cleanDir
-			continue
+		if lua.AssetDir == "" {
+			return nil, fmt.Errorf("plugins: %s declares assets without AssetDir", name)
 		}
-		// Reuse existing managed directory when the plugin revision and declared asset set are unchanged.
-		if prev, ok := s.plugins[name]; ok {
-			prevLua := prev.base().lua
-			if prevDir := s.assetDirs[name]; prevLua != nil && prevDir != "" && s.managed[prevDir] > 0 &&
-				prevLua.Revision == lua.Revision && prevLua.Revision != "" {
-				if prevNorm, err := NormalizeAssets(prevLua.Manifest.Assets); err == nil &&
-					slices.Equal(prevNorm, norm) && verifyNormalizedAssets(prevDir, norm) == nil {
-					dirs[name] = prevDir
-					continue
-				}
-			}
+		if !filepath.IsAbs(lua.AssetDir) {
+			return nil, fmt.Errorf("plugins: %s: asset directory %q must be absolute", name, lua.AssetDir)
 		}
-		parent, err := os.MkdirTemp("", "bcn-plugin-assets-*")
-		if err != nil {
-			cleanup()
-			return nil, nil, fmt.Errorf("plugins: %s: %w", name, err)
-		}
-		absParent, err := filepath.Abs(parent)
-		if err != nil {
-			_ = RemoveReadOnlyTree(parent)
-			cleanup()
-			return nil, nil, fmt.Errorf("plugins: %s: %w", name, err)
-		}
-		target := filepath.Join(absParent, "assets")
-		if err := extractNormalizedAssets(lua.Files, norm, target); err != nil {
-			_ = RemoveReadOnlyTree(absParent)
-			cleanup()
-			return nil, nil, fmt.Errorf("plugins: %s: %w", name, err)
-		}
-		// Keep target as the read-only asset root; releaseManaged removes its temp parent directory.
-		dirs[name] = target
-		created[target] = true
+		dirs[name] = filepath.Clean(lua.AssetDir)
 	}
-	return dirs, created, nil
-}
-
-func (s *service) retainManaged(dirs map[string]string, created map[string]bool) {
-	for _, dir := range dirs {
-		if created[dir] || s.managed[dir] > 0 {
-			s.managed[dir]++
-		}
-	}
-}
-
-func (s *service) releaseManaged(dir string) {
-	if dir == "" {
-		return
-	}
-	refs, ok := s.managed[dir]
-	if !ok {
-		return
-	}
-	if refs <= 1 {
-		delete(s.managed, dir)
-		_ = RemoveReadOnlyTree(filepath.Dir(dir))
-		return
-	}
-	s.managed[dir] = refs - 1
+	return dirs, nil
 }
 
 func byName(list []Plugin) (map[string]Plugin, error) {
@@ -394,9 +323,6 @@ func (s *service) start(id, name string, expectedKind Kind, agent, workspace str
 		}
 		i.grant = grant
 	}
-	if assetDir != "" && s.managed[assetDir] > 0 {
-		s.managed[assetDir]++
-	}
 	s.reg.instances.Store(id, i)
 	s.running[id] = i
 	if b.native != nil {
@@ -447,10 +373,6 @@ func (s *service) failed(i *instance, err error) {
 	if i.tempDir != "" {
 		_ = os.RemoveAll(i.tempDir)
 		i.tempDir = ""
-	}
-	if i.assetDir != "" {
-		s.releaseManaged(i.assetDir)
-		i.assetDir = ""
 	}
 	if i.started != nil {
 		i.started("", err)
@@ -528,10 +450,6 @@ func (s *service) exited(address uint32) {
 		_ = os.RemoveAll(i.tempDir)
 		i.tempDir = ""
 	}
-	if i.assetDir != "" {
-		s.releaseManaged(i.assetDir)
-		i.assetDir = ""
-	}
 	reconcile := i.reconcile
 	i.reconcile = false
 	after := i.after
@@ -570,17 +488,12 @@ func (s *service) apply(list []Plugin) error {
 	if err != nil {
 		return err
 	}
-	assetDirs, created, err := s.prepareAssets(plugins)
+	assetDirs, err := prepareAssets(plugins)
 	if err != nil {
 		return err
 	}
 	s.reg.catalogs.Store(catalogs)
-	prevAssetDirs := s.assetDirs
-	s.retainManaged(assetDirs, created)
 	s.plugins, s.assetDirs = plugins, assetDirs
-	for _, prevDir := range prevAssetDirs {
-		s.releaseManaged(prevDir)
-	}
 	for id, i := range s.running {
 		if i.quitting || i.ephemeral {
 			// Already exiting from an earlier Apply (or stop), or a one-shot ephemeral
@@ -628,11 +541,6 @@ func (s *service) Close(actor *runtime.Actor) {
 			_ = os.RemoveAll(i.tempDir)
 			i.tempDir = ""
 		}
-		i.assetDir = ""
-	}
-	for dir := range s.managed {
-		_ = RemoveReadOnlyTree(filepath.Dir(dir))
-		delete(s.managed, dir)
 	}
 }
 

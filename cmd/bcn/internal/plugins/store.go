@@ -16,7 +16,6 @@ import (
 	"github.com/gofrs/flock"
 
 	bcn "github.com/yuchanns/bazaar-compute-node"
-	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
 )
 
 // Store keeps installed packages under Dir, one directory each holding receipt.json
@@ -82,23 +81,6 @@ func (s Store) Get(name string) (Installed, error) {
 func (s Store) file(name, sha string) string      { return filepath.Join(s.dir(name), sha+".zip") }
 func (s Store) assetsDir(name, sha string) string { return filepath.Join(s.dir(name), sha+".assets") }
 
-func (s Store) verifyCachedAssets(dir string, perms Permissions) (bool, error) {
-	return plugin.VerifyCachedAssets(dir, perms.Assets, func(rel, full string) error {
-		want := perms.AssetDigests[rel]
-		if want == "" {
-			return fmt.Errorf("cached asset %q missing expected digest", rel)
-		}
-		got, err := hashFile(full)
-		if err != nil {
-			return err
-		}
-		if got != want {
-			return fmt.Errorf("cached asset %q digest mismatch", rel)
-		}
-		return nil
-	})
-}
-
 func (s Store) materializeAssets(name, sha string, pkg *Package) (string, error) {
 	perms := pkg.Manifest.Permissions
 	if len(perms.Assets) == 0 {
@@ -108,15 +90,15 @@ func (s Store) materializeAssets(name, sha string, pkg *Package) (string, error)
 	if err != nil {
 		return "", err
 	}
-	if modeDrift, err := s.verifyCachedAssets(dir, perms); err == nil {
+	if modeDrift, err := verifyCachedAssets(dir, perms); err == nil {
 		if !modeDrift {
 			return dir, nil
 		}
-		if err := plugin.HardenAssets(dir, perms.Assets); err == nil {
+		if err := hardenAssets(dir, perms.Assets); err == nil {
 			return dir, nil
 		}
 	}
-	if err := plugin.RemoveReadOnlyTree(dir); err != nil {
+	if err := RemoveReadOnlyTree(dir); err != nil {
 		return "", err
 	}
 	zr, err := zip.OpenReader(pkg.path)
@@ -124,7 +106,7 @@ func (s Store) materializeAssets(name, sha string, pkg *Package) (string, error)
 		return "", err
 	}
 	defer zr.Close()
-	if err := plugin.ExtractAssets(zr, perms.Assets, dir); err != nil {
+	if err := extractAssets(zr, perms.Assets, dir); err != nil {
 		return "", err
 	}
 	return dir, nil
@@ -139,7 +121,7 @@ func (s Store) ensureAssets(name, sha string, pkg *Package) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if modeDrift, err := s.verifyCachedAssets(dir, perms); err == nil && !modeDrift {
+	if modeDrift, err := verifyCachedAssets(dir, perms); err == nil && !modeDrift {
 		return dir, nil
 	}
 	unlock, err := s.lock()
@@ -438,7 +420,7 @@ func (s Store) Prune() error {
 		}
 		i, err := s.Get(d.Name())
 		if errors.Is(err, ErrNotInstalled) {
-			if err := plugin.RemoveReadOnlyTree(s.dir(d.Name())); err != nil {
+			if err := RemoveReadOnlyTree(s.dir(d.Name())); err != nil {
 				return err
 			}
 			continue
@@ -459,7 +441,7 @@ func (s Store) Prune() error {
 		}
 		for _, e := range entries {
 			if !keep[e.Name()] {
-				if err := plugin.RemoveReadOnlyTree(filepath.Join(s.dir(i.Name), e.Name())); err != nil {
+				if err := RemoveReadOnlyTree(filepath.Join(s.dir(i.Name), e.Name())); err != nil {
 					return err
 				}
 			}

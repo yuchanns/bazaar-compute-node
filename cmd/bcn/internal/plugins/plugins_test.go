@@ -20,7 +20,6 @@ import (
 	"testing"
 
 	bcn "github.com/yuchanns/bazaar-compute-node"
-	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
 )
 
 func zipped(t *testing.T, files map[string]string) []byte {
@@ -611,7 +610,7 @@ func TestAssetsManifestValidationAndPermissionsHashCompatibility(t *testing.T) {
 
 func TestStoreAssetsInstallUpgradePruneAndSelfHeal(t *testing.T) {
 	store := Store{Dir: t.TempDir()}
-	t.Cleanup(func() { _ = plugin.RemoveReadOnlyTree(store.Dir) })
+	t.Cleanup(func() { _ = RemoveReadOnlyTree(store.Dir) })
 	makeFiles := func(version, lua, bridge, extra string, extraDecl ...string) map[string]string {
 		assets := append([]string{"assets/steer-patch.yml", "assets/bridge.mjs"}, extraDecl...)
 		quoted := make([]string, len(assets))
@@ -735,7 +734,7 @@ func TestStoreAssetsInstallUpgradePruneAndSelfHeal(t *testing.T) {
 	assertReadOnly(t, ap.AssetDir, patchPath, bridgePath)
 
 	// Deleting the cached .assets dir rebuilds it on next Plugins() load from the intact zip.
-	if err := plugin.RemoveReadOnlyTree(ap.AssetDir); err != nil {
+	if err := RemoveReadOnlyTree(ap.AssetDir); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.Plugins(); err != nil {
