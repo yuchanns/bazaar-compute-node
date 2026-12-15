@@ -114,8 +114,8 @@ func expandPrefix(root, prefix, target string) (string, bool) {
 	return filepath.Join(target, rest[1:]), true
 }
 
-// withinApproved reports whether path falls inside the workspace or any approved root.
-func (g grant) withinApproved(path string, extra []string) bool {
+// withinApproved returns the canonical authorized root containing path.
+func (g grant) withinApproved(path string, extra []string) (string, bool) {
 	roots := make([]string, 0, 1+len(extra))
 	roots = append(roots, g.workspace)
 	home, _ := os.UserHomeDir()
@@ -133,26 +133,27 @@ func (g grant) withinApproved(path string, extra []string) bool {
 		}
 		root = evalExistingRoot(root)
 		if rel, err := filepath.Rel(root, path); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return true
+			return root, true
 		}
 	}
-	return false
+	return "", false
 }
 
 // Read lets a plugin read its workspace and the paths it was approved for.
 func (g grant) Read(path string) error {
-	if g.withinApproved(path, g.approved.FSRead) {
+	if _, ok := g.withinApproved(path, g.approved.FSRead); ok {
 		return nil
 	}
 	return g.refuse("read %s", path)
 }
 
-// Write lets a plugin write or remove inside its workspace and the paths it was approved for.
-func (g grant) Write(path string) error {
-	if g.withinApproved(path, g.approved.FSWrite) {
-		return nil
+// Write lets a plugin write or remove inside its workspace and the paths it was approved for,
+// returning the authorized root directory that confines the operation.
+func (g grant) Write(path string) (string, error) {
+	if root, ok := g.withinApproved(path, g.approved.FSWrite); ok {
+		return root, nil
 	}
-	return g.refuse("write %s", path)
+	return "", g.refuse("write %s", path)
 }
 
 func evalExistingRoot(path string) string {

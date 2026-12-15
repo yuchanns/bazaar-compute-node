@@ -3,12 +3,10 @@ package hostio
 import (
 	"context"
 	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 )
 
@@ -18,8 +16,7 @@ const (
 )
 
 // evalExistingPath resolves symbolic links in the deepest existing ancestor of path
-// and returns the resolved path, the resolved existing ancestor, and the relative
-// path of missing trailing components (empty when path already exists).
+// and returns the resolved path, the resolved existing ancestor, and any missing tail.
 func evalExistingPath(path string) (resolved, existing, tailRel string, err error) {
 	cur := filepath.Clean(path)
 	var tail []string
@@ -54,24 +51,98 @@ func evalExistingPath(path string) (resolved, existing, tailRel string, err erro
 	}
 }
 
-func randomTempName() (string, error) {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", err
+// openWriteRoot resolves rawPath, authorizes it against c.grant.Write, and opens an
+// os.Root anchored at the authorized root directory so every descendant filesystem
+// operation stays confined even under concurrent directory changes.
+func openWriteRoot(c caller, rawPath string, createRoot bool) (*os.Root, string, error) {
+	full, err := within(c.Workspace, rawPath)
+	if err != nil {
+		return nil, "", err
 	}
-	return ".bcn-" + hex.EncodeToString(b[:]) + ".tmp", nil
+	full, err = filepath.Abs(full)
+	if err != nil {
+		return nil, "", err
+	}
+	base, parent := filepath.Base(full), filepath.Dir(full)
+	if base == "." || base == string(filepath.Separator) || parent == full {
+		return nil, "", codef(CodeInvalidArgument, "io: invalid target path")
+	}
+
+	parentResolved, _, _, err := evalExistingPath(parent)
+	if err != nil {
+		return nil, "", err
+	}
+	target := filepath.Join(parentResolved, base)
+
+	var authRoot, existingRoot, missingRoot string
+	if c.grant != nil {
+		authRoot, err = c.grant.Write(target)
+		if err != nil {
+			return nil, "", coded(CodeGrantDenied, err)
+		}
+		if authRoot == "" {
+			return nil, "", codef(CodeGrantDenied, "io: write grant returned empty root")
+		}
+		authRoot, existingRoot, missingRoot, err = evalExistingPath(authRoot)
+		if err != nil {
+			return nil, "", err
+		}
+	} else if c.Workspace != "" {
+		wsRoot, wsExist, wsMiss, wsErr := evalExistingPath(c.Workspace)
+		if wsErr != nil {
+			return nil, "", wsErr
+		}
+		if rel, relErr := filepath.Rel(wsRoot, target); relErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			authRoot, existingRoot, missingRoot = wsRoot, wsExist, wsMiss
+		} else {
+			authRoot, existingRoot, missingRoot, err = evalExistingPath(parentResolved)
+			if err != nil {
+				return nil, "", err
+			}
+		}
+	} else {
+		authRoot, existingRoot, missingRoot, err = evalExistingPath(parentResolved)
+		if err != nil {
+			return nil, "", err
+		}
+	}
+
+	rel, err := filepath.Rel(authRoot, target)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return nil, "", codef(CodeInvalidArgument, "io: target must stay strictly inside authorized root")
+	}
+
+	if missingRoot == "" {
+		root, err := os.OpenRoot(authRoot)
+		if err != nil {
+			return nil, "", err
+		}
+		return root, rel, nil
+	}
+	if !createRoot {
+		return nil, "", fs.ErrNotExist
+	}
+	anchor, err := os.OpenRoot(existingRoot)
+	if err != nil {
+		return nil, "", err
+	}
+	defer anchor.Close()
+	if err := anchor.MkdirAll(missingRoot, defaultDirMode); err != nil {
+		return nil, "", err
+	}
+	root, err := anchor.OpenRoot(missingRoot)
+	if err != nil {
+		return nil, "", err
+	}
+	return root, rel, nil
 }
 
-// writeFile(path, data[, opts]) atomically writes data to path inside the caller's
-// workspace or approved fs_write roots, creating missing parent directories as needed
-// and refusing to write through symbolic links. It answers the number of bytes written.
+// writeFile(path, data) atomically writes data to path (mode 0600) inside the caller's
+// workspace or approved fs_write root, creating missing parent directories inside that
+// root and refusing to write through symbolic links. It answers the bytes written.
 func (s *service) writeFile(c caller, session int32, args []any) {
-	if len(args) == 0 {
-		s.reply(c.source, session, nil, codef(CodeInvalidArgument, "io: path is required"))
-		return
-	}
-	rawPath, ok := args[0].(string)
-	if !ok || rawPath == "" {
+	rawPath := arg[string](args, 0)
+	if rawPath == "" {
 		s.reply(c.source, session, nil, codef(CodeInvalidArgument, "io: path is required"))
 		return
 	}
@@ -88,99 +159,20 @@ func (s *service) writeFile(c caller, session int32, args []any) {
 		s.reply(c.source, session, nil, codef(CodeInvalidArgument, "fs.write: data must be a string"))
 		return
 	}
-	perm := fs.FileMode(defaultFileMode)
-	explicitMode := false
-	if opts := arg[table](args, 2); opts != nil {
-		if rawMode, hasMode := opts["mode"]; hasMode && rawMode != nil {
-			var mode int64
-			switch v := rawMode.(type) {
-			case int64:
-				mode = v
-			case float64:
-				if float64(int64(v)) != v {
-					s.reply(c.source, session, nil, codef(CodeInvalidArgument, "fs.write: mode must be an integer"))
-					return
-				}
-				mode = int64(v)
-			default:
-				s.reply(c.source, session, nil, codef(CodeInvalidArgument, "fs.write: mode must be an integer"))
-				return
-			}
-			if mode < 0 || mode > 0o777 {
-				s.reply(c.source, session, nil, codef(CodeInvalidArgument, "fs.write: mode out of range"))
-				return
-			}
-			perm = fs.FileMode(mode)
-			explicitMode = true
-		}
-	}
 
 	s.async(c, session, 0, func(context.Context) ([]any, error) {
-		full, err := within(c.Workspace, rawPath)
-		if err != nil {
-			return nil, err
-		}
-		full, err = filepath.Abs(full)
-		if err != nil {
-			return nil, err
-		}
-		full = filepath.Clean(full)
-		base := filepath.Base(full)
-		parent := filepath.Dir(full)
-		if base == "." || base == string(filepath.Separator) || parent == full {
-			return nil, codef(CodeInvalidArgument, "fs.write: invalid target path")
-		}
-
-		parentResolved, existingParent, missingParentRel, err := evalExistingPath(parent)
-		if err != nil {
-			return nil, err
-		}
-		target := filepath.Join(parentResolved, base)
-		if c.grant != nil {
-			if err := c.grant.Write(target); err != nil {
-				return nil, coded(CodeGrantDenied, err)
-			}
-		}
-
-		if missingParentRel != "" {
-			if c.grant != nil {
-				if err := c.grant.Write(parentResolved); err != nil {
-					return nil, coded(CodeGrantDenied, err)
-				}
-			}
-			anchor, err := os.OpenRoot(existingParent)
-			if err != nil {
-				return nil, err
-			}
-			mkErr := anchor.MkdirAll(missingParentRel, defaultDirMode)
-			_ = anchor.Close()
-			if mkErr != nil {
-				return nil, mkErr
-			}
-			realParent, err := filepath.EvalSymlinks(parentResolved)
-			if err != nil {
-				return nil, err
-			}
-			realParent, err = filepath.Abs(realParent)
-			if err != nil {
-				return nil, err
-			}
-			parentResolved = realParent
-			target = filepath.Join(parentResolved, base)
-			if c.grant != nil {
-				if err := c.grant.Write(target); err != nil {
-					return nil, coded(CodeGrantDenied, err)
-				}
-			}
-		}
-
-		root, err := os.OpenRoot(parentResolved)
+		root, rel, err := openWriteRoot(c, rawPath, true)
 		if err != nil {
 			return nil, err
 		}
 		defer root.Close()
 
-		if fi, statErr := root.Lstat(base); statErr == nil {
+		if dir := filepath.Dir(rel); dir != "." {
+			if err := root.MkdirAll(dir, defaultDirMode); err != nil {
+				return nil, err
+			}
+		}
+		if fi, statErr := root.Lstat(rel); statErr == nil {
 			if fi.Mode()&os.ModeSymlink != 0 {
 				return nil, codef(CodeInvalidArgument, "fs.write: symbolic links are not allowed")
 			}
@@ -191,45 +183,21 @@ func (s *service) writeFile(c caller, session int32, args []any) {
 			return nil, statErr
 		}
 
-		var (
-			f       *os.File
-			tmpName string
-		)
-		for range 8 {
-			name, randErr := randomTempName()
-			if randErr != nil {
-				return nil, randErr
-			}
-			file, openErr := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
-			if errors.Is(openErr, fs.ErrExist) {
-				continue
-			}
-			if openErr != nil {
-				return nil, openErr
-			}
-			f, tmpName = file, name
-			break
+		tmpRel := filepath.Join(filepath.Dir(rel), ".bcn-"+rand.Text()+".tmp")
+		f, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, defaultFileMode)
+		if err != nil {
+			return nil, err
 		}
-		if f == nil {
-			return nil, codef(CodeIOFailed, "fs.write: could not allocate temporary file")
-		}
-
 		cleanupTmp := true
 		defer func() {
 			if cleanupTmp {
-				_ = root.Remove(tmpName)
+				_ = root.Remove(tmpRel)
 			}
 		}()
 
 		if _, err := f.WriteString(data); err != nil {
 			_ = f.Close()
 			return nil, err
-		}
-		if explicitMode && runtime.GOOS != "windows" {
-			if err := f.Chmod(perm); err != nil {
-				_ = f.Close()
-				return nil, err
-			}
 		}
 		if err := f.Sync(); err != nil {
 			_ = f.Close()
@@ -238,17 +206,7 @@ func (s *service) writeFile(c caller, session int32, args []any) {
 		if err := f.Close(); err != nil {
 			return nil, err
 		}
-		if fi, statErr := root.Lstat(base); statErr == nil {
-			if fi.Mode()&os.ModeSymlink != 0 {
-				return nil, codef(CodeInvalidArgument, "fs.write: symbolic links are not allowed")
-			}
-			if fi.IsDir() {
-				return nil, codef(CodeInvalidArgument, "fs.write: target is a directory")
-			}
-		} else if !errors.Is(statErr, fs.ErrNotExist) {
-			return nil, statErr
-		}
-		if err := root.Rename(tmpName, base); err != nil {
+		if err := root.Rename(tmpRel, rel); err != nil {
 			return nil, err
 		}
 		cleanupTmp = false
@@ -256,78 +214,21 @@ func (s *service) writeFile(c caller, session int32, args []any) {
 	})
 }
 
-// remove(path[, opts]) removes a file or directory inside the caller's workspace or
-// approved fs_write roots. Pass { recursive = true } to remove a non-empty directory.
-// Neither the workspace root nor an approved fs_write root itself may be removed.
+// remove(path) removes a single file, symlink, or empty directory strictly inside the
+// caller's workspace or approved fs_write root.
 func (s *service) remove(c caller, session int32, args []any) {
-	if len(args) == 0 {
+	rawPath := arg[string](args, 0)
+	if rawPath == "" {
 		s.reply(c.source, session, nil, codef(CodeInvalidArgument, "io: path is required"))
 		return
 	}
-	rawPath, ok := args[0].(string)
-	if !ok || rawPath == "" {
-		s.reply(c.source, session, nil, codef(CodeInvalidArgument, "io: path is required"))
-		return
-	}
-	recursive := field[bool](arg[table](args, 1), "recursive")
 
 	s.async(c, session, 0, func(context.Context) ([]any, error) {
-		full, err := within(c.Workspace, rawPath)
-		if err != nil {
-			return nil, err
-		}
-		full, err = filepath.Abs(full)
-		if err != nil {
-			return nil, err
-		}
-		full = filepath.Clean(full)
-		base := filepath.Base(full)
-		parent := filepath.Dir(full)
-		if base == "." || base == string(filepath.Separator) || parent == full {
-			return nil, codef(CodeInvalidArgument, "fs.remove: invalid target path")
-		}
-
-		parentResolved, _, missingParentRel, err := evalExistingPath(parent)
-		if err != nil {
-			return nil, err
-		}
-		target := filepath.Join(parentResolved, base)
-
-		if c.Workspace != "" {
-			if wsReal, _, _, wsErr := evalExistingPath(c.Workspace); wsErr == nil && target == wsReal {
-				return nil, codef(CodeInvalidArgument, "fs.remove: cannot remove workspace root")
-			}
-		}
-		if c.grant != nil {
-			if err := c.grant.Write(target); err != nil {
-				return nil, coded(CodeGrantDenied, err)
-			}
-			if err := c.grant.Write(parentResolved); err != nil {
-				return nil, coded(CodeGrantDenied, err)
-			}
-		}
-		if missingParentRel != "" {
-			return nil, fs.ErrNotExist
-		}
-
-		root, err := os.OpenRoot(parentResolved)
+		root, rel, err := openWriteRoot(c, rawPath, false)
 		if err != nil {
 			return nil, err
 		}
 		defer root.Close()
-
-		if _, err := root.Lstat(base); err != nil {
-			return nil, err
-		}
-		if recursive {
-			if err := root.RemoveAll(base); err != nil {
-				return nil, err
-			}
-			return nil, nil
-		}
-		if err := root.Remove(base); err != nil {
-			return nil, err
-		}
-		return nil, nil
+		return nil, root.Remove(rel)
 	})
 }

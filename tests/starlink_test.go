@@ -55,7 +55,7 @@ func (g starlinkGrant) Read(path string) error {
 	}
 	return errors.New("read denied")
 }
-func (g starlinkGrant) Write(path string) error { return errors.New("write denied") }
+func (g starlinkGrant) Write(path string) (string, error) { return "", errors.New("write denied") }
 func (g starlinkGrant) Env(field string) error {
 	if slices.Contains(g.allowEnv, field) {
 		return nil

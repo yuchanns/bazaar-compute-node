@@ -223,7 +223,10 @@ bcn.start({
 	}
 }
 
-type wsOnlyGrant struct{ root string }
+type wsOnlyGrant struct {
+	root  string
+	extra string
+}
 
 func (g wsOnlyGrant) Module(name string) error {
 	if name == "bcn.fs" {
@@ -235,14 +238,28 @@ func (g wsOnlyGrant) Dial(plugin.Endpoint) error { return os.ErrPermission }
 func (g wsOnlyGrant) Exec(plugin.Command) error  { return os.ErrPermission }
 func (g wsOnlyGrant) Env(string) error           { return os.ErrPermission }
 func (g wsOnlyGrant) Call(string, string) error  { return os.ErrPermission }
+func withinRoot(root, path string) bool {
+	if root == "" {
+		return false
+	}
+	rel, err := filepath.Rel(root, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
 func (g wsOnlyGrant) Read(path string) error {
-	rel, err := filepath.Rel(g.root, path)
-	if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	if withinRoot(g.root, path) {
 		return nil
 	}
 	return os.ErrPermission
 }
-func (g wsOnlyGrant) Write(path string) error { return g.Read(path) }
+func (g wsOnlyGrant) Write(path string) (string, error) {
+	if withinRoot(g.root, path) {
+		return g.root, nil
+	}
+	if withinRoot(g.extra, path) {
+		return g.extra, nil
+	}
+	return "", os.ErrPermission
+}
 
 type grantedLua struct {
 	*plugin.Lua
@@ -254,6 +271,11 @@ func (g grantedLua) Grant(plugin.Instance) (plugin.Grant, error) { return g.gran
 func TestFSListStatSkipsSymlinks(t *testing.T) {
 	ws := t.TempDir()
 	outside := t.TempDir()
+	realOutside, err := filepath.EvalSymlinks(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pendingRoot := filepath.Join(realOutside, "approved-new-root")
 	realWS, err := filepath.EvalSymlinks(ws)
 	if err != nil {
 		t.Fatal(err)
@@ -300,7 +322,7 @@ bcn.start({
 			Files:    fstest.MapFS{"main.lua": {Data: []byte(script)}},
 			Revision: "1",
 		},
-		grant: wsOnlyGrant{root: realWS},
+		grant: wsOnlyGrant{root: realWS, extra: pendingRoot},
 	}
 	call := startHostIOTestNode(t, 5*time.Second, pkg)
 	started, err := call(".plugins", "start", "node/starlink:fslist", "fslist", "", "")
@@ -355,6 +377,11 @@ bcn.start({
 func TestFSWriteAndRemove(t *testing.T) {
 	ws := t.TempDir()
 	outside := t.TempDir()
+	realOutside, err := filepath.EvalSymlinks(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pendingRoot := filepath.Join(realOutside, "approved-new-root")
 	realWS, err := filepath.EvalSymlinks(ws)
 	if err != nil {
 		t.Fatal(err)
@@ -388,15 +415,15 @@ local bcn = require "bcn"
 local fs = require "bcn.fs"
 
 bcn.start({
-	write = function(path, data, opts)
-		local ok, res = pcall(fs.write, path, data, opts)
+	write = function(path, data)
+		local ok, res = pcall(fs.write, path, data)
 		if not ok then
 			return false, type(res) == "table" and res.code or tostring(res)
 		end
 		return true, res
 	end,
-	remove = function(path, opts)
-		local ok, res = pcall(fs.remove, path, opts)
+	remove = function(path)
+		local ok, res = pcall(fs.remove, path)
 		if not ok then
 			return false, type(res) == "table" and res.code or tostring(res)
 		end
@@ -413,7 +440,7 @@ bcn.start({
 			Files:    fstest.MapFS{"main.lua": {Data: []byte(script)}},
 			Revision: "1",
 		},
-		grant: wsOnlyGrant{root: realWS},
+		grant: wsOnlyGrant{root: realWS, extra: pendingRoot},
 	}
 	call := startHostIOTestNode(t, 5*time.Second, pkg)
 	started, err := call(".plugins", "start", "agent-1/harness:fswrite", "fswrite", "agent-1", ws)
@@ -423,7 +450,7 @@ bcn.start({
 	addr := started[1].(string)
 
 	// Write nested file (creates missing parent dirs) and read back.
-	res, err := call(addr, "write", ".bcn-dsh/bridge.mjs", "export const ok = 1;\n", nil)
+	res, err := call(addr, "write", ".bcn-dsh/bridge.mjs", "export const ok = 1;\n")
 	if err != nil || res[0] != true || res[1] != int64(21) {
 		t.Fatalf("write nested = %v %v", res, err)
 	}
@@ -438,58 +465,66 @@ bcn.start({
 		}
 	}
 
-	// Overwrite with empty string and explicit mode.
-	res, err = call(addr, "write", ".bcn-dsh/bridge.mjs", "", map[string]any{"mode": int64(0o640)})
+	// Overwrite with empty string.
+	res, err = call(addr, "write", ".bcn-dsh/bridge.mjs", "")
 	if err != nil || res[0] != true || res[1] != int64(0) {
 		t.Fatalf("write empty = %v %v", res, err)
 	}
-	if runtime.GOOS != "windows" {
-		info, err := os.Stat(filepath.Join(ws, ".bcn-dsh", "bridge.mjs"))
-		if err != nil || info.Mode().Perm() != 0o640 {
-			t.Fatalf("custom mode = %v %v, want 0640", info, err)
+
+	// Reject invalid write targets in one table.
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{"existing-dir", CodeInvalidArgument},
+		{"", CodeInvalidArgument},
+		{"trailing/", CodeInvalidArgument},
+		{filepath.Join(outside, "nope.txt"), CodeGrantDenied},
+	} {
+		res, err = call(addr, "write", tc.path, "x")
+		if err != nil || res[0] != false || res[1] != tc.want {
+			t.Fatalf("write(%q) = %v %v, want %s", tc.path, res, err, tc.want)
 		}
 	}
 
-	// Reject invalid mode, directory target, empty path, and outside-grant target.
-	res, err = call(addr, "write", "badmode.txt", "x", map[string]any{"mode": int64(0o1000)})
-	if err != nil || res[0] != false || res[1] != CodeInvalidArgument {
-		t.Fatalf("bad mode = %v %v, want invalid_argument", res, err)
+	// Non-existent approved root is created and confined cleanly; removing that root is refused.
+	pendingFile := filepath.Join(pendingRoot, "sub", "item.txt")
+	res, err = call(addr, "write", pendingFile, "ok")
+	if err != nil || res[0] != true || res[1] != int64(2) {
+		t.Fatalf("write into non-existent approved root = %v %v", res, err)
 	}
-	res, err = call(addr, "write", "existing-dir", "x", nil)
-	if err != nil || res[0] != false || res[1] != CodeInvalidArgument {
-		t.Fatalf("dir target = %v %v, want invalid_argument", res, err)
+	if data, err := os.ReadFile(pendingFile); err != nil || string(data) != "ok" {
+		t.Fatalf("read pending root file = %q %v", data, err)
 	}
-	res, err = call(addr, "write", "", "x", nil)
+	res, err = call(addr, "remove", pendingRoot)
 	if err != nil || res[0] != false || res[1] != CodeInvalidArgument {
-		t.Fatalf("empty path = %v %v, want invalid_argument", res, err)
+		t.Fatalf("remove approved root = %v %v, want invalid_argument", res, err)
 	}
-	res, err = call(addr, "write", "trailing/", "x", nil)
-	if err != nil || res[0] != false || res[1] != CodeInvalidArgument {
-		t.Fatalf("trailing slash path = %v %v, want invalid_argument", res, err)
-	}
-	res, err = call(addr, "write", filepath.Join(outside, "nope.txt"), "x", nil)
-	if err != nil || res[0] != false || res[1] != CodeGrantDenied {
-		t.Fatalf("outside write = %v %v, want grant_denied", res, err)
+	for _, p := range []string{pendingFile, filepath.Dir(pendingFile)} {
+		res, err = call(addr, "remove", p)
+		if err != nil || res[0] != true {
+			t.Fatalf("remove(%q) = %v %v", p, res, err)
+		}
 	}
 
 	if hasSymlinks {
 		// Refuse writing through internal or escaping symlinks, and through escaping parent symlinks.
 		for _, p := range []string{"in-link.txt", "out-link.txt"} {
-			res, err = call(addr, "write", p, "clobber", nil)
+			res, err = call(addr, "write", p, "clobber")
 			if err != nil || res[0] != false || res[1] != CodeInvalidArgument {
 				t.Fatalf("symlink write(%q) = %v %v, want invalid_argument", p, res, err)
 			}
 		}
-		res, err = call(addr, "write", "escape-dir/pwn.txt", "clobber", nil)
+		res, err = call(addr, "write", "escape-dir/pwn.txt", "clobber")
 		if err != nil || res[0] != false || res[1] != CodeGrantDenied {
 			t.Fatalf("escape-dir write = %v %v, want grant_denied", res, err)
 		}
-		res, err = call(addr, "remove", "escape-dir/keep.txt", nil)
+		res, err = call(addr, "remove", "escape-dir/keep.txt")
 		if err != nil || res[0] != false || res[1] != CodeGrantDenied {
 			t.Fatalf("escape-dir remove = %v %v, want grant_denied", res, err)
 		}
 		// Removing a symlink inside workspace removes only the link, leaving the outside target intact.
-		res, err = call(addr, "remove", "out-link.txt", nil)
+		res, err = call(addr, "remove", "out-link.txt")
 		if err != nil || res[0] != true {
 			t.Fatalf("remove symlink = %v %v", res, err)
 		}
@@ -501,33 +536,35 @@ bcn.start({
 		}
 	}
 
-	// Refuse removing non-empty directory without recursive, then remove recursively.
-	res, err = call(addr, "remove", ".bcn-dsh", nil)
+	// Refuse removing non-empty directory, then remove file and empty directory in order.
+	res, err = call(addr, "remove", ".bcn-dsh")
 	if err != nil || res[0] != false {
-		t.Fatalf("non-recursive remove non-empty dir = %v %v, want error", res, err)
+		t.Fatalf("remove non-empty dir = %v %v, want error", res, err)
 	}
-	res, err = call(addr, "remove", ".bcn-dsh", map[string]any{"recursive": true})
+	res, err = call(addr, "remove", ".bcn-dsh/bridge.mjs")
 	if err != nil || res[0] != true {
-		t.Fatalf("recursive remove = %v %v", res, err)
+		t.Fatalf("remove file = %v %v", res, err)
+	}
+	res, err = call(addr, "remove", ".bcn-dsh")
+	if err != nil || res[0] != true {
+		t.Fatalf("remove empty dir = %v %v", res, err)
 	}
 	if _, err := os.Stat(filepath.Join(ws, ".bcn-dsh")); !os.IsNotExist(err) {
-		t.Fatalf(".bcn-dsh still exists after recursive remove: %v", err)
+		t.Fatalf(".bcn-dsh still exists after remove: %v", err)
 	}
 
-	// Missing path returns not_found for both normal and recursive remove.
-	for _, opts := range []any{nil, map[string]any{"recursive": true}} {
-		res, err = call(addr, "remove", ".bcn-dsh", opts)
-		if err != nil || res[0] != false || res[1] != CodeNotFound {
-			t.Fatalf("remove missing(%v) = %v %v, want not_found", opts, res, err)
-		}
+	// Missing path returns not_found.
+	res, err = call(addr, "remove", ".bcn-dsh")
+	if err != nil || res[0] != false || res[1] != CodeNotFound {
+		t.Fatalf("remove missing = %v %v, want not_found", res, err)
 	}
 
-	// Refuse removing the workspace root itself or an outside path.
-	res, err = call(addr, "remove", ".", map[string]any{"recursive": true})
+	// Refuse removing the authorized root itself or an outside path.
+	res, err = call(addr, "remove", ".")
 	if err != nil || res[0] != false || res[1] != CodeInvalidArgument {
 		t.Fatalf("remove workspace root = %v %v, want invalid_argument", res, err)
 	}
-	res, err = call(addr, "remove", outsideFile, nil)
+	res, err = call(addr, "remove", outsideFile)
 	if err != nil || res[0] != false || res[1] != CodeGrantDenied {
 		t.Fatalf("remove outside = %v %v, want grant_denied", res, err)
 	}
