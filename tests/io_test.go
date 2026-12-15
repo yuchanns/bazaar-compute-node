@@ -201,6 +201,16 @@ bcn.start({
 		local ok, err = pcall(fs.read, "secret.txt")
 		return fs.read("notes/hello.txt"), table.concat(fs.list("notes"), ","), fs.stat("notes/hello.txt").size, ok, tostring(err)
 	end,
+	write_files = function()
+		local fs = require "bcn.fs"
+		local n = fs.write("out/hello.txt", "world")
+		local body = fs.read("out/hello.txt")
+		local ok, err = pcall(fs.write, "blocked.txt", "no")
+		fs.remove("out/hello.txt")
+		fs.remove("out")
+		local gone_ok = pcall(fs.stat, "out")
+		return n, body, ok, tostring(err), gone_ok
+	end,
 	transfer = function(url)
 		local attachments = require "bcn.attachments"
 		local file = attachments.download {
@@ -389,7 +399,10 @@ bcn.start({
 })
 `
 
-type ioGrant struct{ deny map[string]string }
+type ioGrant struct {
+	deny      map[string]string
+	workspace string
+}
 
 func (g ioGrant) refuse(kind, target string) error {
 	if g.deny[kind] != "" && strings.Contains(target, g.deny[kind]) {
@@ -401,6 +414,12 @@ func (g ioGrant) Module(name string) error  { return g.refuse("module", name) }
 func (g ioGrant) Dial(e bcn.Endpoint) error { return g.refuse("dial", e.Host+" "+e.Addr.String()) }
 func (g ioGrant) Exec(c bcn.Command) error  { return g.refuse("exec", c.Name) }
 func (g ioGrant) Read(path string) error    { return g.refuse("read", path) }
+func (g ioGrant) Write(path string) (string, error) {
+	if err := g.refuse("write", path); err != nil {
+		return "", err
+	}
+	return g.workspace, nil
+}
 func (g ioGrant) Call(string, string) error { return nil }
 func (g ioGrant) Env(field string) error    { return g.refuse("env", field) }
 
@@ -435,7 +454,7 @@ func ioNode(t *testing.T, deny map[string]string) (*bcn.Node, string, string) {
 		Manifest: bcn.Manifest{Name: "io", Version: "1.0.0", Kind: bcn.KindHarness, Main: "main.lua"},
 		Files:    fstest.MapFS{"main.lua": {Data: []byte(ioPlugin)}},
 		Revision: "1",
-	}, ioGrant{deny}}
+	}, ioGrant{deny: deny, workspace: workspace}}
 	node := pluginNode(t, p)
 	res, err := nodeCall(t, node, ".plugins", "start", "agent-1/harness:0", "io", "agent-1", workspace)
 	if err != nil || res[0] != "ok" {
@@ -628,6 +647,14 @@ func TestFilesReadInWorkspaceAndGrant(t *testing.T) {
 	res := ioCall(t, node, address, "files")
 	if res[0] != "hi" || res[1] != "hello.txt" || res[2] != int64(2) || res[3] != false || !strings.Contains(res[4].(string), "refused read") {
 		t.Fatalf("files = %v", res)
+	}
+}
+
+func TestFilesWriteAndRemoveInWorkspaceAndGrant(t *testing.T) {
+	node, address, _ := ioNode(t, map[string]string{"write": "blocked"})
+	res := ioCall(t, node, address, "write_files")
+	if res[0] != int64(5) || res[1] != "world" || res[2] != false || !strings.Contains(res[3].(string), "refused write") || res[4] != false {
+		t.Fatalf("write_files = %v", res)
 	}
 }
 

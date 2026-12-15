@@ -180,7 +180,7 @@ reject replacement/size/modification-time changes before each read.
 Release a stamp when done. Sent-file echoes can reference the original workspace
 relative path directly.
 
-## Processes and read-only files
+## Processes and files
 
 `bcn.process.run{command, args, dir, env, timeout_ms, max_output_bytes}` runs a bare
 approved executable with closed stdin, draining `stdout` and `stderr` concurrently up to
@@ -188,14 +188,21 @@ approved executable with closed stdin, draining `stdout` and `stderr` concurrent
 terminates the process tree on timeout or owner exit; `Process:write_line(data)` appends
 `\n` on the host serialized with `Process:write`.
 
-`bcn.fs` expands `~` through the host's home-directory API, then applies the usual
-read grant to the resolved path. Relative paths still use the agent workspace.
+`bcn.fs` expands `~` through the host's home-directory API and resolves relative paths
+against the agent workspace. Read operations (`fs.read`, `fs.list`, `fs.stat`, `fs.watch`)
+enforce `Grant.Read` (the workspace plus approved `permissions.fs_read` roots); write and
+remove operations (`fs.write`, `fs.remove`) enforce `Grant.Write` (the workspace for
+harnesses by default, plus approved `permissions.fs_write` roots for harnesses and starlink
+plugins).
 
 ```lua
 local fs = require "bcn.fs"
 local tail = fs.read("~/.example/transcript.jsonl", {
   max_bytes=256*1024, tail=true, no_follow=true,
 })
+local bytes = fs.write(".cache/config.json", "{}")
+fs.remove(".cache/config.json")
+fs.remove(".cache")
 local watcher <close> = fs.watch({"AGENTS.md", ".agents/AGENTS.md", "~/.claude/CLAUDE.md"})
 local path, kind, detail = watcher:next() -- path, "change" | "", "overflow"|"error", detail | nil
 ```
@@ -203,6 +210,11 @@ local path, kind, detail = watcher:next() -- path, "change" | "", "overflow"|"er
 `max_bytes` caps reads; `tail=true` requires a positive cap. `no_follow` refuses
 paths whose resolution traverses a symlink. Existing `fs.read(path)` remains an
 unbounded read. Missing files produce errors a caller can handle with `pcall`.
+`fs.write(path, data)` atomically writes `data` (mode `0600`, creating missing parent
+directories inside the authorized root with mode `0700`), refuses symbolic links and
+directories, and returns the byte count written. `fs.remove(path)` removes a single file,
+symbolic link, or empty directory strictly inside the authorized root (never the root
+itself).
 `fs.watch(paths)` watches parent or deepest existing ancestor directories via `fsnotify`
 for fixed config paths (supporting atomic rename-replace and initially missing files or
 parent directories), enforces read grants, and closes automatically with its owner.

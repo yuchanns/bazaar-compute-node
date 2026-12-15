@@ -104,6 +104,10 @@ type Grant interface {
 	Exec(Command) error
 	// Read is asked with the absolute path, symbolic links resolved.
 	Read(path string) error
+	// Write approves writing or removing path (with existing parent symbolic links resolved)
+	// and returns the canonical authorized root directory that confines the operation
+	// (existing ancestor symbolic links resolved).
+	Write(path string) (string, error)
 	// Call is asked when starlink forwards a call to a node service.
 	Call(service, method string) error
 	// Env is asked before an option field is filled from the environment variable

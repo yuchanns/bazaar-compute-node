@@ -1,13 +1,24 @@
--- bcn.fs: reading and watching files through .io; a relative path is in the workspace.
-local io = require "bcn.io"
+-- bcn.fs: reading, writing, removing, and watching files through .io; a relative path is in the workspace.
+local io <const> = require "bcn.io"
 
 local Watcher = {}
 Watcher.__index = Watcher
 
-local fs = {}
+local fs <const> = {}
 
 function fs.read(path, opts)
 	return io.call("fs.read", path, opts)
+end
+
+-- fs.write(path, data) atomically writes data (mode 0600, creating missing parent
+-- directories inside the authorized root) and returns bytes written.
+function fs.write(path, data)
+	return io.call("fs.write", path, data)
+end
+
+-- fs.remove(path) removes a file, symlink, or empty directory inside the authorized root.
+function fs.remove(path)
+	return io.call("fs.remove", path)
 end
 
 -- fs.list(path[, opts]) is the names in a directory, sorted.
