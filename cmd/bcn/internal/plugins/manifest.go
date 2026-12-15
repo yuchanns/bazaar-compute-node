@@ -51,6 +51,8 @@ type Permissions struct {
 	Exec []string `toml:"exec" json:"exec,omitempty"`
 	// FSRead are paths outside the workspace a harness or starlink plugin may read.
 	FSRead []string `toml:"fs_read" json:"fs_read,omitempty"`
+	// FSWrite are paths outside the workspace a harness or starlink plugin may write or remove.
+	FSWrite []string `toml:"fs_write" json:"fs_write,omitempty"`
 	// Env are option fields the user may configure as field_env, naming the
 	// environment variable the node reads the field's value from; the plugin itself
 	// never reads the environment.
@@ -104,7 +106,7 @@ func ParseManifest(data []byte) (Manifest, error) {
 }
 
 // allowedFor refuses what kind has no use for: only a harness starts processes, only
-// a harness or starlink plugin reads outside a workspace, only a channel moves
+// a harness or starlink plugin reads or writes outside a workspace, only a channel moves
 // attachments, only starlink calls node services.
 func (p Permissions) allowedFor(kind bcn.Kind) error {
 	refuse := func(name string) error {
@@ -118,6 +120,9 @@ func (p Permissions) allowedFor(kind bcn.Kind) error {
 	}
 	if kind != bcn.KindHarness && kind != bcn.KindStarlink && len(p.FSRead) > 0 {
 		return refuse("fs_read")
+	}
+	if kind != bcn.KindHarness && kind != bcn.KindStarlink && len(p.FSWrite) > 0 {
+		return refuse("fs_write")
 	}
 	if kind != bcn.KindChannel && p.Attachments {
 		return refuse("attachments")
@@ -141,7 +146,8 @@ func (p Permissions) normalized() Permissions {
 	}
 	return Permissions{
 		Network: sorted(p.Network), PrivateHosts: sorted(p.PrivateHosts), Exec: sorted(p.Exec),
-		FSRead: sorted(p.FSRead), Env: sorted(p.Env), Attachments: p.Attachments, HostAPI: sorted(p.HostAPI),
+		FSRead: sorted(p.FSRead), FSWrite: sorted(p.FSWrite), Env: sorted(p.Env),
+		Attachments: p.Attachments, HostAPI: sorted(p.HostAPI),
 	}
 }
 
@@ -165,7 +171,8 @@ func (p Permissions) Added(next Permissions) Permissions {
 	}
 	return Permissions{
 		Network: missing(p.Network, next.Network), PrivateHosts: missing(p.PrivateHosts, next.PrivateHosts),
-		Exec: missing(p.Exec, next.Exec), FSRead: missing(p.FSRead, next.FSRead), Env: missing(p.Env, next.Env),
+		Exec: missing(p.Exec, next.Exec), FSRead: missing(p.FSRead, next.FSRead),
+		FSWrite: missing(p.FSWrite, next.FSWrite), Env: missing(p.Env, next.Env),
 		Attachments: next.Attachments && !p.Attachments,
 		HostAPI:     missing(p.HostAPI, next.HostAPI),
 	}.normalized()
@@ -173,7 +180,8 @@ func (p Permissions) Added(next Permissions) Permissions {
 
 // Empty reports whether p asks for nothing.
 func (p Permissions) Empty() bool {
-	return len(p.Network) == 0 && len(p.PrivateHosts) == 0 && len(p.Exec) == 0 && len(p.FSRead) == 0 &&
+	return len(p.Network) == 0 && len(p.PrivateHosts) == 0 && len(p.Exec) == 0 &&
+		len(p.FSRead) == 0 && len(p.FSWrite) == 0 &&
 		len(p.Env) == 0 && !p.Attachments && len(p.HostAPI) == 0
 }
 
@@ -185,7 +193,8 @@ func (p Permissions) Lines() []string {
 		list  []string
 	}{
 		{"connect to", p.Network}, {"reach private addresses", p.PrivateHosts}, {"run", p.Exec},
-		{"read outside the workspace", p.FSRead}, {"call node services", p.HostAPI},
+		{"read outside the workspace", p.FSRead}, {"write outside the workspace", p.FSWrite},
+		{"call node services", p.HostAPI},
 		{"take from an environment variable you name the option", p.Env},
 	} {
 		for _, v := range item.list {

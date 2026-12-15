@@ -140,21 +140,24 @@ func TestGrantFollowsApprovedPermissions(t *testing.T) {
 	// the node asks with links resolved
 	workspace, _ := filepath.EvalSymlinks(t.TempDir())
 	extra, _ := filepath.EvalSymlinks(t.TempDir())
+	extraWrite, _ := filepath.EvalSymlinks(t.TempDir())
 	g := grant{name: "echo", kind: bcn.KindHarness, workspace: workspace, approved: Permissions{
 		Network: []string{"api.example.com", "*.feishu.cn"}, PrivateHosts: []string{"bazaar.lan"},
-		Exec: []string{"codex"}, FSRead: []string{extra}, Env: []string{"token"},
+		Exec: []string{"codex"}, FSRead: []string{extra}, FSWrite: []string{extraWrite}, Env: []string{"token"},
 	}}
 	addr := func(s string) netip.AddrPort { return netip.MustParseAddrPort(s) }
 	allowed := map[string]error{
-		"dial api":       g.Dial(bcn.Endpoint{Host: "api.example.com", Addr: addr("93.184.216.34:443")}),
-		"dial wildcard":  g.Dial(bcn.Endpoint{Host: "open.feishu.cn", Addr: addr("1.2.3.4:443")}),
-		"dial private":   g.Dial(bcn.Endpoint{Host: "bazaar.lan", Addr: addr("10.9.60.4:443")}),
-		"exec":           g.Exec(bcn.Command{Name: "codex"}),
-		"env":            g.Env("token"),
-		"read workspace": g.Read(filepath.Join(workspace, "a.txt")),
-		"read extra":     g.Read(filepath.Join(extra, "sessions", "x")),
-		"module":         g.Module("bcn.process"),
-		"protobuf":       g.Module("bcn.protobuf"),
+		"dial api":        g.Dial(bcn.Endpoint{Host: "api.example.com", Addr: addr("93.184.216.34:443")}),
+		"dial wildcard":   g.Dial(bcn.Endpoint{Host: "open.feishu.cn", Addr: addr("1.2.3.4:443")}),
+		"dial private":    g.Dial(bcn.Endpoint{Host: "bazaar.lan", Addr: addr("10.9.60.4:443")}),
+		"exec":            g.Exec(bcn.Command{Name: "codex"}),
+		"env":             g.Env("token"),
+		"read workspace":  g.Read(filepath.Join(workspace, "a.txt")),
+		"read extra":      g.Read(filepath.Join(extra, "sessions", "x")),
+		"write workspace": g.Write(filepath.Join(workspace, "out.txt")),
+		"write extra":     g.Write(filepath.Join(extraWrite, "cache", "y")),
+		"module":          g.Module("bcn.process"),
+		"protobuf":        g.Module("bcn.protobuf"),
 	}
 	for name, err := range allowed {
 		if err != nil {
@@ -162,14 +165,17 @@ func TestGrantFollowsApprovedPermissions(t *testing.T) {
 		}
 	}
 	refused := map[string]error{
-		"dial other":     g.Dial(bcn.Endpoint{Host: "evil.com", Addr: addr("1.2.3.4:443")}),
-		"dial deep":      g.Dial(bcn.Endpoint{Host: "a.b.feishu.cn", Addr: addr("1.2.3.4:443")}),
-		"dial inward":    g.Dial(bcn.Endpoint{Host: "api.example.com", Addr: addr("127.0.0.1:443")}),
-		"exec other":     g.Exec(bcn.Command{Name: "sh"}),
-		"env other":      g.Env("secret"),
-		"read elsewhere": g.Read(filepath.Join(filepath.Dir(workspace), "other")),
-		"module":         g.Module("bcn.attachments"),
-		"call":           g.Call("node", "upgrade"),
+		"dial other":          g.Dial(bcn.Endpoint{Host: "evil.com", Addr: addr("1.2.3.4:443")}),
+		"dial deep":           g.Dial(bcn.Endpoint{Host: "a.b.feishu.cn", Addr: addr("1.2.3.4:443")}),
+		"dial inward":         g.Dial(bcn.Endpoint{Host: "api.example.com", Addr: addr("127.0.0.1:443")}),
+		"exec other":          g.Exec(bcn.Command{Name: "sh"}),
+		"env other":           g.Env("secret"),
+		"read elsewhere":      g.Read(filepath.Join(filepath.Dir(workspace), "other")),
+		"read write-only":     g.Read(filepath.Join(extraWrite, "cache", "y")),
+		"write elsewhere":     g.Write(filepath.Join(filepath.Dir(workspace), "other")),
+		"write read-only":     g.Write(filepath.Join(extra, "sessions", "x")),
+		"module":              g.Module("bcn.attachments"),
+		"call":                g.Call("node", "upgrade"),
 	}
 	for name, err := range refused {
 		if err == nil {

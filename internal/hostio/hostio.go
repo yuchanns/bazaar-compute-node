@@ -163,6 +163,8 @@ func init() {
 		"websocket.send":         (*service).wsSend,
 		"close":                  (*service).closeHandle,
 		"fs.read":                (*service).read,
+		"fs.write":               (*service).writeFile,
+		"fs.remove":              (*service).remove,
 		"fs.list":                (*service).list,
 		"attachments.read_chunk": (*service).readChunk,
 		"fs.stat":                (*service).stat,

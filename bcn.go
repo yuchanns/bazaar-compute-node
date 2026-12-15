@@ -168,7 +168,7 @@ type Instance = plugin.Instance
 type Granter = plugin.Granter
 
 // Grant decides, for one instance, each host module, connection, process, file read
-// and node call it asks for.
+// or write, and node call it asks for.
 type Grant = plugin.Grant
 
 // Endpoint is a connection an instance makes, with the address its host resolved to.

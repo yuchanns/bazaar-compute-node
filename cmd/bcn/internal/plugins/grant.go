@@ -36,10 +36,11 @@ func (g grant) Module(name string) error {
 	case "bcn.http", "bcn.websocket":
 		ok = len(g.approved.Network) > 0 || len(g.approved.PrivateHosts) > 0
 	case "bcn.fs":
-		// Harnesses may require bcn.fs to read their own agent workspace; every read
-		// still passes grant.Read, which restricts access to [g.workspace] + approved
-		// fs_read (and starlink has an empty workspace, so it can only read approved fs_read).
-		ok = g.kind == bcn.KindHarness || len(g.approved.FSRead) > 0
+		// Harnesses may require bcn.fs to read or write their own agent workspace; every
+		// access still passes grant.Read / grant.Write, which restrict access to
+		// [g.workspace] + approved fs_read / fs_write (and starlink has an empty workspace,
+		// so it can only access approved paths).
+		ok = g.kind == bcn.KindHarness || len(g.approved.FSRead) > 0 || len(g.approved.FSWrite) > 0
 	case "bcn.attachments":
 		ok = g.approved.Attachments
 	}
@@ -113,11 +114,12 @@ func expandPrefix(root, prefix, target string) (string, bool) {
 	return filepath.Join(target, rest[1:]), true
 }
 
-// Read lets a plugin read its workspace and the paths it was approved for.
-func (g grant) Read(path string) error {
-	roots := []string{g.workspace}
+// withinApproved reports whether path falls inside the workspace or any approved root.
+func (g grant) withinApproved(path string, extra []string) bool {
+	roots := make([]string, 0, 1+len(extra))
+	roots = append(roots, g.workspace)
 	home, _ := os.UserHomeDir()
-	for _, root := range g.approved.FSRead {
+	for _, root := range extra {
 		if expanded, ok := expandPrefix(root, "$BCN_HOME", g.bcnHome); ok {
 			root = expanded
 		} else if expanded, ok := expandPrefix(root, "~", home); ok {
@@ -131,10 +133,26 @@ func (g grant) Read(path string) error {
 		}
 		root = evalExistingRoot(root)
 		if rel, err := filepath.Rel(root, path); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return nil
+			return true
 		}
 	}
+	return false
+}
+
+// Read lets a plugin read its workspace and the paths it was approved for.
+func (g grant) Read(path string) error {
+	if g.withinApproved(path, g.approved.FSRead) {
+		return nil
+	}
 	return g.refuse("read %s", path)
+}
+
+// Write lets a plugin write or remove inside its workspace and the paths it was approved for.
+func (g grant) Write(path string) error {
+	if g.withinApproved(path, g.approved.FSWrite) {
+		return nil
+	}
+	return g.refuse("write %s", path)
 }
 
 func evalExistingRoot(path string) string {
