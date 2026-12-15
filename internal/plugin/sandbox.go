@@ -26,12 +26,13 @@ func sandbox(s *moelua.State, _ []moelua.Value, modules map[string]moelua.GoFunc
 		names[name] = name
 	}
 	module, err := lualib.Namespace(s, map[string]any{
-		"modules": names,
-		"spec":    moelua.GoFunc1(spec),
-		"locale":  moelua.GoFunc1(localeAPI),
-		"source":  moelua.GoFunc1(source),
-		"module":  moelua.GoFunc1(module),
-		"call":    moelua.GoFunc1(callCheck),
+		"modules":    names,
+		"spec":       moelua.GoFunc1(spec),
+		"locale":     moelua.GoFunc1(localeAPI),
+		"source":     moelua.GoFunc1(source),
+		"asset_path": moelua.GoFunc1(assetPath),
+		"module":     moelua.GoFunc1(module),
+		"call":       moelua.GoFunc1(callCheck),
 	})
 	if err != nil {
 		return nil, err
@@ -105,6 +106,27 @@ func source(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 		return moelua.Nil(), err
 	}
 	return s.TryString(string(data))
+}
+
+// assetPath(id, name) returns the absolute read-only path of a declared package asset.
+func assetPath(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
+	i, err := lookup(s, args)
+	if err != nil {
+		return moelua.Nil(), err
+	}
+	name, err := lualib.ArgString(s, args, 1)
+	if err != nil {
+		return moelua.Nil(), err
+	}
+	b := i.plugin.base()
+	if b.lua == nil {
+		return moelua.Nil(), errors.New("plugin has no Lua manifest")
+	}
+	p, err := ResolveAssetPath(i.assetDir, b.lua.Manifest.Assets, name)
+	if err != nil {
+		return moelua.Nil(), err
+	}
+	return s.TryString(p)
 }
 
 // module(id, name) is nil when the instance may require host module name, and the

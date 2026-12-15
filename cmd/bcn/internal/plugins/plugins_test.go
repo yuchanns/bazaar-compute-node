@@ -518,3 +518,209 @@ zh-CN = "zh-CN.json"
 		t.Fatalf("Providers JSON omitted falsy defaults: %s", encoded)
 	}
 }
+
+func TestAssetsManifestValidationAndPermissionsHashCompatibility(t *testing.T) {
+	// Empty Assets must keep the exact same permission hash as legacy receipts without an assets field.
+	legacy, err := json.Marshal(struct {
+		Exec        []string `json:"exec,omitempty"`
+		Attachments bool     `json:"attachments,omitempty"`
+	}{Exec: []string{"dsh"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSum := sha256.Sum256(legacy)
+	if got := (Permissions{Exec: []string{"dsh"}}).Hash(); got != hex.EncodeToString(wantSum[:]) {
+		t.Fatalf("Permissions.Hash() with empty Assets changed: got %s want %s", got, hex.EncodeToString(wantSum[:]))
+	}
+
+	for _, tc := range []struct {
+		name  string
+		files map[string]string
+		want  string
+	}{
+		{
+			name: "channel cannot declare assets",
+			files: map[string]string{
+				"plugin.toml": "name = \"ch\"\nversion = \"1.0.0\"\nkind = \"channel\"\nmain = \"main.lua\"\n[permissions]\nassets = [\"assets/a.txt\"]\n",
+				"main.lua":    "return",
+				"assets/a.txt": "x",
+			},
+			want: "cannot ask for assets",
+		},
+		{
+			name: "path traversal rejected",
+			files: map[string]string{
+				"plugin.toml": "name = \"h\"\nversion = \"1.0.0\"\nkind = \"harness\"\nmain = \"main.lua\"\n[permissions]\nassets = [\"../escape.js\"]\n",
+				"main.lua":    "return",
+			},
+			want: "relative file path",
+		},
+		{
+			name: "plugin.toml rejected as asset",
+			files: map[string]string{
+				"plugin.toml": "name = \"h\"\nversion = \"1.0.0\"\nkind = \"harness\"\nmain = \"main.lua\"\n[permissions]\nassets = [\"plugin.toml\"]\n",
+				"main.lua":    "return",
+			},
+			want: "relative file path",
+		},
+		{
+			name: "case collision rejected",
+			files: map[string]string{
+				"plugin.toml": "name = \"h\"\nversion = \"1.0.0\"\nkind = \"harness\"\nmain = \"main.lua\"\n[permissions]\nassets = [\"assets/Bridge.mjs\", \"assets/bridge.mjs\"]\n",
+				"main.lua":    "return",
+				"assets/Bridge.mjs": "a",
+			},
+			want: "collides",
+		},
+		{
+			name: "missing asset in zip rejected",
+			files: map[string]string{
+				"plugin.toml": "name = \"h\"\nversion = \"1.0.0\"\nkind = \"harness\"\nmain = \"main.lua\"\n[permissions]\nassets = [\"assets/missing.mjs\"]\n",
+				"main.lua":    "return",
+			},
+			want: "is not in the package",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := Store{Dir: t.TempDir()}
+			_, err := open(t, store, tc.files)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("open error = %v, want substring %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestStoreAssetsInstallUpgradePruneAndSelfHeal(t *testing.T) {
+	store := Store{Dir: t.TempDir()}
+	v1Files := map[string]string{
+		"plugin.toml": `
+name = "dsh"
+version = "0.1.0"
+kind = "harness"
+main = "main.lua"
+
+[permissions]
+exec = ["dsh"]
+assets = ["assets/steer-patch.yml", "assets/bridge.mjs"]
+`,
+		"main.lua":               "return",
+		"assets/steer-patch.yml": "plugins:\n  ./bridge.mjs: {}\n",
+		"assets/bridge.mjs":      "export const v = 1\n",
+		"undeclared.txt":         "do not unpack",
+	}
+	pkg1, err := open(t, store, v1Files)
+	if err != nil {
+		t.Fatalf("stage v1: %v", err)
+	}
+	lines := pkg1.Manifest.Permissions.Lines()
+	if !strings.Contains(strings.Join(lines, "\n"), "unpack read-only package asset assets/bridge.mjs") {
+		t.Fatalf("Lines() missing asset approval line: %v", lines)
+	}
+	r1, err := store.Install(pkg1, "github.com/open-bazaar/plugin-harness-dsh", true)
+	if err != nil {
+		t.Fatalf("install v1: %v", err)
+	}
+
+	loaded, err := store.Plugins()
+	if err != nil || len(loaded) != 1 {
+		t.Fatalf("Plugins() = %v %v", loaded, err)
+	}
+	ap := loaded[0].(approved)
+	if ap.AssetDir == "" || len(ap.Manifest.Assets) != 2 {
+		t.Fatalf("loaded plugin missing assets: dir=%q assets=%v", ap.AssetDir, ap.Manifest.Assets)
+	}
+	patchPath := filepath.Join(ap.AssetDir, "assets", "steer-patch.yml")
+	bridgePath := filepath.Join(ap.AssetDir, "assets", "bridge.mjs")
+	if got, err := os.ReadFile(patchPath); err != nil || !strings.Contains(string(got), "./bridge.mjs") {
+		t.Fatalf("read patch asset: %q %v", got, err)
+	}
+	if got, err := os.ReadFile(bridgePath); err != nil || string(got) != "export const v = 1\n" {
+		t.Fatalf("read bridge asset: %q %v", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(ap.AssetDir, "undeclared.txt")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("undeclared file should not be unpacked, stat err = %v", err)
+	}
+	if info, err := os.Stat(bridgePath); err != nil || info.Mode().Perm()&0o222 != 0 {
+		t.Fatalf("asset file should be read-only: mode=%v err=%v", info.Mode(), err)
+	}
+
+	// Deleting the cached .assets dir self-heals on next Plugins() load from the intact zip.
+	if err := os.Chmod(filepath.Dir(bridgePath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(ap.AssetDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(patchPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(bridgePath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(ap.AssetDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Plugins(); err != nil {
+		t.Fatalf("self-heal Plugins(): %v", err)
+	}
+	if _, err := os.Stat(bridgePath); err != nil {
+		t.Fatalf("bridge asset not restored after self-heal: %v", err)
+	}
+
+	// Upgrading with an added asset without approval must hold in Pending.
+	v2Files := map[string]string{
+		"plugin.toml": `
+name = "dsh"
+version = "0.2.0"
+kind = "harness"
+main = "main.lua"
+
+[permissions]
+exec = ["dsh"]
+assets = ["assets/steer-patch.yml", "assets/bridge.mjs", "assets/extra.mjs"]
+`,
+		"main.lua":               "return",
+		"assets/steer-patch.yml": "plugins:\n  ./bridge.mjs: {}\n",
+		"assets/bridge.mjs":      "export const v = 2\n",
+		"assets/extra.mjs":       "export const extra = true\n",
+	}
+	pkg2, err := open(t, store, v2Files)
+	if err != nil {
+		t.Fatalf("stage v2: %v", err)
+	}
+	r2Pending, err := store.Install(pkg2, "github.com/open-bazaar/plugin-harness-dsh", false)
+	if err != nil || r2Pending.Pending == nil {
+		t.Fatalf("v2 install should wait for approval: receipt=%+v err=%v", r2Pending, err)
+	}
+	if added := r2Pending.Approved.Added(r2Pending.Pending.Permissions); len(added.Assets) != 1 || added.Assets[0] != "assets/extra.mjs" {
+		t.Fatalf("Added().Assets = %v, want [assets/extra.mjs]", added.Assets)
+	}
+	if _, err := os.Stat(store.assetsDir("dsh", r2Pending.Pending.SHA256)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("unapproved pending assets should not be unpacked before Approve, stat err=%v", err)
+	}
+	r2, err := store.Approve("dsh")
+	if err != nil || r2.Version != "0.2.0" {
+		t.Fatalf("Approve v2 = %+v %v", r2, err)
+	}
+	if err := store.Prune(); err != nil {
+		t.Fatalf("Prune after upgrade: %v", err)
+	}
+	if _, err := os.Stat(store.assetsDir("dsh", r1.SHA256)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("old v1 read-only assets dir should be pruned, stat err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(store.assetsDir("dsh", r2.SHA256), "assets", "extra.mjs")); err != nil {
+		t.Fatalf("v2 extra asset missing after prune: %v", err)
+	}
+
+	// Removing and pruning must clean up read-only .assets dirs cleanly.
+	if err := store.Remove("dsh"); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	if err := store.Prune(); err != nil {
+		t.Fatalf("Prune after Remove: %v", err)
+	}
+	if _, err := os.Stat(store.dir("dsh")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("plugin dir should be removed by Prune, stat err=%v", err)
+	}
+}

@@ -15,6 +15,7 @@ import (
 	"github.com/BurntSushi/toml"
 
 	bcn "github.com/yuchanns/bazaar-compute-node"
+	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
 )
 
 // Manifest is a package's plugin.toml.
@@ -49,6 +50,8 @@ type Permissions struct {
 	PrivateHosts []string `toml:"private_hosts" json:"private_hosts,omitempty"`
 	// Exec are bare executable names a harness may start.
 	Exec []string `toml:"exec" json:"exec,omitempty"`
+	// Assets are package-relative regular file paths unpacked read-only for a harness.
+	Assets []string `toml:"assets" json:"assets,omitempty"`
 	// FSRead are paths outside the workspace a harness or starlink plugin may read.
 	FSRead []string `toml:"fs_read" json:"fs_read,omitempty"`
 	// Env are option fields the user may configure as field_env, naming the
@@ -116,6 +119,9 @@ func (p Permissions) allowedFor(kind bcn.Kind) error {
 	if kind != bcn.KindHarness && len(p.Exec) > 0 {
 		return refuse("exec")
 	}
+	if kind != bcn.KindHarness && len(p.Assets) > 0 {
+		return refuse("assets")
+	}
 	if kind != bcn.KindHarness && kind != bcn.KindStarlink && len(p.FSRead) > 0 {
 		return refuse("fs_read")
 	}
@@ -130,6 +136,9 @@ func (p Permissions) allowedFor(kind bcn.Kind) error {
 			return fmt.Errorf("plugin.toml: exec %q must be a bare executable name", name)
 		}
 	}
+	if _, err := plugin.NormalizeAssets(p.Assets); err != nil {
+		return fmt.Errorf("plugin.toml: %w", err)
+	}
 	return nil
 }
 
@@ -141,7 +150,8 @@ func (p Permissions) normalized() Permissions {
 	}
 	return Permissions{
 		Network: sorted(p.Network), PrivateHosts: sorted(p.PrivateHosts), Exec: sorted(p.Exec),
-		FSRead: sorted(p.FSRead), Env: sorted(p.Env), Attachments: p.Attachments, HostAPI: sorted(p.HostAPI),
+		Assets: sorted(p.Assets), FSRead: sorted(p.FSRead), Env: sorted(p.Env),
+		Attachments: p.Attachments, HostAPI: sorted(p.HostAPI),
 	}
 }
 
@@ -165,7 +175,8 @@ func (p Permissions) Added(next Permissions) Permissions {
 	}
 	return Permissions{
 		Network: missing(p.Network, next.Network), PrivateHosts: missing(p.PrivateHosts, next.PrivateHosts),
-		Exec: missing(p.Exec, next.Exec), FSRead: missing(p.FSRead, next.FSRead), Env: missing(p.Env, next.Env),
+		Exec: missing(p.Exec, next.Exec), Assets: missing(p.Assets, next.Assets),
+		FSRead: missing(p.FSRead, next.FSRead), Env: missing(p.Env, next.Env),
 		Attachments: next.Attachments && !p.Attachments,
 		HostAPI:     missing(p.HostAPI, next.HostAPI),
 	}.normalized()
@@ -173,8 +184,8 @@ func (p Permissions) Added(next Permissions) Permissions {
 
 // Empty reports whether p asks for nothing.
 func (p Permissions) Empty() bool {
-	return len(p.Network) == 0 && len(p.PrivateHosts) == 0 && len(p.Exec) == 0 && len(p.FSRead) == 0 &&
-		len(p.Env) == 0 && !p.Attachments && len(p.HostAPI) == 0
+	return len(p.Network) == 0 && len(p.PrivateHosts) == 0 && len(p.Exec) == 0 && len(p.Assets) == 0 &&
+		len(p.FSRead) == 0 && len(p.Env) == 0 && !p.Attachments && len(p.HostAPI) == 0
 }
 
 // Lines describes p for a person deciding whether to approve it.
@@ -185,6 +196,7 @@ func (p Permissions) Lines() []string {
 		list  []string
 	}{
 		{"connect to", p.Network}, {"reach private addresses", p.PrivateHosts}, {"run", p.Exec},
+		{"unpack read-only package asset", p.Assets},
 		{"read outside the workspace", p.FSRead}, {"call node services", p.HostAPI},
 		{"take from an environment variable you name the option", p.Env},
 	} {

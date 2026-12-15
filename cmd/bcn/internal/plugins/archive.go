@@ -74,6 +74,15 @@ func OpenFile(file string) (*Package, error) {
 	if err := localize.New("en").Add(zr, m.Locales); err != nil {
 		return nil, fmt.Errorf("plugin.zip: %w", err)
 	}
+	for _, asset := range m.Permissions.Assets {
+		info, err := fs.Stat(zr, asset)
+		if err != nil {
+			return nil, fmt.Errorf("plugin.zip: asset %s is not in the package", asset)
+		}
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("plugin.zip: asset %s is not a plain file", asset)
+		}
+	}
 	return &Package{Manifest: m, Files: archive(file), SHA256: sum, path: file}, nil
 }
 

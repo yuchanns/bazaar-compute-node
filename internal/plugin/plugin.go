@@ -40,6 +40,8 @@ type Manifest struct {
 	Main string
 	// Locales maps BCP 47 languages to package-owned JSON message catalogs.
 	Locales map[string]string
+	// Assets are package-relative regular file paths unpacked read-only for the plugin.
+	Assets []string
 }
 
 // Lua is a plugin written in Lua: its manifest and its files. Apply restarts the
@@ -47,6 +49,10 @@ type Manifest struct {
 type Lua struct {
 	Manifest Manifest
 	Files    fs.FS
+	// AssetDir is an optional host-managed read-only directory containing Manifest.Assets.
+	// When empty and Manifest.Assets is non-empty, the plugin service unpacks declared
+	// assets into a private read-only directory for the lifetime of the loaded revision.
+	AssetDir string
 	Revision string
 }
 

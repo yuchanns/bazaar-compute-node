@@ -15,6 +15,7 @@ import (
 	"github.com/gofrs/flock"
 
 	bcn "github.com/yuchanns/bazaar-compute-node"
+	"github.com/yuchanns/bazaar-compute-node/internal/plugin"
 )
 
 // Store keeps installed packages under Dir, one directory each holding receipt.json
@@ -77,7 +78,47 @@ func (s Store) Get(name string) (Installed, error) {
 	return Installed{r, pkg}, nil
 }
 
-func (s Store) file(name, sha string) string { return filepath.Join(s.dir(name), sha+".zip") }
+func (s Store) file(name, sha string) string      { return filepath.Join(s.dir(name), sha+".zip") }
+func (s Store) assetsDir(name, sha string) string { return filepath.Join(s.dir(name), sha+".assets") }
+
+func (s Store) materializeAssets(name, sha string, pkg *Package) (string, error) {
+	if len(pkg.Manifest.Permissions.Assets) == 0 {
+		return "", nil
+	}
+	dir, err := filepath.Abs(s.assetsDir(name, sha))
+	if err != nil {
+		return "", err
+	}
+	if plugin.VerifyAssets(dir, pkg.Manifest.Permissions.Assets) == nil {
+		return dir, nil
+	}
+	if err := plugin.RemoveReadOnlyTree(dir); err != nil {
+		return "", err
+	}
+	if err := plugin.ExtractAssets(pkg.Files, pkg.Manifest.Permissions.Assets, dir); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
+func (s Store) ensureAssets(name, sha string, pkg *Package) (string, error) {
+	if len(pkg.Manifest.Permissions.Assets) == 0 {
+		return "", nil
+	}
+	dir, err := filepath.Abs(s.assetsDir(name, sha))
+	if err != nil {
+		return "", err
+	}
+	if plugin.VerifyAssets(dir, pkg.Manifest.Permissions.Assets) == nil {
+		return dir, nil
+	}
+	unlock, err := s.lock()
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+	return s.materializeAssets(name, sha, pkg)
+}
 
 func (s Store) lock() (func(), error) {
 	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
@@ -289,6 +330,12 @@ func (s Store) write(r Receipt, pkg *Package) error {
 			return err
 		}
 		pkg.path = file
+		pkg.Files = archive(file)
+	}
+	if r.Pending == nil {
+		if _, err := s.materializeAssets(r.Name, pkg.SHA256, pkg); err != nil {
+			return err
+		}
 	}
 	data, err := json.Marshal(r, json.Deterministic(true))
 	if err != nil {
@@ -361,7 +408,7 @@ func (s Store) Prune() error {
 		}
 		i, err := s.Get(d.Name())
 		if errors.Is(err, ErrNotInstalled) {
-			if err := os.RemoveAll(s.dir(d.Name())); err != nil {
+			if err := plugin.RemoveReadOnlyTree(s.dir(d.Name())); err != nil {
 				return err
 			}
 			continue
@@ -370,6 +417,9 @@ func (s Store) Prune() error {
 			return err
 		}
 		keep := map[string]bool{i.SHA256 + ".zip": true, "receipt.json": true}
+		if len(i.Approved.Assets) > 0 {
+			keep[i.SHA256+".assets"] = true
+		}
 		if i.Pending != nil {
 			keep[i.Pending.SHA256+".zip"] = true
 		}
@@ -379,7 +429,7 @@ func (s Store) Prune() error {
 		}
 		for _, e := range entries {
 			if !keep[e.Name()] {
-				if err := os.Remove(filepath.Join(s.dir(i.Name), e.Name())); err != nil {
+				if err := plugin.RemoveReadOnlyTree(filepath.Join(s.dir(i.Name), e.Name())); err != nil {
 					return err
 				}
 			}
@@ -508,9 +558,21 @@ func (s Store) Plugins() ([]bcn.Plugin, error) {
 	out := make([]bcn.Plugin, len(installed))
 	for i, p := range installed {
 		m := p.Package.Manifest
+		assetDir, err := s.ensureAssets(p.Name, p.SHA256, p.Package)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", p.Name, err)
+		}
 		out[i] = approved{&bcn.LuaPlugin{
-			Manifest: bcn.Manifest{Name: m.Name, Version: m.Version, Kind: m.Kind, Main: m.Main, Locales: m.Locales},
+			Manifest: bcn.Manifest{
+				Name:    m.Name,
+				Version: m.Version,
+				Kind:    m.Kind,
+				Main:    m.Main,
+				Locales: m.Locales,
+				Assets:  slices.Clone(p.Approved.Assets),
+			},
 			Files:    p.Package.Files,
+			AssetDir: assetDir,
 			Revision: p.SHA256,
 		}, p.Approved, bcnHome}
 	}

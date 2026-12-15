@@ -81,6 +81,9 @@ local template = {
 	audit = audit_api,
 	events = events_api,
 	locale = sandbox.locale(id),
+	asset_path = function(name)
+		return sandbox.asset_path(id, name)
+	end,
 	instance = {
 		plugin = spec.plugin,
 		version = spec.version,

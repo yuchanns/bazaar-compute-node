@@ -3,6 +3,8 @@ package tests
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -644,4 +646,98 @@ func TestRepeatedApplyWhileRemovedInstanceIsQuitting(t *testing.T) {
 		t.Fatalf("notice2 = %v, want restart from %s", notice2, old2)
 	}
 	waitFor(t, func() bool { _, err := nodeCall(t, node, notice2[1].(string), "ping"); return err == nil })
+}
+
+func TestPluginAssetPathAndLifecycle(t *testing.T) {
+	const script = `
+local bcn = require "bcn"
+
+bcn.start({
+	asset = function(name)
+		local ok, val = pcall(bcn.asset_path, name)
+		return ok, val
+	end,
+})
+`
+	makePkg := func(rev, bridgeBody, assetDir string) *bcn.LuaPlugin {
+		return &bcn.LuaPlugin{
+			Manifest: bcn.Manifest{
+				Name:    "asset-harness",
+				Version: "1.0." + rev,
+				Kind:    bcn.KindHarness,
+				Main:    "main.lua",
+				Assets:  []string{"assets/steer-patch.yml", "assets/bridge.mjs"},
+			},
+			Files: fstest.MapFS{
+				"main.lua":               {Data: []byte(script)},
+				"assets/steer-patch.yml": {Data: []byte("plugins:\n  ./bridge.mjs: {}\n")},
+				"assets/bridge.mjs":      {Data: []byte(bridgeBody)},
+				"undeclared.txt":         {Data: []byte("secret")},
+			},
+			AssetDir: assetDir,
+			Revision: rev,
+		}
+	}
+
+	// 1. SDK-managed extraction (AssetDir == ""), strict declaration checks, and cleanup on upgrade.
+	node := pluginNode(t, makePkg("1", "rev1", ""))
+	addr1 := startInstance(t, node, "agent-1/harness:0", "asset-harness")
+
+	res, err := nodeCall(t, node, addr1, "asset", "assets/steer-patch.yml")
+	if err != nil || res[0] != true {
+		t.Fatalf("asset(steer-patch.yml) = %v %v", res, err)
+	}
+	patch1 := res[1].(string)
+	res, err = nodeCall(t, node, addr1, "asset", "assets/bridge.mjs")
+	if err != nil || res[0] != true {
+		t.Fatalf("asset(bridge.mjs) = %v %v", res, err)
+	}
+	bridge1 := res[1].(string)
+	if filepath.Dir(patch1) != filepath.Dir(bridge1) {
+		t.Fatalf("sibling assets not in same directory: %q vs %q", patch1, bridge1)
+	}
+	if got, err := os.ReadFile(bridge1); err != nil || string(got) != "rev1" {
+		t.Fatalf("read bridge1 = %q %v", got, err)
+	}
+	for _, bad := range []string{"undeclared.txt", "../main.lua", "plugin.toml", "/etc/passwd"} {
+		res, err := nodeCall(t, node, addr1, "asset", bad)
+		if err != nil || res[0] != false {
+			t.Fatalf("asset(%q) should fail, got %v %v", bad, res, err)
+		}
+	}
+
+	// Upgrade to rev 2 with a host-managed AssetDir; old SDK-managed temp dir must be cleaned up,
+	// while the host-managed AssetDir must remain intact after removal.
+	hostDir := t.TempDir()
+	hostAssets := filepath.Join(hostDir, "assets")
+	if err := os.MkdirAll(hostAssets, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hostAssets, "steer-patch.yml"), []byte("plugins:\n  ./bridge.mjs: {}\n"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hostAssets, "bridge.mjs"), []byte("rev2-host"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if err := node.Apply(t.Context(), driverPluginFor(node), makePkg("2", "rev2-host", hostDir)); err != nil {
+		t.Fatalf("Apply rev 2: %v", err)
+	}
+	waitFor(t, func() bool {
+		_, err := os.Stat(bridge1)
+		return errors.Is(err, os.ErrNotExist)
+	})
+	addr2 := startInstance(t, node, "agent-1/harness:1", "asset-harness")
+	res, err = nodeCall(t, node, addr2, "asset", "assets/bridge.mjs")
+	if err != nil || res[0] != true {
+		t.Fatalf("rev2 asset(bridge.mjs) = %v %v", res, err)
+	}
+	if got, err := os.ReadFile(res[1].(string)); err != nil || string(got) != "rev2-host" {
+		t.Fatalf("read bridge2 = %q %v", got, err)
+	}
+	if err := node.Apply(t.Context(), driverPluginFor(node)); err != nil {
+		t.Fatalf("Apply remove: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(hostAssets, "bridge.mjs")); err != nil {
+		t.Fatalf("host-managed AssetDir must not be deleted by SDK: %v", err)
+	}
 }

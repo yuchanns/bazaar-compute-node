@@ -191,6 +191,13 @@ terminates the process tree on timeout or owner exit; `Process:write_line(data)`
 `bcn.fs` expands `~` through the host's home-directory API, then applies the usual
 read grant to the resolved path. Relative paths still use the agent workspace.
 
+`bcn.asset_path(name)` returns the absolute on-disk path of a package-owned file
+declared under `permissions.assets` (or `Manifest.Assets` in the SDK). Declared assets
+are unpacked read-only with their relative directory layout intact, so external tools
+spawned through `bcn.process` can load sibling files (such as a patch config referencing
+`./bridge.mjs`) without granting write access or extra executables. Undeclared paths and
+path traversal raise Lua errors.
+
 ```lua
 local fs = require "bcn.fs"
 local tail = fs.read("~/.example/transcript.jsonl", {
