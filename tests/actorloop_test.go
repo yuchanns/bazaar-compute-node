@@ -1286,7 +1286,9 @@ func (denyAllGrant) Module(name string) error { return fmt.Errorf("denied module
 func (denyAllGrant) Dial(bcn.Endpoint) error  { return fmt.Errorf("denied dial") }
 func (denyAllGrant) Exec(bcn.Command) error   { return fmt.Errorf("denied exec") }
 func (denyAllGrant) Read(path string) error   { return fmt.Errorf("denied read %s", path) }
-func (denyAllGrant) Write(path string) (string, error) { return "", fmt.Errorf("denied write %s", path) }
+func (denyAllGrant) Write(path string) (string, error) {
+	return "", fmt.Errorf("denied write %s", path)
+}
 func (denyAllGrant) Call(svc, method string) error {
 	return fmt.Errorf("denied call %s.%s", svc, method)
 }

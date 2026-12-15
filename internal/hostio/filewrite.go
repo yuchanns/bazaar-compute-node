@@ -68,42 +68,58 @@ func openWriteRoot(c caller, rawPath string, createRoot bool) (*os.Root, string,
 		return nil, "", codef(CodeInvalidArgument, "io: invalid target path")
 	}
 
-	parentResolved, _, _, err := evalExistingPath(parent)
+	parentResolved, existingRoot, missingRoot, err := evalExistingPath(parent)
 	if err != nil {
 		return nil, "", err
 	}
 	target := filepath.Join(parentResolved, base)
 
-	var authRoot, existingRoot, missingRoot string
 	if c.grant != nil {
-		authRoot, err = c.grant.Write(target)
+		authRoot, err := c.grant.Write(target)
 		if err != nil {
 			return nil, "", coded(CodeGrantDenied, err)
 		}
 		if authRoot == "" {
 			return nil, "", codef(CodeGrantDenied, "io: write grant returned empty root")
 		}
-		authRoot, existingRoot, missingRoot, err = evalExistingPath(authRoot)
-		if err != nil {
-			return nil, "", err
+		rel, relErr := filepath.Rel(authRoot, target)
+		if relErr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			// Fall back to canonicalizing authRoot for custom Grants returning symlinked roots.
+			authRoot, existingRoot, missingRoot, err = evalExistingPath(authRoot)
+			if err != nil {
+				return nil, "", err
+			}
+			rel, relErr = filepath.Rel(authRoot, target)
+			if relErr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return nil, "", codef(CodeInvalidArgument, "io: target must stay strictly inside authorized root")
+			}
+		} else {
+			root, openErr := os.OpenRoot(authRoot)
+			if openErr == nil {
+				return root, rel, nil
+			}
+			if !errors.Is(openErr, fs.ErrNotExist) {
+				return nil, "", openErr
+			}
+			if !createRoot {
+				return nil, "", fs.ErrNotExist
+			}
+			authRoot, existingRoot, missingRoot, err = evalExistingPath(authRoot)
+			if err != nil {
+				return nil, "", err
+			}
 		}
-	} else if c.Workspace != "" {
+		return openOrCreateRoot(authRoot, existingRoot, missingRoot, rel, createRoot)
+	}
+
+	authRoot := parentResolved
+	if c.Workspace != "" {
 		wsRoot, wsExist, wsMiss, wsErr := evalExistingPath(c.Workspace)
 		if wsErr != nil {
 			return nil, "", wsErr
 		}
 		if rel, relErr := filepath.Rel(wsRoot, target); relErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			authRoot, existingRoot, missingRoot = wsRoot, wsExist, wsMiss
-		} else {
-			authRoot, existingRoot, missingRoot, err = evalExistingPath(parentResolved)
-			if err != nil {
-				return nil, "", err
-			}
-		}
-	} else {
-		authRoot, existingRoot, missingRoot, err = evalExistingPath(parentResolved)
-		if err != nil {
-			return nil, "", err
 		}
 	}
 
@@ -111,7 +127,10 @@ func openWriteRoot(c caller, rawPath string, createRoot bool) (*os.Root, string,
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return nil, "", codef(CodeInvalidArgument, "io: target must stay strictly inside authorized root")
 	}
+	return openOrCreateRoot(authRoot, existingRoot, missingRoot, rel, createRoot)
+}
 
+func openOrCreateRoot(authRoot, existingRoot, missingRoot, rel string, createRoot bool) (*os.Root, string, error) {
 	if missingRoot == "" {
 		root, err := os.OpenRoot(authRoot)
 		if err != nil {

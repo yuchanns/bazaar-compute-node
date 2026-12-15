@@ -271,11 +271,6 @@ func (g grantedLua) Grant(plugin.Instance) (plugin.Grant, error) { return g.gran
 func TestFSListStatSkipsSymlinks(t *testing.T) {
 	ws := t.TempDir()
 	outside := t.TempDir()
-	realOutside, err := filepath.EvalSymlinks(outside)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pendingRoot := filepath.Join(realOutside, "approved-new-root")
 	realWS, err := filepath.EvalSymlinks(ws)
 	if err != nil {
 		t.Fatal(err)
@@ -322,7 +317,7 @@ bcn.start({
 			Files:    fstest.MapFS{"main.lua": {Data: []byte(script)}},
 			Revision: "1",
 		},
-		grant: wsOnlyGrant{root: realWS, extra: pendingRoot},
+		grant: wsOnlyGrant{root: realWS},
 	}
 	call := startHostIOTestNode(t, 5*time.Second, pkg)
 	started, err := call(".plugins", "start", "node/starlink:fslist", "fslist", "", "")
