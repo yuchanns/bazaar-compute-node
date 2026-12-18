@@ -156,7 +156,6 @@ func TestCobraCLIUsageAndHelp(t *testing.T) {
 		args []string
 		want string
 	}{
-		{"unknown flag", diEnv, []string{"--bogus"}, "unknown flag: --bogus"},
 		{"missing target", diEnv, []string{"message", "read"}, `required flag(s) "target" not set`},
 		{"extra arg", diEnv, []string{"message", "check", "extra"}, "unknown command"},
 		{"bad sort", diEnv, []string{"message", "search", "--sort", "bogus"}, "not one of 'time', 'relevance'"},

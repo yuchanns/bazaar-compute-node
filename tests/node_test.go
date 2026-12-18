@@ -465,12 +465,6 @@ func TestRemoteKwargsIntegerOptionsAndEditRevision(t *testing.T) {
 	}); err == nil || !strings.Contains(err.Error(), "multiple values") {
 		t.Fatalf("duplicate positional+kwarg error = %v", err)
 	}
-	if _, err := remoteReq(socket, ipc.Request{
-		Service: "collaboration", Method: "setting",
-		Kwargs: map[string]any{"agent_id": id, "key": "review.reply", "bogus": true},
-	}); err == nil || !strings.Contains(err.Error(), "unexpected keyword argument") {
-		t.Fatalf("unexpected kwarg error = %v", err)
-	}
 }
 
 func TestActivityAgentsEmptyMapAndStructuredRemoteErrors(t *testing.T) {

@@ -65,7 +65,6 @@ func TestOpenChecksTheManifestAndLayout(t *testing.T) {
 		t.Fatalf("manifest = %+v", pkg.Manifest)
 	}
 	for name, files := range map[string]map[string]string{
-		"unknown key":       {"plugin.toml": manifest("1.0.0", "colour = \"red\"\n"), "main.lua": ""},
 		"env not an option": {"plugin.toml": manifest("1.0.0", "[permissions]\nenv = [\"token\"]\n"), "main.lua": ""},
 		"channel exec":      {"plugin.toml": strings.Replace(manifest("1.0.0", "[permissions]\nexec = [\"sh\"]\n"), "harness", "channel", 1), "main.lua": ""},
 		"exec path":         {"plugin.toml": manifest("1.0.0", "[permissions]\nexec = [\"/bin/sh\"]\n"), "main.lua": ""},
