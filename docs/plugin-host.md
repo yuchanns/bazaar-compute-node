@@ -4,6 +4,34 @@ The SDK receives packages through `WithPlugin`; the `bcn` command owns discovery
 installation and approval. Core helpers below are available in the Lua plugin sandbox; optional modules
 are supplied by the embedding application. Value codecs run in the calling VM, without an actor round trip.
 
+## Compatibility
+
+`plugin.toml` may declare optional host compatibility constraints alongside `name`, `version`, and `kind`:
+
+```toml
+name = "example"
+version = "0.5.0"
+kind = "channel"
+api_version = 1
+min_bcn_version = "0.5.0-alpha.9"
+main = "main.lua"
+```
+
+- `api_version`: positive integer matching `bcn.PluginAPIVersion` (currently `1`).
+- `min_bcn_version`: canonical SemVer without leading `v` or `+build` metadata, compared against `bcn.Version`.
+- Omitted fields are treated as compatible during rollout. Explicitly declared invalid values (`api_version <= 0`, empty `min_bcn_version`, leading `v`, `+build`, or non-canonical SemVer) are rejected with `invalid_manifest`.
+- Evaluation runs via `bcn.CheckPluginCompatibility(manifest, hostVersion)` in precedence order: `api_version` (`protocol`), `min_bcn_version` (`bcn_version`), then `kind` (`unsupported_kind`). Only Lua plugins are checked.
+- `bcn.New` and `Node.Apply` reject incompatible `LuaPlugin` values with `bcn.ErrIncompatible`. Embedders and the `bcn` CLI can isolate already-installed incompatible packages by passing `*bcn.IncompatiblePlugin` markers so healthy plugins keep running while instance start and `agent-configuration.inspect` surface the exact incompatibility reason.
+
+In the `bcn` CLI:
+
+- `plugin.toml` is decoded in two phases: a lenient header decode evaluates compatibility first so future manifests with unknown keys still report version or protocol incompatibility instead of an unknown-key error; strict decoding runs only for compatible manifests.
+- `bcn plugin search` remains lightweight and does not download `plugin.zip`.
+- `bcn plugin install` and `bcn plugin update` download `plugin.zip`, check manifest compatibility, and stream every `.lua` entry through `moelua.CompileReader` (rejecting syntax errors and binary bytecode without loading the archive wholly into memory or executing plugin code) before prompting for permissions or writing receipts. Batch `bcn plugin update` skips incompatible upgrades, preserves the installed version, and continues updating other plugins.
+- `bcn plugin approve` re-verifies host compatibility and Lua compilation before activating a pending package.
+- `bcn plugin list` shows `incompatible: <reason>` in the `State` column; `bcn plugin show NAME` displays `API version`, `Min BCN version`, and `Compatibility`.
+- The `plugins.inspect([lang])` remote RPC returns `{host_version, api_version, plugins}` with structured `compatibility` records for every installed plugin; `plugins.providers([lang])` omits incompatible plugins.
+
 ## Encoding and time
 
 ```lua

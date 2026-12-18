@@ -29,6 +29,7 @@ type base struct {
 	kind           Kind
 	lua            *Lua
 	native         *Go
+	incompatible   *Incompatible
 }
 
 // Manifest is what the node needs to run a Lua package.
@@ -36,6 +37,14 @@ type Manifest struct {
 	Name    string
 	Version string
 	Kind    Kind
+	// APIVersion is the plugin host protocol version this package targets.
+	// Nil means unspecified (compatible during rollout); a non-nil value must
+	// match APIVersion.
+	APIVersion *int
+	// MinBCNVersion is the minimum BCN SDK semantic version required by this
+	// package (without a leading "v" or "+build" metadata). Nil means
+	// unspecified (compatible during rollout).
+	MinBCNVersion *string
 	// Main is the package file the service runs, such as "main.lua".
 	Main string
 	// Locales maps BCP 47 languages to package-owned JSON message catalogs.
@@ -52,6 +61,20 @@ type Lua struct {
 
 func (p *Lua) base() base {
 	return base{name: p.Manifest.Name, revision: p.Revision, kind: p.Manifest.Kind, lua: p}
+}
+
+// Incompatible records an installed plugin skipped because it is incompatible
+// with this host, so start and inspect report its incompatibility rather than
+// treating it as missing.
+type Incompatible struct {
+	Name          string
+	Version       string
+	Kind          Kind
+	Compatibility Compatibility
+}
+
+func (p *Incompatible) base() base {
+	return base{name: p.Name, kind: p.Kind, incompatible: p}
 }
 
 // Go is a plugin implemented in Go. New serves one instance; peer sends to the node's

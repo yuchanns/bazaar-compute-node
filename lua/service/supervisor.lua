@@ -511,6 +511,19 @@ local function inspect_harness(kind, agent_id)
 		target_agent_id = info.id
 		workspace = info.workspace or ""
 	end
+	local incompat <const> = bcn.native(".plugins", "incompatible", kind, "harness")
+	if incompat ~= nil then
+		return bcn.json.encode(normalize_inspection({
+			available = false,
+			version = incompat.version or "",
+			compatible = false,
+			compatibility = incompat.compatibility,
+			models = {},
+			skills = {},
+			mcp_servers = {},
+			error = incompat.error,
+		}))
+	end
 	ephemeral_seq = ephemeral_seq + 1
 	local id <const> = "node/inspect:" .. tostring(ephemeral_seq) .. ":" .. kind
 	local addr, effective_ws = bcn.native(".plugins", "start", id, kind, target_agent_id, workspace, "harness", true)

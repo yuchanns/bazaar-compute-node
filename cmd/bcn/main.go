@@ -19,10 +19,15 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/sqlite"
 	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/systemservice"
 	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/upgrade"
+	cmdver "github.com/yuchanns/bazaar-compute-node/cmd/internal/version"
 	"github.com/yuchanns/bazaar-compute-node/contrib/protobuf"
 )
 
-var version = "dev"
+var version = ""
+
+func init() {
+	version = cmdver.Resolve(version)
+}
 
 func main() {
 	n := &node{}
@@ -105,41 +110,69 @@ func run(ctx context.Context, n *node) error {
 	if err := n.plugins().Prune(); err != nil {
 		return err
 	}
-	installed, err := n.plugins().Plugins()
+	loadPlugins := func() ([]bcn.Plugin, error) {
+		loaded, skipped, err := n.plugins().Plugins()
+		if err != nil {
+			return nil, err
+		}
+		for _, p := range skipped {
+			logger.Error("skipping incompatible plugin",
+				"plugin", p.Name,
+				"version", p.Version,
+				"kind", p.Kind,
+				"code", p.Package.Compatibility.Code,
+				"reason", p.Package.Compatibility.Reason(),
+			)
+		}
+		return loaded, nil
+	}
+	installed, err := loadPlugins()
 	if err != nil {
 		return err
 	}
 	var node *bcn.Node
+	remoteLang := func(ctx context.Context, r bcn.Request) (string, error) {
+		if len(r.Args) > 1 || len(r.Kwargs) > 0 {
+			return "", &bcn.RemoteError{Type: "TypeError", Message: fmt.Sprintf("plugins.%s takes at most one argument: lang", r.Method)}
+		}
+		if len(r.Args) == 1 && r.Args[0] != nil {
+			s, ok := r.Args[0].(string)
+			if !ok {
+				return "", &bcn.RemoteError{Type: "TypeError", Message: fmt.Sprintf("plugins.%s lang must be a string", r.Method)}
+			}
+			if s != "" {
+				return s, nil
+			}
+		}
+		cfg, _, err := n.load(ctx)
+		if err != nil {
+			return "", err
+		}
+		return cfg.Lang, nil
+	}
 	// bcn plugin install, update, approve and remove ask the running node to run what
-	// is installed now; plugins.providers returns installed channel/harness contracts.
+	// is installed now; plugins.providers returns compatible channel/harness contracts;
+	// plugins.inspect returns all installed plugins with compatibility status.
 	pluginsRemote := func(ctx context.Context, r bcn.Request) (any, error) {
 		switch r.Method {
 		case "apply":
-			installed, err := n.plugins().Plugins()
+			installed, err := loadPlugins()
 			if err != nil {
 				return nil, err
 			}
 			return nil, node.Apply(ctx, installed...)
 		case "providers":
-			if len(r.Args) > 1 || len(r.Kwargs) > 0 {
-				return nil, &bcn.RemoteError{Type: "TypeError", Message: "plugins.providers takes at most one argument: lang"}
-			}
-			var lang string
-			if len(r.Args) == 1 && r.Args[0] != nil {
-				s, ok := r.Args[0].(string)
-				if !ok {
-					return nil, &bcn.RemoteError{Type: "TypeError", Message: "plugins.providers lang must be a string"}
-				}
-				lang = s
-			}
-			if lang == "" {
-				cfg, _, err := n.load(ctx)
-				if err != nil {
-					return nil, err
-				}
-				lang = cfg.Lang
+			lang, err := remoteLang(ctx, r)
+			if err != nil {
+				return nil, err
 			}
 			return n.plugins().Providers(lang)
+		case "inspect":
+			lang, err := remoteLang(ctx, r)
+			if err != nil {
+				return nil, err
+			}
+			return n.plugins().Inspect(lang)
 		default:
 			return nil, &bcn.RemoteError{Type: "LookupError", Message: fmt.Sprintf("unknown plugins.%s", r.Method)}
 		}

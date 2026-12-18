@@ -116,10 +116,10 @@ func (r *Registry) Apply(ctx context.Context, plugins []Plugin) error {
 
 // Contrib provides .plugins with the node's initial plugins, and the services that run
 // their instances.
-func Contrib(plugins []Plugin, language string, modules map[string]moelua.GoFunc) *contrib.Contrib {
+func Contrib(plugins []Plugin, language string, modules map[string]moelua.GoFunc, hostVersion string) *contrib.Contrib {
 	return contrib.New("plugins",
 		contrib.WithService(ServiceName, func() runtime.ServiceHandler {
-			return &service{initial: plugins, language: language}
+			return &service{initial: plugins, language: language, hostVersion: hostVersion}
 		}),
 		contrib.WithService(goService, func() runtime.ServiceHandler {
 			return &native{}
@@ -132,21 +132,22 @@ func Contrib(plugins []Plugin, language string, modules map[string]moelua.GoFunc
 }
 
 type service struct {
-	initial  []Plugin
-	language string
-	reg      *Registry
-	node     *runtime.Node
-	actor    *runtime.Actor
-	handle   uint32
-	plugins  map[string]Plugin
-	running  map[string]*instance
+	initial     []Plugin
+	language    string
+	hostVersion string
+	reg         *Registry
+	node        *runtime.Node
+	actor       *runtime.Actor
+	handle      uint32
+	plugins     map[string]Plugin
+	running     map[string]*instance
 }
 
 func (s *service) Init(actor *runtime.Actor, _ string) error {
 	s.node, s.actor, s.handle = actor.Node(), actor, actor.Handle()
 	s.reg = &Registry{handle: s.handle, node: s.node}
 	s.node.SetExt(extKey, s.reg)
-	plugins, err := byName(s.initial)
+	plugins, err := index(s.initial, s.hostVersion)
 	if err != nil {
 		return err
 	}
@@ -161,18 +162,6 @@ func (s *service) Init(actor *runtime.Actor, _ string) error {
 	// starts only once it has gone
 	s.node.Command(actor, "MONITOR", runtime.FormatHandle(s.handle))
 	return nil
-}
-
-func byName(list []Plugin) (map[string]Plugin, error) {
-	plugins := make(map[string]Plugin, len(list))
-	for _, p := range list {
-		b := p.base()
-		if _, ok := plugins[b.name]; ok {
-			return nil, fmt.Errorf("plugins: %s is given twice", b.name)
-		}
-		plugins[b.name] = p
-	}
-	return plugins, nil
 }
 
 func (s *service) Dispatch(actor *runtime.Actor, msg *runtime.Message) error {
@@ -228,10 +217,43 @@ func (s *service) Dispatch(actor *runtime.Actor, msg *runtime.Message) error {
 		if !s.quit(argAt[string](args, 1), answer) {
 			answer()
 		}
+	case "incompatible":
+		s.reply(msg, []any{s.incompatibleInfo(argAt[string](args, 1), Kind(argAt[string](args, 2)))}, nil)
 	default:
 		s.reply(msg, nil, fmt.Errorf("plugins: unknown command %v", args[0]))
 	}
 	return nil
+}
+
+func (s *service) incompatibleInfo(name string, expectedKind Kind) any {
+	p, ok := s.plugins[name]
+	if !ok {
+		return nil
+	}
+	inc := p.base().incompatible
+	if inc == nil {
+		return nil
+	}
+	if expectedKind != "" && inc.Kind != "" && inc.Kind != expectedKind {
+		return nil
+	}
+	compat := map[string]any{
+		"compatible": false,
+		"code":       string(inc.Compatibility.Code),
+	}
+	if inc.Compatibility.RequiredVersion != "" {
+		compat["required_version"] = inc.Compatibility.RequiredVersion
+	}
+	if inc.Compatibility.Detail != "" {
+		compat["detail"] = inc.Compatibility.Detail
+	}
+	return map[string]any{
+		"name":          inc.Name,
+		"version":       inc.Version,
+		"kind":          string(inc.Kind),
+		"compatibility": compat,
+		"error":         inc.Compatibility.Reason(),
+	}
 }
 
 // start runs instance id of plugin name (optionally requiring expectedKind), telling
@@ -249,6 +271,14 @@ func (s *service) start(id, name string, expectedKind Kind, agent, workspace str
 		return
 	}
 	b := p.base()
+	if b.incompatible != nil {
+		if expectedKind != "" && b.kind != "" && b.kind != expectedKind {
+			started("", "", fmt.Errorf("plugins: %s is a %s plugin, expected %s", name, b.kind, expectedKind))
+			return
+		}
+		started("", "", fmt.Errorf("plugins: %s is incompatible: %s", name, b.incompatible.Compatibility.Reason()))
+		return
+	}
 	if b.kind == Locale {
 		started("", "", fmt.Errorf("plugins: %s is a data-only locale package", name))
 		return
@@ -433,7 +463,7 @@ func (s *service) exited(address uint32) {
 }
 
 func (s *service) reconcileAfterExit(i *instance) {
-	if p, ok := s.plugins[i.Plugin]; !ok || p.base().kind != i.Kind {
+	if p, ok := s.plugins[i.Plugin]; !ok || p.base().incompatible != nil || p.base().kind != i.Kind {
 		s.notify(i.starter, i.ID, nil)
 		return
 	}
@@ -447,7 +477,7 @@ func (s *service) reconcileAfterExit(i *instance) {
 }
 
 func (s *service) apply(list []Plugin) error {
-	plugins, err := byName(list)
+	plugins, err := index(list, s.hostVersion)
 	if err != nil {
 		return err
 	}
@@ -464,7 +494,7 @@ func (s *service) apply(list []Plugin) error {
 			continue
 		}
 		old, now := i.plugin.base(), plugins[i.Plugin]
-		if now != nil && now.base().revision == old.revision && now.base().kind == old.kind {
+		if now != nil && now.base().incompatible == nil && now.base().revision == old.revision && now.base().kind == old.kind {
 			continue
 		}
 		i.reconcile = true

@@ -82,6 +82,10 @@ func pluginCommand(n *node) *cobra.Command {
 	install := func(c *cobra.Command, pkg *plugins.Package, source string) error {
 		store := n.plugins()
 		m := pkg.Manifest
+		if !pkg.Compatibility.Compatible {
+			store.Discard(pkg)
+			return fmt.Errorf("%s %s: %w", m.Name, m.Version, pkg.Compatibility.Err())
+		}
 		asks := m.Permissions
 		current, err := store.Get(m.Name)
 		upgrade := err == nil
@@ -165,44 +169,7 @@ func pluginCommand(n *node) *cobra.Command {
 		Use:   "update [NAME...]",
 		Short: "Upgrade plugins installed from GitHub to their latest release",
 		RunE: func(c *cobra.Command, args []string) error {
-			installed, err := n.plugins().List()
-			if err != nil {
-				return err
-			}
-			wanted := map[string]bool{}
-			for _, name := range args {
-				wanted[name] = true
-			}
-			updated := false
-			for _, p := range installed {
-				repo, ok := strings.CutPrefix(p.Source, "github.com/")
-				if (len(wanted) > 0 && !wanted[p.Name]) || !ok {
-					continue
-				}
-				delete(wanted, p.Name)
-				release, err := github.Resolve(c.Context(), repo, "", pre || semver.Prerelease("v"+p.Version) != "")
-				if err != nil {
-					return err
-				}
-				if semver.Compare("v"+release.Version(), "v"+p.Version) <= 0 {
-					continue
-				}
-				pkg, err := github.Download(c.Context(), release, n.plugins())
-				if err != nil {
-					return err
-				}
-				if err := install(c, pkg, p.Source); err != nil {
-					return err
-				}
-				updated = true
-			}
-			for name := range wanted {
-				return fmt.Errorf("%s: %w", name, plugins.ErrNotInstalled)
-			}
-			if !updated {
-				errOut(c).println("Plugins are up to date")
-			}
-			return nil
+			return updatePlugins(c, n, github, args, pre, install)
 		},
 	}
 	updateCmd.Flags().BoolVar(&approve, "approve", false, "Approve the permissions they ask for")
@@ -251,7 +218,12 @@ func pluginCommand(n *node) *cobra.Command {
 			var rows [][]string
 			for _, p := range installed {
 				state := "approved"
-				if p.Pending != nil {
+				if !p.Package.Compatibility.Compatible {
+					state = "incompatible: " + p.Package.Compatibility.Reason()
+					if p.Pending != nil {
+						state += " (" + p.Pending.Version + " waits for approval)"
+					}
+				} else if p.Pending != nil {
 					state = p.Pending.Version + " waits for approval"
 				}
 				rows = append(rows, []string{p.Name, p.Version, string(p.Kind), p.Source, state})
@@ -274,14 +246,29 @@ func pluginCommand(n *node) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			m, err := p.Package.Localized(cfg.Lang)
-			if err != nil {
-				return err
+			m := p.Package.Manifest
+			if p.Package.Compatibility.Compatible {
+				localized, err := p.Package.Localized(cfg.Lang)
+				if err != nil {
+					return err
+				}
+				m = localized
 			}
 			u := out(c)
 			u.println(fmt.Sprintf("%s %s (%s) from %s", m.Name, m.Version, m.Kind, p.Source))
 			if m.Description != "" {
 				u.println(m.Description)
+			}
+			if m.APIVersion != nil {
+				u.println(fmt.Sprintf("API version: %d", *m.APIVersion))
+			}
+			if m.MinBCNVersion != nil {
+				u.println(fmt.Sprintf("Min BCN version: %s", *m.MinBCNVersion))
+			}
+			if p.Package.Compatibility.Compatible {
+				u.println("Compatibility: compatible")
+			} else {
+				u.println("Compatibility: incompatible (" + p.Package.Compatibility.Reason() + ")")
 			}
 			if lines := p.Approved.Lines(); len(lines) > 0 {
 				u.println("Approved to:")
@@ -313,4 +300,59 @@ func pluginCommand(n *node) *cobra.Command {
 		},
 	})
 	return cmd
+}
+
+func updatePlugins(
+	c *cobra.Command,
+	n *node,
+	github plugins.GitHub,
+	args []string,
+	pre bool,
+	install func(*cobra.Command, *plugins.Package, string) error,
+) error {
+	installed, err := n.plugins().List()
+	if err != nil {
+		return err
+	}
+	wanted := map[string]bool{}
+	for _, name := range args {
+		wanted[name] = true
+	}
+	updated := false
+	skipped := 0
+	for _, p := range installed {
+		repo, ok := strings.CutPrefix(p.Source, "github.com/")
+		if (len(wanted) > 0 && !wanted[p.Name]) || !ok {
+			continue
+		}
+		delete(wanted, p.Name)
+		release, err := github.Resolve(c.Context(), repo, "", pre || semver.Prerelease("v"+p.Version) != "")
+		if err != nil {
+			return err
+		}
+		if semver.Compare("v"+release.Version(), "v"+p.Version) <= 0 {
+			continue
+		}
+		pkg, err := github.Download(c.Context(), release, n.plugins())
+		if err != nil {
+			return err
+		}
+		if !pkg.Compatibility.Compatible {
+			n.plugins().Discard(pkg)
+			newUI(c.ErrOrStderr()).println(fmt.Sprintf("Skipped %s %s: %s (keeping %s)", p.Name, release.Version(), pkg.Compatibility.Reason(), p.Version))
+			skipped++
+			continue
+		}
+		if err := install(c, pkg, p.Source); err != nil {
+			return err
+		}
+		updated = true
+	}
+	for name := range wanted {
+		return fmt.Errorf("%s: %w", name, plugins.ErrNotInstalled)
+	}
+	if !updated && skipped == 0 {
+		newUI(c.ErrOrStderr()).println("Plugins are up to date")
+	}
+	return nil
 }
