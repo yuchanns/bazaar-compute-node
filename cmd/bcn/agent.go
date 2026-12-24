@@ -43,36 +43,10 @@ func (n node) load(ctx context.Context) (config.Config, string, error) {
 	return c, revision, err
 }
 
-// commit applies change to the configuration through the source when no node runs.
-// When expectedRevision is non-nil, the current source revision must still match it.
-func (n node) commit(ctx context.Context, expectedRevision *string, change func(config.Config) (config.Config, error)) error {
-	data, revision, err := n.source().Load(ctx)
-	if err != nil {
-		return err
-	}
-	if expectedRevision != nil && revision != *expectedRevision {
-		return config.ErrConflict
-	}
-	c, err := config.Parse(data)
-	if err != nil {
-		return err
-	}
-	c, err = change(c)
-	if err != nil {
-		return err
-	}
-	encoded, err := c.Encode()
-	if err != nil {
-		return err
-	}
-	_, err = n.source().Save(ctx, encoded, revision)
-	return err
-}
-
 // local applies an agent change locally when no node runs.
 func (n node) local(ctx context.Context, expectedRevision *string, change func(config.Config) (config.Config, config.Agent, error)) (config.Agent, error) {
 	var agent config.Agent
-	err := n.commit(ctx, expectedRevision, func(c config.Config) (config.Config, error) {
+	_, err := config.Update(ctx, n.source(), expectedRevision, func(c config.Config) (config.Config, error) {
 		var err error
 		c, agent, err = change(c)
 		return c, err
@@ -85,7 +59,10 @@ func (n node) agents(ctx context.Context) ([]config.Agent, error) {
 	return c.Agents, err
 }
 
-var optionPath = regexp.MustCompile(`^(?:[0-9]+\.)?[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*)*$`)
+var (
+	optionKey  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*)*$`)
+	optionPath = regexp.MustCompile(`^(?:[0-9]+\.)?` + optionKey.String()[1:])
+)
 
 func decodeTOMLValue(text string) any {
 	var doc map[string]any
@@ -207,20 +184,6 @@ func deepCopy(v any) any {
 		return out
 	}
 	return v
-}
-
-func agentValues(a config.Agent) map[string]any {
-	providers := func(ps []config.Provider) []any {
-		out := make([]any, len(ps))
-		for i, p := range ps {
-			out[i] = deepCopy(map[string]any(p))
-		}
-		return out
-	}
-	return map[string]any{
-		"id": a.ID, "name": a.Name, "mode": a.Mode, "sandbox": a.Sandbox, "idle_timeout": a.IdleTimeout,
-		"channel": providers(a.Channel), "harness": providers(a.Harness),
-	}
 }
 
 func agentFromValues(v map[string]any) (config.Agent, error) {
@@ -425,7 +388,7 @@ func agentCommand(n *node) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			values, err := parameters(agentValues(current), name, channels, harnesses, options)
+			values, err := parameters(config.AgentToLua(current), name, channels, harnesses, options)
 			if err != nil {
 				return err
 			}

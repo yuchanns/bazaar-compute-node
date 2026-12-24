@@ -193,22 +193,16 @@ description = "Bot token EN"
 	}
 }
 
-func TestPluginInstallOptionsOffline(t *testing.T) {
-	t.Setenv("NO_COLOR", "1")
-	n := &node{home: filepath.Join(t.TempDir(), ".bcn")}
-	dir := t.TempDir()
-
-	starlinkZip := func(version, extraPerms string) string {
-		return writePluginZip(t, dir, "demo-sl-"+version+".zip", map[string]string{
-			"plugin.toml": `
-name = "demo-sl"
+func starlinkPluginZip(t *testing.T, dir, name, version, perms, mainLua string) string {
+	t.Helper()
+	return writePluginZip(t, dir, name+"-"+version+".zip", map[string]string{
+		"plugin.toml": `
+name = "` + name + `"
 version = "` + version + `"
 kind = "starlink"
 main = "main.lua"
 [permissions]
-network = ["bazaar.example.com"]
-env = ["token"]
-` + extraPerms + `
+` + perms + `
 [options.server]
 type = "string"
 [options.token]
@@ -216,11 +210,19 @@ type = "string"
 [options.reconnect]
 type = "integer"
 `,
-			"main.lua": "local bcn = require \"bcn\"\nbcn.start({})\n",
-		})
-	}
-	v1 := starlinkZip("1.0.0", "")
-	v2 := starlinkZip("2.0.0", "host_api = [\"agent-activity.agents\"]\n")
+		"main.lua": mainLua,
+	})
+}
+
+func TestPluginInstallOptionsOffline(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	n := &node{home: filepath.Join(t.TempDir(), ".bcn")}
+	dir := t.TempDir()
+
+	basePerms := "network = [\"bazaar.example.com\"]\nenv = [\"token\"]\n"
+	noopLua := "local bcn = require \"bcn\"\nbcn.start({})\n"
+	v1 := starlinkPluginZip(t, dir, "demo-sl", "1.0.0", basePerms, noopLua)
+	v2 := starlinkPluginZip(t, dir, "demo-sl", "2.0.0", basePerms+"host_api = [\"agent-activity.agents\"]\n", noopLua)
 
 	if _, err := bcnCommand(t, n, "plugin", "install", v1, "--approve",
 		"--option", "server=https://bazaar.example.com/ws?room=1,2",
@@ -283,32 +285,22 @@ func TestPluginInstallOptionsReachesRunningNode(t *testing.T) {
 	}
 	slFile := filepath.Join(outDir, "starlink.txt")
 	makeSLZip := func(ver string) string {
-		return writePluginZip(t, dir, "live-sl-"+ver+".zip", map[string]string{
-			"plugin.toml": `
-name = "live-sl"
-version = "` + ver + `"
-kind = "starlink"
-main = "main.lua"
-[permissions]
-fs_write = [` + strconv.Quote(outDir) + `]
-[options.server]
-type = "string"
-[options.token]
-type = "string"
-`,
-			"main.lua": `local bcn = require "bcn"
+		return starlinkPluginZip(t, dir, "live-sl", ver, "fs_write = ["+strconv.Quote(outDir)+"]\n", `local bcn = require "bcn"
 local fs = require "bcn.fs"
 bcn.start({
 	start = function(opts)
-		fs.write(` + strconv.Quote(slFile) + `, ` + strconv.Quote(ver) + ` .. "|" .. (opts.server or "") .. "|" .. (opts.token or ""))
+		fs.write(`+strconv.Quote(slFile)+`, `+strconv.Quote(ver)+` .. "|" .. (opts.server or "") .. "|" .. (opts.token or ""))
 		return true
 	end,
 })
-`,
-		})
+`)
 	}
 	slV1 := makeSLZip("1.0.0")
 	slV2 := makeSLZip("1.1.0")
+	// An unrelated uninstalled [[starlink]] entry must not fail installing or updating live-sl.
+	if err := os.WriteFile(n.source().Path, []byte("version = \"6\"\n\n[[starlink]]\nkind = \"uninstalled-sl\"\nserver = \"https://unused.test\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := bcnCommand(t, n, "plugin", "install", slV1, "--approve",
 		"--option", "server=https://a.test",
 		"--option", "token=t1",
@@ -390,5 +382,12 @@ bcn.start({
 	}
 	if cfg.Plugins["live-ch"]["token"] != "c2" || cfg.Agents[0].Channel[0]["token"] != nil {
 		t.Fatalf("plugins=%#v agent.channel=%#v", cfg.Plugins, cfg.Agents[0].Channel)
+	}
+	wantStarlinks := []config.Provider{
+		{"kind": "uninstalled-sl", "server": "https://unused.test"},
+		{"kind": "live-sl", "server": "https://a.test", "token": "t3"},
+	}
+	if !reflect.DeepEqual(cfg.Starlink, wantStarlinks) {
+		t.Fatalf("starlink=%#v, want %#v", cfg.Starlink, wantStarlinks)
 	}
 }

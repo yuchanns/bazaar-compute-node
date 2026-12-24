@@ -351,68 +351,71 @@ local function open_starlink(entry)
 	bcn.call(entry.address, "start", resolved)
 end
 
-local function apply_starlinks(configs)
+local function start_starlink(id, kind, options)
+	local entry <const> = { id = id, options = options }
+	local ok_start, addr = pcall(bcn.native, ".plugins", "start", id, kind, "", "", "starlink")
+	starlink_gen[id] = (starlink_gen[id] or 0) + 1
+	if not ok_start then
+		bcn.log.error("supervisor could not start starlink %s: %s", id, tostring(addr))
+		return id .. ": " .. tostring(addr)
+	end
+	entry.address = addr
+	local ok_open, err = pcall(open_starlink, entry)
+	if not ok_open then
+		pcall(bcn.native, ".plugins", "stop", id)
+		starlink_gen[id] = (starlink_gen[id] or 0) + 1
+		bcn.log.error("supervisor could not initialize starlink %s: %s", id, tostring(err))
+		return id .. ": " .. tostring(err)
+	end
+	starlinks[id] = entry
+	return nil
+end
+
+local function start_starlinks(configs)
 	local count <const> = #configs
-	local wanted, positions, ordered = {}, {}, table.create(count)
+	if count == 0 then
+		return
+	end
+	local positions = {}
 	for i = 1, count do
 		local cfg <const> = configs[i]
 		local kind <const> = cfg.kind
 		local position <const> = positions[kind] or 0
 		positions[kind] = position + 1
-		local id <const> = "node/starlink:" .. kind .. ":" .. position
-		local entry <const> = { id = id, kind = kind, options = provider.options(cfg) }
-		wanted[id] = entry
-		ordered[i] = entry
+		start_starlink("node/starlink:" .. kind .. ":" .. position, kind, provider.options(cfg))
 	end
-	local to_stop = {}
-	for id, running in pairs(starlinks) do
-		local next_entry <const> = wanted[id]
-		if next_entry == nil or not provider.same(running.options, next_entry.options) then
-			to_stop[#to_stop + 1] = id
+end
+
+local function apply_starlink(name, cfg)
+	local id <const> = "node/starlink:" .. name .. ":0"
+	local options <const> = provider.options(cfg)
+	local running <const> = starlinks[id]
+	if running ~= nil then
+		if provider.same(running.options, options) then
+			return {}
 		end
-	end
-	for i = 1, #to_stop do
-		local id <const> = to_stop[i]
 		starlinks[id] = nil
 		pcall(bcn.native, ".plugins", "stop", id)
 		starlink_gen[id] = (starlink_gen[id] or 0) + 1
 	end
-	local failures = {}
-	for i = 1, count do
-		local entry <const> = ordered[i]
-		local id <const> = entry.id
-		if starlinks[id] == nil and not stopped then
-			local ok_start, addr = pcall(bcn.native, ".plugins", "start", id, entry.kind, "", "", "starlink")
-			starlink_gen[id] = (starlink_gen[id] or 0) + 1
-			if not ok_start then
-				bcn.log.error("supervisor could not start starlink %s: %s", id, tostring(addr))
-				failures[#failures + 1] = id .. ": " .. tostring(addr)
-			else
-				entry.address = addr
-				local ok_open, err = pcall(open_starlink, entry)
-				if not ok_open then
-					pcall(bcn.native, ".plugins", "stop", id)
-					bcn.log.error("supervisor could not initialize starlink %s: %s", id, tostring(err))
-					failures[#failures + 1] = id .. ": " .. tostring(err)
-				else
-					starlinks[id] = entry
-				end
-			end
-		end
+	if stopped then
+		return {}
 	end
-	return failures
+	local err = start_starlink(id, name, options)
+	return err ~= nil and { err } or {}
 end
 
 local function queued_plugin_update(kind, name, values)
 	if stopped then
 		bcn.error("NODE_STOPPING", "node is stopping")
 	end
-	local list, list_json, starlink_list = bcn.native(".config", "plugin", kind, name, values)
 	if kind == "starlink" then
-		check_applied(pcall(apply_starlinks, starlink_list))
-	else
-		check_applied(pcall(apply, list, list_json))
+		local entry = bcn.native(".config", "plugin", kind, name, values)
+		check_applied(pcall(apply_starlink, name, entry))
+		return true
 	end
+	local list, list_json = bcn.native(".config", "plugin", kind, name, values)
+	check_applied(pcall(apply, list, list_json))
 	return true
 end
 
@@ -1199,7 +1202,7 @@ bcn.start({
 		if db_enabled then
 			reminder_addr = bcn.newservice("reminder")
 		end
-		apply_starlinks(bcn.native(".config", "starlink"))
+		start_starlinks(bcn.native(".config", "starlink"))
 		if not stopped then
 			ready = true
 		end

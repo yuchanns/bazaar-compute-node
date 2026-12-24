@@ -262,6 +262,32 @@ func (c Config) Remove(selector string) (Config, Agent, error) {
 	return c, current, nil
 }
 
+// Update loads, validates, mutates, encodes and saves a configuration through source.
+// When expected is non-nil, the stored revision must still match it.
+func Update(ctx context.Context, source Source, expected *string, change func(Config) (Config, error)) (Config, error) {
+	data, revision, err := source.Load(ctx)
+	if err != nil {
+		return Config{}, err
+	}
+	if expected != nil && revision != *expected {
+		return Config{}, ErrConflict
+	}
+	c, err := Parse(data)
+	if err != nil {
+		return Config{}, err
+	}
+	c, err = change(c)
+	if err != nil {
+		return Config{}, err
+	}
+	encoded, err := c.Encode()
+	if err != nil {
+		return Config{}, err
+	}
+	_, err = source.Save(ctx, encoded, revision)
+	return c, err
+}
+
 // SetPluginOptions merges values into a plugin's node-level options: [[starlink]] for
 // starlink plugins and [plugins.<name>] defaults for channel and harness plugins.
 func (c Config) SetPluginOptions(kind, name string, values map[string]any) (Config, error) {
@@ -316,24 +342,6 @@ func (c Config) SetPluginOptions(kind, name string, values map[string]any) (Conf
 		return c, fmt.Errorf("config: %s plugins do not take options", kind)
 	}
 	return c, c.Validate()
-}
-
-func (c Config) effectiveProviders(ps []Provider) []Provider {
-	if len(c.Plugins) == 0 || len(ps) == 0 {
-		return ps
-	}
-	out := make([]Provider, len(ps))
-	for i, p := range ps {
-		defaults := c.Plugins[p.Kind()]
-		if len(defaults) == 0 {
-			out[i] = p
-			continue
-		}
-		merged := cloneValue(defaults).(map[string]any)
-		mergeOptions(merged, map[string]any(p), true)
-		out[i] = Provider(merged)
-	}
-	return out
 }
 
 func mergeOptions(dst, updates map[string]any, top bool) {

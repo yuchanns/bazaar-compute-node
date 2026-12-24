@@ -67,36 +67,25 @@ func (s *service) Dispatch(_ *runtime.Actor, msg *runtime.Message) error {
 		}(msg.Source, msg.Session)
 	case "plugin":
 		go func(source uint32, session int32) {
-			cfg, err := s.updatePlugin(args[1:])
-			s.reply(source, session, []any{s.running(cfg), s.runningJSON(cfg.Agents), providersToLua(cfg.Starlink)}, err)
+			kind, _ := at(args, 1).(string)
+			name, _ := at(args, 2).(string)
+			cfg, err := s.updatePlugin(kind, name, at(args, 3))
+			if err != nil {
+				s.reply(source, session, nil, err)
+				return
+			}
+			if kind == "starlink" {
+				for _, p := range cfg.Starlink {
+					if p.Kind() == name {
+						s.reply(source, session, []any{cloneValue(map[string]any(p))}, nil)
+						return
+					}
+				}
+			}
+			s.reply(source, session, []any{s.running(cfg), s.runningJSON(cfg.Agents)}, nil)
 		}(msg.Source, msg.Session)
 	}
 	return nil
-}
-
-func (s *service) mutate(expected *string, change func(Config) (Config, error)) (Config, error) {
-	ctx := context.Background()
-	data, revision, err := s.source.Load(ctx)
-	if err != nil {
-		return Config{}, err
-	}
-	if expected != nil && revision != *expected {
-		return Config{}, ErrConflict
-	}
-	c, err := Parse(data)
-	if err != nil {
-		return Config{}, err
-	}
-	c, err = change(c)
-	if err != nil {
-		return Config{}, err
-	}
-	encoded, err := c.Encode()
-	if err != nil {
-		return Config{}, err
-	}
-	_, err = s.source.Save(ctx, encoded, revision)
-	return c, err
 }
 
 func (s *service) update(args []any) (Agent, Config, error) {
@@ -108,7 +97,7 @@ func (s *service) update(args []any) (Agent, Config, error) {
 		}
 	}
 	var agent Agent
-	c, err := s.mutate(expected, func(c Config) (Config, error) {
+	c, err := Update(context.Background(), s.source, expected, func(c Config) (Config, error) {
 		switch op {
 		case "add":
 			incoming, err := agentFromArg(at(args, 1))
@@ -137,14 +126,12 @@ func (s *service) update(args []any) (Agent, Config, error) {
 	return agent, c, err
 }
 
-func (s *service) updatePlugin(args []any) (Config, error) {
-	kind, _ := at(args, 0).(string)
-	name, _ := at(args, 1).(string)
-	values, err := objectFromArg(at(args, 2), "plugin options")
+func (s *service) updatePlugin(kind, name string, rawValues any) (Config, error) {
+	values, err := objectFromArg(rawValues, "plugin options")
 	if err != nil {
 		return Config{}, err
 	}
-	return s.mutate(nil, func(c Config) (Config, error) {
+	return Update(context.Background(), s.source, nil, func(c Config) (Config, error) {
 		return c.SetPluginOptions(kind, name, values)
 	})
 }
@@ -295,12 +282,30 @@ func (s *service) Close(*runtime.Actor)       {}
 func (s *service) running(c Config) []any {
 	out := make([]any, len(c.Agents))
 	for i, a := range c.Agents {
-		effective := a
-		effective.Channel = c.effectiveProviders(a.Channel)
-		effective.Harness = c.effectiveProviders(a.Harness)
-		m := AgentToLua(effective)
-		m["workspace"] = filepath.Join(s.workspaces, a.ID)
-		out[i] = m
+		out[i] = map[string]any{
+			"id": a.ID, "name": a.Name, "mode": a.Mode, "sandbox": a.Sandbox, "idle_timeout": a.IdleTimeout,
+			"channel":   effectiveProvidersToLua(a.Channel, c.Plugins),
+			"harness":   effectiveProvidersToLua(a.Harness, c.Plugins),
+			"workspace": filepath.Join(s.workspaces, a.ID),
+		}
+	}
+	return out
+}
+
+func effectiveProvidersToLua(ps []Provider, plugins map[string]map[string]any) []any {
+	if len(plugins) == 0 {
+		return providersToLua(ps)
+	}
+	out := make([]any, len(ps))
+	for i, p := range ps {
+		defaults := plugins[p.Kind()]
+		if len(defaults) == 0 {
+			out[i] = cloneValue(map[string]any(p))
+			continue
+		}
+		merged := cloneValue(defaults).(map[string]any)
+		mergeOptions(merged, map[string]any(p), true)
+		out[i] = merged
 	}
 	return out
 }

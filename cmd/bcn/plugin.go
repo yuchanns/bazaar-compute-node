@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 
@@ -34,8 +33,6 @@ func (n node) applyPlugins(ctx context.Context) error {
 	return err
 }
 
-var pluginOptionKey = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*)*$`)
-
 func parsePluginOptions(raw []string, m plugins.Manifest) (map[string]any, error) {
 	if len(raw) == 0 {
 		return nil, nil
@@ -44,7 +41,7 @@ func parsePluginOptions(raw []string, m plugins.Manifest) (map[string]any, error
 	seen := make(map[string]bool, len(raw))
 	for _, item := range raw {
 		key, text, ok := strings.Cut(item, "=")
-		if !ok || !pluginOptionKey.MatchString(key) {
+		if !ok || !optionKey.MatchString(key) {
 			return nil, errors.New("--option: use KEY=VALUE")
 		}
 		if key == "kind" || strings.HasPrefix(key, "kind.") {
@@ -94,9 +91,10 @@ func (n node) savePluginOptions(ctx context.Context, kind, name string, values m
 	if !errors.Is(err, ipc.ErrUnavailable) {
 		return err
 	}
-	return n.commit(ctx, nil, func(cfg config.Config) (config.Config, error) {
+	_, err = config.Update(ctx, n.source(), nil, func(cfg config.Config) (config.Config, error) {
 		return cfg.SetPluginOptions(kind, name, values)
 	})
+	return err
 }
 
 func pluginCommand(n *node) *cobra.Command {
@@ -241,9 +239,6 @@ func pluginCommand(n *node) *cobra.Command {
 		Short: "Install a plugin from a GitHub repository or a plugin.zip",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
-			if _, err := parsePluginOptions(options, plugins.Manifest{}); err != nil {
-				return err
-			}
 			pkg, source, err := fetch(c, args[0])
 			if err != nil {
 				return err

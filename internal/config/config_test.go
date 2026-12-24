@@ -228,16 +228,16 @@ func TestPluginOptionsAndEffectiveProviders(t *testing.T) {
 		t.Fatalf("round-trip plugins = %#v", again.Plugins)
 	}
 
-	got := again.effectiveProviders([]Provider{
+	got := effectiveProvidersToLua([]Provider{
 		{"kind": "telegram"},
 		{"kind": "telegram", "token": "override"},
-	})
-	want := []Provider{
-		{"kind": "telegram", "token_env": "TG_DEFAULT", "parse_mode": "HTML"},
-		{"kind": "telegram", "token": "override", "parse_mode": "HTML"},
+	}, again.Plugins)
+	want := []any{
+		map[string]any{"kind": "telegram", "token_env": "TG_DEFAULT", "parse_mode": "HTML"},
+		map[string]any{"kind": "telegram", "token": "override", "parse_mode": "HTML"},
 	}
 	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("effectiveProviders = %#v, want %#v", got, want)
+		t.Fatalf("effectiveProvidersToLua = %#v, want %#v", got, want)
 	}
 
 	if _, err := again.SetPluginOptions("locale", "zh", map[string]any{"a": "b"}); err == nil {

@@ -67,7 +67,7 @@ func TestLocalEditChecksSnapshotRevision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	staleValues, err := parameters(agentValues(cur1), "", nil, nil, []string{"agent.mode=dangerous_individual"})
+	staleValues, err := parameters(config.AgentToLua(cur1), "", nil, nil, []string{"agent.mode=dangerous_individual"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +96,7 @@ func TestLocalEditChecksSnapshotRevision(t *testing.T) {
 	}
 
 	// Non-numeric idle_timeout such as "30s" must be rejected rather than silently saved as 0.
-	badValues, err := parameters(agentValues(after[0]), "", nil, nil, []string{"agent.idle_timeout=30s"})
+	badValues, err := parameters(config.AgentToLua(after[0]), "", nil, nil, []string{"agent.idle_timeout=30s"})
 	if err != nil {
 		t.Fatal(err)
 	}
