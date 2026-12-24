@@ -11,6 +11,7 @@ import (
 	"math"
 	"regexp"
 	"slices"
+	"strings"
 	"uuid"
 
 	"github.com/BurntSushi/toml"
@@ -49,16 +50,17 @@ type Agent struct {
 	Channel     []Provider `toml:"channel"`
 }
 
-// Config is the whole document; sections other than agents and starlink, such as
-// [logging], are kept for whoever reads them.
+// Config is the whole document; sections other than agents, starlink and plugins,
+// such as [logging], are kept for whoever reads them.
 type Config struct {
 	Lang     string
 	Agents   []Agent
 	Starlink []Provider
+	Plugins  map[string]map[string]any
 	rest     map[string]any
 }
 
-// Section returns a top-level section other than agents and starlink.
+// Section returns a top-level section other than agents, starlink and plugins.
 func (c Config) Section(name string) any { return c.rest[name] }
 
 var agentID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
@@ -69,9 +71,10 @@ func Parse(data []byte) (Config, error) {
 		return Config{rest: map[string]any{}}, nil
 	}
 	var doc struct {
-		Lang     string     `toml:"lang"`
-		Agents   []Agent    `toml:"agents"`
-		Starlink []Provider `toml:"starlink"`
+		Lang     string                    `toml:"lang"`
+		Agents   []Agent                   `toml:"agents"`
+		Starlink []Provider                `toml:"starlink"`
+		Plugins  map[string]map[string]any `toml:"plugins"`
 	}
 	if _, err := toml.Decode(string(data), &doc); err != nil {
 		return Config{}, fmt.Errorf("config: %w", err)
@@ -83,7 +86,8 @@ func Parse(data []byte) (Config, error) {
 	delete(rest, "lang")
 	delete(rest, "agents")
 	delete(rest, "starlink")
-	c := Config{Lang: doc.Lang, Agents: doc.Agents, Starlink: doc.Starlink, rest: rest}
+	delete(rest, "plugins")
+	c := Config{Lang: doc.Lang, Agents: doc.Agents, Starlink: doc.Starlink, Plugins: doc.Plugins, rest: rest}
 	return c, c.Validate()
 }
 
@@ -134,6 +138,17 @@ func (c Config) Validate() error {
 			return fmt.Errorf("config: starlink provider %s contains a non-finite number", p.Kind())
 		}
 	}
+	for name, opts := range c.Plugins {
+		if name == "" {
+			return errors.New("config: plugin options without name")
+		}
+		if _, hasKind := opts["kind"]; hasKind {
+			return fmt.Errorf("config: plugin %s options cannot set kind", name)
+		}
+		if hasNonFiniteFloat(opts) {
+			return fmt.Errorf("config: plugin %s contains a non-finite number", name)
+		}
+	}
 	return nil
 }
 
@@ -179,6 +194,9 @@ func (c Config) Encode() ([]byte, error) {
 	doc["agents"] = c.Agents
 	if len(c.Starlink) > 0 {
 		doc["starlink"] = c.Starlink
+	}
+	if len(c.Plugins) > 0 {
+		doc["plugins"] = c.Plugins
 	}
 	var buf bytes.Buffer
 	if err := toml.NewEncoder(&buf).Encode(doc); err != nil {
@@ -242,4 +260,121 @@ func (c Config) Remove(selector string) (Config, Agent, error) {
 	}
 	c.Agents = slices.DeleteFunc(slices.Clone(c.Agents), func(a Agent) bool { return a.ID == current.ID })
 	return c, current, nil
+}
+
+// SetPluginOptions merges values into a plugin's node-level options: [[starlink]] for
+// starlink plugins and [plugins.<name>] defaults for channel and harness plugins.
+func (c Config) SetPluginOptions(kind, name string, values map[string]any) (Config, error) {
+	if name == "" {
+		return c, errors.New("config: plugin name is required")
+	}
+	for k := range values {
+		if k == "kind" {
+			return c, errors.New("config: plugin options cannot set kind")
+		}
+		if field, ok := strings.CutSuffix(k, "_env"); ok && field != "" {
+			if _, both := values[field]; both {
+				return c, fmt.Errorf("config: configure %s or %s, not both", field, k)
+			}
+		}
+	}
+	switch kind {
+	case "starlink":
+		match := -1
+		for i, p := range c.Starlink {
+			if p.Kind() == name {
+				if match >= 0 {
+					return c, fmt.Errorf("config: multiple [[starlink]] entries for %s; edit config.toml directly", name)
+				}
+				match = i
+			}
+		}
+		entry := map[string]any{"kind": name}
+		if match >= 0 {
+			entry = cloneValue(map[string]any(c.Starlink[match])).(map[string]any)
+		}
+		mergeOptions(entry, values, true)
+		c.Starlink = slices.Clone(c.Starlink)
+		if match >= 0 {
+			c.Starlink[match] = Provider(entry)
+		} else {
+			c.Starlink = append(c.Starlink, Provider(entry))
+		}
+	case "channel", "harness":
+		plugins := maps.Clone(c.Plugins)
+		if plugins == nil {
+			plugins = map[string]map[string]any{}
+		}
+		entry := map[string]any{}
+		if existing := plugins[name]; existing != nil {
+			entry = cloneValue(existing).(map[string]any)
+		}
+		mergeOptions(entry, values, true)
+		plugins[name] = entry
+		c.Plugins = plugins
+	default:
+		return c, fmt.Errorf("config: %s plugins do not take options", kind)
+	}
+	return c, c.Validate()
+}
+
+func (c Config) effectiveProviders(ps []Provider) []Provider {
+	if len(c.Plugins) == 0 || len(ps) == 0 {
+		return ps
+	}
+	out := make([]Provider, len(ps))
+	for i, p := range ps {
+		defaults := c.Plugins[p.Kind()]
+		if len(defaults) == 0 {
+			out[i] = p
+			continue
+		}
+		merged := cloneValue(defaults).(map[string]any)
+		mergeOptions(merged, map[string]any(p), true)
+		out[i] = Provider(merged)
+	}
+	return out
+}
+
+func mergeOptions(dst, updates map[string]any, top bool) {
+	for k, v := range updates {
+		if top {
+			if field, ok := strings.CutSuffix(k, "_env"); ok && field != "" {
+				delete(dst, field)
+			} else {
+				delete(dst, k+"_env")
+			}
+		}
+		if sub, ok := v.(map[string]any); ok {
+			if cur, ok := dst[k].(map[string]any); ok {
+				mergeOptions(cur, sub, false)
+				continue
+			}
+		}
+		dst[k] = cloneValue(v)
+	}
+}
+
+func cloneValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, item := range x {
+			out[k] = cloneValue(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = cloneValue(item)
+		}
+		return out
+	case []map[string]any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = cloneValue(item)
+		}
+		return out
+	}
+	return v
 }

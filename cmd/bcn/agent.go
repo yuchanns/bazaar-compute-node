@@ -43,30 +43,40 @@ func (n node) load(ctx context.Context) (config.Config, string, error) {
 	return c, revision, err
 }
 
-// local applies change to the configuration through the source when no node runs,
-// committing without applying live. When expectedRevision is non-nil, the current source
-// revision must still match it before the change is applied.
-func (n node) local(ctx context.Context, expectedRevision *string, change func(config.Config) (config.Config, config.Agent, error)) (config.Agent, error) {
+// commit applies change to the configuration through the source when no node runs.
+// When expectedRevision is non-nil, the current source revision must still match it.
+func (n node) commit(ctx context.Context, expectedRevision *string, change func(config.Config) (config.Config, error)) error {
 	data, revision, err := n.source().Load(ctx)
 	if err != nil {
-		return config.Agent{}, err
+		return err
 	}
 	if expectedRevision != nil && revision != *expectedRevision {
-		return config.Agent{}, config.ErrConflict
+		return config.ErrConflict
 	}
 	c, err := config.Parse(data)
 	if err != nil {
-		return config.Agent{}, err
+		return err
 	}
-	c, agent, err := change(c)
+	c, err = change(c)
 	if err != nil {
-		return config.Agent{}, err
+		return err
 	}
 	encoded, err := c.Encode()
 	if err != nil {
-		return config.Agent{}, err
+		return err
 	}
 	_, err = n.source().Save(ctx, encoded, revision)
+	return err
+}
+
+// local applies an agent change locally when no node runs.
+func (n node) local(ctx context.Context, expectedRevision *string, change func(config.Config) (config.Config, config.Agent, error)) (config.Agent, error) {
+	var agent config.Agent
+	err := n.commit(ctx, expectedRevision, func(c config.Config) (config.Config, error) {
+		var err error
+		c, agent, err = change(c)
+		return c, err
+	})
 	return agent, err
 }
 
@@ -76,6 +86,14 @@ func (n node) agents(ctx context.Context) ([]config.Agent, error) {
 }
 
 var optionPath = regexp.MustCompile(`^(?:[0-9]+\.)?[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*)*$`)
+
+func decodeTOMLValue(text string) any {
+	var doc map[string]any
+	if _, err := toml.Decode("value = "+text, &doc); err == nil && len(doc) == 1 {
+		return doc["value"]
+	}
+	return text
+}
 
 // parameters starts from current, selects providers by kind while keeping existing
 // options of retained kinds, then applies each --set SCOPE.KEY=VALUE.
@@ -137,12 +155,7 @@ func parameters(current map[string]any, name string, channels, harnesses, option
 			}
 			value = map[string]any{envName: from}
 		} else {
-			var doc map[string]any
-			if _, err := toml.Decode("value = "+text, &doc); err == nil {
-				value = doc["value"]
-			} else {
-				value = text
-			}
+			value = decodeTOMLValue(text)
 		}
 		target := values
 		if scope != "agent" {

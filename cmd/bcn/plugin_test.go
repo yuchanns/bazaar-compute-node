@@ -6,28 +6,70 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/yuchanns/bazaar-compute-node/internal/config"
 )
 
-func pluginZip(t *testing.T, dir, version, exec string) string {
+func writePluginZip(t *testing.T, dir, filename string, files map[string]string) string {
 	t.Helper()
 	var buf bytes.Buffer
 	w := zip.NewWriter(&buf)
-	for name, body := range map[string]string{
-		"plugin.toml": "name = \"echo\"\nversion = \"" + version + "\"\nkind = \"harness\"\nmain = \"main.lua\"\n[permissions]\nexec = [" + exec + "]\n",
-		"main.lua":    "local bcn = require \"bcn\"\nbcn.start({ echo = function(...) return ... end })\n",
-	} {
-		f, _ := w.Create(name)
-		f.Write([]byte(body))
+	for name, body := range files {
+		f, err := w.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Write([]byte(body)); err != nil {
+			t.Fatal(err)
+		}
 	}
-	w.Close()
-	path := filepath.Join(dir, "echo-"+version+".zip")
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, filename)
 	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return path
+}
+
+func pluginZip(t *testing.T, dir, version, exec string) string {
+	t.Helper()
+	return writePluginZip(t, dir, "echo-"+version+".zip", map[string]string{
+		"plugin.toml": "name = \"echo\"\nversion = \"" + version + "\"\nkind = \"harness\"\nmain = \"main.lua\"\n[permissions]\nexec = [" + exec + "]\n",
+		"main.lua":    "local bcn = require \"bcn\"\nbcn.start({ echo = function(...) return ... end })\n",
+	})
+}
+
+func startTestNode(t *testing.T) *node {
+	t.Helper()
+	// a short home: the socket path must fit AF_UNIX
+	home, err := os.MkdirTemp("", "bcn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(home) })
+	n := &node{home: home}
+	ctx, cancel := context.WithCancel(t.Context())
+	stopped := make(chan error, 1)
+	go func() { stopped <- run(ctx, n) }()
+	t.Cleanup(func() { cancel(); <-stopped })
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := n.remote(t.Context(), "agent-configuration", "list"); err == nil {
+			return n
+		}
+		// the socket is served before .supervisor registers; both must be up
+		if time.Now().After(deadline) {
+			t.Fatal("node did not come up")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 func bcnCommand(t *testing.T, n *node, args ...string) (string, error) {
@@ -44,29 +86,7 @@ func bcnCommand(t *testing.T, n *node, args ...string) (string, error) {
 
 func TestPluginInstallReachesRunningNode(t *testing.T) {
 	t.Setenv("NO_COLOR", "1")
-	// a short home: the socket path must fit AF_UNIX
-	home, err := os.MkdirTemp("", "bcn")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(home) })
-	n := &node{home: home}
-	ctx, cancel := context.WithCancel(t.Context())
-	stopped := make(chan error, 1)
-	go func() { stopped <- run(ctx, n) }()
-	t.Cleanup(func() { cancel(); <-stopped })
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		_, err := n.remote(t.Context(), "agent-configuration", "list")
-		if err == nil {
-			break
-		}
-		// the socket is served before .supervisor registers; both must be up
-		if time.Now().After(deadline) {
-			t.Fatalf("node did not come up: %v", err)
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	n := startTestNode(t)
 	dir := t.TempDir()
 
 	if _, err := bcnCommand(t, n, "plugin", "install", pluginZip(t, dir, "1.0.0", `"codex"`)); err == nil || !strings.Contains(err.Error(), "--approve") {
@@ -99,44 +119,11 @@ func TestPluginsProvidersRemote(t *testing.T) {
 	t.Setenv("NO_COLOR", "1")
 	t.Setenv("LANG", "en_US.UTF-8")
 	t.Setenv("LC_ALL", "en_US.UTF-8")
-	home, err := os.MkdirTemp("", "bcn")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(home) })
-	n := &node{home: home}
-	ctx, cancel := context.WithCancel(t.Context())
-	stopped := make(chan error, 1)
-	go func() { stopped <- run(ctx, n) }()
-	t.Cleanup(func() { cancel(); <-stopped })
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		if _, err := n.remote(t.Context(), "agent-configuration", "list"); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("node did not come up")
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	n := startTestNode(t)
+	home := n.home
 
 	dir := t.TempDir()
-	writeZip := func(name string, files map[string]string) string {
-		var buf bytes.Buffer
-		w := zip.NewWriter(&buf)
-		for f, body := range files {
-			entry, _ := w.Create(f)
-			_, _ = entry.Write([]byte(body))
-		}
-		_ = w.Close()
-		p := filepath.Join(dir, name)
-		if err := os.WriteFile(p, buf.Bytes(), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		return p
-	}
-
-	chanZip := writeZip("tg.zip", map[string]string{
+	chanZip := writePluginZip(t, dir, "tg.zip", map[string]string{
 		"plugin.toml": `
 name = "telegram"
 version = "1.0.0"
@@ -203,5 +190,195 @@ description = "Bot token EN"
 	}
 	if _, err := n.remote(t.Context(), "plugins", "providers", "en", "extra"); err == nil {
 		t.Fatal("plugins.providers accepted extra arg")
+	}
+}
+
+func TestPluginInstallOptionsOffline(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	n := &node{home: filepath.Join(t.TempDir(), ".bcn")}
+	dir := t.TempDir()
+
+	starlinkZip := func(version, extraPerms string) string {
+		return writePluginZip(t, dir, "demo-sl-"+version+".zip", map[string]string{
+			"plugin.toml": `
+name = "demo-sl"
+version = "` + version + `"
+kind = "starlink"
+main = "main.lua"
+[permissions]
+network = ["bazaar.example.com"]
+env = ["token"]
+` + extraPerms + `
+[options.server]
+type = "string"
+[options.token]
+type = "string"
+[options.reconnect]
+type = "integer"
+`,
+			"main.lua": "local bcn = require \"bcn\"\nbcn.start({})\n",
+		})
+	}
+	v1 := starlinkZip("1.0.0", "")
+	v2 := starlinkZip("2.0.0", "host_api = [\"agent-activity.agents\"]\n")
+
+	if _, err := bcnCommand(t, n, "plugin", "install", v1, "--approve",
+		"--option", "server=https://bazaar.example.com/ws?room=1,2",
+		"--option", "token=123456",
+		"--option", "reconnect=5",
+	); err != nil {
+		t.Fatalf("fresh starlink install: %v", err)
+	}
+	if _, err := bcnCommand(t, n, "plugin", "install", pluginZip(t, dir, "1.0.0", `"codex"`), "--approve",
+		"--option", "model=gpt-5",
+	); err != nil {
+		t.Fatalf("harness install with --option: %v", err)
+	}
+	cfg, _, err := n.load(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSL := []config.Provider{{"kind": "demo-sl", "server": "https://bazaar.example.com/ws?room=1,2", "token": "123456", "reconnect": int64(5)}}
+	if !reflect.DeepEqual(cfg.Starlink, wantSL) || !reflect.DeepEqual(cfg.Plugins["echo"], map[string]any{"model": "gpt-5"}) {
+		t.Fatalf("config starlink=%#v plugins=%#v", cfg.Starlink, cfg.Plugins)
+	}
+
+	// Widening upgrade waiting for approval leaves config.toml untouched.
+	if out, err := bcnCommand(t, n, "plugin", "install", v2, "--option", "token=unapproved"); err != nil || !strings.Contains(out, "waits for approval") {
+		t.Fatalf("pending upgrade = %q %v", out, err)
+	}
+	if cfg, _, err = n.load(t.Context()); err != nil || !reflect.DeepEqual(cfg.Starlink, wantSL) {
+		t.Fatalf("pending upgrade mutated starlink = %#v (%v)", cfg.Starlink, err)
+	}
+
+	// Locale packages and malformed/conflicting flags fail without installing or changing config.toml.
+	localeZip := writePluginZip(t, dir, "loc.zip", map[string]string{
+		"plugin.toml": "name = \"loc\"\nversion = \"1.0.0\"\nkind = \"locale\"\n[locales]\nen = \"en.json\"\n",
+		"en.json":     "{}",
+	})
+	for _, bad := range [][]string{
+		{"plugin", "install", localeZip, "--approve", "--option", "lang=en"},
+		{"plugin", "install", v1, "--approve", "--option", "server"},
+		{"plugin", "install", v1, "--approve", "--option", "kind=other"},
+		{"plugin", "install", v1, "--approve", "--option", "server=a", "--option", "server=b"},
+		{"plugin", "install", v1, "--approve", "--option", "a=1", "--option", "a.b=2"},
+		{"plugin", "install", v1, "--approve", "--option", "token=a", "--option", "token_env=B"},
+	} {
+		if _, err := bcnCommand(t, n, bad...); err == nil {
+			t.Fatalf("expected error for %v", bad)
+		}
+	}
+	if _, err := n.plugins().Get("loc"); err == nil {
+		t.Fatal("locale plugin was installed despite --option error")
+	}
+}
+
+func TestPluginInstallOptionsReachesRunningNode(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	n := startTestNode(t)
+	dir := t.TempDir()
+	outDir := filepath.Join(dir, "out")
+	if err := os.MkdirAll(outDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	slFile := filepath.Join(outDir, "starlink.txt")
+	slZip := writePluginZip(t, dir, "live-sl.zip", map[string]string{
+		"plugin.toml": `
+name = "live-sl"
+version = "1.0.0"
+kind = "starlink"
+main = "main.lua"
+[permissions]
+fs_write = [` + strconv.Quote(outDir) + `]
+[options.server]
+type = "string"
+[options.token]
+type = "string"
+`,
+		"main.lua": `local bcn = require "bcn"
+local fs = require "bcn.fs"
+bcn.start({
+	start = function(opts)
+		fs.write(` + strconv.Quote(slFile) + `, (opts.server or "") .. "|" .. (opts.token or ""))
+		return true
+	end,
+})
+`,
+	})
+	if _, err := bcnCommand(t, n, "plugin", "install", slZip, "--approve",
+		"--option", "server=https://a.test",
+		"--option", "token=t1",
+	); err != nil {
+		t.Fatalf("live starlink install: %v", err)
+	}
+	if raw, err := os.ReadFile(slFile); err != nil || string(raw) != "https://a.test|t1" {
+		t.Fatalf("starlink start = %q (%v)", raw, err)
+	}
+	if _, err := bcnCommand(t, n, "plugin", "install", slZip, "--approve", "--option", "token=t2"); err != nil {
+		t.Fatalf("live starlink option update: %v", err)
+	}
+	if raw, err := os.ReadFile(slFile); err != nil || string(raw) != "https://a.test|t2" {
+		t.Fatalf("starlink updated = %q (%v)", raw, err)
+	}
+
+	// Channel defaults in [plugins.<name>] are inherited by agents and hot-applied on update.
+	chZip := writePluginZip(t, dir, "live-ch.zip", map[string]string{
+		"plugin.toml": `
+name = "live-ch"
+version = "1.0.0"
+kind = "channel"
+main = "main.lua"
+[options.token]
+type = "string"
+`,
+		"main.lua": `local bcn = require "bcn"
+bcn.start({
+	connect = function(_, opts)
+		return { id = opts.token or "none", name = opts.token or "none" }
+	end,
+})
+`,
+	})
+	hZip := writePluginZip(t, dir, "live-h.zip", map[string]string{
+		"plugin.toml": "name = \"live-h\"\nversion = \"1.0.0\"\nkind = \"harness\"\nmain = \"main.lua\"\n",
+		"main.lua":    "local bcn = require \"bcn\"\nbcn.start({ start = function() return {} end })\n",
+	})
+	if _, err := bcnCommand(t, n, "plugin", "install", chZip, "--approve", "--option", "token=c1"); err != nil {
+		t.Fatalf("live channel install: %v", err)
+	}
+	if _, err := bcnCommand(t, n, "plugin", "install", hZip, "--approve"); err != nil {
+		t.Fatalf("live harness install: %v", err)
+	}
+	if _, err := bcnCommand(t, n, "agent", "add", "--name", "bot", "--channel", "live-ch", "--harness", "live-h"); err != nil {
+		t.Fatalf("agent add: %v", err)
+	}
+	channelID := func() string {
+		raw, err := n.remote(t.Context(), "agent-activity", "agents")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, item := range raw.(map[string]any) {
+			chs := item.(map[string]any)["channels"].([]any)
+			return chs[0].(map[string]any)["identity"].(map[string]any)["id"].(string)
+		}
+		return ""
+	}
+	if got := channelID(); got != "c1" {
+		t.Fatalf("channel identity after add = %q, want c1", got)
+	}
+	// Updating channel default options re-connects the running agent with the new token
+	// without leaking [plugins.live-ch] into the agent's own config entry.
+	if _, err := bcnCommand(t, n, "plugin", "install", chZip, "--approve", "--option", "token=c2"); err != nil {
+		t.Fatalf("live channel option update: %v", err)
+	}
+	if got := channelID(); got != "c2" {
+		t.Fatalf("channel identity after option update = %q, want c2", got)
+	}
+	cfg, _, err := n.load(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Plugins["live-ch"]["token"] != "c2" || cfg.Agents[0].Channel[0]["token"] != nil {
+		t.Fatalf("plugins=%#v agent.channel=%#v", cfg.Plugins, cfg.Agents[0].Channel)
 	}
 }

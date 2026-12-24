@@ -3,11 +3,13 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -16,6 +18,7 @@ import (
 	"golang.org/x/mod/semver"
 
 	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/plugins"
+	"github.com/yuchanns/bazaar-compute-node/internal/config"
 	"github.com/yuchanns/bazaar-compute-node/internal/ipc"
 )
 
@@ -29,6 +32,71 @@ func (n node) applyPlugins(ctx context.Context) error {
 		return nil
 	}
 	return err
+}
+
+var pluginOptionKey = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*)*$`)
+
+func parsePluginOptions(raw []string, m plugins.Manifest) (map[string]any, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	values := make(map[string]any, len(raw))
+	seen := make(map[string]bool, len(raw))
+	for _, item := range raw {
+		key, text, ok := strings.Cut(item, "=")
+		if !ok || !pluginOptionKey.MatchString(key) {
+			return nil, errors.New("--option: use KEY=VALUE")
+		}
+		if key == "kind" || strings.HasPrefix(key, "kind.") {
+			return nil, errors.New("--option: kind is set by the plugin")
+		}
+		if seen[key] {
+			return nil, fmt.Errorf("duplicate --option: %s", key)
+		}
+		seen[key] = true
+		var val any = text
+		if !(strings.HasSuffix(key, "_env") && !strings.Contains(key, ".")) && m.Options[key].Type != "string" {
+			val = decodeTOMLValue(text)
+		}
+		parts := strings.Split(key, ".")
+		dst := values
+		for _, k := range parts[:len(parts)-1] {
+			existing, exists := dst[k]
+			if !exists {
+				next := map[string]any{}
+				dst[k] = next
+				dst = next
+				continue
+			}
+			next, ok := existing.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("--option: %s cannot also contain nested fields", k)
+			}
+			dst = next
+		}
+		last := parts[len(parts)-1]
+		if _, exists := dst[last]; exists {
+			return nil, fmt.Errorf("--option: %s cannot also contain nested fields", last)
+		}
+		dst[last] = val
+	}
+	return values, nil
+}
+
+// savePluginOptions sends plugin option updates to the running node, or writes config.toml
+// directly when offline, mirroring agent add/edit.
+func (n node) savePluginOptions(ctx context.Context, kind, name string, values map[string]any) error {
+	raw, err := json.Marshal(values)
+	if err != nil {
+		return err
+	}
+	_, err = n.remote(ctx, "plugin-configuration", "set", kind, name, string(raw))
+	if !errors.Is(err, ipc.ErrUnavailable) {
+		return err
+	}
+	return n.commit(ctx, nil, func(cfg config.Config) (config.Config, error) {
+		return cfg.SetPluginOptions(kind, name, values)
+	})
 }
 
 func pluginCommand(n *node) *cobra.Command {
@@ -61,6 +129,7 @@ func pluginCommand(n *node) *cobra.Command {
 
 	var version string
 	var approve, pre bool
+	var options []string
 	// confirm asks whether to approve what pkg asks for, unless --approve already did
 	confirm := func(c *cobra.Command, lines []string) (bool, error) {
 		if approve || len(lines) == 0 {
@@ -79,9 +148,26 @@ func pluginCommand(n *node) *cobra.Command {
 		return slices.Contains([]string{"y", "yes"}, answer), nil
 	}
 	// install shows what pkg asks for beyond what is approved and installs it
-	install := func(c *cobra.Command, pkg *plugins.Package, source string) error {
+	install := func(c *cobra.Command, pkg *plugins.Package, source string, rawOptions []string) error {
 		store := n.plugins()
 		m := pkg.Manifest
+		var optValues map[string]any
+		if len(rawOptions) > 0 {
+			var err error
+			if optValues, err = parsePluginOptions(rawOptions, m); err != nil {
+				store.Discard(pkg)
+				return err
+			}
+			cfg, _, err := n.load(c.Context())
+			if err != nil {
+				store.Discard(pkg)
+				return err
+			}
+			if _, err := cfg.SetPluginOptions(string(m.Kind), m.Name, optValues); err != nil {
+				store.Discard(pkg)
+				return err
+			}
+		}
 		asks := m.Permissions
 		current, err := store.Get(m.Name)
 		upgrade := err == nil
@@ -121,7 +207,13 @@ func pluginCommand(n *node) *cobra.Command {
 			return nil
 		}
 		errOut(c).println(fmt.Sprintf("Installed %s %s", r.Name, r.Version))
-		return n.applyPlugins(c.Context())
+		if err := n.applyPlugins(c.Context()); err != nil {
+			return err
+		}
+		if len(optValues) > 0 {
+			return n.savePluginOptions(c.Context(), string(m.Kind), m.Name, optValues)
+		}
+		return nil
 	}
 	fetch := func(c *cobra.Command, target string) (*plugins.Package, string, error) {
 		if strings.HasSuffix(target, ".zip") {
@@ -149,16 +241,20 @@ func pluginCommand(n *node) *cobra.Command {
 		Short: "Install a plugin from a GitHub repository or a plugin.zip",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
+			if _, err := parsePluginOptions(options, plugins.Manifest{}); err != nil {
+				return err
+			}
 			pkg, source, err := fetch(c, args[0])
 			if err != nil {
 				return err
 			}
-			return install(c, pkg, source)
+			return install(c, pkg, source, options)
 		},
 	}
 	installCmd.Flags().StringVar(&version, "version", "", "Install this release instead of the latest")
 	installCmd.Flags().BoolVar(&approve, "approve", false, "Approve the permissions it asks for")
 	installCmd.Flags().BoolVar(&pre, "pre", false, "Consider prereleases")
+	installCmd.Flags().StringArrayVar(&options, "option", nil, "Set a plugin option (KEY=VALUE)")
 	cmd.AddCommand(installCmd)
 
 	updateCmd := &cobra.Command{
@@ -191,7 +287,7 @@ func pluginCommand(n *node) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				if err := install(c, pkg, p.Source); err != nil {
+				if err := install(c, pkg, p.Source, nil); err != nil {
 					return err
 				}
 				updated = true
