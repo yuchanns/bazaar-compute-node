@@ -59,7 +59,7 @@ func (s *service) Dispatch(_ *runtime.Actor, msg *runtime.Message) error {
 			s.reply(source, session, []any{rev}, err)
 		}(msg.Source, msg.Session)
 	case "starlink":
-		s.reply(msg.Source, msg.Session, []any{providersToLua(s.initial.Starlink)}, nil)
+		s.reply(msg.Source, msg.Session, []any{providersToLua(s.initial.Starlink, nil)}, nil)
 	case "update":
 		go func(source uint32, session int32) {
 			agent, cfg, err := s.update(args[1:])
@@ -282,39 +282,20 @@ func (s *service) Close(*runtime.Actor)       {}
 func (s *service) running(c Config) []any {
 	out := make([]any, len(c.Agents))
 	for i, a := range c.Agents {
-		out[i] = map[string]any{
-			"id": a.ID, "name": a.Name, "mode": a.Mode, "sandbox": a.Sandbox, "idle_timeout": a.IdleTimeout,
-			"channel":   effectiveProvidersToLua(a.Channel, c.Plugins),
-			"harness":   effectiveProvidersToLua(a.Harness, c.Plugins),
-			"workspace": filepath.Join(s.workspaces, a.ID),
-		}
-	}
-	return out
-}
-
-func effectiveProvidersToLua(ps []Provider, plugins map[string]map[string]any) []any {
-	if len(plugins) == 0 {
-		return providersToLua(ps)
-	}
-	out := make([]any, len(ps))
-	for i, p := range ps {
-		defaults := plugins[p.Kind()]
-		if len(defaults) == 0 {
-			out[i] = cloneValue(map[string]any(p))
-			continue
-		}
-		merged := cloneValue(defaults).(map[string]any)
-		mergeOptions(merged, map[string]any(p), true)
-		out[i] = merged
+		m := agentToLua(a, c.Plugins)
+		m["workspace"] = filepath.Join(s.workspaces, a.ID)
+		out[i] = m
 	}
 	return out
 }
 
 // AgentToLua is an agent as a table with its configuration's names.
-func AgentToLua(a Agent) map[string]any {
+func AgentToLua(a Agent) map[string]any { return agentToLua(a, nil) }
+
+func agentToLua(a Agent, plugins map[string]map[string]any) map[string]any {
 	return map[string]any{
 		"id": a.ID, "name": a.Name, "mode": a.Mode, "sandbox": a.Sandbox, "idle_timeout": a.IdleTimeout,
-		"channel": providersToLua(a.Channel), "harness": providersToLua(a.Harness),
+		"channel": providersToLua(a.Channel, plugins), "harness": providersToLua(a.Harness, plugins),
 	}
 }
 
@@ -345,9 +326,15 @@ func AgentFromLua(t map[any]any) (Agent, error) {
 	return a, nil
 }
 
-func providersToLua(ps []Provider) []any {
+func providersToLua(ps []Provider, plugins map[string]map[string]any) []any {
 	out := make([]any, len(ps))
 	for i, p := range ps {
+		if defaults := plugins[p.Kind()]; len(defaults) > 0 {
+			merged := cloneValue(defaults).(map[string]any)
+			mergeOptions(merged, map[string]any(p), true)
+			out[i] = merged
+			continue
+		}
 		out[i] = cloneValue(map[string]any(p))
 	}
 	return out

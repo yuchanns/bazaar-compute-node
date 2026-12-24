@@ -84,7 +84,20 @@ local function cancel_agent_retry(id)
 	end
 end
 
-local function apply_agent(id, agent, agent_json)
+local function uses_plugin(agent, kind, name)
+	local list <const> = agent[kind]
+	if list == nil then
+		return false
+	end
+	for i = 1, #list do
+		if list[i].kind == name then
+			return true
+		end
+	end
+	return false
+end
+
+local function apply_agent(id, agent, agent_json, target_plugin)
 	local running = agents[id]
 	local is_new = not running
 	if is_new then
@@ -98,7 +111,7 @@ local function apply_agent(id, agent, agent_json)
 		end
 	end
 	-- an agent applies provider priority changes in place without restarting
-	local ok, providers = pcall(bcn.call, running.address, "configure", agent)
+	local ok, providers = pcall(bcn.call, running.address, "configure", agent, not is_new and target_plugin or nil)
 	if not ok then
 		if is_new then
 			pcall(bcn.call, running.address, "quit")
@@ -146,7 +159,7 @@ local function retry_agent(id, name, config, agent_json, err)
 	end)
 end
 
-local function apply(list, json_by_id, target_id)
+local function apply(list, json_by_id, target_id, target_plugin)
 	local wanted = {}
 	for _, agent in ipairs(list) do
 		wanted[agent.id] = agent
@@ -169,17 +182,22 @@ local function apply(list, json_by_id, target_id)
 	for id, agent in pairs(wanted) do
 		local running = agents[id]
 		local pending = agent_retries[id]
-		local unchanged = id ~= target_id and (
-			(pending ~= nil and provider.same(pending.config, agent))
-			or (pending == nil and running ~= nil and provider.same(running.config, agent))
-		)
+		local unchanged
+		if target_plugin ~= nil then
+			unchanged = not uses_plugin(agent, target_plugin.kind, target_plugin.name)
+		else
+			unchanged = id ~= target_id and (
+				(pending ~= nil and provider.same(pending.config, agent))
+				or (pending == nil and running ~= nil and provider.same(running.config, agent))
+			)
+		end
 		if not unchanged then
 			if pending ~= nil then
 				cancel_agent_retry(id)
 			end
 			local name = agent.name or id
 			local agent_json = json_by_id and json_by_id[id] or nil
-			local ok, result = pcall(apply_agent, id, agent, agent_json)
+			local ok, result = pcall(apply_agent, id, agent, agent_json, target_plugin)
 			if ok then
 				cancel_agent_retry(id)
 				for _, failure in ipairs(result) do
@@ -415,7 +433,7 @@ local function queued_plugin_update(kind, name, values)
 		return true
 	end
 	local list, list_json = bcn.native(".config", "plugin", kind, name, values)
-	check_applied(pcall(apply, list, list_json))
+	check_applied(pcall(apply, list, list_json, nil, { kind = kind, name = name }))
 	return true
 end
 

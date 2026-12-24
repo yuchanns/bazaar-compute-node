@@ -209,9 +209,10 @@ bcn.quit = function()
 end
 
 bcn.start({
-	configure = function(values)
+	configure = function(values, target)
 		config = values
-		if not agent then
+		local is_new <const> = not agent
+		if is_new then
 			local info = { id = id, name = values.name, mode = values.mode, workspace = values.workspace }
 			agent = channels.new(info, db)
 			runtimes = runtimes_mod.new(info)
@@ -249,13 +250,22 @@ bcn.start({
 				actor_loop:recover()
 			end)
 		end
+		local function retire_runtime(runtime)
+			actor_loop:retire_runtime(runtime)
+		end
+		if target ~= nil and not is_new then
+			if target.kind == "channel" then
+				return agent:apply(values.channel or {}, recover_unread, target.name)
+			end
+			if target.kind == "harness" then
+				return runtimes:apply(values.harness or {}, recover_unread, retire_runtime, target.name)
+			end
+		end
 		local failures = agent:apply(values.channel or {}, recover_unread)
 		if agent.stopped then
 			return failures
 		end
-		local harness_failures = runtimes:apply(values.harness or {}, recover_unread, function(runtime)
-			actor_loop:retire_runtime(runtime)
-		end)
+		local harness_failures = runtimes:apply(values.harness or {}, recover_unread, retire_runtime)
 		table.move(harness_failures, 1, #harness_failures, #failures + 1, failures)
 		return failures
 	end,
