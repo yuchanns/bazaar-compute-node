@@ -192,6 +192,12 @@ func deepCopy(v any) any {
 			out[i] = deepCopy(item)
 		}
 		return out
+	case []map[string]any:
+		out := make([]map[string]any, len(x))
+		for i, item := range x {
+			out[i] = deepCopy(item).(map[string]any)
+		}
+		return out
 	}
 	return v
 }

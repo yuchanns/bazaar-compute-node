@@ -1043,3 +1043,73 @@ func TestConversationRemoteMetadataRouting(t *testing.T) {
 		t.Fatalf("bad metadata err = %#v, want RemoteError{Type: INVALID_ARGUMENTS}", err)
 	}
 }
+
+func TestStarlinkReconcileOnApply(t *testing.T) {
+	peer1 := newStarlinkPeer(t, "tok-1")
+	peer2 := newStarlinkPeer(t, "tok-2")
+	peer3 := newStarlinkPeer(t, "tok-3")
+
+	src := &memory{}
+	home, err := os.MkdirTemp("", "bcn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(home) })
+	node, err := bcn.New(
+		bcn.WithHome(home),
+		bcn.WithConfigSource(src),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(func() { cancel(); _ = node.Close() })
+	go func() { _ = node.Run(ctx) }()
+
+	socket := ipc.Endpoint(home)
+	waitFor(t, func() bool { _, err := remote(socket, "agent-configuration", "list"); return err == nil })
+
+	saveStarlink := func(cfg string) {
+		t.Helper()
+		_, rev, err := src.Load(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := src.Save(t.Context(), []byte(cfg), rev); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Adding a brand-new [[starlink]] and plugin while running starts it immediately.
+	saveStarlink(fmt.Sprintf("[[starlink]]\nkind = \"starlink\"\nserver = %q\ntoken = \"tok-1\"\n", peer1.srv.URL))
+	if err := node.Apply(t.Context(), starlinkTestPlugin("starlink", "rev-1", "agent-configuration.*")); err != nil {
+		t.Fatalf("Apply initial starlink: %v", err)
+	}
+	peer1.waitStarted(t, 1, "rev-1", "node/starlink:starlink:0")
+
+	// 2. Updating options with the same plugin revision restarts starlink with the new options.
+	saveStarlink(fmt.Sprintf("[[starlink]]\nkind = \"starlink\"\nserver = %q\ntoken = \"tok-2\"\n", peer2.srv.URL))
+	if err := node.Apply(t.Context(), starlinkTestPlugin("starlink", "rev-1", "agent-configuration.*")); err != nil {
+		t.Fatalf("Apply updated options: %v", err)
+	}
+	peer2.waitStarted(t, 1, "rev-1", "node/starlink:starlink:0")
+
+	// 3. Updating both options and plugin revision in one Apply starts rev-2 cleanly once.
+	saveStarlink(fmt.Sprintf("[[starlink]]\nkind = \"starlink\"\nserver = %q\ntoken = \"tok-3\"\n", peer3.srv.URL))
+	if err := node.Apply(t.Context(), starlinkTestPlugin("starlink", "rev-2", "agent-configuration.*")); err != nil {
+		t.Fatalf("Apply updated revision+options: %v", err)
+	}
+	peer3.waitStarted(t, 1, "rev-2", "node/starlink:starlink:0")
+
+	// 4. Removing [[starlink]] stops the running instance cleanly on Apply.
+	saveStarlink("")
+	if err := node.Apply(t.Context(), starlinkTestPlugin("starlink", "rev-2", "agent-configuration.*")); err != nil {
+		t.Fatalf("Apply remove starlink: %v", err)
+	}
+	peer3.mu.Lock()
+	startedCount := len(peer3.started)
+	peer3.mu.Unlock()
+	if startedCount != 1 {
+		t.Fatalf("peer3 started %d times, want 1", startedCount)
+	}
+}

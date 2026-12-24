@@ -39,6 +39,7 @@ type Registry struct {
 
 type instance struct {
 	Instance
+	gen     int64
 	plugin  Plugin
 	grant   Grant
 	starter uint32
@@ -138,6 +139,7 @@ type service struct {
 	node     *runtime.Node
 	actor    *runtime.Actor
 	handle   uint32
+	gen      int64
 	plugins  map[string]Plugin
 	running  map[string]*instance
 }
@@ -211,8 +213,8 @@ func (s *service) Dispatch(actor *runtime.Actor, msg *runtime.Message) error {
 			argAt[string](args, 4),
 			argAt[bool](args, 6),
 			source,
-			func(address, workspace string, err error) {
-				s.reply(&runtime.Message{Source: source, Session: session}, []any{address, workspace}, err)
+			func(address, workspace string, gen int64, err error) {
+				s.reply(&runtime.Message{Source: source, Session: session}, []any{address, workspace, gen}, err)
 			},
 		)
 	case "options":
@@ -238,23 +240,23 @@ func (s *service) Dispatch(actor *runtime.Actor, msg *runtime.Message) error {
 // starter when apply replaces or stops it unless ephemeral is true. For an ephemeral
 // harness instance, an empty workspace gets a private temporary directory cleaned up
 // when the instance exits, and a given workspace is created if missing.
-func (s *service) start(id, name string, expectedKind Kind, agent, workspace string, ephemeral bool, starter uint32, started func(string, string, error)) {
+func (s *service) start(id, name string, expectedKind Kind, agent, workspace string, ephemeral bool, starter uint32, started func(string, string, int64, error)) {
 	if _, ok := s.running[id]; ok {
-		started("", "", fmt.Errorf("plugins: instance %s is running", id))
+		started("", "", 0, fmt.Errorf("plugins: instance %s is running", id))
 		return
 	}
 	p, ok := s.plugins[name]
 	if !ok {
-		started("", "", fmt.Errorf("plugins: %s is not installed", name))
+		started("", "", 0, fmt.Errorf("plugins: %s is not installed", name))
 		return
 	}
 	b := p.base()
 	if b.kind == Locale {
-		started("", "", fmt.Errorf("plugins: %s is a data-only locale package", name))
+		started("", "", 0, fmt.Errorf("plugins: %s is a data-only locale package", name))
 		return
 	}
 	if expectedKind != "" && b.kind != expectedKind {
-		started("", "", fmt.Errorf("plugins: %s is a %s plugin, expected %s", name, b.kind, expectedKind))
+		started("", "", 0, fmt.Errorf("plugins: %s is a %s plugin, expected %s", name, b.kind, expectedKind))
 		return
 	}
 	tempDir := ""
@@ -262,20 +264,23 @@ func (s *service) start(id, name string, expectedKind Kind, agent, workspace str
 		if workspace == "" {
 			dir, err := os.MkdirTemp("", "bcn-inspect-*")
 			if err != nil {
-				started("", "", err)
+				started("", "", 0, err)
 				return
 			}
 			tempDir, workspace = dir, dir
 		} else if err := os.MkdirAll(workspace, 0o700); err != nil {
-			started("", "", err)
+			started("", "", 0, err)
 			return
 		}
 	}
+	s.gen++
+	gen := s.gen
 	i := &instance{
 		Instance:  Instance{Plugin: name, Kind: b.kind, ID: id, Agent: agent, Workspace: workspace},
+		gen:       gen,
 		plugin:    p,
 		starter:   starter,
-		started:   func(address string, err error) { started(address, workspace, err) },
+		started:   func(address string, err error) { started(address, workspace, gen, err) },
 		ephemeral: ephemeral,
 		tempDir:   tempDir,
 	}
@@ -285,7 +290,7 @@ func (s *service) start(id, name string, expectedKind Kind, agent, workspace str
 			if tempDir != "" {
 				_ = os.RemoveAll(tempDir)
 			}
-			started("", "", err)
+			started("", "", 0, err)
 			return
 		}
 		i.grant = grant
@@ -422,7 +427,7 @@ func (s *service) exited(address uint32) {
 	after := i.after
 	i.after = nil
 	if !i.quitting && !i.ephemeral {
-		s.notify(i.starter, i.ID, nil)
+		s.notify(i.starter, i.ID, nil, i.gen)
 	}
 	for _, fn := range after {
 		fn()
@@ -434,15 +439,15 @@ func (s *service) exited(address uint32) {
 
 func (s *service) reconcileAfterExit(i *instance) {
 	if p, ok := s.plugins[i.Plugin]; !ok || p.base().kind != i.Kind {
-		s.notify(i.starter, i.ID, nil)
+		s.notify(i.starter, i.ID, nil, i.gen)
 		return
 	}
-	s.start(i.ID, i.Plugin, i.Kind, i.Agent, i.Workspace, false, i.starter, func(address, _ string, err error) {
+	s.start(i.ID, i.Plugin, i.Kind, i.Agent, i.Workspace, false, i.starter, func(address, _ string, gen int64, err error) {
 		if err != nil {
-			s.notify(i.starter, i.ID, nil)
+			s.notify(i.starter, i.ID, nil, gen)
 			return
 		}
-		s.notify(i.starter, i.ID, address)
+		s.notify(i.starter, i.ID, address, gen)
 	})
 }
 
@@ -474,8 +479,8 @@ func (s *service) apply(list []Plugin) error {
 }
 
 // notify tells starter instance id now runs at address, or stopped when it is nil.
-func (s *service) notify(starter uint32, id string, address any) {
-	data, err := runtime.PackGoValues("plugin", id, address)
+func (s *service) notify(starter uint32, id string, address any, gen int64) {
+	data, err := runtime.PackGoValues("plugin", id, address, gen)
 	if err != nil {
 		return
 	}

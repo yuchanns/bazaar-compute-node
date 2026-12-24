@@ -342,18 +342,36 @@ local function format_error(err)
 	return "error", tostring(err)
 end
 
+local function values_equal(a, b)
+	if a == b then
+		return true
+	end
+	if type(a) ~= "table" or type(b) ~= "table" then
+		return false
+	end
+	for k, v in pairs(a) do
+		if not values_equal(v, b[k]) then
+			return false
+		end
+	end
+	for k in pairs(b) do
+		if a[k] == nil then
+			return false
+		end
+	end
+	return true
+end
+
 local function open_starlink(entry)
 	local resolved <const> = bcn.native(".plugins", "options", entry.id, entry.options)
 	bcn.call(entry.address, "start", resolved)
 end
 
-local function start_starlinks(configs)
-	local count <const> = #configs
-	if count == 0 then
-		return
-	end
+local function reconcile_starlinks(configs)
+	local desired_by_id = {}
+	local desired_order = {}
 	local positions = {}
-	for i = 1, count do
+	for i = 1, #configs do
 		local cfg <const> = configs[i]
 		local kind <const> = cfg.kind
 		local position <const> = positions[kind] or 0
@@ -361,19 +379,42 @@ local function start_starlinks(configs)
 		local id <const> = "node/starlink:" .. kind .. ":" .. position
 		local entry <const> = {
 			id = id,
+			kind = kind,
 			options = provider.options(cfg),
 		}
-		local ok_start, addr = pcall(bcn.native, ".plugins", "start", id, kind, "", "", "starlink")
-		if not ok_start then
-			bcn.log.error("supervisor could not start starlink %s: %s", id, tostring(addr))
-		else
-			entry.address = addr
-			local ok_open, err = pcall(open_starlink, entry)
-			if not ok_open then
-				pcall(bcn.native, ".plugins", "stop", id)
-				bcn.log.error("supervisor could not initialize starlink %s: %s", id, tostring(err))
+		desired_by_id[id] = entry
+		desired_order[#desired_order + 1] = entry
+	end
+	local stops <close> = bcn.request()
+	local stop_count = 0
+	for id, cur in pairs(starlinks) do
+		local want <const> = desired_by_id[id]
+		if want == nil or not values_equal(cur.options, want.options) then
+			starlinks[id] = nil
+			stops:add(".plugins", "stop", id)
+			stop_count = stop_count + 1
+		end
+	end
+	if stop_count > 0 then
+		for _ in stops:select(5000) do
+		end
+	end
+	for i = 1, #desired_order do
+		local entry <const> = desired_order[i]
+		if starlinks[entry.id] == nil then
+			local ok_start, addr, _, gen = pcall(bcn.native, ".plugins", "start", entry.id, entry.kind, "", "", "starlink")
+			if not ok_start then
+				bcn.log.error("supervisor could not start starlink %s: %s", entry.id, tostring(addr))
 			else
-				starlinks[id] = entry
+				entry.address = addr
+				entry.gen = gen
+				local ok_open, err = pcall(open_starlink, entry)
+				if not ok_open then
+					pcall(bcn.native, ".plugins", "stop", entry.id)
+					bcn.log.error("supervisor could not initialize starlink %s: %s", entry.id, tostring(err))
+				else
+					starlinks[entry.id] = entry
+				end
 			end
 		end
 	end
@@ -1093,9 +1134,17 @@ bcn.start({
 		end)
 	end,
 	invalidate_quota = invalidate_quota_cache,
-	-- plugin(id, address) is .plugins reporting that a node-level plugin instance
+	reconcile_starlinks = function()
+		changes(function()
+			if stopped then
+				return
+			end
+			reconcile_starlinks(bcn.native(".config", "reload_starlink"))
+		end)
+	end,
+	-- plugin(id, address, gen) is .plugins reporting that a node-level plugin instance
 	-- (starlink or a lazy-resident conversation-key worker) stopped or restarted after Node.Apply.
-	plugin = function(id, address)
+	plugin = function(id, address, gen)
 		if id:sub(1, #KEY_WORKER_PREFIX) == KEY_WORKER_PREFIX then
 			local kind <const> = id:sub(#KEY_WORKER_PREFIX + 1)
 			bcn.queue("key-worker:" .. kind)(function()
@@ -1125,11 +1174,17 @@ bcn.start({
 			if entry == nil then
 				return
 			end
+			if gen ~= nil and entry.gen ~= nil and gen < entry.gen then
+				return
+			end
 			if address == nil then
-				starlinks[id] = nil
+				if gen == nil or entry.gen == nil or gen == entry.gen then
+					starlinks[id] = nil
+				end
 				return
 			end
 			entry.address = address
+			entry.gen = gen
 			local ok, err = pcall(open_starlink, entry)
 			if not ok then
 				starlinks[id] = nil
@@ -1149,7 +1204,7 @@ bcn.start({
 		if db_enabled then
 			reminder_addr = bcn.newservice("reminder")
 		end
-		start_starlinks(bcn.native(".config", "starlink"))
+		reconcile_starlinks(bcn.native(".config", "starlink"))
 		if not stopped then
 			ready = true
 		end

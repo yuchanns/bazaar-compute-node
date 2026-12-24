@@ -45,18 +45,18 @@ var luaFS embed.FS
 type Option func(*config)
 
 type config struct {
-	logger      *slog.Logger
-	resolver    Resolver
-	dialect     Dialect
+	logger           *slog.Logger
+	resolver         Resolver
+	dialect          Dialect
 	tablePrefix      string
 	background       func(job string) []map[string]string
 	reminderDispatch reminders.Dispatcher
 	source           ConfigSource
-	home        string
-	language    string
-	modules     map[string]moelua.GoFunc
-	plugins     []Plugin
-	remotes     map[string]Remote
+	home             string
+	language         string
+	modules          map[string]moelua.GoFunc
+	plugins          []Plugin
+	remotes          map[string]Remote
 }
 
 // ConfigSource is where the node's configuration lives; the embedder decides.
@@ -547,12 +547,22 @@ func (n *Node) Call(ctx context.Context, r Request) (any, error) {
 
 // Apply replaces the node's plugins with plugins: instances of a plugin that is gone
 // stop, and those of a plugin whose Revision or kind changed start again from it.
+// When a configuration source is active, starlink instances are also reconciled
+// against the current configuration.
 func (n *Node) Apply(ctx context.Context, plugins ...Plugin) error {
 	reg, ok := plugin.From(n.sn.Runtime())
 	if !ok {
 		return errors.New("bcn: the node is not running")
 	}
-	return reg.Apply(ctx, plugins)
+	if err := reg.Apply(ctx, plugins); err != nil {
+		return err
+	}
+	if n.hasSupervisor && n.started.Load() && !n.closing.Load() {
+		if _, err := n.sn.Call(ctx, ".supervisor", "reconcile_starlinks"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Close stops the node gracefully, waiting for services and plugins to finish

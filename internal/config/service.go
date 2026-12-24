@@ -60,6 +60,20 @@ func (s *service) Dispatch(_ *runtime.Actor, msg *runtime.Message) error {
 		}(msg.Source, msg.Session)
 	case "starlink":
 		s.reply(msg.Source, msg.Session, []any{providersToLua(s.initial.Starlink)}, nil)
+	case "reload_starlink":
+		go func(source uint32, session int32) {
+			data, _, err := s.source.Load(context.Background())
+			if err != nil {
+				s.reply(source, session, nil, err)
+				return
+			}
+			c, err := Parse(data)
+			if err != nil {
+				s.reply(source, session, nil, err)
+				return
+			}
+			s.reply(source, session, []any{providersToLua(c.Starlink)}, nil)
+		}(msg.Source, msg.Session)
 	case "update":
 		go func(source uint32, session int32) {
 			agent, agents, err := s.update(args[1:])
