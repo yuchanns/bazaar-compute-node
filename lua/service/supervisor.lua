@@ -9,6 +9,7 @@ local host_notices = {}
 local host_notice_seqs = {}
 local reminder_addr
 local starlinks = {}
+local starlink_gen = {}
 local stopped = false
 local ready = false
 local db_enabled = bcn.getenv("bcn_db") == "on"
@@ -83,7 +84,20 @@ local function cancel_agent_retry(id)
 	end
 end
 
-local function apply_agent(id, agent, agent_json)
+local function uses_plugin(agent, kind, name)
+	local list <const> = agent[kind]
+	if list == nil then
+		return false
+	end
+	for i = 1, #list do
+		if list[i].kind == name then
+			return true
+		end
+	end
+	return false
+end
+
+local function apply_agent(id, agent, agent_json, target_plugin)
 	local running = agents[id]
 	local is_new = not running
 	if is_new then
@@ -97,7 +111,7 @@ local function apply_agent(id, agent, agent_json)
 		end
 	end
 	-- an agent applies provider priority changes in place without restarting
-	local ok, providers = pcall(bcn.call, running.address, "configure", agent)
+	local ok, providers = pcall(bcn.call, running.address, "configure", agent, not is_new and target_plugin or nil)
 	if not ok then
 		if is_new then
 			pcall(bcn.call, running.address, "quit")
@@ -145,7 +159,7 @@ local function retry_agent(id, name, config, agent_json, err)
 	end)
 end
 
-local function apply(list, json_by_id, target_id)
+local function apply(list, json_by_id, target_id, target_plugin)
 	local wanted = {}
 	for _, agent in ipairs(list) do
 		wanted[agent.id] = agent
@@ -168,17 +182,22 @@ local function apply(list, json_by_id, target_id)
 	for id, agent in pairs(wanted) do
 		local running = agents[id]
 		local pending = agent_retries[id]
-		local unchanged = id ~= target_id and (
-			(pending ~= nil and provider.same(pending.config, agent))
-			or (pending == nil and running ~= nil and provider.same(running.config, agent))
-		)
+		local unchanged
+		if target_plugin ~= nil then
+			unchanged = not uses_plugin(agent, target_plugin.kind, target_plugin.name)
+		else
+			unchanged = id ~= target_id and (
+				(pending ~= nil and provider.same(pending.config, agent))
+				or (pending == nil and running ~= nil and provider.same(running.config, agent))
+			)
+		end
 		if not unchanged then
 			if pending ~= nil then
 				cancel_agent_retry(id)
 			end
 			local name = agent.name or id
 			local agent_json = json_by_id and json_by_id[id] or nil
-			local ok, result = pcall(apply_agent, id, agent, agent_json)
+			local ok, result = pcall(apply_agent, id, agent, agent_json, target_plugin)
 			if ok then
 				cancel_agent_retry(id)
 				for _, failure in ipairs(result) do
@@ -193,18 +212,21 @@ local function apply(list, json_by_id, target_id)
 	return failures
 end
 
-local function queued_update(...)
-	if stopped then
-		bcn.error("NODE_STOPPING", "node is stopping")
-	end
-	local agent, list, agent_json, list_json = bcn.native(".config", "update", ...)
-	local ok, failures = pcall(apply, list, list_json, type(agent) == "table" and agent.id or nil)
+local function check_applied(ok, failures)
 	if not ok then
 		bcn.error("CONFIG_APPLY_FAILED", "configuration saved but not applied: " .. tostring(failures))
 	end
 	if #failures > 0 then
 		bcn.error("CONFIG_APPLY_FAILED", "configuration saved but not applied: " .. table.concat(failures, "; "))
 	end
+end
+
+local function queued_update(...)
+	if stopped then
+		bcn.error("NODE_STOPPING", "node is stopping")
+	end
+	local agent, list, agent_json, list_json = bcn.native(".config", "update", ...)
+	check_applied(pcall(apply, list, list_json, type(agent) == "table" and agent.id or nil))
 	return agent_json or bcn.json.encode(agent)
 end
 
@@ -347,6 +369,26 @@ local function open_starlink(entry)
 	bcn.call(entry.address, "start", resolved)
 end
 
+local function start_starlink(id, kind, options)
+	local entry <const> = { id = id, options = options }
+	local ok_start, addr = pcall(bcn.native, ".plugins", "start", id, kind, "", "", "starlink")
+	starlink_gen[id] = (starlink_gen[id] or 0) + 1
+	if not ok_start then
+		bcn.log.error("supervisor could not start starlink %s: %s", id, tostring(addr))
+		return id .. ": " .. tostring(addr)
+	end
+	entry.address = addr
+	local ok_open, err = pcall(open_starlink, entry)
+	if not ok_open then
+		pcall(bcn.native, ".plugins", "stop", id)
+		starlink_gen[id] = (starlink_gen[id] or 0) + 1
+		bcn.log.error("supervisor could not initialize starlink %s: %s", id, tostring(err))
+		return id .. ": " .. tostring(err)
+	end
+	starlinks[id] = entry
+	return nil
+end
+
 local function start_starlinks(configs)
 	local count <const> = #configs
 	if count == 0 then
@@ -358,25 +400,41 @@ local function start_starlinks(configs)
 		local kind <const> = cfg.kind
 		local position <const> = positions[kind] or 0
 		positions[kind] = position + 1
-		local id <const> = "node/starlink:" .. kind .. ":" .. position
-		local entry <const> = {
-			id = id,
-			options = provider.options(cfg),
-		}
-		local ok_start, addr = pcall(bcn.native, ".plugins", "start", id, kind, "", "", "starlink")
-		if not ok_start then
-			bcn.log.error("supervisor could not start starlink %s: %s", id, tostring(addr))
-		else
-			entry.address = addr
-			local ok_open, err = pcall(open_starlink, entry)
-			if not ok_open then
-				pcall(bcn.native, ".plugins", "stop", id)
-				bcn.log.error("supervisor could not initialize starlink %s: %s", id, tostring(err))
-			else
-				starlinks[id] = entry
-			end
-		end
+		start_starlink("node/starlink:" .. kind .. ":" .. position, kind, provider.options(cfg))
 	end
+end
+
+local function apply_starlink(name, cfg)
+	local id <const> = "node/starlink:" .. name .. ":0"
+	local options <const> = provider.options(cfg)
+	local running <const> = starlinks[id]
+	if running ~= nil then
+		if provider.same(running.options, options) then
+			return {}
+		end
+		starlinks[id] = nil
+		pcall(bcn.native, ".plugins", "stop", id)
+		starlink_gen[id] = (starlink_gen[id] or 0) + 1
+	end
+	if stopped then
+		return {}
+	end
+	local err = start_starlink(id, name, options)
+	return err ~= nil and { err } or {}
+end
+
+local function queued_plugin_update(kind, name, values)
+	if stopped then
+		bcn.error("NODE_STOPPING", "node is stopping")
+	end
+	if kind == "starlink" then
+		local entry = bcn.native(".config", "plugin", kind, name, values)
+		check_applied(pcall(apply_starlink, name, entry))
+		return true
+	end
+	local list, list_json = bcn.native(".config", "plugin", kind, name, values)
+	check_applied(pcall(apply, list, list_json, nil, { kind = kind, name = name }))
+	return true
 end
 
 local function normalize_inspection(res)
@@ -717,6 +775,15 @@ local remotes = {
 			raw_json = true,
 			fn = function(selector)
 				return update("remove", selector)
+			end,
+		},
+	},
+	["plugin-configuration"] = {
+		set = {
+			params = { "kind", "name", "values" },
+			required = 3,
+			fn = function(kind, name, values)
+				return changes(queued_plugin_update, kind, name, values)
 			end,
 		},
 	},
@@ -1114,11 +1181,15 @@ bcn.start({
 			end)
 			return
 		end
+		local gen <const> = starlink_gen[id] or 0
 		changes(function()
 			if stopped then
 				if address ~= nil then
 					pcall(bcn.native, ".plugins", "stop", id)
 				end
+				return
+			end
+			if (starlink_gen[id] or 0) ~= gen then
 				return
 			end
 			local entry <const> = starlinks[id]

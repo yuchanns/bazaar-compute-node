@@ -34,7 +34,7 @@ end
 -- apply reconciles configured harnesses. A harness that fails to start is isolated
 -- and logged without affecting healthy siblings or retrying automatically; apply
 -- returns the list of startup failures.
-function Runtimes:apply(providers, on_started, on_retire)
+function Runtimes:apply(providers, on_started, on_retire, only_kind)
 	local wanted, positions, ordered = {}, {}, table.create(#providers)
 	for priority, provider in ipairs(providers) do
 		local position = positions[provider.kind] or 0
@@ -73,7 +73,7 @@ function Runtimes:apply(providers, on_started, on_retire)
 			break
 		end
 		local entry = ordered[i]
-		if self.runtimes[entry.key] == nil then
+		if self.runtimes[entry.key] == nil and (only_kind == nil or entry.kind == only_kind) then
 			local ok, result = pcall(self.connect, self, entry)
 			if ok then
 				started[#started + 1] = result

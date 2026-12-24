@@ -1,6 +1,7 @@
 package config
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -40,17 +41,17 @@ func TestParseKeepsOtherSectionsAndRoundTrips(t *testing.T) {
 
 func TestParseRejectsWhat03Rejects(t *testing.T) {
 	for name, doc := range map[string]string{
-		"bad id":            strings.Replace(sample, `id = "a1"`, `id = "-a"`, 1),
-		"no channel":        strings.Replace(sample, "[[agents.channel]]\nkind = \"telegram\"\n", "", 1),
-		"bad mode":          strings.Replace(sample, `mode = "session"`, `mode = "solo"`, 1),
-		"bad sandbox":       strings.Replace(sample, `sandbox = "danger-full-access"`, `sandbox = "open"`, 1),
-		"negative idle":     strings.Replace(sample, `idle_timeout = 30`, `idle_timeout = -1`, 1),
-		"nan idle":          strings.Replace(sample, `idle_timeout = 30`, `idle_timeout = nan`, 1),
-		"inf idle":          strings.Replace(sample, `idle_timeout = 30`, `idle_timeout = inf`, 1),
-		"neg inf idle":      strings.Replace(sample, `idle_timeout = 30`, `idle_timeout = -inf`, 1),
-		"nan provider opt":  strings.Replace(sample, `model = "opus"`, `model = "opus", timeout = nan`, 1),
-		"inf provider opt":  strings.Replace(sample, `model = "opus"`, `model = "opus", timeout = inf`, 1),
-		"duplicate":         sample + strings.Replace(sample[strings.Index(sample, "[[agents]]"):], `id = "a1"`, `id = "a2"`, 1),
+		"bad id":           strings.Replace(sample, `id = "a1"`, `id = "-a"`, 1),
+		"no channel":       strings.Replace(sample, "[[agents.channel]]\nkind = \"telegram\"\n", "", 1),
+		"bad mode":         strings.Replace(sample, `mode = "session"`, `mode = "solo"`, 1),
+		"bad sandbox":      strings.Replace(sample, `sandbox = "danger-full-access"`, `sandbox = "open"`, 1),
+		"negative idle":    strings.Replace(sample, `idle_timeout = 30`, `idle_timeout = -1`, 1),
+		"nan idle":         strings.Replace(sample, `idle_timeout = 30`, `idle_timeout = nan`, 1),
+		"inf idle":         strings.Replace(sample, `idle_timeout = 30`, `idle_timeout = inf`, 1),
+		"neg inf idle":     strings.Replace(sample, `idle_timeout = 30`, `idle_timeout = -inf`, 1),
+		"nan provider opt": strings.Replace(sample, `model = "opus"`, `model = "opus", timeout = nan`, 1),
+		"inf provider opt": strings.Replace(sample, `model = "opus"`, `model = "opus", timeout = inf`, 1),
+		"duplicate":        sample + strings.Replace(sample[strings.Index(sample, "[[agents]]"):], `id = "a1"`, `id = "a2"`, 1),
 	} {
 		if _, err := Parse([]byte(doc)); err == nil {
 			t.Errorf("%s was accepted", name)
@@ -191,5 +192,62 @@ server = "https://next.example.com"
 		if _, err := Parse([]byte(bad)); err == nil {
 			t.Errorf("%s was accepted", name)
 		}
+	}
+}
+
+func TestPluginOptionsAndEffectiveProviders(t *testing.T) {
+	c, err := Parse([]byte(sample))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err = c.SetPluginOptions("starlink", "demo-sl", map[string]any{"server": "https://a.test", "token": "t1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err = c.SetPluginOptions("starlink", "demo-sl", map[string]any{"token_env": "SL_TOKEN"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(c.Starlink, []Provider{{"kind": "demo-sl", "server": "https://a.test", "token_env": "SL_TOKEN"}}) {
+		t.Fatalf("starlink = %#v", c.Starlink)
+	}
+
+	c, err = c.SetPluginOptions("channel", "telegram", map[string]any{"token_env": "TG_DEFAULT", "parse_mode": "HTML"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := c.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := Parse(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(again.Plugins["telegram"], map[string]any{"token_env": "TG_DEFAULT", "parse_mode": "HTML"}) {
+		t.Fatalf("round-trip plugins = %#v", again.Plugins)
+	}
+
+	got := providersToLua([]Provider{
+		{"kind": "telegram"},
+		{"kind": "telegram", "token": "override"},
+	}, again.Plugins)
+	want := []any{
+		map[string]any{"kind": "telegram", "token_env": "TG_DEFAULT", "parse_mode": "HTML"},
+		map[string]any{"kind": "telegram", "token": "override", "parse_mode": "HTML"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("providersToLua = %#v, want %#v", got, want)
+	}
+
+	if _, err := again.SetPluginOptions("locale", "zh", map[string]any{"a": "b"}); err == nil {
+		t.Fatal("locale accepted options")
+	}
+	if _, err := again.SetPluginOptions("starlink", "demo-sl", map[string]any{"token": "a", "token_env": "B"}); err == nil {
+		t.Fatal("both field and field_env accepted")
+	}
+	again.Starlink = append(again.Starlink, Provider{"kind": "demo-sl", "server": "https://b.test"})
+	if _, err := again.SetPluginOptions("starlink", "demo-sl", map[string]any{"token": "x"}); err == nil {
+		t.Fatal("ambiguous multiple starlink entries accepted")
 	}
 }

@@ -156,7 +156,7 @@ end
 -- <kind>:<position among its kind>; changed providers are replaced and order
 -- changes apply in place. A channel that fails to connect fails alone and retries
 -- with cycling backoff until it connects or leaves configuration.
-function Channels:apply(providers, on_connected)
+function Channels:apply(providers, on_connected, only_kind)
 	local wanted, positions, ordered = {}, {}, table.create(#providers)
 	for priority, provider in ipairs(providers) do
 		local position = positions[provider.kind] or 0
@@ -172,7 +172,7 @@ function Channels:apply(providers, on_connected)
 	end
 	for key, retry in pairs(self.retries) do
 		local entry = wanted[key]
-		if entry ~= nil and same(entry.options, retry.entry.options) then
+		if entry ~= nil and same(entry.options, retry.entry.options) and entry.kind ~= only_kind then
 			retry.entry.priority = entry.priority
 			retry.want = nil
 		elseif retry.connecting then
@@ -198,7 +198,7 @@ function Channels:apply(providers, on_connected)
 	for i = 1, #ordered do
 		if self.stopped then break end
 		local entry = ordered[i]
-		if self.connections[entry.key] == nil and self.retries[entry.key] == nil then
+		if self.connections[entry.key] == nil and self.retries[entry.key] == nil and (only_kind == nil or entry.kind == only_kind) then
 			local err = self:attempt({ entry = entry })
 			if err ~= nil then
 				failures[#failures + 1] = entry.key .. ": " .. tostring(err)

@@ -52,92 +52,115 @@ func (s *service) Dispatch(_ *runtime.Actor, msg *runtime.Message) error {
 	}
 	switch args[0] {
 	case "agents":
-		s.reply(msg.Source, msg.Session, []any{s.running(s.initial.Agents), s.runningJSON(s.initial.Agents)}, nil)
+		s.reply(msg.Source, msg.Session, []any{s.running(s.initial), s.runningJSON(s.initial.Agents)}, nil)
 	case "revision":
 		go func(source uint32, session int32) {
 			_, rev, err := s.source.Load(context.Background())
 			s.reply(source, session, []any{rev}, err)
 		}(msg.Source, msg.Session)
 	case "starlink":
-		s.reply(msg.Source, msg.Session, []any{providersToLua(s.initial.Starlink)}, nil)
+		s.reply(msg.Source, msg.Session, []any{providersToLua(s.initial.Starlink, nil)}, nil)
 	case "update":
 		go func(source uint32, session int32) {
-			agent, agents, err := s.update(args[1:])
-			s.reply(source, session, []any{AgentToLua(agent), s.running(agents), agentJSON(agent), s.runningJSON(agents)}, err)
+			agent, cfg, err := s.update(args[1:])
+			s.reply(source, session, []any{AgentToLua(agent), s.running(cfg), agentJSON(agent), s.runningJSON(cfg.Agents)}, err)
+		}(msg.Source, msg.Session)
+	case "plugin":
+		go func(source uint32, session int32) {
+			kind, _ := at(args, 1).(string)
+			name, _ := at(args, 2).(string)
+			cfg, err := s.updatePlugin(kind, name, at(args, 3))
+			if err != nil {
+				s.reply(source, session, nil, err)
+				return
+			}
+			if kind == "starlink" {
+				for _, p := range cfg.Starlink {
+					if p.Kind() == name {
+						s.reply(source, session, []any{cloneValue(map[string]any(p))}, nil)
+						return
+					}
+				}
+			}
+			s.reply(source, session, []any{s.running(cfg), s.runningJSON(cfg.Agents)}, nil)
 		}(msg.Source, msg.Session)
 	}
 	return nil
 }
 
-func (s *service) update(args []any) (Agent, []Agent, error) {
-	ctx := context.Background()
-	data, revision, err := s.source.Load(ctx)
-	if err != nil {
-		return Agent{}, nil, err
-	}
-	c, err := Parse(data)
-	if err != nil {
-		return Agent{}, nil, err
-	}
+func (s *service) update(args []any) (Agent, Config, error) {
 	op, _ := at(args, 0).(string)
+	var expected *string
+	if op == "edit" {
+		if rev, ok := at(args, 3).(string); ok {
+			expected = &rev
+		}
+	}
 	var agent Agent
-	switch op {
-	case "add":
-		incoming, parseErr := agentFromArg(at(args, 1))
-		if parseErr != nil {
-			err = parseErr
-			break
+	c, err := Update(context.Background(), s.source, expected, func(c Config) (Config, error) {
+		switch op {
+		case "add":
+			incoming, err := agentFromArg(at(args, 1))
+			if err != nil {
+				return c, err
+			}
+			c, agent, err = c.Add(incoming)
+			return c, err
+		case "edit":
+			selector, _ := at(args, 1).(string)
+			incoming, err := agentFromArg(at(args, 2))
+			if err != nil {
+				return c, err
+			}
+			c, agent, err = c.Edit(selector, func(a *Agent) { *a = incoming })
+			return c, err
+		case "remove":
+			selector, _ := at(args, 1).(string)
+			var err error
+			c, agent, err = c.Remove(selector)
+			return c, err
+		default:
+			return c, fmt.Errorf("config: unknown update %q", op)
 		}
-		c, agent, err = c.Add(incoming)
-	case "edit":
-		selector, _ := at(args, 1).(string)
-		incoming, parseErr := agentFromArg(at(args, 2))
-		if parseErr != nil {
-			err = parseErr
-			break
-		}
-		if expected, ok := at(args, 3).(string); ok && revision != expected {
-			return Agent{}, nil, ErrConflict
-		}
-		c, agent, err = c.Edit(selector, func(a *Agent) { *a = incoming })
-	case "remove":
-		selector, _ := at(args, 1).(string)
-		c, agent, err = c.Remove(selector)
-	default:
-		err = fmt.Errorf("config: unknown update %q", op)
-	}
+	})
+	return agent, c, err
+}
+
+func (s *service) updatePlugin(kind, name string, rawValues any) (Config, error) {
+	values, err := objectFromArg(rawValues, "plugin options")
 	if err != nil {
-		return Agent{}, nil, err
+		return Config{}, err
 	}
-	encoded, err := c.Encode()
-	if err != nil {
-		return Agent{}, nil, err
+	return Update(context.Background(), s.source, nil, func(c Config) (Config, error) {
+		return c.SetPluginOptions(kind, name, values)
+	})
+}
+
+func objectFromArg(v any, label string) (map[string]any, error) {
+	switch x := v.(type) {
+	case string:
+		parsed, err := lualib.UnmarshalJSONAny([]byte(x))
+		if err != nil {
+			return nil, fmt.Errorf("config: invalid %s: %w", label, err)
+		}
+		if m, ok := parsed.(map[string]any); ok {
+			return m, nil
+		}
+	case map[any]any:
+		if m, ok := lualib.UnpackToGo(x).(map[string]any); ok {
+			return m, nil
+		}
 	}
-	if _, err := s.source.Save(ctx, encoded, revision); err != nil {
-		return Agent{}, nil, err
-	}
-	return agent, c.Agents, nil
+	return nil, fmt.Errorf("config: %s must be an object", label)
 }
 
 func agentFromArg(v any) (Agent, error) {
-	switch x := v.(type) {
-	case string:
-		return agentFromJSON(x)
-	case map[any]any:
-		return AgentFromLua(x)
-	default:
-		return Agent{}, errors.New("config: agent values must be an object")
+	if t, ok := v.(map[any]any); ok {
+		return AgentFromLua(t)
 	}
-}
-
-func agentFromJSON(raw string) (Agent, error) {
-	parsed, err := lualib.UnmarshalJSONAny([]byte(raw))
+	m, err := objectFromArg(v, "agent values")
 	if err != nil {
-		return Agent{}, fmt.Errorf("config: invalid agent values: %w", err)
-	}
-	m, ok := parsed.(map[string]any)
-	if !ok {
-		return Agent{}, errors.New("config: agent values must be an object")
+		return Agent{}, err
 	}
 	return AgentFromMap(m)
 }
@@ -255,20 +278,24 @@ func (s *service) reply(dest uint32, session int32, out []any, err error) {
 func (s *service) Signal(*runtime.Actor, int) {}
 func (s *service) Close(*runtime.Actor)       {}
 
-// running is the agents .supervisor runs, each with its workspace.
-func (s *service) running(agents []Agent) []any {
-	out := AgentsToLua(agents)
-	for i, a := range agents {
-		out[i].(map[string]any)["workspace"] = filepath.Join(s.workspaces, a.ID)
+// running is the agents .supervisor runs, each with its workspace and merged plugin defaults.
+func (s *service) running(c Config) []any {
+	out := make([]any, len(c.Agents))
+	for i, a := range c.Agents {
+		m := agentToLua(a, c.Plugins)
+		m["workspace"] = filepath.Join(s.workspaces, a.ID)
+		out[i] = m
 	}
 	return out
 }
 
 // AgentToLua is an agent as a table with its configuration's names.
-func AgentToLua(a Agent) map[string]any {
+func AgentToLua(a Agent) map[string]any { return agentToLua(a, nil) }
+
+func agentToLua(a Agent, plugins map[string]map[string]any) map[string]any {
 	return map[string]any{
 		"id": a.ID, "name": a.Name, "mode": a.Mode, "sandbox": a.Sandbox, "idle_timeout": a.IdleTimeout,
-		"channel": providersToLua(a.Channel), "harness": providersToLua(a.Harness),
+		"channel": providersToLua(a.Channel, plugins), "harness": providersToLua(a.Harness, plugins),
 	}
 }
 
@@ -299,37 +326,18 @@ func AgentFromLua(t map[any]any) (Agent, error) {
 	return a, nil
 }
 
-func providersToLua(ps []Provider) []any {
+func providersToLua(ps []Provider, plugins map[string]map[string]any) []any {
 	out := make([]any, len(ps))
 	for i, p := range ps {
-		out[i] = luaValue(map[string]any(p))
+		if defaults := plugins[p.Kind()]; len(defaults) > 0 {
+			merged := cloneValue(defaults).(map[string]any)
+			mergeOptions(merged, map[string]any(p), true)
+			out[i] = merged
+			continue
+		}
+		out[i] = cloneValue(map[string]any(p))
 	}
 	return out
-}
-
-// luaValue converts decoded TOML values into ones lua-seri packs.
-func luaValue(v any) any {
-	switch x := v.(type) {
-	case map[string]any:
-		out := make(map[string]any, len(x))
-		for k, item := range x {
-			out[k] = luaValue(item)
-		}
-		return out
-	case []any:
-		out := make([]any, len(x))
-		for i, item := range x {
-			out[i] = luaValue(item)
-		}
-		return out
-	case []map[string]any:
-		out := make([]any, len(x))
-		for i, item := range x {
-			out[i] = luaValue(item)
-		}
-		return out
-	}
-	return v
 }
 
 func providersFromLua(scope string, v any) ([]Provider, error) {
