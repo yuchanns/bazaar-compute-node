@@ -9,6 +9,7 @@ local host_notices = {}
 local host_notice_seqs = {}
 local reminder_addr
 local starlinks = {}
+local starlink_gen = {}
 local stopped = false
 local ready = false
 local db_enabled = bcn.getenv("bcn_db") == "on"
@@ -374,6 +375,7 @@ local function apply_starlinks(configs)
 		local id <const> = to_stop[i]
 		starlinks[id] = nil
 		pcall(bcn.native, ".plugins", "stop", id)
+		starlink_gen[id] = (starlink_gen[id] or 0) + 1
 	end
 	local failures = {}
 	for i = 1, count do
@@ -381,6 +383,7 @@ local function apply_starlinks(configs)
 		local id <const> = entry.id
 		if starlinks[id] == nil and not stopped then
 			local ok_start, addr = pcall(bcn.native, ".plugins", "start", id, entry.kind, "", "", "starlink")
+			starlink_gen[id] = (starlink_gen[id] or 0) + 1
 			if not ok_start then
 				bcn.log.error("supervisor could not start starlink %s: %s", id, tostring(addr))
 				failures[#failures + 1] = id .. ": " .. tostring(addr)
@@ -1157,11 +1160,15 @@ bcn.start({
 			end)
 			return
 		end
+		local gen <const> = starlink_gen[id] or 0
 		changes(function()
 			if stopped then
 				if address ~= nil then
 					pcall(bcn.native, ".plugins", "stop", id)
 				end
+				return
+			end
+			if (starlink_gen[id] or 0) ~= gen then
 				return
 			end
 			local entry <const> = starlinks[id]

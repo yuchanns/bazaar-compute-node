@@ -282,10 +282,11 @@ func TestPluginInstallOptionsReachesRunningNode(t *testing.T) {
 		t.Fatal(err)
 	}
 	slFile := filepath.Join(outDir, "starlink.txt")
-	slZip := writePluginZip(t, dir, "live-sl.zip", map[string]string{
-		"plugin.toml": `
+	makeSLZip := func(ver string) string {
+		return writePluginZip(t, dir, "live-sl-"+ver+".zip", map[string]string{
+			"plugin.toml": `
 name = "live-sl"
-version = "1.0.0"
+version = "` + ver + `"
 kind = "starlink"
 main = "main.lua"
 [permissions]
@@ -295,30 +296,39 @@ type = "string"
 [options.token]
 type = "string"
 `,
-		"main.lua": `local bcn = require "bcn"
+			"main.lua": `local bcn = require "bcn"
 local fs = require "bcn.fs"
 bcn.start({
 	start = function(opts)
-		fs.write(` + strconv.Quote(slFile) + `, (opts.server or "") .. "|" .. (opts.token or ""))
+		fs.write(` + strconv.Quote(slFile) + `, ` + strconv.Quote(ver) + ` .. "|" .. (opts.server or "") .. "|" .. (opts.token or ""))
 		return true
 	end,
 })
 `,
-	})
-	if _, err := bcnCommand(t, n, "plugin", "install", slZip, "--approve",
+		})
+	}
+	slV1 := makeSLZip("1.0.0")
+	slV2 := makeSLZip("1.1.0")
+	if _, err := bcnCommand(t, n, "plugin", "install", slV1, "--approve",
 		"--option", "server=https://a.test",
 		"--option", "token=t1",
 	); err != nil {
 		t.Fatalf("live starlink install: %v", err)
 	}
-	if raw, err := os.ReadFile(slFile); err != nil || string(raw) != "https://a.test|t1" {
+	if raw, err := os.ReadFile(slFile); err != nil || string(raw) != "1.0.0|https://a.test|t1" {
 		t.Fatalf("starlink start = %q (%v)", raw, err)
 	}
-	if _, err := bcnCommand(t, n, "plugin", "install", slZip, "--approve", "--option", "token=t2"); err != nil {
+	if _, err := bcnCommand(t, n, "plugin", "install", slV1, "--approve", "--option", "token=t2"); err != nil {
 		t.Fatalf("live starlink option update: %v", err)
 	}
-	if raw, err := os.ReadFile(slFile); err != nil || string(raw) != "https://a.test|t2" {
+	if raw, err := os.ReadFile(slFile); err != nil || string(raw) != "1.0.0|https://a.test|t2" {
 		t.Fatalf("starlink updated = %q (%v)", raw, err)
+	}
+	if _, err := bcnCommand(t, n, "plugin", "install", slV2, "--approve", "--option", "token=t3"); err != nil {
+		t.Fatalf("live starlink upgrade + option update: %v", err)
+	}
+	if raw, err := os.ReadFile(slFile); err != nil || string(raw) != "1.1.0|https://a.test|t3" {
+		t.Fatalf("starlink upgraded = %q (%v)", raw, err)
 	}
 
 	// Channel defaults in [plugins.<name>] are inherited by agents and hot-applied on update.
