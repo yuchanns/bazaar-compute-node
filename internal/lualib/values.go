@@ -13,7 +13,24 @@ const (
 	// NullMetatableName identifies the bcn.json.null sentinel.
 	NullMetatableName = "__bcn_json_null"
 	nullRegistryKey   = "__bcn_json_null_val"
+
+	// externalStringMinBytes is the empirically measured crossover (M1 Max / Go 1.27)
+	// above which handing an exclusively owned byte slice to MoeLua NewExternalString
+	// beats NewString in both time and allocations on unrestricted internal VMs.
+	externalStringMinBytes = 256
 )
+
+// NewOwnedString turns an exclusively owned, immutable byte slice into a Lua string.
+// On unrestricted internal VMs (s.MemoryLimit() == 0), payloads of at least
+// externalStringMinBytes without oversized backing slack are handed directly to
+// NewExternalString to avoid extra copies; memory-limited plugin VMs always use
+// NewString so Lua memory accounting bills the full payload size.
+func NewOwnedString(s *moelua.State, data []byte) (moelua.Value, error) {
+	if s.MemoryLimit() == 0 && len(data) >= externalStringMinBytes && cap(data) <= len(data)*2 {
+		return s.NewExternalString(data, nil)
+	}
+	return s.NewString(string(data))
+}
 
 type jsonNullTag struct{}
 

@@ -65,7 +65,7 @@ func luaRenderDeveloperInstructions(s *moelua.State, args []moelua.Value) (moelu
 			return moelua.Nil(), err
 		}
 	}
-	out, err := RenderDeveloperInstructions(DeveloperInstructionInput{
+	out, err := renderDeveloperInstructionsBytes(DeveloperInstructionInput{
 		AgentName: agentName,
 		BotNames:  botNames,
 		AgentID:   agentID,
@@ -75,7 +75,7 @@ func luaRenderDeveloperInstructions(s *moelua.State, args []moelua.Value) (moelu
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	return s.NewString(out)
+	return lualib.NewOwnedString(s, out)
 }
 
 func luaRenderInboxNotice(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
@@ -126,11 +126,11 @@ func luaRenderInboxNotice(s *moelua.State, args []moelua.Value) (moelua.Value, e
 			notices = append(notices, str)
 		}
 	}
-	out, err := RenderInboxNotice(msgs, total, closingOwnLine, notices)
+	out, err := renderInboxNoticeBytes(msgs, total, closingOwnLine, notices)
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	return s.NewString(out)
+	return lualib.NewOwnedString(s, out)
 }
 
 func noticeMessageFromLua(s *moelua.State, tbl *moelua.Table) (NoticeMessage, error) {

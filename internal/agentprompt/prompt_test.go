@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/yuchanns/moelua"
 )
 
 func TestDeveloperInstructionsParity(t *testing.T) {
@@ -183,5 +185,69 @@ func TestRuntimeFailedAndApprovalNoPersonAndLocalDay(t *testing.T) {
 		if d != "2026-03-08" || e-s != 23*int64(time.Hour/time.Millisecond) {
 			t.Fatalf("DST LocalDayBounds = (%q, %d, %d), diff=%d", d, s, e, e-s)
 		}
+	}
+}
+
+func TestPreloadDeveloperInstructionsParityAndAccounting(t *testing.T) {
+	want, err := RenderDeveloperInstructions(DeveloperInstructionInput{
+		AgentName: "有马佳奈",
+		BotNames:  []string{"armslave_bot", "kana"},
+		AgentID:   "agent-1",
+		Workspace: "/tmp/ws",
+		Mode:      "session",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(want) < 8192 {
+		t.Fatalf("expected substantial developer instructions, got len=%d", len(want))
+	}
+
+	for _, limit := range []int64{0, 64 << 20} {
+		s, err := moelua.New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		mods, err := Preload(s, nil)
+		if err != nil {
+			s.Close()
+			t.Fatal(err)
+		}
+		if err := s.Globals().SetString("prompt", mods[0]); err != nil {
+			s.Close()
+			t.Fatal(err)
+		}
+		if limit > 0 {
+			s.SetMemoryLimit(limit)
+		}
+		if _, err := s.DoString(`collectgarbage("collect")`); err != nil {
+			s.Close()
+			t.Fatal(err)
+		}
+		before := s.MemoryStats().Budget()
+		vals, err := s.DoString(`
+			_G.inst = prompt.render_developer_instructions("有马佳奈", { "armslave_bot", "kana" }, "agent-1", "/tmp/ws", "session")
+			collectgarbage("collect")
+			return _G.inst
+		`)
+		if err != nil {
+			s.Close()
+			t.Fatalf("limit=%d: %v", limit, err)
+		}
+		got, _ := s.ToString(vals[0])
+		if got != want {
+			s.Close()
+			t.Fatalf("limit=%d output mismatch (got len=%d want len=%d)", limit, len(got), len(want))
+		}
+		delta := s.MemoryStats().Budget() - before
+		if limit > 0 && delta < int64(len(want)) {
+			s.Close()
+			t.Fatalf("limited VM bypassed accounting: delta=%d want>=%d", delta, len(want))
+		}
+		if limit == 0 && delta >= int64(len(want)) {
+			s.Close()
+			t.Fatalf("unrestricted VM did not use external string: delta=%d len=%d", delta, len(want))
+		}
+		s.Close()
 	}
 }

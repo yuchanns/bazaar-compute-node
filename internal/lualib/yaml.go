@@ -22,7 +22,7 @@ func yamlEncode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	if err != nil {
 		return moelua.Nil(), fmt.Errorf("bcn.yaml.encode: %w", err)
 	}
-	return s.NewString(string(data))
+	return NewOwnedString(s, data)
 }
 
 func yamlDecode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {

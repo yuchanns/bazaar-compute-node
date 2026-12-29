@@ -363,7 +363,7 @@ func jsonEncode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	return s.NewString(string(data))
+	return NewOwnedString(s, data)
 }
 
 func jsonDecode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {

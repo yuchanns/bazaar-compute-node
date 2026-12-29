@@ -51,13 +51,26 @@ func base64Encoding(s *moelua.State, args []moelua.Value) (*base64.Encoding, err
 	}
 }
 
-func hexEncode(v string) (string, error) {
-	return hex.EncodeToString([]byte(v)), nil
+func hexEncode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
+	v, err := ArgString(s, args, 0)
+	if err != nil {
+		return moelua.Nil(), err
+	}
+	dst := make([]byte, hex.EncodedLen(len(v)))
+	hex.Encode(dst, []byte(v))
+	return NewOwnedString(s, dst)
 }
 
-func hexDecode(v string) (string, error) {
+func hexDecode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
+	v, err := ArgString(s, args, 0)
+	if err != nil {
+		return moelua.Nil(), err
+	}
 	b, err := hex.DecodeString(v)
-	return string(b), err
+	if err != nil {
+		return moelua.Nil(), err
+	}
+	return NewOwnedString(s, b)
 }
 
 func base64Encode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
@@ -69,7 +82,9 @@ func base64Encode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	return s.NewString(enc.EncodeToString([]byte(data)))
+	dst := make([]byte, enc.EncodedLen(len(data)))
+	enc.Encode(dst, []byte(data))
+	return NewOwnedString(s, dst)
 }
 
 func base64Decode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
@@ -85,7 +100,7 @@ func base64Decode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	return s.NewString(string(out))
+	return NewOwnedString(s, out)
 }
 
 func queryEncode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
@@ -143,8 +158,8 @@ func encodingFields() map[string]any {
 	return map[string]any{
 		"base64": map[string]any{"encode": moelua.GoFunc1(base64Encode), "decode": moelua.GoFunc1(base64Decode)},
 		"hex": map[string]any{
-			"encode": stringTransform(hexEncode),
-			"decode": stringTransform(hexDecode),
+			"encode": moelua.GoFunc1(hexEncode),
+			"decode": moelua.GoFunc1(hexDecode),
 		},
 		"url": map[string]any{
 			"parse": moelua.GoFunc1(func(s *moelua.State, args []moelua.Value) (moelua.Value, error) {

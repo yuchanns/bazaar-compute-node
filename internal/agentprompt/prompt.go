@@ -19,10 +19,13 @@ import (
 //go:embed templates/*
 var templateFS embed.FS
 
-var templates = mustParseTemplates()
+var (
+	templates, templateSizes = mustParseTemplates()
+)
 
-func mustParseTemplates() *template.Template {
+func mustParseTemplates() (*template.Template, map[string]int) {
 	root := template.New("").Option("missingkey=error")
+	sizes := make(map[string]int)
 	entries, err := fs.ReadDir(templateFS, "templates")
 	if err != nil {
 		panic(fmt.Errorf("agentprompt: read templates: %w", err))
@@ -38,11 +41,12 @@ func mustParseTemplates() *template.Template {
 		}
 		// Normalize CRLF checkouts on Windows so rendered output uses LF consistently.
 		src := strings.ReplaceAll(string(raw), "\r\n", "\n")
+		sizes[name] = len(src)
 		if _, err := root.New(name).Parse(src); err != nil {
 			panic(fmt.Errorf("agentprompt: parse template %s: %w", name, err))
 		}
 	}
-	return root
+	return root, sizes
 }
 
 // DeveloperInstructionInput holds the parameters for developer_instructions.md.
@@ -82,18 +86,26 @@ func joinBotNames(names []string) string {
 
 // RenderDeveloperInstructions renders developer_instructions.md.
 func RenderDeveloperInstructions(in DeveloperInstructionInput) (string, error) {
-	if err := validateLine("agent_name", in.AgentName); err != nil {
+	b, err := renderDeveloperInstructionsBytes(in)
+	if err != nil {
 		return "", err
+	}
+	return string(b), nil
+}
+
+func renderDeveloperInstructionsBytes(in DeveloperInstructionInput) ([]byte, error) {
+	if err := validateLine("agent_name", in.AgentName); err != nil {
+		return nil, err
 	}
 	if err := validateLine("agent_id", in.AgentID); err != nil {
-		return "", err
+		return nil, err
 	}
 	if err := validateLine("workspace", in.Workspace); err != nil {
-		return "", err
+		return nil, err
 	}
 	for _, name := range in.BotNames {
 		if err := validateLine("bot_names", name); err != nil {
-			return "", err
+			return nil, err
 		}
 	}
 	mode := in.Mode
@@ -101,9 +113,9 @@ func RenderDeveloperInstructions(in DeveloperInstructionInput) (string, error) {
 		mode = "session"
 	}
 	if !slices.Contains([]string{"session", "dangerous_individual"}, mode) {
-		return "", fmt.Errorf("invalid agent mode: %q", mode)
+		return nil, fmt.Errorf("invalid agent mode: %q", mode)
 	}
-	return render("developer_instructions.md", developerInstructionView{
+	return renderBytes("developer_instructions.md", developerInstructionView{
 		AgentName: in.AgentName,
 		BotNames:  in.BotNames,
 		BotPrefix: joinBotNames(in.BotNames),
@@ -152,11 +164,24 @@ func RenderInboxNotice(
 	closingBracketOnOwnLine bool,
 	notices []string,
 ) (string, error) {
+	b, err := renderInboxNoticeBytes(messages, totalUnreadCount, closingBracketOnOwnLine, notices)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+func renderInboxNoticeBytes(
+	messages []NoticeMessage,
+	totalUnreadCount int64,
+	closingBracketOnOwnLine bool,
+	notices []string,
+) ([]byte, error) {
 	if len(messages) == 0 {
-		return "", errors.New("inbox notice requires at least one changed message")
+		return nil, errors.New("inbox notice requires at least one changed message")
 	}
 	if totalUnreadCount < int64(len(messages)) {
-		return "", errors.New("total unread count cannot be smaller than changed messages")
+		return nil, errors.New("total unread count cannot be smaller than changed messages")
 	}
 	buckets := map[string][]NoticeMessage{}
 	var order []string
@@ -221,7 +246,7 @@ func RenderInboxNotice(
 			filtered = append(filtered, s)
 		}
 	}
-	return render("inbox_notice.tpl", inboxNoticeView{
+	return renderBytes("inbox_notice.tpl", inboxNoticeView{
 		TotalUnreadCount:        totalUnreadCount,
 		Rows:                    rows,
 		Notices:                 filtered,
@@ -269,10 +294,21 @@ func LocalDay(ms int64, loc *time.Location) string {
 	return day
 }
 
-func render(name string, data any) (string, error) {
+func renderBytes(name string, data any) ([]byte, error) {
 	var buf bytes.Buffer
+	if sz := templateSizes[name]; sz > 0 {
+		buf.Grow(sz + 256)
+	}
 	if err := templates.ExecuteTemplate(&buf, name, data); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func render(name string, data any) (string, error) {
+	b, err := renderBytes(name, data)
+	if err != nil {
 		return "", err
 	}
-	return buf.String(), nil
+	return string(b), nil
 }

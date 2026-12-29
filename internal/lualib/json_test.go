@@ -237,6 +237,89 @@ end
 	}
 }
 
+func TestNewOwnedStringRespectsDynamicMemoryLimitAndThreshold(t *testing.T) {
+	const payloadSize = 1 << 20 // 1 MiB
+
+	// 1. Plugin-style lifecycle: load Core BEFORE SetMemoryLimit(64 MiB), matching plugin.lua.
+	//    Encoding a 1 MiB payload MUST still bill the full payload to Lua MemoryStats().Budget().
+	limited := newCoreState(t)
+	limited.SetMemoryLimit(64 << 20)
+	if _, err := limited.DoString(`collectgarbage("collect")`); err != nil {
+		t.Fatal(err)
+	}
+	beforeLimited := limited.MemoryStats().Budget()
+	if _, err := limited.DoString(`
+		local payload = { blob = string.rep("a", 1048576) }
+		_G.encoded = bcn.json.encode(payload)
+		assert(#_G.encoded > 1048576)
+		payload = nil
+		collectgarbage("collect")
+	`); err != nil {
+		t.Fatalf("limited encode: %v", err)
+	}
+	afterLimited := limited.MemoryStats().Budget()
+	if delta := afterLimited - beforeLimited; delta < payloadSize {
+		t.Fatalf("memory-limited VM bypassed quota accounting: budget delta = %d, want >= %d", delta, payloadSize)
+	}
+	if _, err := limited.DoString(`_G.encoded = nil; collectgarbage("collect")`); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Unrestricted internal VM (MemoryLimit() == 0): >= 256 B uses external string
+	//    (only Lua string header + Go handle metadata billed), and reclaims cleanly after GC.
+	unrestricted := newCoreState(t)
+	if _, err := unrestricted.DoString(`collectgarbage("collect")`); err != nil {
+		t.Fatal(err)
+	}
+	beforeUnrestricted := unrestricted.MemoryStats().Budget()
+	if _, err := unrestricted.DoString(`
+		local payload = { blob = string.rep("b", 1048576) }
+		_G.encoded = bcn.json.encode(payload)
+		assert(#_G.encoded > 1048576 and string.sub(_G.encoded, 1, 9) == '{"blob":"')
+		payload = nil
+		collectgarbage("collect")
+	`); err != nil {
+		t.Fatalf("unrestricted encode: %v", err)
+	}
+	afterUnrestricted := unrestricted.MemoryStats().Budget()
+	if delta := afterUnrestricted - beforeUnrestricted; delta >= 128<<10 {
+		t.Fatalf("unrestricted VM did not use external string: budget delta = %d, want < 128 KiB", delta)
+	}
+	if _, err := unrestricted.DoString(`_G.encoded = nil; collectgarbage("collect")`); err != nil {
+		t.Fatal(err)
+	}
+	reclaimed := unrestricted.MemoryStats().Budget()
+	if reclaimed > beforeUnrestricted+64<<10 {
+		t.Fatalf("unrestricted VM budget did not settle after GC: before=%d after_gc=%d", beforeUnrestricted, reclaimed)
+	}
+
+	// 3. Oversized backing array slack (cap > 2*len) must fall back to NewString so a small slice
+	//    never pins a large backing array.
+	const slackLen = 64 << 10
+	huge := make([]byte, slackLen, 1<<20)
+	for i := range huge {
+		huge[i] = 'z'
+	}
+	beforeSlack := unrestricted.MemoryStats().Budget()
+	v, err := NewOwnedString(unrestricted, huge)
+	if err != nil {
+		t.Fatalf("NewOwnedString slack: %v", err)
+	}
+	got, _ := unrestricted.ToString(v)
+	if len(got) != slackLen {
+		t.Fatalf("slack string len = %d, want %d", len(got), slackLen)
+	}
+	if err := unrestricted.Globals().SetString("slack_str", v); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := unrestricted.DoString(`collectgarbage("collect")`); err != nil {
+		t.Fatal(err)
+	}
+	if delta := unrestricted.MemoryStats().Budget() - beforeSlack; delta < slackLen-4096 {
+		t.Fatalf("oversized-slack slice unexpectedly used external string: budget delta = %d, want ~%d", delta, slackLen)
+	}
+}
+
 func TestUnpackToGoContract(t *testing.T) {
 	in := map[any]any{
 		"null_val":  NullToken,
