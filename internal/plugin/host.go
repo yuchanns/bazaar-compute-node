@@ -391,7 +391,7 @@ func (s *service) quit(id string, after func()) bool {
 
 func (s *service) ask(i *instance) {
 	data, _ := runtime.PackGoValues("quit")
-	s.node.Send(nil, s.handle, i.handle.Load(), runtime.PTypeLua, s.actor.NewSession(), data)
+	s.node.Send(nil, s.handle, i.handle.Load(), runtime.PTypeLua|runtime.PTypeTagDontCopy, s.actor.NewSession(), data)
 }
 
 // exited forgets the instance at address, if it was one, and runs what waited for it.
@@ -478,7 +478,7 @@ func (s *service) notify(starter uint32, id string, address any) {
 	if err != nil {
 		return
 	}
-	s.node.Send(nil, s.handle, starter, runtime.PTypeLua, 0, data)
+	s.node.Send(nil, s.handle, starter, runtime.PTypeLua|runtime.PTypeTagDontCopy, 0, data)
 }
 
 func (s *service) reply(msg *runtime.Message, out []any, err error) {
@@ -490,7 +490,7 @@ func (s *service) reply(msg *runtime.Message, out []any, err error) {
 		values = []any{"error", err.Error()}
 	}
 	data, _ := runtime.PackGoValues(values...)
-	s.node.Send(nil, s.handle, msg.Source, runtime.PTypeResponse, msg.Session, data)
+	s.node.Send(nil, s.handle, msg.Source, runtime.PTypeResponse|runtime.PTypeTagDontCopy, msg.Session, data)
 }
 
 func (s *service) Signal(*runtime.Actor, int) {}

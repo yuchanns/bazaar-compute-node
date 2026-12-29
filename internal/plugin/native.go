@@ -107,7 +107,7 @@ func (n *native) answer(dest uint32, session int32, out []any, err error) {
 		n.node.Send(nil, n.handle, dest, runtime.PTypeError, session, nil)
 		return
 	}
-	n.node.Send(nil, n.handle, dest, runtime.PTypeResponse, session, data)
+	n.node.Send(nil, n.handle, dest, runtime.PTypeResponse|runtime.PTypeTagDontCopy, session, data)
 }
 
 // Send is Peer.Send from this instance.
@@ -120,7 +120,7 @@ func (n *native) Send(address string, args ...any) error {
 	if err != nil {
 		return err
 	}
-	if n.node.Send(nil, n.handle, dest, runtime.PTypeLua, 0, data) < 0 {
+	if n.node.Send(nil, n.handle, dest, runtime.PTypeLua|runtime.PTypeTagDontCopy, 0, data) < 0 {
 		return fmt.Errorf("plugins: %s is not running", address)
 	}
 	return nil
@@ -140,7 +140,7 @@ func (n *native) Call(ctx context.Context, address string, args ...any) ([]any, 
 	reply := make(chan *runtime.Message, 1)
 	n.calls.Store(session, reply)
 	defer n.calls.Delete(session)
-	if n.node.Send(nil, n.handle, dest, runtime.PTypeLua, session, data) < 0 {
+	if n.node.Send(nil, n.handle, dest, runtime.PTypeLua|runtime.PTypeTagDontCopy, session, data) < 0 {
 		return nil, fmt.Errorf("plugins: %s is not running", address)
 	}
 	select {

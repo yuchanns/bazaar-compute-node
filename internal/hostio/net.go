@@ -151,7 +151,7 @@ func responseTable(resp *http.Response, body []byte) map[string]any {
 	for k, v := range resp.Header {
 		headers[strings.ToLower(k)] = strings.Join(v, ", ")
 	}
-	return map[string]any{"status": int64(resp.StatusCode), "headers": headers, "body": string(body)}
+	return map[string]any{"status": int64(resp.StatusCode), "headers": headers, "body": body}
 }
 
 // request({method, url, headers, body, timeout_ms, connect_timeout_ms,
@@ -394,7 +394,7 @@ func (s *service) opened(o opened) {
 			if o.lastActivity != nil {
 				o.lastActivity.Store(monoNowNS())
 			}
-			s.event(o.c.source, id, "message", string(data), kind == websocket.MessageBinary)
+			s.event(o.c.source, id, "message", data, kind == websocket.MessageBinary)
 		}
 	}()
 }
