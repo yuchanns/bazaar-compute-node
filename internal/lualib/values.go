@@ -109,22 +109,7 @@ func MarkArray(s *moelua.State, tbl *moelua.Table) error {
 // lualib.NullToken becomes nil, non-empty 1..n integer tables become []any,
 // and empty or non-sequence tables become map[string]any.
 func UnpackToGo(v any) any {
-	out, _ := normalizeUnpacked(v, true)
-	return out
-}
-
-// PackableValue normalizes unpacked Lua tables (map[any]any) nested inside Go values
-// into JSON-shaped []any / map[string]any without rewriting lualib.NullToken to nil.
-// Already-normalized Go maps and slices are returned as-is without copying.
-func PackableValue(v any) any {
-	out, _ := normalizeUnpacked(v, false)
-	return out
-}
-
-// PackableValues applies PackableValue across a slice of arguments, returning values
-// unchanged with zero allocations when every element is already SpaceNet-packable.
-func PackableValues(values []any) []any {
-	out, _ := normalizeSlice(values, false)
+	out, _ := normalizeUnpacked(v)
 	return out
 }
 
@@ -140,10 +125,10 @@ func isSequenceMap(t map[any]any) bool {
 	return true
 }
 
-func normalizeSlice(t []any, decodeNull bool) ([]any, bool) {
+func normalizeSlice(t []any) ([]any, bool) {
 	var items []any
 	for i, item := range t {
-		norm, changed := normalizeUnpacked(item, decodeNull)
+		norm, changed := normalizeUnpacked(item)
 		if changed && items == nil {
 			items = make([]any, len(t))
 			copy(items, t[:i])
@@ -158,8 +143,8 @@ func normalizeSlice(t []any, decodeNull bool) ([]any, bool) {
 	return items, true
 }
 
-func normalizeUnpacked(v any, decodeNull bool) (any, bool) {
-	if decodeNull && v == NullToken {
+func normalizeUnpacked(v any) (any, bool) {
+	if v == NullToken {
 		return nil, true
 	}
 	switch t := v.(type) {
@@ -167,7 +152,7 @@ func normalizeUnpacked(v any, decodeNull bool) (any, bool) {
 		if isSequenceMap(t) {
 			items := make([]any, len(t))
 			for i := range items {
-				items[i], _ = normalizeUnpacked(t[int64(i+1)], decodeNull)
+				items[i], _ = normalizeUnpacked(t[int64(i+1)])
 			}
 			return items, true
 		}
@@ -177,13 +162,13 @@ func normalizeUnpacked(v any, decodeNull bool) (any, bool) {
 			if !ok {
 				ks = fmt.Sprint(k)
 			}
-			obj[ks], _ = normalizeUnpacked(item, decodeNull)
+			obj[ks], _ = normalizeUnpacked(item)
 		}
 		return obj, true
 	case map[string]any:
 		var obj map[string]any
 		for k, item := range t {
-			norm, changed := normalizeUnpacked(item, decodeNull)
+			norm, changed := normalizeUnpacked(item)
 			if changed && obj == nil {
 				obj = make(map[string]any, len(t))
 				for ck, cv := range t {
@@ -199,7 +184,7 @@ func normalizeUnpacked(v any, decodeNull bool) (any, bool) {
 		}
 		return obj, true
 	case []any:
-		items, changed := normalizeSlice(t, decodeNull)
+		items, changed := normalizeSlice(t)
 		if !changed {
 			return v, false
 		}

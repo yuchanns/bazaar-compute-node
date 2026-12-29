@@ -342,64 +342,24 @@ func TestUnpackToGoContract(t *testing.T) {
 	if UnpackToGo(NullToken) != nil {
 		t.Fatalf("top-level NullToken = %#v, want nil", UnpackToGo(NullToken))
 	}
-}
 
-func TestPackableValuePreservesNullTokenAndNormalizesNested(t *testing.T) {
-	in := map[string]any{
+	nestedGo := map[string]any{
 		"null_val": NullToken,
 		"raw_seq":  map[any]any{int64(1): "a", int64(2): NullToken},
 		"raw_map":  map[any]any{"k": NullToken, int64(2): "two"},
 		"slice":    []any{NullToken, map[any]any{"nested": map[any]any{int64(1): "x"}}},
 	}
-
-	gotPack := PackableValue(in)
-	wantPack := map[string]any{
-		"null_val": NullToken,
-		"raw_seq":  []any{"a", NullToken},
-		"raw_map":  map[string]any{"k": NullToken, "2": "two"},
-		"slice":    []any{NullToken, map[string]any{"nested": []any{"x"}}},
-	}
-	if !reflect.DeepEqual(gotPack, wantPack) {
-		t.Fatalf("PackableValue:\ngot  %#v\nwant %#v", gotPack, wantPack)
-	}
-	if PackableValue(NullToken) != NullToken {
-		t.Fatalf("top-level PackableValue(NullToken) = %#v, want NullToken", PackableValue(NullToken))
-	}
-
-	gotUnpack := UnpackToGo(in)
-	wantUnpack := map[string]any{
+	wantNested := map[string]any{
 		"null_val": nil,
 		"raw_seq":  []any{"a", nil},
 		"raw_map":  map[string]any{"k": nil, "2": "two"},
 		"slice":    []any{nil, map[string]any{"nested": []any{"x"}}},
 	}
-	if !reflect.DeepEqual(gotUnpack, wantUnpack) {
-		t.Fatalf("UnpackToGo:\ngot  %#v\nwant %#v", gotUnpack, wantUnpack)
+	if gotNested := UnpackToGo(nestedGo); !reflect.DeepEqual(gotNested, wantNested) {
+		t.Fatalf("UnpackToGo nested Go:\ngot  %#v\nwant %#v", gotNested, wantNested)
 	}
-	// Copy-on-write must leave caller's original containers untouched when normalizing nested tables.
-	if _, ok := in["raw_seq"].(map[any]any); !ok {
-		t.Fatalf("PackableValue/UnpackToGo mutated original input: %#v", in)
-	}
-
-	// Already-packable Go containers must be returned without cloning or heap allocations.
-	clean := []any{
-		"turn_event",
-		"sess-1",
-		"turn-1",
-		map[string]any{
-			"type":  "text.delta",
-			"delta": "hello",
-			"meta":  map[string]any{"seq": int64(7), "null": NullToken},
-			"items": []any{"a", int64(2), NullToken},
-		},
-	}
-	if allocs := testing.AllocsPerRun(200, func() {
-		out := PackableValues(clean)
-		if len(out) != len(clean) {
-			t.Fatal("unexpected length")
-		}
-	}); allocs != 0 {
-		t.Fatalf("PackableValues on already-packable Go values allocated %.2f allocs/run, want 0", allocs)
+	if _, ok := nestedGo["raw_seq"].(map[any]any); !ok {
+		t.Fatalf("UnpackToGo mutated original input: %#v", nestedGo)
 	}
 }
 
@@ -517,27 +477,6 @@ func BenchmarkUnpackToGoObject(b *testing.B) {
 		out := UnpackToGo(record)
 		if out == nil {
 			b.Fatal("nil output")
-		}
-	}
-}
-
-func BenchmarkPackableValuesClean(b *testing.B) {
-	args := []any{
-		"turn_event",
-		"sess-1",
-		"turn-1",
-		map[string]any{
-			"type":  "text.delta",
-			"delta": "hello",
-			"meta":  map[string]any{"seq": int64(7), "null": NullToken},
-			"items": []any{"a", int64(2), NullToken},
-		},
-	}
-	b.ReportAllocs()
-	for b.Loop() {
-		out := PackableValues(args)
-		if len(out) != len(args) {
-			b.Fatal("unexpected length")
 		}
 	}
 }
