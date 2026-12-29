@@ -995,7 +995,10 @@ func TestIOLuaDropsLateEventForForgottenHandleDuringConcurrentOpen(t *testing.T)
 	if err != nil {
 		t.Fatalf("read io.lua: %v", err)
 	}
-	s := moelua.New()
+	s, err := moelua.New()
+	if err != nil {
+		t.Fatalf("moelua.New: %v", err)
+	}
 	defer s.Close()
 
 	// Stub spacenet / bcn / bcn.io.core so we can drive the exact R4 interleaving:

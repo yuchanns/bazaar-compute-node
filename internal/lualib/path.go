@@ -23,7 +23,7 @@ func pathFields() map[string]any {
 
 func pathJoin(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	if len(args) == 0 {
-		return s.TryString("")
+		return s.NewString("")
 	}
 	parts := make([]string, len(args))
 	for i := range args {
@@ -33,7 +33,7 @@ func pathJoin(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 		}
 		parts[i] = part
 	}
-	return s.TryString(filepath.Join(parts...))
+	return s.NewString(filepath.Join(parts...))
 }
 
 func pathToFileURI(raw string) (string, error) {

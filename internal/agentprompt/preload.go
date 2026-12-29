@@ -72,7 +72,7 @@ func luaRenderDeveloperInstructions(s *moelua.State, args []moelua.Value) (moelu
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	return s.TryString(out)
+	return s.NewString(out)
 }
 
 func luaRenderInboxNotice(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
@@ -121,7 +121,7 @@ func luaRenderInboxNotice(s *moelua.State, args []moelua.Value) (moelua.Value, e
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	return s.TryString(out)
+	return s.NewString(out)
 }
 
 func noticeMessageFromLua(s *moelua.State, tbl *moelua.Table) (NoticeMessage, error) {
@@ -195,7 +195,7 @@ func luaRenderRuntimeFailed(s *moelua.State, args []moelua.Value) (moelua.Value,
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	return s.TryString(out)
+	return s.NewString(out)
 }
 
 func luaRenderApprovalNoPerson(s *moelua.State, _ []moelua.Value) (moelua.Value, error) {
@@ -203,7 +203,7 @@ func luaRenderApprovalNoPerson(s *moelua.State, _ []moelua.Value) (moelua.Value,
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	return s.TryString(out)
+	return s.NewString(out)
 }
 
 func luaLocalDay(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
@@ -216,7 +216,7 @@ func luaLocalDay(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		}
 	}
 	day, startMs, endMs := LocalDayBounds(ms, time.Local)
-	dv, err := s.TryString(day)
+	dv, err := s.NewString(day)
 	if err != nil {
 		return nil, err
 	}

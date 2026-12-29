@@ -24,7 +24,7 @@ func stringTransform(fn func(string) (string, error)) moelua.GoFunc1 {
 		if err != nil {
 			return moelua.Nil(), err
 		}
-		return s.TryString(out)
+		return s.NewString(out)
 	}
 }
 
@@ -69,7 +69,7 @@ func base64Encode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	return s.TryString(enc.EncodeToString([]byte(data)))
+	return s.NewString(enc.EncodeToString([]byte(data)))
 }
 
 func base64Decode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
@@ -85,7 +85,7 @@ func base64Decode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	return s.TryString(string(out))
+	return s.NewString(string(out))
 }
 
 func queryEncode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
@@ -120,7 +120,7 @@ func queryEncode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	return s.TryString(values.Encode())
+	return s.NewString(values.Encode())
 }
 
 func queryDecode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {

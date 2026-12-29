@@ -13,7 +13,10 @@ import (
 
 func newBenchLuaState(b *testing.B) (*moelua.State, moelua.Value, moelua.Value) {
 	b.Helper()
-	s := moelua.New()
+	s, err := moelua.New()
+	if err != nil {
+		b.Fatalf("moelua.New: %v", err)
+	}
 	b.Cleanup(func() { s.Close() })
 	coreVals, err := lualib.Core(s, nil)
 	if err != nil {
@@ -45,6 +48,15 @@ func newBenchLuaState(b *testing.B) (*moelua.State, moelua.Value, moelua.Value) 
 	if err != nil {
 		b.Fatalf("DoString: %v", err)
 	}
+	pins, err := s.PinAll(vals[0], vals[1])
+	if err != nil {
+		b.Fatalf("PinAll: %v", err)
+	}
+	b.Cleanup(func() {
+		for _, p := range pins {
+			p.Release()
+		}
+	})
 	return s, vals[0], vals[1]
 }
 
@@ -115,11 +127,11 @@ func BenchmarkAuditPublish(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
+			cStr, _ := s.ToString(cRes[0])
 			pRes, err := s.Call(encode, payloadVal)
 			if err != nil {
 				b.Fatal(err)
 			}
-			cStr, _ := s.ToString(cRes[0])
 			pStr, _ := s.ToString(pRes[0])
 			packed, err := runtime.PackGoValues("publish_json", "harness.tool_call", cStr, pStr, int64(1764600000123), nil)
 			if err != nil {

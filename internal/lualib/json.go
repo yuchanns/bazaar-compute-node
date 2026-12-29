@@ -132,8 +132,16 @@ func (j luaJSON) table(enc *jsontext.Encoder, tbl *moelua.Table) error {
 }
 
 func isArray(s *moelua.State, tbl *moelua.Table) bool {
-	mt, want := tbl.Metatable(), s.GetMetatableByName(ArrayMetatableName)
-	return mt != nil && want != nil && mt.Raw() == want.Raw()
+	mt := tbl.Metatable()
+	if mt == nil {
+		return false
+	}
+	reg := s.Registry()
+	if reg == nil {
+		return false
+	}
+	want := reg.GetString(ArrayMetatableName)
+	return want.IsTable() && s.RawEqual(mt.Value(), want)
 }
 
 // UnmarshalJSONFrom builds the Lua value: arrays come back array-marked, null as
@@ -159,7 +167,7 @@ func (j *luaJSON) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	case 't', 'f':
 		j.v = moelua.Bool(tok.Bool())
 	case '"':
-		j.v, err = j.s.TryString(tok.String())
+		j.v, err = j.s.NewString(tok.String())
 	case '0':
 		if i, perr := strconv.ParseInt(tok.String(), 10, 64); perr == nil {
 			j.v = moelua.Int(i)
@@ -176,11 +184,14 @@ func (j *luaJSON) array(dec *jsontext.Decoder) error {
 	if _, err := dec.ReadToken(); err != nil {
 		return err
 	}
-	tbl, err := j.s.TryNewTable(0, 0)
+	tbl, err := j.s.NewTable(0, 0)
 	if err != nil {
 		return err
 	}
-	pin := j.s.Pin(tbl.Value())
+	pin, err := j.s.Pin(tbl.Value())
+	if err != nil {
+		return err
+	}
 	defer pin.Release()
 	if err := MarkArray(j.s, tbl); err != nil {
 		return err
@@ -205,22 +216,28 @@ func (j *luaJSON) object(dec *jsontext.Decoder) error {
 	if _, err := dec.ReadToken(); err != nil {
 		return err
 	}
-	tbl, err := j.s.TryNewTable(0, 0)
+	tbl, err := j.s.NewTable(0, 0)
 	if err != nil {
 		return err
 	}
-	pin := j.s.Pin(tbl.Value())
+	pin, err := j.s.Pin(tbl.Value())
+	if err != nil {
+		return err
+	}
 	defer pin.Release()
 	for dec.PeekKind() != '}' {
 		tok, err := dec.ReadToken()
 		if err != nil {
 			return err
 		}
-		key, err := j.s.TryString(tok.String())
+		key, err := j.s.NewString(tok.String())
 		if err != nil {
 			return err
 		}
-		keyPin := j.s.Pin(key)
+		keyPin, err := j.s.Pin(key)
+		if err != nil {
+			return err
+		}
 		item := luaJSON{s: j.s, depth: j.depth + 1}
 		err = json.UnmarshalDecode(dec, &item)
 		if err == nil {
@@ -342,7 +359,7 @@ func jsonEncode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	return s.TryString(string(data))
+	return s.NewString(string(data))
 }
 
 func jsonDecode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
@@ -430,20 +447,27 @@ func stripNulls(s *moelua.State, v moelua.Value, depth int) (moelua.Value, error
 			}
 			var cPin *moelua.Handle
 			if !cleaned.IsNil() {
-				cPin = s.Pin(cleaned)
+				if cPin, err = s.Pin(cleaned); err != nil {
+					return err
+				}
 				defer cPin.Release()
 			}
-			if out, err = s.TryNewTable(0, len(seen)+1); err != nil {
+			if out, err = s.NewTable(0, len(seen)+1); err != nil {
 				return err
 			}
-			outPin = s.Pin(out.Value())
+			if outPin, err = s.Pin(out.Value()); err != nil {
+				return err
+			}
 			for _, pk := range seen {
 				if err := out.Set(pk, tbl.Get(pk)); err != nil {
 					return err
 				}
 			}
 		} else if !cleaned.IsNil() && cleaned != orig {
-			cPin := s.Pin(cleaned)
+			cPin, err := s.Pin(cleaned)
+			if err != nil {
+				return err
+			}
 			defer cPin.Release()
 		}
 		if !cleaned.IsNil() {
@@ -477,16 +501,23 @@ func stripNullsList(s *moelua.State, v moelua.Value, tbl *moelua.Table, n int64,
 		}
 		var cPin *moelua.Handle
 		if !cleaned.IsNil() && cleaned != orig {
-			cPin = s.Pin(cleaned)
+			if cPin, err = s.Pin(cleaned); err != nil {
+				return moelua.Nil(), err
+			}
 		}
 		if arr == nil {
-			if arr, err = s.TryNewTable(int(n), 0); err != nil {
+			if arr, err = s.NewTable(int(n), 0); err != nil {
 				if cPin != nil {
 					cPin.Release()
 				}
 				return moelua.Nil(), err
 			}
-			arrPin = s.Pin(arr.Value())
+			if arrPin, err = s.Pin(arr.Value()); err != nil {
+				if cPin != nil {
+					cPin.Release()
+				}
+				return moelua.Nil(), err
+			}
 			if err = MarkArray(s, arr); err != nil {
 				if cPin != nil {
 					cPin.Release()
@@ -527,7 +558,7 @@ func jsonArray(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	switch {
 	case v.IsNil():
 		var err error
-		if tbl, err = s.TryNewTable(0, 0); err != nil {
+		if tbl, err = s.NewTable(0, 0); err != nil {
 			return moelua.Nil(), err
 		}
 	case v.IsTable():
@@ -535,7 +566,10 @@ func jsonArray(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	default:
 		return moelua.Nil(), errors.New("bcn.json.array: optional argument must be a table")
 	}
-	pin := s.Pin(tbl.Value())
+	pin, err := s.Pin(tbl.Value())
+	if err != nil {
+		return moelua.Nil(), err
+	}
 	defer pin.Release()
 	if err := MarkArray(s, tbl); err != nil {
 		return moelua.Nil(), err

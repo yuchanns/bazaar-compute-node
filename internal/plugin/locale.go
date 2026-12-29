@@ -59,7 +59,7 @@ func localeAPI(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	}
 	return lualib.Namespace(s, map[string]any{
 		"current": moelua.GoFunc1(func(s *moelua.State, _ []moelua.Value) (moelua.Value, error) {
-			return s.TryString(reg.catalogs.Load().language)
+			return s.NewString(reg.catalogs.Load().language)
 		}),
 		"t": moelua.GoFunc1(func(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 			key, err := lualib.ArgString(s, args, 0)
@@ -77,7 +77,7 @@ func localeAPI(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 			catalogs := reg.catalogs.Load()
 			if own := catalogs.plugins[i.Plugin]; own != nil {
 				if text, err := own.Text(key, "", data, count); err == nil {
-					return s.TryString(text)
+					return s.NewString(text)
 				} else if !localize.IsMissing(err) {
 					return moelua.Nil(), err
 				}
@@ -86,7 +86,7 @@ func localeAPI(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 			if err != nil {
 				return moelua.Nil(), err
 			}
-			return s.TryString(text)
+			return s.NewString(text)
 		}),
 	})
 }

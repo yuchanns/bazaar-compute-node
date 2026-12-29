@@ -9,7 +9,10 @@ import (
 )
 
 func TestYAMLDecode(t *testing.T) {
-	s := moelua.New()
+	s, err := moelua.New()
+	if err != nil {
+		t.Fatalf("moelua.New: %v", err)
+	}
 	defer s.Close()
 	coreVals, err := Core(s, nil)
 	if err != nil {
@@ -127,7 +130,10 @@ func TestYAMLDecode(t *testing.T) {
 }
 
 func TestYAMLEncode(t *testing.T) {
-	s := moelua.New()
+	s, err := moelua.New()
+	if err != nil {
+		t.Fatalf("moelua.New: %v", err)
+	}
 	defer s.Close()
 	coreVals, err := Core(s, nil)
 	if err != nil {
@@ -199,7 +205,7 @@ func TestYAMLEncode(t *testing.T) {
 
 func mustLuaString(t *testing.T, s *moelua.State, v string) moelua.Value {
 	t.Helper()
-	lv, err := s.TryString(v)
+	lv, err := s.NewString(v)
 	if err != nil {
 		t.Fatal(err)
 	}

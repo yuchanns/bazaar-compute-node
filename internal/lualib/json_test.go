@@ -51,7 +51,10 @@ func TestInt64NumbersOption(t *testing.T) {
 }
 
 func TestToGoMatchesMarshalJSONContract(t *testing.T) {
-	s := moelua.New()
+	s, err := moelua.New()
+	if err != nil {
+		t.Fatalf("moelua.New: %v", err)
+	}
 	defer s.Close()
 	coreVals, err := Core(s, nil)
 	if err != nil {
@@ -222,7 +225,10 @@ func TestScopeLuaInjectivityAndAllocation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read scope.lua: %v", err)
 	}
-	s := moelua.New()
+	s, err := moelua.New()
+	if err != nil {
+		t.Fatalf("moelua.New: %v", err)
+	}
 	defer s.Close()
 	vals, err := s.DoString(string(src))
 	if err != nil {

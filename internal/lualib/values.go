@@ -30,13 +30,13 @@ func NullValue(s *moelua.State) (moelua.Value, error) {
 	if existing := reg.GetString(nullRegistryKey); IsNull(s, existing) {
 		return existing, nil
 	}
-	mt, created, err := s.TryNewMetatable(NullMetatableName)
+	mt, created, err := s.NewMetatable(NullMetatableName)
 	if err != nil {
 		return moelua.Nil(), err
 	}
 	if created {
-		toStr, err := s.TryNewFunc1("__tostring", func(s *moelua.State, _ []moelua.Value) (moelua.Value, error) {
-			return s.TryString("null")
+		toStr, err := s.NewFunc1("__tostring", func(s *moelua.State, _ []moelua.Value) (moelua.Value, error) {
+			return s.NewString("null")
 		})
 		if err != nil {
 			return moelua.Nil(), err
@@ -49,7 +49,10 @@ func NullValue(s *moelua.State) (moelua.Value, error) {
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	pin := s.Pin(ud)
+	pin, err := s.Pin(ud)
+	if err != nil {
+		return moelua.Nil(), err
+	}
 	defer pin.Release()
 	if err := reg.SetString(nullRegistryKey, ud); err != nil {
 		return moelua.Nil(), err
@@ -65,13 +68,24 @@ func IsNull(s *moelua.State, v moelua.Value) bool {
 	if !v.IsUserdata() {
 		return false
 	}
-	_, ok := s.CheckUserdata[*jsonNullTag](v, NullMetatableName)
-	return ok
+	if _, ok := s.UserdataData[*jsonNullTag](v); !ok {
+		return false
+	}
+	mt := s.GetMetatable(v)
+	if mt == nil {
+		return false
+	}
+	reg := s.Registry()
+	if reg == nil {
+		return false
+	}
+	want := reg.GetString(NullMetatableName)
+	return want.IsTable() && s.RawEqual(mt.Value(), want)
 }
 
 // MarkArray makes tbl encode as a JSON array even when it is empty.
 func MarkArray(s *moelua.State, tbl *moelua.Table) error {
-	mt, _, err := s.TryNewMetatable(ArrayMetatableName)
+	mt, _, err := s.NewMetatable(ArrayMetatableName)
 	if err != nil {
 		return err
 	}

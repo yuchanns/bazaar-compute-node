@@ -69,35 +69,41 @@ func Core(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 
 // Namespace builds a Lua table of strings, string lists, Go functions, values and nested namespaces.
 func Namespace(s *moelua.State, fields map[string]any) (moelua.Value, error) {
-	tbl, err := s.TryNewTable(0, len(fields))
+	tbl, err := s.NewTable(0, len(fields))
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	pin := s.Pin(tbl.Value())
+	pin, err := s.Pin(tbl.Value())
+	if err != nil {
+		return moelua.Nil(), err
+	}
 	defer pin.Release()
 	for name, field := range fields {
 		var v moelua.Value
 		switch f := field.(type) {
 		case moelua.GoFunc:
-			v, err = s.TryNewFunc(name, f)
+			v, err = s.NewFunc(name, f)
 		case moelua.GoFunc1:
-			v, err = s.TryNewFunc1(name, f)
+			v, err = s.NewFunc1(name, f)
 		case map[string]any:
 			v, err = Namespace(s, f)
 		case string:
-			v, err = s.TryString(f)
+			v, err = s.NewString(f)
 		case []string:
-			list, allocErr := s.TryNewTable(len(f), 0)
+			list, allocErr := s.NewTable(len(f), 0)
 			if allocErr != nil {
 				return moelua.Nil(), allocErr
 			}
-			listPin := s.Pin(list.Value())
+			listPin, pinErr := s.Pin(list.Value())
+			if pinErr != nil {
+				return moelua.Nil(), pinErr
+			}
 			defer listPin.Release()
 			if err := MarkArray(s, list); err != nil {
 				return moelua.Nil(), err
 			}
 			for i, text := range f {
-				value, err := s.TryString(text)
+				value, err := s.NewString(text)
 				if err != nil {
 					return moelua.Nil(), err
 				}
@@ -120,7 +126,7 @@ func Namespace(s *moelua.State, fields map[string]any) (moelua.Value, error) {
 }
 
 func uuidV7(s *moelua.State, _ []moelua.Value) (moelua.Value, error) {
-	return s.TryString(uuid.NewV7().String())
+	return s.NewString(uuid.NewV7().String())
 }
 
 // uuidV5 implements uuid.v5(namespace, name) (RFC 9562 SHA-1 name-based UUID).
@@ -137,7 +143,7 @@ func uuidV5(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	return s.TryString(ids.V5(space, name))
+	return s.NewString(ids.V5(space, name))
 }
 
 func now(_ *moelua.State, _ []moelua.Value) (moelua.Value, error) {
@@ -160,7 +166,7 @@ func randomToken(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	if _, err := rand.Read(buf); err != nil {
 		return moelua.Nil(), err
 	}
-	return s.TryString(base64.RawURLEncoding.EncodeToString(buf))
+	return s.NewString(base64.RawURLEncoding.EncodeToString(buf))
 }
 
 func randomInt(_ *moelua.State, args []moelua.Value) (moelua.Value, error) {
@@ -179,7 +185,7 @@ func randomInt(_ *moelua.State, args []moelua.Value) (moelua.Value, error) {
 }
 
 func hostPath(s *moelua.State, _ []moelua.Value) (moelua.Value, error) {
-	return s.TryString(os.Getenv("PATH"))
+	return s.NewString(os.Getenv("PATH"))
 }
 
 func sha256Sum(v string) (string, error) {
@@ -212,11 +218,14 @@ func Background(sets func(job string) []map[string]string) moelua.GoFunc {
 				if err != nil || sets == nil {
 					return moelua.Nil(), err
 				}
-				list, err := s.TryNewTable(0, 0)
+				list, err := s.NewTable(0, 0)
 				if err != nil {
 					return moelua.Nil(), err
 				}
-				pin := s.Pin(list.Value())
+				pin, err := s.Pin(list.Value())
+				if err != nil {
+					return moelua.Nil(), err
+				}
 				defer pin.Release()
 				for i, set := range sets(job) {
 					entry := map[string]any{}

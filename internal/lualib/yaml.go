@@ -22,7 +22,7 @@ func yamlEncode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	if err != nil {
 		return moelua.Nil(), fmt.Errorf("bcn.yaml.encode: %w", err)
 	}
-	return s.TryString(string(data))
+	return s.NewString(string(data))
 }
 
 func yamlDecode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
@@ -69,15 +69,18 @@ func yamlToLua(s *moelua.State, v any, depth int) (moelua.Value, error) {
 	case float64:
 		return moelua.Float(x), nil
 	case string:
-		return s.TryString(x)
+		return s.NewString(x)
 	case time.Time:
-		return s.TryString(x.Format(time.RFC3339Nano))
+		return s.NewString(x.Format(time.RFC3339Nano))
 	case []any:
-		tbl, err := s.TryNewTable(len(x), 0)
+		tbl, err := s.NewTable(len(x), 0)
 		if err != nil {
 			return moelua.Nil(), err
 		}
-		pin := s.Pin(tbl.Value())
+		pin, err := s.Pin(tbl.Value())
+		if err != nil {
+			return moelua.Nil(), err
+		}
 		defer pin.Release()
 		if err := MarkArray(s, tbl); err != nil {
 			return moelua.Nil(), err
@@ -93,18 +96,24 @@ func yamlToLua(s *moelua.State, v any, depth int) (moelua.Value, error) {
 		}
 		return tbl.Value(), nil
 	case map[string]any:
-		tbl, err := s.TryNewTable(0, len(x))
+		tbl, err := s.NewTable(0, len(x))
 		if err != nil {
 			return moelua.Nil(), err
 		}
-		pin := s.Pin(tbl.Value())
+		pin, err := s.Pin(tbl.Value())
+		if err != nil {
+			return moelua.Nil(), err
+		}
 		defer pin.Release()
 		for k, item := range x {
-			key, err := s.TryString(k)
+			key, err := s.NewString(k)
 			if err != nil {
 				return moelua.Nil(), err
 			}
-			keyPin := s.Pin(key)
+			keyPin, err := s.Pin(key)
+			if err != nil {
+				return moelua.Nil(), err
+			}
 			lv, err := yamlToLua(s, item, depth+1)
 			if err == nil {
 				err = tbl.Set(key, lv)
@@ -116,22 +125,28 @@ func yamlToLua(s *moelua.State, v any, depth int) (moelua.Value, error) {
 		}
 		return tbl.Value(), nil
 	case map[any]any:
-		tbl, err := s.TryNewTable(0, len(x))
+		tbl, err := s.NewTable(0, len(x))
 		if err != nil {
 			return moelua.Nil(), err
 		}
-		pin := s.Pin(tbl.Value())
+		pin, err := s.Pin(tbl.Value())
+		if err != nil {
+			return moelua.Nil(), err
+		}
 		defer pin.Release()
 		for k, item := range x {
 			ks, err := yamlKeyString(k)
 			if err != nil {
 				return moelua.Nil(), err
 			}
-			key, err := s.TryString(ks)
+			key, err := s.NewString(ks)
 			if err != nil {
 				return moelua.Nil(), err
 			}
-			keyPin := s.Pin(key)
+			keyPin, err := s.Pin(key)
+			if err != nil {
+				return moelua.Nil(), err
+			}
 			if !tbl.Get(key).IsNil() {
 				keyPin.Release()
 				return moelua.Nil(), fmt.Errorf("bcn.yaml.decode: duplicate mapping key %q", ks)
