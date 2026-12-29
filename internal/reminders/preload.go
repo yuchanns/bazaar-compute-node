@@ -3,7 +3,6 @@ package reminders
 import (
 	"errors"
 	"fmt"
-	"math"
 
 	"github.com/yuchanns/moelua"
 
@@ -73,15 +72,7 @@ func optInt64Arg(args []moelua.Value, i int) (*int64, error) {
 	if i >= len(args) || args[i].IsNil() {
 		return nil, nil
 	}
-	v := args[i]
-	if n, ok := v.ToInt(); ok {
-		return &n, nil
-	}
-	if f, ok := v.ToFloat(); ok {
-		if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f || f < float64(math.MinInt64) || f >= 9223372036854775808.0 {
-			return nil, fmt.Errorf("argument %d must be an integer", i+1)
-		}
-		n := int64(f)
+	if n, ok := args[i].ToInt(); ok {
 		return &n, nil
 	}
 	return nil, fmt.Errorf("argument %d must be an integer", i+1)

@@ -35,6 +35,9 @@ func luaRenderDeveloperInstructions(s *moelua.State, args []moelua.Value) (moelu
 	var botNames []string
 	if v := lualib.Arg(args, 1); v.IsTable() {
 		tbl := s.TableOf(v)
+		if n := int(tbl.Len()); n > 0 {
+			botNames = make([]string, 0, n)
+		}
 		for i := int64(1); ; i++ {
 			item := tbl.GetInt(i)
 			if item.IsNil() {
@@ -82,6 +85,9 @@ func luaRenderInboxNotice(s *moelua.State, args []moelua.Value) (moelua.Value, e
 	}
 	tbl := s.TableOf(listVal)
 	var msgs []NoticeMessage
+	if n := int(tbl.Len()); n > 0 {
+		msgs = make([]NoticeMessage, 0, n)
+	}
 	for i := int64(1); ; i++ {
 		item := tbl.GetInt(i)
 		if item.IsNil() {
@@ -105,6 +111,9 @@ func luaRenderInboxNotice(s *moelua.State, args []moelua.Value) (moelua.Value, e
 	var notices []string
 	if v := lualib.Arg(args, 3); v.IsTable() {
 		nt := s.TableOf(v)
+		if n := int(nt.Len()); n > 0 {
+			notices = make([]string, 0, n)
+		}
 		for i := int64(1); ; i++ {
 			item := nt.GetInt(i)
 			if item.IsNil() {

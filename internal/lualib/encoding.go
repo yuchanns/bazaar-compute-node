@@ -108,7 +108,7 @@ func queryEncode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 		}
 		if v.IsTable() {
 			t := s.TableOf(v)
-			for i := int64(1); i <= t.Len(); i++ {
+			for i, n := int64(1), t.Len(); i <= n; i++ {
 				if err := add(t.GetInt(i)); err != nil {
 					return err
 				}

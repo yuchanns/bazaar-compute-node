@@ -218,7 +218,8 @@ func Background(sets func(job string) []map[string]string) moelua.GoFunc {
 				if err != nil || sets == nil {
 					return moelua.Nil(), err
 				}
-				list, err := s.NewTable(0, 0)
+				rawSets := sets(job)
+				list, err := s.NewTable(len(rawSets), 0)
 				if err != nil {
 					return moelua.Nil(), err
 				}
@@ -227,16 +228,28 @@ func Background(sets func(job string) []map[string]string) moelua.GoFunc {
 					return moelua.Nil(), err
 				}
 				defer pin.Release()
-				for i, set := range sets(job) {
-					entry := map[string]any{}
-					for k, v := range set {
-						entry[k] = v
-					}
-					t, err := Namespace(s, entry)
+				for i, set := range rawSets {
+					t, err := s.NewTable(0, len(set))
 					if err != nil {
 						return moelua.Nil(), err
 					}
-					if err := list.SetInt(int64(i+1), t); err != nil {
+					tPin, err := s.Pin(t.Value())
+					if err != nil {
+						return moelua.Nil(), err
+					}
+					for k, v := range set {
+						sv, err := s.NewString(v)
+						if err == nil {
+							err = t.SetString(k, sv)
+						}
+						if err != nil {
+							tPin.Release()
+							return moelua.Nil(), err
+						}
+					}
+					err = list.SetInt(int64(i+1), t.Value())
+					tPin.Release()
+					if err != nil {
 						return moelua.Nil(), err
 					}
 				}

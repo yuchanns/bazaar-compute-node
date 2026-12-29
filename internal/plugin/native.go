@@ -7,8 +7,6 @@ import (
 	"sync"
 
 	"github.com/yuchanns/spacenet/runtime"
-
-	"github.com/yuchanns/bazaar-compute-node/internal/lualib"
 )
 
 // native runs one instance of a Go plugin: calls reach its Handler in their own
@@ -104,7 +102,7 @@ func (n *native) answer(dest uint32, session int32, out []any, err error) {
 		n.node.Send(nil, n.handle, dest, runtime.PTypeError, session, nil)
 		return
 	}
-	data, err := runtime.PackGoValues(packable(out)...)
+	data, err := runtime.PackGoValues(out...)
 	if err != nil {
 		n.node.Send(nil, n.handle, dest, runtime.PTypeError, session, nil)
 		return
@@ -118,7 +116,7 @@ func (n *native) Send(address string, args ...any) error {
 	if dest == 0 {
 		return fmt.Errorf("plugins: unknown address %s", address)
 	}
-	data, err := runtime.PackGoValues(packable(args)...)
+	data, err := runtime.PackGoValues(args...)
 	if err != nil {
 		return err
 	}
@@ -134,7 +132,7 @@ func (n *native) Call(ctx context.Context, address string, args ...any) ([]any, 
 	if dest == 0 {
 		return nil, fmt.Errorf("plugins: unknown address %s", address)
 	}
-	data, err := runtime.PackGoValues(packable(args)...)
+	data, err := runtime.PackGoValues(args...)
 	if err != nil {
 		return nil, err
 	}
@@ -162,11 +160,4 @@ func (n *native) Signal(*runtime.Actor, int) {}
 
 func (n *native) Close(*runtime.Actor) {
 	n.close()
-}
-
-// packable lets a Go plugin hand back the tables it was given: they arrive as
-// map[any]any, which SpaceNet packs once their keys are strings, while preserving
-// lualib.NullToken across the Go↔Lua transport boundary.
-func packable(values []any) []any {
-	return lualib.PackableValues(values)
 }

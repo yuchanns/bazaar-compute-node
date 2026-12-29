@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/yuchanns/moelua"
@@ -112,13 +113,18 @@ func TestToGoMatchesMarshalJSONContract(t *testing.T) {
 	errCases := []struct {
 		name string
 		expr string
+		want string
 	}{
-		{name: "nan", expr: `0/0`},
-		{name: "inf", expr: `1/0`},
-		{name: "function", expr: `function() end`},
-		{name: "bool_key", expr: `{ [true] = 1 }`},
-		{name: "duplicate_mixed_key", expr: `{ [1] = "numeric", ["1"] = "text" }`},
-		{name: "max_depth", expr: `(function() local t = {}; local cur = t; for i = 1, 70 do cur.next = {}; cur = cur.next end; return t end)()`},
+		{name: "nan", expr: `0/0`, want: "not a JSON number"},
+		{name: "inf", expr: `1/0`, want: "not a JSON number"},
+		{name: "function", expr: `function() end`, want: "cannot encode a function"},
+		{name: "bool_key", expr: `{ [true] = 1 }`, want: "cannot use a boolean as an object key"},
+		{name: "duplicate_mixed_key", expr: `{ [1] = "numeric", ["1"] = "text" }`, want: `duplicate object key "1"`},
+		{name: "nested_nan", expr: `{ a = { b = { 1, 0/0 } } }`, want: "not a JSON number"},
+		{name: "nested_function", expr: `{ items = { { cb = function() end } } }`, want: "cannot encode a function"},
+		{name: "nested_duplicate_mixed_key", expr: `{ nested = { [1] = "num", ["1"] = "str" } }`, want: `duplicate object key "1"`},
+		{name: "nested_bool_key", expr: `{ items = { { [false] = 1 } } }`, want: "cannot use a boolean as an object key"},
+		{name: "max_depth", expr: `(function() local t = {}; local cur = t; for i = 1, 70 do cur.next = {}; cur = cur.next end; return t end)()`, want: "nesting too deep"},
 	}
 	for _, tc := range errCases {
 		t.Run("error_"+tc.name, func(t *testing.T) {
@@ -127,13 +133,107 @@ func TestToGoMatchesMarshalJSONContract(t *testing.T) {
 				t.Fatalf("DoString(%s): %v", tc.expr, err)
 			}
 			v := Arg(vals, 0)
-			if _, err := MarshalJSON(s, v); err == nil {
-				t.Fatalf("MarshalJSON(%s): expected error", tc.name)
+			if _, err := MarshalJSON(s, v); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("MarshalJSON(%s) err = %v, want substring %q", tc.name, err, tc.want)
 			}
-			if _, err := ToGo(s, v); err == nil {
-				t.Fatalf("ToGo(%s): expected error", tc.name)
+			if _, err := ToGo(s, v); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("ToGo(%s) err = %v, want substring %q", tc.name, err, tc.want)
 			}
 		})
+	}
+}
+
+func TestJSONDecodeAndEncodeEdgeCases(t *testing.T) {
+	s := newCoreState(t)
+
+	// Dense 256-int sequence, 64-key object, mixed non-colliding table, depth 64 boundary.
+	script := `
+local dense = {}
+for i = 1, 256 do dense[i] = i end
+assert(bcn.json.is_array(dense))
+local dense_dec = bcn.json.decode(bcn.json.encode(dense))
+assert(bcn.json.is_array(dense_dec) and #dense_dec == 256 and dense_dec[1] == 1 and dense_dec[256] == 256)
+
+local many = {}
+for i = 1, 64 do many[string.format("k%02d", i)] = i end
+local many_enc = bcn.json.encode(many)
+local many_dec = bcn.json.decode(many_enc)
+assert(not bcn.json.is_array(many_dec) and many_dec.k01 == 1 and many_dec.k64 == 64)
+
+local mixed = { [1] = "one", [3] = "three", kind = "mix" }
+assert(not bcn.json.is_array(mixed))
+assert(bcn.json.encode(mixed) == '{"1":"one","3":"three","kind":"mix"}')
+
+-- Depth 64 succeeds; depth 65 fails on both encode and decode.
+local ok_depth = {}
+local cur = ok_depth
+for i = 1, 64 do cur.a = {}; cur = cur.a end
+local enc64 = bcn.json.encode(ok_depth)
+local dec64 = bcn.json.decode(enc64)
+assert(type(dec64) == "table")
+
+cur.a = {}
+local ok_enc65, err_enc65 = pcall(bcn.json.encode, ok_depth)
+assert(not ok_enc65 and string.find(tostring(err_enc65), "nesting too deep", 1, true))
+
+local bad_dec_inputs = {
+	'{"a":1,"a":2}',
+	'{"a":1} trailing',
+	'[1, 2',
+	'{"a":',
+	'{"a": [1, {"b": 1, "b": 2}]}',
+	string.rep("[", 66) .. string.rep("]", 66),
+}
+for _, raw in ipairs(bad_dec_inputs) do
+	local ok = pcall(bcn.json.decode, raw)
+	assert(not ok, "expected decode error for: " .. raw)
+end
+
+-- strip_nulls copy-on-write and GC safety across nested modifications.
+local src = { keep = "x", drop = bcn.json.null, nested = { { a = bcn.json.null, b = 2 }, bcn.json.null, { c = 3 } } }
+collectgarbage("collect")
+local cleaned = bcn.json.strip_nulls(src)
+collectgarbage("collect")
+assert(src.drop == bcn.json.null and cleaned.drop == nil)
+assert(bcn.json.encode(cleaned) == '{"keep":"x","nested":[{"b":2},{"c":3}]}')
+
+-- Large JSON object across decoder buffer refills with short and >32-byte keys.
+local big = {}
+for i = 1, 16 do
+	local short_k = "k" .. i
+	local long_k = string.rep("long_key_prefix_", 3) .. i
+	big[short_k] = string.rep("v", 2048) .. i
+	big[long_k] = { nested = string.rep("w", 2048) .. i, idx = i }
+end
+local big_dec = bcn.json.decode(bcn.json.encode(big))
+for i = 1, 16 do
+	local short_k = "k" .. i
+	local long_k = string.rep("long_key_prefix_", 3) .. i
+	assert(big_dec[short_k] == big[short_k], "short key corrupted across refill: " .. short_k)
+	assert(big_dec[long_k].nested == big[long_k].nested and big_dec[long_k].idx == i, "long key corrupted across refill: " .. long_k)
+end
+`
+	if _, err := s.DoString(script); err != nil {
+		t.Fatalf("TestJSONDecodeAndEncodeEdgeCases: %v", err)
+	}
+
+	// isSequenceTable propagates state errors instead of folding them to false.
+	s2, err := moelua.New()
+	if err != nil {
+		t.Fatalf("moelua.New: %v", err)
+	}
+	tbl, err := s2.NewTable(2, 0)
+	if err != nil {
+		s2.Close()
+		t.Fatalf("NewTable: %v", err)
+	}
+	if err := tbl.SetInt(1, moelua.Int(10)); err != nil {
+		s2.Close()
+		t.Fatalf("SetInt: %v", err)
+	}
+	s2.Close()
+	if seq, err := isSequenceTable(tbl, 1); err == nil || seq {
+		t.Fatalf("isSequenceTable on closed state = (%v, %v), want (false, non-nil error)", seq, err)
 	}
 }
 

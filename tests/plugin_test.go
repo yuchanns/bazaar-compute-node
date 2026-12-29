@@ -647,3 +647,77 @@ func TestRepeatedApplyWhileRemovedInstanceIsQuitting(t *testing.T) {
 	}
 	waitFor(t, func() bool { _, err := nodeCall(t, node, notice2[1].(string), "ping"); return err == nil })
 }
+
+func TestGoPluginEchoPreservesMixedKeys(t *testing.T) {
+	echoGo := &bcn.GoPlugin{
+		Name:     "echo-go",
+		Kind:     bcn.KindHarness,
+		Revision: "1",
+		New: func(ctx context.Context, instance bcn.Instance, peer bcn.Peer) (bcn.Handler, error) {
+			return handlerFunc(func(ctx context.Context, command string, args []any) ([]any, error) {
+				if command == "echo" {
+					return args, nil
+				}
+				return nil, nil
+			}), nil
+		},
+	}
+	callerLua := &bcn.LuaPlugin{
+		Manifest: bcn.Manifest{Name: "caller-lua", Version: "1.0.0", Kind: bcn.KindChannel, Main: "main.lua"},
+		Files: fstest.MapFS{"main.lua": {Data: []byte(`
+local bcn = require "bcn"
+
+bcn.start({
+	verify = function(target)
+		local payload = {
+			[1] = "num-one",
+			["1"] = "str-one",
+			[3] = "sparse-three",
+			token_num = 1853189228,
+			empty = {},
+			nested = { [1] = "inner-num", ["1"] = "inner-str" },
+		}
+		local out = bcn.call(target, "echo", payload)
+		assert(type(out) == "table", "expected table")
+		assert(out[1] == "num-one", "numeric key 1 lost: " .. tostring(out[1]))
+		assert(out["1"] == "str-one", "string key '1' lost: " .. tostring(out["1"]))
+		assert(out[3] == "sparse-three", "sparse numeric key 3 lost: " .. tostring(out[3]))
+		assert(out.token_num == 1853189228 and math.type(out.token_num) == "integer", "integer 1853189228 changed")
+		assert(type(out.empty) == "table" and next(out.empty) == nil, "empty table changed")
+		assert(out.nested[1] == "inner-num" and out.nested["1"] == "inner-str", "nested mixed keys lost")
+		return "ok"
+	end,
+})
+`)}},
+		Revision: "1",
+	}
+	node := pluginNode(t, echoGo, callerLua)
+	goAddr := startInstance(t, node, "agent-1/harness:0", "echo-go")
+	luaAddr := startInstance(t, node, "agent-1/channel:0", "caller-lua")
+
+	res, err := nodeCall(t, node, luaAddr, "verify", goAddr)
+	if err != nil {
+		t.Fatalf("verify call failed: %v", err)
+	}
+	if len(res) != 1 || res[0] != "ok" {
+		t.Fatalf("verify = %#v, want [ok]", res)
+	}
+
+	// Verify .plugins options preserves nested mixed-key tables without colliding while resolving *_env.
+	t.Setenv("BCN_MIXED_OPT_SECRET", "resolved-val")
+	optRes, err := nodeCall(t, node, ".plugins", "options", "agent-1/harness:0", map[any]any{
+		"secret_env": "BCN_MIXED_OPT_SECRET",
+		"nested":     map[any]any{int64(1): "n1", "1": "s1"},
+	})
+	if err != nil || len(optRes) < 2 || optRes[0] != "ok" {
+		t.Fatalf("options = %#v, err = %v", optRes, err)
+	}
+	gotOpts, ok := optRes[1].(map[any]any)
+	if !ok || gotOpts["secret"] != "resolved-val" {
+		t.Fatalf("resolved options = %#v", optRes[1])
+	}
+	nested, ok := gotOpts["nested"].(map[any]any)
+	if !ok || nested[int64(1)] != "n1" || nested["1"] != "s1" {
+		t.Fatalf("nested mixed keys in options = %#v", gotOpts["nested"])
+	}
+}

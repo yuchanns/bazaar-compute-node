@@ -106,20 +106,11 @@ func yamlToLua(s *moelua.State, v any, depth int) (moelua.Value, error) {
 		}
 		defer pin.Release()
 		for k, item := range x {
-			key, err := s.NewString(k)
-			if err != nil {
-				return moelua.Nil(), err
-			}
-			keyPin, err := s.Pin(key)
-			if err != nil {
-				return moelua.Nil(), err
-			}
 			lv, err := yamlToLua(s, item, depth+1)
-			if err == nil {
-				err = tbl.Set(key, lv)
-			}
-			keyPin.Release()
 			if err != nil {
+				return moelua.Nil(), err
+			}
+			if err := tbl.SetString(k, lv); err != nil {
 				return moelua.Nil(), err
 			}
 		}
@@ -139,24 +130,14 @@ func yamlToLua(s *moelua.State, v any, depth int) (moelua.Value, error) {
 			if err != nil {
 				return moelua.Nil(), err
 			}
-			key, err := s.NewString(ks)
-			if err != nil {
-				return moelua.Nil(), err
-			}
-			keyPin, err := s.Pin(key)
-			if err != nil {
-				return moelua.Nil(), err
-			}
-			if !tbl.Get(key).IsNil() {
-				keyPin.Release()
+			if !tbl.GetString(ks).IsNil() {
 				return moelua.Nil(), fmt.Errorf("bcn.yaml.decode: duplicate mapping key %q", ks)
 			}
 			lv, err := yamlToLua(s, item, depth+1)
-			if err == nil {
-				err = tbl.Set(key, lv)
-			}
-			keyPin.Release()
 			if err != nil {
+				return moelua.Nil(), err
+			}
+			if err := tbl.SetString(ks, lv); err != nil {
 				return moelua.Nil(), err
 			}
 		}

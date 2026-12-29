@@ -2,7 +2,6 @@ package lualib
 
 import (
 	"fmt"
-	"math"
 
 	"github.com/yuchanns/moelua"
 	"github.com/yuchanns/spacenet/runtime"
@@ -18,8 +17,10 @@ const (
 
 type jsonNullTag struct{}
 
-// NullToken is how bcn.json.null travels between services: SpaceNet carries it as
-// this token, which a Lua service reads back as null and Go as NullToken.
+// NullToken is how bcn.json.null travels between Lua services: SpaceNet carries it as
+// a light-userdata token that Lua reads back as bcn.json.null and Go unpacks as uint64.
+// Note: SpaceNet's PackGoValues encodes uint64 as an integer, so NullToken does not
+// round-trip back to Lua as bcn.json.null via PackGoValues.
 var NullToken = runtime.MakeToken(runtime.KindNull, 0, 0x6e756c6c)
 
 func (*jsonNullTag) LightUDToken() uint64 { return NullToken }
@@ -49,11 +50,6 @@ func NullValue(s *moelua.State) (moelua.Value, error) {
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	pin, err := s.Pin(ud)
-	if err != nil {
-		return moelua.Nil(), err
-	}
-	defer pin.Release()
 	if err := reg.SetString(nullRegistryKey, ud); err != nil {
 		return moelua.Nil(), err
 	}
@@ -101,9 +97,8 @@ func UnpackToGo(v any) any {
 }
 
 // PackableValue normalizes unpacked Lua tables (map[any]any) nested inside Go values
-// into SpaceNet-packable []any / map[string]any while preserving lualib.NullToken so
-// bcn.json.null survives Go-plugin transport round-trips back to Lua.
-// Already-packable Go maps and slices are returned as-is without copying.
+// into JSON-shaped []any / map[string]any without rewriting lualib.NullToken to nil.
+// Already-normalized Go maps and slices are returned as-is without copying.
 func PackableValue(v any) any {
 	out, _ := normalizeUnpacked(v, false)
 	return out
@@ -218,15 +213,11 @@ func ArgString(s *moelua.State, args []moelua.Value, idx int) (string, error) {
 // and out-of-range floats.
 func ArgInt(args []moelua.Value, idx int) (int64, error) {
 	v := Arg(args, idx)
-	if v.IsInt() {
-		return v.Int(), nil
+	if n, ok := v.ToInt(); ok {
+		return n, nil
 	}
 	if v.IsFloat() {
-		f := v.Float()
-		if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f || f < float64(math.MinInt64) || f >= 9223372036854775808.0 {
-			return 0, fmt.Errorf("argument %d must be a valid integer", idx+1)
-		}
-		return int64(f), nil
+		return 0, fmt.Errorf("argument %d must be a valid integer", idx+1)
 	}
 	return 0, fmt.Errorf("argument %d must be an integer", idx+1)
 }
