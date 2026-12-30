@@ -35,7 +35,7 @@ func textTrim(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 		return moelua.Nil(), err
 	}
 	if trimmed := strings.TrimFunc(text, isTextSpace); len(trimmed) != len(text) {
-		return s.TryString(trimmed)
+		return s.NewString(trimmed)
 	}
 	return args[0], nil
 }
@@ -156,7 +156,7 @@ func textReplace(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	if old == "" || !strings.Contains(text, old) {
 		return args[0], nil
 	}
-	return s.TryString(strings.ReplaceAll(text, old, repl))
+	return s.NewString(strings.ReplaceAll(text, old, repl))
 }
 
 func lineBreakWidth(s string, i int) int {
@@ -185,11 +185,14 @@ func textSplitLines(s *moelua.State, args []moelua.Value) (moelua.Value, error) 
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	tbl, err := s.TryNewTable(0, 0)
+	tbl, err := s.NewTable(0, 0)
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	pin := s.Pin(tbl.Value())
+	pin, err := s.Pin(tbl.Value())
+	if err != nil {
+		return moelua.Nil(), err
+	}
 	defer pin.Release()
 	if err := MarkArray(s, tbl); err != nil {
 		return moelua.Nil(), err
@@ -198,7 +201,7 @@ func textSplitLines(s *moelua.State, args []moelua.Value) (moelua.Value, error) 
 	start := 0
 	for i := 0; i < len(text); {
 		if w := lineBreakWidth(text, i); w > 0 {
-			line, err := s.TryString(text[start:i])
+			line, err := s.NewString(text[start:i])
 			if err != nil {
 				return moelua.Nil(), err
 			}
@@ -213,7 +216,7 @@ func textSplitLines(s *moelua.State, args []moelua.Value) (moelua.Value, error) 
 		i++
 	}
 	if start < len(text) {
-		line, err := s.TryString(text[start:])
+		line, err := s.NewString(text[start:])
 		if err != nil {
 			return moelua.Nil(), err
 		}

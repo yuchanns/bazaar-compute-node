@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"strings"
 	"sync"
@@ -12,8 +13,6 @@ import (
 	"github.com/yuchanns/moelua"
 	"github.com/yuchanns/spacenet/runtime"
 	"github.com/yuchanns/spacenet/runtime/contrib"
-
-	"github.com/yuchanns/bazaar-compute-node/internal/lualib"
 )
 
 // ServiceName is the native service that starts and stops plugin instances; it
@@ -392,7 +391,7 @@ func (s *service) quit(id string, after func()) bool {
 
 func (s *service) ask(i *instance) {
 	data, _ := runtime.PackGoValues("quit")
-	s.node.Send(nil, s.handle, i.handle.Load(), runtime.PTypeLua, s.actor.NewSession(), data)
+	s.node.Send(nil, s.handle, i.handle.Load(), runtime.PTypeLua|runtime.PTypeTagDontCopy, s.actor.NewSession(), data)
 }
 
 // exited forgets the instance at address, if it was one, and runs what waited for it.
@@ -479,7 +478,7 @@ func (s *service) notify(starter uint32, id string, address any) {
 	if err != nil {
 		return
 	}
-	s.node.Send(nil, s.handle, starter, runtime.PTypeLua, 0, data)
+	s.node.Send(nil, s.handle, starter, runtime.PTypeLua|runtime.PTypeTagDontCopy, 0, data)
 }
 
 func (s *service) reply(msg *runtime.Message, out []any, err error) {
@@ -491,7 +490,7 @@ func (s *service) reply(msg *runtime.Message, out []any, err error) {
 		values = []any{"error", err.Error()}
 	}
 	data, _ := runtime.PackGoValues(values...)
-	s.node.Send(nil, s.handle, msg.Source, runtime.PTypeResponse, msg.Session, data)
+	s.node.Send(nil, s.handle, msg.Source, runtime.PTypeResponse|runtime.PTypeTagDontCopy, msg.Session, data)
 }
 
 func (s *service) Signal(*runtime.Actor, int) {}
@@ -528,11 +527,13 @@ func (s *service) options(id string, options any, bestEffort bool) (any, error) 
 		return nil, fmt.Errorf("plugins: instance %s is not running", id)
 	}
 	in, _ := options.(map[any]any)
-	out := make(map[string]any, len(in))
-	for k, v := range in {
-		out[fmt.Sprint(k)] = lualib.PackableValue(v)
-	}
-	for key, value := range out {
+	out := make(map[any]any, len(in))
+	maps.Copy(out, in)
+	for k, value := range in {
+		key, ok := k.(string)
+		if !ok {
+			continue
+		}
 		field, ok := strings.CutSuffix(key, "_env")
 		if !ok || field == "" {
 			continue

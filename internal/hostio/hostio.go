@@ -240,7 +240,7 @@ func (s *service) event(owner uint32, id int64, kind string, values ...any) {
 	if err != nil {
 		return
 	}
-	s.node.Send(nil, s.handle, owner, PType, 0, data)
+	s.node.Send(nil, s.handle, owner, PType|runtime.PTypeTagDontCopy, 0, data)
 }
 
 // reply answers a call with ("ok", values...) or ("error", message, code[, opts]);
@@ -262,7 +262,7 @@ func (s *service) reply(dest uint32, session int32, out []any, err error) {
 	if packErr != nil {
 		data, _ = runtime.PackGoValues("error", packErr.Error(), CodeIOFailed)
 	}
-	s.node.Send(nil, s.handle, dest, runtime.PTypeResponse, session, data)
+	s.node.Send(nil, s.handle, dest, runtime.PTypeResponse|runtime.PTypeTagDontCopy, session, data)
 }
 
 func (s *service) runCleanup(fn func()) {

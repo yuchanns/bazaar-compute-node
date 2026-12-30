@@ -9,7 +9,10 @@ import (
 )
 
 func TestCodec(t *testing.T) {
-	s := moelua.New()
+	s, err := moelua.New()
+	if err != nil {
+		t.Fatalf("moelua.New: %v", err)
+	}
 	defer s.Close()
 	for name, load := range map[string]moelua.GoFunc{"protobuf": Load, "core": lualib.Core} {
 		values, err := load(s, nil)
@@ -20,7 +23,7 @@ func TestCodec(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	_, err := s.DoString(`
+	_, err = s.DoString(`
 local pb = protobuf.compile({["frame.proto"] = [[
  syntax = "proto2";
  package fixture;

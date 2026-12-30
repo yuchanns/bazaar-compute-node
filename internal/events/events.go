@@ -207,21 +207,19 @@ func preload(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 		if !e.subscribed(name, target) {
 			return moelua.Nil(), nil
 		}
-		ctxValue, err := toGo(st, lualib.Arg(args, 1))
+		ctxValue, err := lualib.ToGo(st, lualib.Arg(args, 1))
 		if err != nil {
 			return moelua.Nil(), err
 		}
-		payload, err := toGo(st, lualib.Arg(args, 2))
+		payload, err := lualib.ToGo(st, lualib.Arg(args, 2))
 		if err != nil {
 			return moelua.Nil(), err
 		}
 		ctx, _ := ctxValue.(map[string]any)
 		agent, _ := ctx["agent_id"].(string)
 		record := map[string]any{"event_name": name, "context": ctx, "payload": payload}
-		if v := lualib.Arg(args, 3); !v.IsNil() {
-			if ts, err := lualib.ArgInt(args, 3); err == nil {
-				record["occurred_at_ms"] = ts
-			}
+		if ts, ok := lualib.Arg(args, 3).ToInt(); ok {
+			record["occurred_at_ms"] = ts
 		}
 		var data []byte
 		for _, sub := range *e.subs.Load() {
@@ -247,11 +245,4 @@ func preload(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 		return nil, err
 	}
 	return []moelua.Value{module}, nil
-}
-
-func toGo(st *moelua.State, v moelua.Value) (any, error) {
-	if v.IsNil() || lualib.IsNull(st, v) {
-		return nil, nil
-	}
-	return lualib.ToGo(st, v)
 }

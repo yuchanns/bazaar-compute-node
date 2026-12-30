@@ -104,7 +104,7 @@ func source(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	return s.TryString(string(data))
+	return s.NewString(string(data))
 }
 
 // module(id, name) is nil when the instance may require host module name, and the
@@ -122,7 +122,7 @@ func module(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 		return moelua.Nil(), nil
 	}
 	if err := i.grant.Module(name); err != nil {
-		return s.TryString(err.Error())
+		return s.NewString(err.Error())
 	}
 	return moelua.Nil(), nil
 }
@@ -138,7 +138,7 @@ func callCheck(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 		return moelua.Nil(), nil
 	}
 	if len(args) < 2 {
-		return s.TryString("sandbox: missing target address")
+		return s.NewString("sandbox: missing target address")
 	}
 	var addr string
 	switch v := args[1]; {
@@ -149,17 +149,17 @@ func callCheck(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	case v.IsNumber():
 		addr = fmt.Sprintf(":%08x", uint32(v.Float()))
 	default:
-		return s.TryString("sandbox: invalid target address")
+		return s.NewString("sandbox: invalid target address")
 	}
 	if addr == "" {
-		return s.TryString("sandbox: invalid target address")
+		return s.NewString("sandbox: invalid target address")
 	}
 	if len(args) < 3 || !args[2].IsString() {
-		return s.TryString("sandbox: missing command")
+		return s.NewString("sandbox: missing command")
 	}
 	cmd, _ := s.ToString(args[2])
 	if cmd == "" {
-		return s.TryString("sandbox: missing command")
+		return s.NewString("sandbox: missing command")
 	}
 
 	// Channel and harness instances may invoke their own agent's plugin callbacks
@@ -179,16 +179,16 @@ func callCheck(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	service, method := strings.TrimPrefix(addr, "."), cmd
 	if (addr == ".supervisor" && cmd == "remote") || (addr == ".ipc" && cmd == "call") {
 		if len(args) < 5 || !args[3].IsString() || !args[4].IsString() {
-			return s.TryString("sandbox: malformed remote call")
+			return s.NewString("sandbox: malformed remote call")
 		}
 		service, _ = s.ToString(args[3])
 		method, _ = s.ToString(args[4])
 		if service == "" || method == "" {
-			return s.TryString("sandbox: malformed remote call")
+			return s.NewString("sandbox: malformed remote call")
 		}
 	}
 	if err := i.grant.Call(service, method); err != nil {
-		return s.TryString(err.Error())
+		return s.NewString(err.Error())
 	}
 	return moelua.Nil(), nil
 }

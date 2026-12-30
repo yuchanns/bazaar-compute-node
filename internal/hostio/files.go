@@ -53,7 +53,7 @@ func (s *service) read(c caller, session int32, args []any) {
 			return nil, err
 		}
 		data, err := readFile(resolved, path, c.Workspace, arg[table](args, 1))
-		return []any{string(data)}, err
+		return []any{data}, err
 	})
 }
 

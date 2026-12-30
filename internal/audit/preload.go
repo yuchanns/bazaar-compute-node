@@ -38,24 +38,22 @@ func newPreload(logger *slog.Logger) moelua.GoFunc {
 			}
 			ev := Event{Name: name}
 
-			if v := lualib.Arg(args, 1); !v.IsNil() && !lualib.IsNull(st, v) {
+			if v := lualib.Arg(args, 1); !v.IsNil() {
 				ctxVal, err := lualib.ToGo(st, v)
 				if err != nil {
 					return moelua.Nil(), err
 				}
 				ev.Context, _ = ctxVal.(map[string]any)
 			}
-			if v := lualib.Arg(args, 2); !v.IsNil() && !lualib.IsNull(st, v) {
+			if v := lualib.Arg(args, 2); !v.IsNil() {
 				payloadVal, err := lualib.ToGo(st, v)
 				if err != nil {
 					return moelua.Nil(), err
 				}
 				ev.Payload = payloadVal
 			}
-			if v := lualib.Arg(args, 3); !v.IsNil() && !lualib.IsNull(st, v) {
-				if ts, err := lualib.ArgInt(args, 3); err == nil {
-					ev.OccurredAtMs = ts
-				}
+			if ts, ok := lualib.Arg(args, 3).ToInt(); ok {
+				ev.OccurredAtMs = ts
 			}
 			if v := lualib.Arg(args, 4); v.IsTable() {
 				tbl := st.TableOf(v)
@@ -141,7 +139,7 @@ func valueToString(s *moelua.State, v moelua.Value) (string, error) {
 		str, _ := s.ToString(v)
 		return str, nil
 	}
-	return s.Raw().ToStringValue(v)
+	return s.ToStringValue(v)
 }
 
 func formatSource(s *moelua.State, srcVal, lineVal moelua.Value) string {

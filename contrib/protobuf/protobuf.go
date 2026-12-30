@@ -104,7 +104,7 @@ func protobufCompile(s *moelua.State, args []moelua.Value) (moelua.Value, error)
 			if err != nil {
 				return moelua.Nil(), err
 			}
-			return s.TryString(string(data))
+			return s.NewString(string(data))
 		}),
 		"decode": moelua.GoFunc1(func(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 			m, err := message(s, args)
@@ -165,7 +165,7 @@ func fillProto(s *moelua.State, m protoreflect.Message, value moelua.Value, dept
 				return fmt.Errorf("protobuf: %s must be a list", name)
 			}
 			dst, src := m.Mutable(f).List(), s.TableOf(value)
-			for i := int64(1); i <= src.Len(); i++ {
+			for i, n := int64(1), src.Len(); i <= n; i++ {
 				v, err := protoValue(s, f, src.GetInt(i), depth+1)
 				if err != nil {
 					return err
@@ -250,29 +250,38 @@ func protoValue(s *moelua.State, f protoreflect.FieldDescriptor, v moelua.Value,
 }
 
 func readProto(s *moelua.State, m protoreflect.Message) (moelua.Value, error) {
-	t, err := s.TryNewTable(0, m.Descriptor().Fields().Len())
+	t, err := s.NewTable(0, m.Descriptor().Fields().Len())
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	pin := s.Pin(t.Value())
+	pin, err := s.Pin(t.Value())
+	if err != nil {
+		return moelua.Nil(), err
+	}
 	defer pin.Release()
 	m.Range(func(f protoreflect.FieldDescriptor, v protoreflect.Value) bool {
 		var value moelua.Value
 		switch {
 		case f.IsList():
+			lst := v.List()
+			n := lst.Len()
 			var list *moelua.Table
-			list, err = s.TryNewTable(v.List().Len(), 0)
+			list, err = s.NewTable(n, 0)
 			if err != nil {
 				return false
 			}
-			listPin := s.Pin(list.Value())
+			var listPin *moelua.Handle
+			listPin, err = s.Pin(list.Value())
+			if err != nil {
+				return false
+			}
 			defer listPin.Release()
 			err = lualib.MarkArray(s, list)
 			if err != nil {
 				return false
 			}
-			for i := 0; i < v.List().Len(); i++ {
-				value, err = readProtoValue(s, f, v.List().Get(i))
+			for i := 0; i < n; i++ {
+				value, err = readProtoValue(s, f, lst.Get(i))
 				if err != nil {
 					return false
 				}
@@ -283,20 +292,37 @@ func readProto(s *moelua.State, m protoreflect.Message) (moelua.Value, error) {
 			}
 			value = list.Value()
 		case f.IsMap():
+			mp := v.Map()
 			var dst *moelua.Table
-			dst, err = s.TryNewTable(0, v.Map().Len())
+			dst, err = s.NewTable(0, mp.Len())
 			if err != nil {
 				return false
 			}
-			mapPin := s.Pin(dst.Value())
+			var mapPin *moelua.Handle
+			mapPin, err = s.Pin(dst.Value())
+			if err != nil {
+				return false
+			}
 			defer mapPin.Release()
-			v.Map().Range(func(k protoreflect.MapKey, v protoreflect.Value) bool {
+			stringKeys := f.MapKey().Kind() == protoreflect.StringKind
+			mp.Range(func(k protoreflect.MapKey, v protoreflect.Value) bool {
+				if stringKeys {
+					value, err = readProtoValue(s, f.MapValue(), v)
+					if err == nil {
+						err = dst.SetString(k.String(), value)
+					}
+					return err == nil
+				}
 				var key moelua.Value
 				key, err = readProtoValue(s, f.MapKey(), k.Value())
 				if err != nil {
 					return false
 				}
-				keyPin := s.Pin(key)
+				var keyPin *moelua.Handle
+				keyPin, err = s.Pin(key)
+				if err != nil {
+					return false
+				}
 				defer keyPin.Release()
 				value, err = readProtoValue(s, f.MapValue(), v)
 				if err == nil {
@@ -321,9 +347,9 @@ func readProtoValue(s *moelua.State, f protoreflect.FieldDescriptor, v protorefl
 	case protoreflect.MessageKind, protoreflect.GroupKind:
 		return readProto(s, v.Message())
 	case protoreflect.BytesKind:
-		return s.TryString(string(v.Bytes()))
+		return s.NewString(string(v.Bytes()))
 	case protoreflect.StringKind:
-		return s.TryString(v.String())
+		return s.NewString(v.String())
 	case protoreflect.BoolKind:
 		return moelua.Bool(v.Bool()), nil
 	case protoreflect.FloatKind, protoreflect.DoubleKind:
@@ -332,7 +358,7 @@ func readProtoValue(s *moelua.State, f protoreflect.FieldDescriptor, v protorefl
 		return moelua.Int(int64(v.Enum())), nil
 	case protoreflect.Uint32Kind, protoreflect.Fixed32Kind, protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
 		if v.Uint() > math.MaxInt64 {
-			return s.TryString(strconv.FormatUint(v.Uint(), 10))
+			return s.NewString(strconv.FormatUint(v.Uint(), 10))
 		}
 		return moelua.Int(int64(v.Uint())), nil
 	default:

@@ -77,7 +77,7 @@ func (s *dispatcherService) reply(dest uint32, session int32, err error) {
 	if packErr != nil {
 		data, _ = runtime.PackGoValues("error", packErr.Error())
 	}
-	s.node.Send(nil, s.handle, dest, runtime.PTypeResponse, session, data)
+	s.node.Send(nil, s.handle, dest, runtime.PTypeResponse|runtime.PTypeTagDontCopy, session, data)
 }
 
 func (s *dispatcherService) Signal(*runtime.Actor, int) {}

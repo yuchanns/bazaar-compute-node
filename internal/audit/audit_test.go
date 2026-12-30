@@ -1,12 +1,15 @@
 package audit
 
 import (
+	"bytes"
 	"io"
 	"log/slog"
+	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
 
+	"github.com/yuchanns/moelua"
 	"github.com/yuchanns/spacenet"
 	"github.com/yuchanns/spacenet/runtime/contrib"
 )
@@ -250,4 +253,42 @@ func TestAuditActivitySubscriptionFilteringAndScalars(t *testing.T) {
 	}
 	assertCount(".act_a", 2)
 	assertCount(".rec_a", 3)
+}
+
+func TestAuditPreloadToStringValue(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, nil))
+	s, err := moelua.New()
+	if err != nil {
+		t.Fatalf("moelua.New: %v", err)
+	}
+	defer s.Close()
+
+	mods, err := newPreload(logger)(s, nil)
+	if err != nil {
+		t.Fatalf("newPreload: %v", err)
+	}
+	if err := s.Globals().SetString("audit_core", mods[0]); err != nil {
+		t.Fatalf("set audit_core: %v", err)
+	}
+
+	if _, err := s.DoString(`
+		local custom = setmetatable({}, { __tostring = function() return "custom-repr" end })
+		audit_core.log("info", "pub", "test.lua", 12, custom)
+		audit_core.print("pub", "test.lua", 13, "a", 42, true, custom)
+
+		local bad_err = setmetatable({}, { __tostring = function() error("boom-tostring") end })
+		local ok1, err1 = pcall(audit_core.log, "info", "pub", "test.lua", 14, bad_err)
+		assert(not ok1 and string.find(tostring(err1), "boom-tostring", 1, true), "expected __tostring error: " .. tostring(err1))
+
+		local bad_ret = setmetatable({}, { __tostring = function() return {} end })
+		local ok2 = pcall(audit_core.print, "pub", "test.lua", 15, bad_ret)
+		assert(not ok2, "expected non-string __tostring return to error")
+	`); err != nil {
+		t.Fatalf("audit_core tostring test failed: %v", err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "custom-repr") || !strings.Contains(out, "a\\t42\\ttrue\\tcustom-repr") {
+		t.Fatalf("unexpected log output:\n%s", out)
+	}
 }

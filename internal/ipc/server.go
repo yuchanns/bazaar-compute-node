@@ -414,7 +414,7 @@ func (s *server) replyLua(dest uint32, session int32, values ...any) {
 	if err != nil {
 		data, _ = runtime.PackGoValues("error", err.Error())
 	}
-	s.node.Send(nil, s.handle, dest, runtime.PTypeResponse, session, data)
+	s.node.Send(nil, s.handle, dest, runtime.PTypeResponse|runtime.PTypeTagDontCopy, session, data)
 }
 
 func argAt[T any](args []any, i int) T {

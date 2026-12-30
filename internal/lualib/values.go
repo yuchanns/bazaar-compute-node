@@ -2,7 +2,6 @@ package lualib
 
 import (
 	"fmt"
-	"math"
 
 	"github.com/yuchanns/moelua"
 	"github.com/yuchanns/spacenet/runtime"
@@ -14,12 +13,31 @@ const (
 	// NullMetatableName identifies the bcn.json.null sentinel.
 	NullMetatableName = "__bcn_json_null"
 	nullRegistryKey   = "__bcn_json_null_val"
+
+	// externalStringMinBytes is the empirically measured crossover (M1 Max / Go 1.27)
+	// above which handing an exclusively owned byte slice to MoeLua NewExternalString
+	// beats NewString in both time and allocations on unrestricted internal VMs.
+	externalStringMinBytes = 256
 )
+
+// NewOwnedString turns an exclusively owned, immutable byte slice into a Lua string.
+// On unrestricted internal VMs (s.MemoryLimit() == 0), payloads of at least
+// externalStringMinBytes without oversized backing slack are handed directly to
+// NewExternalString to avoid extra copies; memory-limited plugin VMs always use
+// NewString so Lua memory accounting bills the full payload size.
+func NewOwnedString(s *moelua.State, data []byte) (moelua.Value, error) {
+	if s.MemoryLimit() == 0 && len(data) >= externalStringMinBytes && cap(data) <= len(data)*2 {
+		return s.NewExternalString(data, nil)
+	}
+	return s.NewString(string(data))
+}
 
 type jsonNullTag struct{}
 
-// NullToken is how bcn.json.null travels between services: SpaceNet carries it as
-// this token, which a Lua service reads back as null and Go as NullToken.
+// NullToken is how bcn.json.null travels between Lua services: SpaceNet carries it as
+// a light-userdata token that Lua reads back as bcn.json.null and Go unpacks as uint64.
+// Note: SpaceNet's PackGoValues encodes uint64 as an integer, so NullToken does not
+// round-trip back to Lua as bcn.json.null via PackGoValues.
 var NullToken = runtime.MakeToken(runtime.KindNull, 0, 0x6e756c6c)
 
 func (*jsonNullTag) LightUDToken() uint64 { return NullToken }
@@ -30,13 +48,13 @@ func NullValue(s *moelua.State) (moelua.Value, error) {
 	if existing := reg.GetString(nullRegistryKey); IsNull(s, existing) {
 		return existing, nil
 	}
-	mt, created, err := s.TryNewMetatable(NullMetatableName)
+	mt, created, err := s.NewMetatable(NullMetatableName)
 	if err != nil {
 		return moelua.Nil(), err
 	}
 	if created {
-		toStr, err := s.TryNewFunc1("__tostring", func(s *moelua.State, _ []moelua.Value) (moelua.Value, error) {
-			return s.TryString("null")
+		toStr, err := s.NewFunc1("__tostring", func(s *moelua.State, _ []moelua.Value) (moelua.Value, error) {
+			return s.NewString("null")
 		})
 		if err != nil {
 			return moelua.Nil(), err
@@ -49,8 +67,6 @@ func NullValue(s *moelua.State) (moelua.Value, error) {
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	pin := s.Pin(ud)
-	defer pin.Release()
 	if err := reg.SetString(nullRegistryKey, ud); err != nil {
 		return moelua.Nil(), err
 	}
@@ -65,13 +81,24 @@ func IsNull(s *moelua.State, v moelua.Value) bool {
 	if !v.IsUserdata() {
 		return false
 	}
-	_, ok := s.CheckUserdata[*jsonNullTag](v, NullMetatableName)
-	return ok
+	if _, ok := s.UserdataData[*jsonNullTag](v); !ok {
+		return false
+	}
+	mt := s.GetMetatable(v)
+	if mt == nil {
+		return false
+	}
+	reg := s.Registry()
+	if reg == nil {
+		return false
+	}
+	want := reg.GetString(NullMetatableName)
+	return want.IsTable() && s.RawEqual(mt.Value(), want)
 }
 
 // MarkArray makes tbl encode as a JSON array even when it is empty.
 func MarkArray(s *moelua.State, tbl *moelua.Table) error {
-	mt, _, err := s.TryNewMetatable(ArrayMetatableName)
+	mt, _, err := s.NewMetatable(ArrayMetatableName)
 	if err != nil {
 		return err
 	}
@@ -82,23 +109,7 @@ func MarkArray(s *moelua.State, tbl *moelua.Table) error {
 // lualib.NullToken becomes nil, non-empty 1..n integer tables become []any,
 // and empty or non-sequence tables become map[string]any.
 func UnpackToGo(v any) any {
-	out, _ := normalizeUnpacked(v, true)
-	return out
-}
-
-// PackableValue normalizes unpacked Lua tables (map[any]any) nested inside Go values
-// into SpaceNet-packable []any / map[string]any while preserving lualib.NullToken so
-// bcn.json.null survives Go-plugin transport round-trips back to Lua.
-// Already-packable Go maps and slices are returned as-is without copying.
-func PackableValue(v any) any {
-	out, _ := normalizeUnpacked(v, false)
-	return out
-}
-
-// PackableValues applies PackableValue across a slice of arguments, returning values
-// unchanged with zero allocations when every element is already SpaceNet-packable.
-func PackableValues(values []any) []any {
-	out, _ := normalizeSlice(values, false)
+	out, _ := normalizeUnpacked(v)
 	return out
 }
 
@@ -114,10 +125,10 @@ func isSequenceMap(t map[any]any) bool {
 	return true
 }
 
-func normalizeSlice(t []any, decodeNull bool) ([]any, bool) {
+func normalizeSlice(t []any) ([]any, bool) {
 	var items []any
 	for i, item := range t {
-		norm, changed := normalizeUnpacked(item, decodeNull)
+		norm, changed := normalizeUnpacked(item)
 		if changed && items == nil {
 			items = make([]any, len(t))
 			copy(items, t[:i])
@@ -132,8 +143,8 @@ func normalizeSlice(t []any, decodeNull bool) ([]any, bool) {
 	return items, true
 }
 
-func normalizeUnpacked(v any, decodeNull bool) (any, bool) {
-	if decodeNull && v == NullToken {
+func normalizeUnpacked(v any) (any, bool) {
+	if v == NullToken {
 		return nil, true
 	}
 	switch t := v.(type) {
@@ -141,7 +152,7 @@ func normalizeUnpacked(v any, decodeNull bool) (any, bool) {
 		if isSequenceMap(t) {
 			items := make([]any, len(t))
 			for i := range items {
-				items[i], _ = normalizeUnpacked(t[int64(i+1)], decodeNull)
+				items[i], _ = normalizeUnpacked(t[int64(i+1)])
 			}
 			return items, true
 		}
@@ -151,13 +162,13 @@ func normalizeUnpacked(v any, decodeNull bool) (any, bool) {
 			if !ok {
 				ks = fmt.Sprint(k)
 			}
-			obj[ks], _ = normalizeUnpacked(item, decodeNull)
+			obj[ks], _ = normalizeUnpacked(item)
 		}
 		return obj, true
 	case map[string]any:
 		var obj map[string]any
 		for k, item := range t {
-			norm, changed := normalizeUnpacked(item, decodeNull)
+			norm, changed := normalizeUnpacked(item)
 			if changed && obj == nil {
 				obj = make(map[string]any, len(t))
 				for ck, cv := range t {
@@ -173,7 +184,7 @@ func normalizeUnpacked(v any, decodeNull bool) (any, bool) {
 		}
 		return obj, true
 	case []any:
-		items, changed := normalizeSlice(t, decodeNull)
+		items, changed := normalizeSlice(t)
 		if !changed {
 			return v, false
 		}
@@ -204,15 +215,11 @@ func ArgString(s *moelua.State, args []moelua.Value, idx int) (string, error) {
 // and out-of-range floats.
 func ArgInt(args []moelua.Value, idx int) (int64, error) {
 	v := Arg(args, idx)
-	if v.IsInt() {
-		return v.Int(), nil
+	if n, ok := v.ToInt(); ok {
+		return n, nil
 	}
 	if v.IsFloat() {
-		f := v.Float()
-		if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f || f < float64(math.MinInt64) || f >= 9223372036854775808.0 {
-			return 0, fmt.Errorf("argument %d must be a valid integer", idx+1)
-		}
-		return int64(f), nil
+		return 0, fmt.Errorf("argument %d must be a valid integer", idx+1)
 	}
 	return 0, fmt.Errorf("argument %d must be an integer", idx+1)
 }

@@ -10,7 +10,10 @@ import (
 
 func newCoreState(t *testing.T) *moelua.State {
 	t.Helper()
-	s := moelua.New()
+	s, err := moelua.New()
+	if err != nil {
+		t.Fatalf("moelua.New: %v", err)
+	}
 	t.Cleanup(s.Close)
 	vals, err := Core(s, nil)
 	if err != nil {
@@ -73,7 +76,7 @@ func TestTextAndPathPrimitives(t *testing.T) {
 		0x2007, 0x2008, 0x2009, 0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000,
 	}
 	for _, r := range pythonSpaces {
-		v, err := s.TryString(string(r))
+		v, err := s.NewString(string(r))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -85,7 +88,7 @@ func TestTextAndPathPrimitives(t *testing.T) {
 		}
 	}
 	for _, ns := range []string{"\x00", "\u200b", "\ufeff", "a", "中", "\xff"} {
-		v, err := s.TryString(ns)
+		v, err := s.NewString(ns)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -97,10 +100,20 @@ func TestTextAndPathPrimitives(t *testing.T) {
 		}
 	}
 
-	wantJoin, _ := s.TryString(filepath.Join("a", "b", "c.md"))
-	wantClean, _ := s.TryString(filepath.Clean(filepath.Join("a", "b", "..", "c.md")))
-	_ = s.Globals().SetString("want_join", wantJoin)
-	_ = s.Globals().SetString("want_clean", wantClean)
+	wantJoin, err := s.NewString(filepath.Join("a", "b", "c.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Globals().SetString("want_join", wantJoin); err != nil {
+		t.Fatal(err)
+	}
+	wantClean, err := s.NewString(filepath.Clean(filepath.Join("a", "b", "..", "c.md")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Globals().SetString("want_clean", wantClean); err != nil {
+		t.Fatal(err)
+	}
 
 	script := `
 assert(bcn.text.first_non_space("") == nil and bcn.text.first_non_space("abc", 1) == 1 and bcn.text.first_non_space("abc", 4) == nil)

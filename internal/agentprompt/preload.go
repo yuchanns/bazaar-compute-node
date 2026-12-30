@@ -35,6 +35,9 @@ func luaRenderDeveloperInstructions(s *moelua.State, args []moelua.Value) (moelu
 	var botNames []string
 	if v := lualib.Arg(args, 1); v.IsTable() {
 		tbl := s.TableOf(v)
+		if n := int(tbl.Len()); n > 0 {
+			botNames = make([]string, 0, n)
+		}
 		for i := int64(1); ; i++ {
 			item := tbl.GetInt(i)
 			if item.IsNil() {
@@ -62,7 +65,7 @@ func luaRenderDeveloperInstructions(s *moelua.State, args []moelua.Value) (moelu
 			return moelua.Nil(), err
 		}
 	}
-	out, err := RenderDeveloperInstructions(DeveloperInstructionInput{
+	out, err := renderDeveloperInstructionsBytes(DeveloperInstructionInput{
 		AgentName: agentName,
 		BotNames:  botNames,
 		AgentID:   agentID,
@@ -72,7 +75,7 @@ func luaRenderDeveloperInstructions(s *moelua.State, args []moelua.Value) (moelu
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	return s.TryString(out)
+	return lualib.NewOwnedString(s, out)
 }
 
 func luaRenderInboxNotice(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
@@ -82,6 +85,9 @@ func luaRenderInboxNotice(s *moelua.State, args []moelua.Value) (moelua.Value, e
 	}
 	tbl := s.TableOf(listVal)
 	var msgs []NoticeMessage
+	if n := int(tbl.Len()); n > 0 {
+		msgs = make([]NoticeMessage, 0, n)
+	}
 	for i := int64(1); ; i++ {
 		item := tbl.GetInt(i)
 		if item.IsNil() {
@@ -105,6 +111,9 @@ func luaRenderInboxNotice(s *moelua.State, args []moelua.Value) (moelua.Value, e
 	var notices []string
 	if v := lualib.Arg(args, 3); v.IsTable() {
 		nt := s.TableOf(v)
+		if n := int(nt.Len()); n > 0 {
+			notices = make([]string, 0, n)
+		}
 		for i := int64(1); ; i++ {
 			item := nt.GetInt(i)
 			if item.IsNil() {
@@ -117,11 +126,11 @@ func luaRenderInboxNotice(s *moelua.State, args []moelua.Value) (moelua.Value, e
 			notices = append(notices, str)
 		}
 	}
-	out, err := RenderInboxNotice(msgs, total, closingOwnLine, notices)
+	out, err := renderInboxNoticeBytes(msgs, total, closingOwnLine, notices)
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	return s.TryString(out)
+	return lualib.NewOwnedString(s, out)
 }
 
 func noticeMessageFromLua(s *moelua.State, tbl *moelua.Table) (NoticeMessage, error) {
@@ -195,7 +204,7 @@ func luaRenderRuntimeFailed(s *moelua.State, args []moelua.Value) (moelua.Value,
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	return s.TryString(out)
+	return s.NewString(out)
 }
 
 func luaRenderApprovalNoPerson(s *moelua.State, _ []moelua.Value) (moelua.Value, error) {
@@ -203,7 +212,7 @@ func luaRenderApprovalNoPerson(s *moelua.State, _ []moelua.Value) (moelua.Value,
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	return s.TryString(out)
+	return s.NewString(out)
 }
 
 func luaLocalDay(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
@@ -216,7 +225,7 @@ func luaLocalDay(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		}
 	}
 	day, startMs, endMs := LocalDayBounds(ms, time.Local)
-	dv, err := s.TryString(day)
+	dv, err := s.NewString(day)
 	if err != nil {
 		return nil, err
 	}

@@ -155,11 +155,14 @@ func (s *service) readChunk(c caller, session int32, args []any) {
 		if err != nil && !errors.Is(err, io.EOF) {
 			return nil, err
 		}
-		out := string(data[:n])
 		encoding := field[string](opts, "encoding")
-		if encoding == "base64" {
+		var out any
+		switch encoding {
+		case "":
+			out = data[:n]
+		case "base64":
 			out = base64.StdEncoding.EncodeToString(data[:n])
-		} else if encoding != "" {
+		default:
 			return nil, codef(CodeInvalidArgument, "io: unsupported chunk encoding")
 		}
 		return []any{map[string]any{"data": out, "size_bytes": int64(n), "eof": n < int(size)}}, nil
