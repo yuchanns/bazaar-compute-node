@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	github.com/bufbuild/protocompile v0.14.1
-	github.com/yuchanns/bazaar-compute-node v0.5.0-alpha.14
+	github.com/yuchanns/bazaar-compute-node v0.5.0-alpha.15
 	github.com/yuchanns/moelua v0.2.0-alpha.5
 	google.golang.org/protobuf v1.36.12
 )
