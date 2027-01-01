@@ -14,13 +14,8 @@ const CoreModule = "bcn.reminder.core"
 
 // Preload loads bcn.reminder.core into a Lua state without IPC overhead.
 func Preload(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
-	mark := s.PinTempMark()
-	defer s.UnpinTemp(mark)
 	tbl, err := s.NewTable(0, 9)
 	if err != nil {
-		return nil, err
-	}
-	if err := s.PinTemp(tbl.Value()); err != nil {
 		return nil, err
 	}
 	if err := s.SetFuncs(tbl, []moelua.FuncReg{

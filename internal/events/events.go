@@ -212,7 +212,7 @@ func preload(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 		}
 		ctx, _ := ctxValue.(map[string]any)
 		agent, _ := ctx["agent_id"].(string)
-		record := map[string]any{"event_name": strings.Clone(name), "context": ctx, "payload": payload}
+		record := map[string]any{"event_name": name, "context": ctx, "payload": payload}
 		if ts, ok := lualib.Arg(args, 3).ToInt(); ok {
 			record["occurred_at_ms"] = ts
 		}

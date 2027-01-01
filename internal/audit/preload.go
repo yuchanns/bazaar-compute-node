@@ -32,10 +32,7 @@ func newPreload(logger *slog.Logger) moelua.GoFunc {
 		}
 
 		publishFn := func(st *moelua.State, args []moelua.Value) (moelua.Value, error) {
-			name := ""
-			if v := lualib.Arg(args, 0); v.IsString() {
-				name, _ = st.ToString(v)
-			}
+			name, _ := st.ToString(lualib.Arg(args, 0))
 			ev := Event{Name: name}
 
 			if v := lualib.Arg(args, 1); !v.IsNil() {
@@ -57,14 +54,9 @@ func newPreload(logger *slog.Logger) moelua.GoFunc {
 			}
 			if v := lualib.Arg(args, 4); v.IsTable() {
 				tbl := st.TableOf(v)
-				e := &Error{}
-				if kv := tbl.GetString("kind"); kv.IsString() {
-					e.Kind, _ = st.ToString(kv)
-				}
-				if mv := tbl.GetString("message"); mv.IsString() {
-					e.Message, _ = st.ToString(mv)
-				}
-				ev.Error = e
+				kind, _ := st.ToString(tbl.GetString("kind"))
+				message, _ := st.ToString(tbl.GetString("message"))
+				ev.Error = &Error{Kind: kind, Message: message}
 			}
 
 			if a := resolve(st); a != nil {
@@ -74,20 +66,14 @@ func newPreload(logger *slog.Logger) moelua.GoFunc {
 		}
 
 		logFn := func(st *moelua.State, args []moelua.Value) (moelua.Value, error) {
-			lvlName := ""
-			if v := lualib.Arg(args, 0); v.IsString() {
-				lvlName, _ = st.StringView(v)
-			}
-			pub := ""
-			if v := lualib.Arg(args, 1); v.IsString() {
-				pub, _ = st.ToString(v)
-			}
+			lvlName, _ := st.StringView(lualib.Arg(args, 0))
+			lvl := level(lvlName)
+			pub, _ := st.ToString(lualib.Arg(args, 1))
 			src := formatSource(st, lualib.Arg(args, 2), lualib.Arg(args, 3))
 			msg, err := valueToString(st, lualib.Arg(args, 4))
 			if err != nil {
 				return moelua.Nil(), err
 			}
-			lvl := level(lvlName)
 			if a := resolve(st); a != nil {
 				a.Log(lvl, pub, msg, src)
 			} else if logger != nil {
@@ -97,10 +83,7 @@ func newPreload(logger *slog.Logger) moelua.GoFunc {
 		}
 
 		printFn := func(st *moelua.State, args []moelua.Value) (moelua.Value, error) {
-			pub := ""
-			if v := lualib.Arg(args, 0); v.IsString() {
-				pub, _ = st.ToString(v)
-			}
+			pub, _ := st.ToString(lualib.Arg(args, 0))
 			src := formatSource(st, lualib.Arg(args, 1), lualib.Arg(args, 2))
 			var sb strings.Builder
 			for i := 3; i < len(args); i++ {

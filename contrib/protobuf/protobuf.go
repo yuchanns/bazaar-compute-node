@@ -191,7 +191,6 @@ func fillProto(s *moelua.State, m protoreflect.Message, value moelua.Value, dept
 }
 
 func protoValue(s *moelua.State, f protoreflect.FieldDescriptor, v moelua.Value, depth int) (protoreflect.Value, error) {
-	errType := fmt.Errorf("protobuf: invalid %s value for %s", v.TypeName(), f.FullName())
 	switch f.Kind() {
 	case protoreflect.MessageKind, protoreflect.GroupKind:
 		m := dynamicpb.NewMessage(f.Message())
@@ -247,7 +246,7 @@ func protoValue(s *moelua.State, f protoreflect.FieldDescriptor, v moelua.Value,
 			return protoreflect.ValueOfInt32(int32(v.Int())), nil
 		}
 	}
-	return protoreflect.Value{}, errType
+	return protoreflect.Value{}, fmt.Errorf("protobuf: invalid %s value for %s", v.TypeName(), f.FullName())
 }
 
 func readProto(s *moelua.State, m protoreflect.Message) (moelua.Value, error) {
