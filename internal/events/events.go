@@ -176,21 +176,18 @@ func preload(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 		return cached, actor
 	}
 	subscribed := func(st *moelua.State, args []moelua.Value) (moelua.Value, error) {
-		name, err := lualib.ArgString(st, args, 0)
+		name, err := lualib.ArgStringView(st, args, 0)
 		if err != nil {
 			return moelua.Nil(), err
 		}
-		agent := ""
-		if v := lualib.Arg(args, 1); v.IsString() {
-			agent, _ = st.ToString(v)
-		}
+		agent, _ := st.StringView(lualib.Arg(args, 1))
 		e, _ := resolve(st)
 		return moelua.Bool(e != nil && e.subscribed(name, agent)), nil
 	}
 	// publish(name, context, payload[, occurred_at_ms]) sends event(record) to every
 	// subscriber of name whose agent, if any, is context.agent_id.
 	publish := func(st *moelua.State, args []moelua.Value) (moelua.Value, error) {
-		name, err := lualib.ArgString(st, args, 0)
+		name, err := lualib.ArgStringView(st, args, 0)
 		if err != nil {
 			return moelua.Nil(), err
 		}
@@ -200,9 +197,7 @@ func preload(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 		}
 		target := ""
 		if v := lualib.Arg(args, 1); v.IsTable() {
-			if id := st.TableOf(v).GetString("agent_id"); id.IsString() {
-				target, _ = st.ToString(id)
-			}
+			target, _ = st.StringView(st.TableOf(v).GetString("agent_id"))
 		}
 		if !e.subscribed(name, target) {
 			return moelua.Nil(), nil

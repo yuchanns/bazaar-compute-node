@@ -27,7 +27,7 @@ func pathJoin(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	}
 	parts := make([]string, len(args))
 	for i := range args {
-		part, err := ArgString(s, args, i)
+		part, err := ArgStringView(s, args, i)
 		if err != nil {
 			return moelua.Nil(), err
 		}

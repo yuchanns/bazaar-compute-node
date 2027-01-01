@@ -69,15 +69,16 @@ func Core(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 
 // Namespace builds a Lua table of strings, string lists, Go functions, values and nested namespaces.
 func Namespace(s *moelua.State, fields map[string]any) (moelua.Value, error) {
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
 	tbl, err := s.NewTable(0, len(fields))
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	pin, err := s.Pin(tbl.Value())
-	if err != nil {
+	if err := s.PinTemp(tbl.Value()); err != nil {
 		return moelua.Nil(), err
 	}
-	defer pin.Release()
+	entryMark := s.PinTempMark()
 	for name, field := range fields {
 		var v moelua.Value
 		switch f := field.(type) {
@@ -94,11 +95,9 @@ func Namespace(s *moelua.State, fields map[string]any) (moelua.Value, error) {
 			if allocErr != nil {
 				return moelua.Nil(), allocErr
 			}
-			listPin, pinErr := s.Pin(list.Value())
-			if pinErr != nil {
+			if pinErr := s.PinTemp(list.Value()); pinErr != nil {
 				return moelua.Nil(), pinErr
 			}
-			defer listPin.Release()
 			if err := MarkArray(s, list); err != nil {
 				return moelua.Nil(), err
 			}
@@ -121,6 +120,7 @@ func Namespace(s *moelua.State, fields map[string]any) (moelua.Value, error) {
 		if err := tbl.SetString(name, v); err != nil {
 			return moelua.Nil(), err
 		}
+		s.UnpinTemp(entryMark)
 	}
 	return tbl.Value(), nil
 }
@@ -131,11 +131,11 @@ func uuidV7(s *moelua.State, _ []moelua.Value) (moelua.Value, error) {
 
 // uuidV5 implements uuid.v5(namespace, name) (RFC 9562 SHA-1 name-based UUID).
 func uuidV5(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
-	ns, err := ArgString(s, args, 0)
+	ns, err := ArgStringView(s, args, 0)
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	name, err := ArgString(s, args, 1)
+	name, err := ArgStringView(s, args, 1)
 	if err != nil {
 		return moelua.Nil(), err
 	}
@@ -194,11 +194,11 @@ func sha256Sum(v string) (string, error) {
 }
 
 func constantTimeEqual(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
-	a, err := ArgString(s, args, 0)
+	a, err := ArgStringView(s, args, 0)
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	b, err := ArgString(s, args, 1)
+	b, err := ArgStringView(s, args, 1)
 	if err != nil {
 		return moelua.Nil(), err
 	}
@@ -219,22 +219,22 @@ func Background(sets func(job string) []map[string]string) moelua.GoFunc {
 					return moelua.Nil(), err
 				}
 				rawSets := sets(job)
+				mark := s.PinTempMark()
+				defer s.UnpinTemp(mark)
 				list, err := s.NewTable(len(rawSets), 0)
 				if err != nil {
 					return moelua.Nil(), err
 				}
-				pin, err := s.Pin(list.Value())
-				if err != nil {
+				if err := s.PinTemp(list.Value()); err != nil {
 					return moelua.Nil(), err
 				}
-				defer pin.Release()
+				elemMark := s.PinTempMark()
 				for i, set := range rawSets {
 					t, err := s.NewTable(0, len(set))
 					if err != nil {
 						return moelua.Nil(), err
 					}
-					tPin, err := s.Pin(t.Value())
-					if err != nil {
+					if err := s.PinTemp(t.Value()); err != nil {
 						return moelua.Nil(), err
 					}
 					for k, v := range set {
@@ -243,15 +243,13 @@ func Background(sets func(job string) []map[string]string) moelua.GoFunc {
 							err = t.SetString(k, sv)
 						}
 						if err != nil {
-							tPin.Release()
 							return moelua.Nil(), err
 						}
 					}
-					err = list.SetInt(int64(i+1), t.Value())
-					tPin.Release()
-					if err != nil {
+					if err := list.SetInt(int64(i+1), t.Value()); err != nil {
 						return moelua.Nil(), err
 					}
+					s.UnpinTemp(elemMark)
 				}
 				return list.Value(), nil
 			}),

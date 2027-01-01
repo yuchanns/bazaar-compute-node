@@ -42,7 +42,7 @@ func (j luaJSON) MarshalJSONTo(enc *jsontext.Encoder) error {
 		}
 		return enc.WriteToken(jsontext.Float(f))
 	case v.IsString():
-		str, _ := j.s.ToString(v)
+		str, _ := j.s.StringView(v)
 		return enc.WriteToken(jsontext.String(str))
 	case v.IsTable():
 		return j.table(enc, j.s.TableOf(v))
@@ -58,7 +58,7 @@ type field struct {
 // classifyTable applies the single bcn.json table rule shared by MarshalJSON and ToGo:
 // an array-marked table, or a non-empty table whose keys are exactly 1..n, is an array;
 // any other table is an object with stringified keys.
-func classifyInto(s *moelua.State, tbl *moelua.Table, op string, buf []field) (fields []field, asArray bool, arrLen int64, err error) {
+func classifyInto(s *moelua.State, tbl *moelua.Table, op string, buf []field, copyKeys bool) (fields []field, asArray bool, arrLen int64, err error) {
 	n := tbl.Len()
 	if isArray(s, tbl) {
 		return nil, true, n, nil
@@ -85,7 +85,11 @@ func classifyInto(s *moelua.State, tbl *moelua.Table, op string, buf []field) (f
 		var ks string
 		switch {
 		case k.IsString():
-			ks, _ = s.ToString(k)
+			if copyKeys {
+				ks, _ = s.ToString(k)
+			} else {
+				ks, _ = s.StringView(k)
+			}
 		case k.IsInt():
 			ks = strconv.FormatInt(k.Int(), 10)
 		default:
@@ -109,7 +113,7 @@ func classifyInto(s *moelua.State, tbl *moelua.Table, op string, buf []field) (f
 // array; any other table as an object with sorted keys.
 func (j luaJSON) table(enc *jsontext.Encoder, tbl *moelua.Table) error {
 	var scratch [8]field
-	fields, asArray, n, err := classifyInto(j.s, tbl, "bcn.json.encode", scratch[:0])
+	fields, asArray, n, err := classifyInto(j.s, tbl, "bcn.json.encode", scratch[:0], false)
 	if err != nil {
 		return err
 	}
@@ -198,15 +202,15 @@ func decodeJSONArray(s *moelua.State, dec *jsontext.Decoder, depth int) (moelua.
 	if _, err := dec.ReadToken(); err != nil {
 		return moelua.Nil(), err
 	}
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
 	tbl, err := s.NewTable(0, 0)
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	pin, err := s.Pin(tbl.Value())
-	if err != nil {
+	if err := s.PinTemp(tbl.Value()); err != nil {
 		return moelua.Nil(), err
 	}
-	defer pin.Release()
 	if err := MarkArray(s, tbl); err != nil {
 		return moelua.Nil(), err
 	}
@@ -229,15 +233,15 @@ func decodeJSONObject(s *moelua.State, dec *jsontext.Decoder, depth int) (moelua
 	if _, err := dec.ReadToken(); err != nil {
 		return moelua.Nil(), err
 	}
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
 	tbl, err := s.NewTable(0, 0)
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	pin, err := s.Pin(tbl.Value())
-	if err != nil {
+	if err := s.PinTemp(tbl.Value()); err != nil {
 		return moelua.Nil(), err
 	}
-	defer pin.Release()
 	for dec.PeekKind() != '}' {
 		tok, err := dec.ReadToken()
 		if err != nil {
@@ -288,7 +292,7 @@ func toGo(s *moelua.State, v moelua.Value, depth int, op string, allowNonFinite 
 	case v.IsTable():
 		tbl := s.TableOf(v)
 		var scratch [8]field
-		fields, asArray, n, err := classifyInto(s, tbl, op, scratch[:0])
+		fields, asArray, n, err := classifyInto(s, tbl, op, scratch[:0], true)
 		if err != nil {
 			return nil, err
 		}
@@ -367,7 +371,7 @@ func jsonEncode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 }
 
 func jsonDecode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
-	str, err := ArgString(s, args, 0)
+	str, err := ArgStringView(s, args, 0)
 	if err != nil {
 		return moelua.Nil(), fmt.Errorf("bcn.json.decode: %w", err)
 	}
@@ -462,16 +466,18 @@ func stripNulls(s *moelua.State, v moelua.Value, depth int) (moelua.Value, error
 				seen = append(seen, k)
 				return nil
 			}
-			var cPin *moelua.Handle
+			cMark := s.PinTempMark()
+			defer s.UnpinTemp(cMark)
 			if !cleaned.IsNil() {
-				if cPin, err = s.Pin(cleaned); err != nil {
+				if err = s.PinTemp(cleaned); err != nil {
 					return err
 				}
-				defer cPin.Release()
 			}
 			if out, err = s.NewTable(0, len(seen)+1); err != nil {
 				return err
 			}
+			// Keep out pinned across ForEach iterations: Table.ForEach resets
+			// its per-iteration transient root mark before each next callback.
 			if outPin, err = s.Pin(out.Value()); err != nil {
 				return err
 			}
@@ -493,13 +499,9 @@ func stripNulls(s *moelua.State, v moelua.Value, depth int) (moelua.Value, error
 }
 
 func stripNullsList(s *moelua.State, v moelua.Value, tbl *moelua.Table, n int64, depth int) (moelua.Value, error) {
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
 	var arr *moelua.Table
-	var arrPin *moelua.Handle
-	defer func() {
-		if arrPin != nil {
-			arrPin.Release()
-		}
-	}()
 	var next int64 = 1
 	for i := int64(1); i <= n; i++ {
 		orig := tbl.GetInt(i)
@@ -510,50 +512,33 @@ func stripNullsList(s *moelua.State, v moelua.Value, tbl *moelua.Table, n int64,
 		if arr == nil && !orig.IsNil() && cleaned == orig {
 			continue
 		}
-		var cPin *moelua.Handle
 		if arr == nil {
 			if !cleaned.IsNil() && cleaned != orig {
-				if cPin, err = s.Pin(cleaned); err != nil {
+				if err = s.PinTemp(cleaned); err != nil {
 					return moelua.Nil(), err
 				}
 			}
 			if arr, err = s.NewTable(int(n), 0); err != nil {
-				if cPin != nil {
-					cPin.Release()
-				}
 				return moelua.Nil(), err
 			}
-			if arrPin, err = s.Pin(arr.Value()); err != nil {
-				if cPin != nil {
-					cPin.Release()
-				}
+			if err = s.PinTemp(arr.Value()); err != nil {
 				return moelua.Nil(), err
 			}
 			if err = MarkArray(s, arr); err != nil {
-				if cPin != nil {
-					cPin.Release()
-				}
 				return moelua.Nil(), err
 			}
 			for j := int64(1); j < i; j++ {
 				if err = arr.SetInt(next, tbl.GetInt(j)); err != nil {
-					if cPin != nil {
-						cPin.Release()
-					}
 					return moelua.Nil(), err
 				}
 				next++
 			}
 		}
 		if !cleaned.IsNil() {
-			err = arr.SetInt(next, cleaned)
+			if err = arr.SetInt(next, cleaned); err != nil {
+				return moelua.Nil(), err
+			}
 			next++
-		}
-		if cPin != nil {
-			cPin.Release()
-		}
-		if err != nil {
-			return moelua.Nil(), err
 		}
 	}
 	if arr == nil {
@@ -565,6 +550,8 @@ func stripNullsList(s *moelua.State, v moelua.Value, tbl *moelua.Table, n int64,
 // jsonArray marks its table argument, or a new empty table, to encode as a JSON array.
 func jsonArray(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	v := Arg(args, 0)
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
 	var tbl *moelua.Table
 	switch {
 	case v.IsNil():
@@ -577,11 +564,9 @@ func jsonArray(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	default:
 		return moelua.Nil(), errors.New("bcn.json.array: optional argument must be a table")
 	}
-	pin, err := s.Pin(tbl.Value())
-	if err != nil {
+	if err := s.PinTemp(tbl.Value()); err != nil {
 		return moelua.Nil(), err
 	}
-	defer pin.Release()
 	if err := MarkArray(s, tbl); err != nil {
 		return moelua.Nil(), err
 	}

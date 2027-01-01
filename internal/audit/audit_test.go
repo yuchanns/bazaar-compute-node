@@ -256,39 +256,78 @@ func TestAuditActivitySubscriptionFilteringAndScalars(t *testing.T) {
 }
 
 func TestAuditPreloadToStringValue(t *testing.T) {
-	var buf bytes.Buffer
-	logger := slog.New(slog.NewTextHandler(&buf, nil))
-	s, err := moelua.New()
-	if err != nil {
-		t.Fatalf("moelua.New: %v", err)
+	modes := []struct {
+		name string
+		opts []moelua.Option
+	}{
+		{name: "interpreter"},
+		{name: "jit", opts: []moelua.Option{moelua.WithJIT()}},
 	}
-	defer s.Close()
+	for _, mode := range modes {
+		t.Run(mode.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			logger := slog.New(slog.NewTextHandler(&buf, nil))
+			opts := append([]moelua.Option{moelua.WithOutput(io.Discard)}, mode.opts...)
+			s, err := moelua.New(opts...)
+			if err != nil {
+				t.Fatalf("moelua.New: %v", err)
+			}
+			defer s.Close()
 
-	mods, err := newPreload(logger)(s, nil)
-	if err != nil {
-		t.Fatalf("newPreload: %v", err)
-	}
-	if err := s.Globals().SetString("audit_core", mods[0]); err != nil {
-		t.Fatalf("set audit_core: %v", err)
-	}
+			mods, err := newPreload(logger)(s, nil)
+			if err != nil {
+				t.Fatalf("newPreload: %v", err)
+			}
+			if err := s.Globals().SetString("audit_core", mods[0]); err != nil {
+				t.Fatalf("set audit_core: %v", err)
+			}
 
-	if _, err := s.DoString(`
-		local custom = setmetatable({}, { __tostring = function() return "custom-repr" end })
-		audit_core.log("info", "pub", "test.lua", 12, custom)
-		audit_core.print("pub", "test.lua", 13, "a", 42, true, custom)
+			if _, err := s.DoString(`
+				local custom = setmetatable({}, { __tostring = function() return "custom-repr" end })
+				audit_core.log("info", "pub", "test.lua", 12, custom)
+				audit_core.print("pub", "test.lua", 13, "a", 42, true, custom)
 
-		local bad_err = setmetatable({}, { __tostring = function() error("boom-tostring") end })
-		local ok1, err1 = pcall(audit_core.log, "info", "pub", "test.lua", 14, bad_err)
-		assert(not ok1 and string.find(tostring(err1), "boom-tostring", 1, true), "expected __tostring error: " .. tostring(err1))
+				local bad_err = setmetatable({}, { __tostring = function() error("boom-tostring") end })
+				local ok1, err1 = pcall(audit_core.log, "info", "pub", "test.lua", 14, bad_err)
+				assert(not ok1 and string.find(tostring(err1), "boom-tostring", 1, true), "expected __tostring error: " .. tostring(err1))
 
-		local bad_ret = setmetatable({}, { __tostring = function() return {} end })
-		local ok2 = pcall(audit_core.print, "pub", "test.lua", 15, bad_ret)
-		assert(not ok2, "expected non-string __tostring return to error")
-	`); err != nil {
-		t.Fatalf("audit_core tostring test failed: %v", err)
-	}
-	out := buf.String()
-	if !strings.Contains(out, "custom-repr") || !strings.Contains(out, "a\\t42\\ttrue\\tcustom-repr") {
-		t.Fatalf("unexpected log output:\n%s", out)
+				local bad_ret = setmetatable({}, { __tostring = function() return {} end })
+				local ok2 = pcall(audit_core.print, "pub", "test.lua", 15, bad_ret)
+				assert(not ok2, "expected non-string __tostring return to error")
+
+				local function close_order(fn)
+					local trace = {}
+					local v = setmetatable({}, {
+						__tostring = function()
+							local h <close> = setmetatable({}, {
+								__close = function(_, e)
+									trace[#trace + 1] = "close=" .. tostring(e)
+								end,
+							})
+							error("oops", 0)
+						end,
+					})
+					local ok, res = xpcall(function() fn(v) end, function(ex)
+						trace[#trace + 1] = "handler=" .. tostring(ex)
+						return "handled"
+					end)
+					assert(not ok)
+					return table.concat(trace, ",") .. ",res=" .. tostring(res)
+				end
+
+				local want = close_order(print)
+				assert(want == "handler=oops,close=handled,res=handled", "unexpected native print order: " .. want)
+				local got_print = close_order(function(x) audit_core.print("pub", "test.lua", 16, x) end)
+				assert(got_print == want, "audit_core.print order mismatch: got " .. got_print .. ", want " .. want)
+				local got_log = close_order(function(x) audit_core.log("info", "pub", "test.lua", 17, x) end)
+				assert(got_log == want, "audit_core.log order mismatch: got " .. got_log .. ", want " .. want)
+			`); err != nil {
+				t.Fatalf("audit_core tostring test failed: %v", err)
+			}
+			out := buf.String()
+			if !strings.Contains(out, "custom-repr") || !strings.Contains(out, "a\\t42\\ttrue\\tcustom-repr") {
+				t.Fatalf("unexpected log output:\n%s", out)
+			}
+		})
 	}
 }

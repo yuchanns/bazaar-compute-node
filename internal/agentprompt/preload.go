@@ -28,7 +28,7 @@ func Preload(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 }
 
 func luaRenderDeveloperInstructions(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
-	agentName, err := lualib.ArgString(s, args, 0)
+	agentName, err := lualib.ArgStringView(s, args, 0)
 	if err != nil {
 		return moelua.Nil(), err
 	}
@@ -43,24 +43,24 @@ func luaRenderDeveloperInstructions(s *moelua.State, args []moelua.Value) (moelu
 			if item.IsNil() {
 				break
 			}
-			if !item.IsString() {
+			str, ok := s.StringView(item)
+			if !ok {
 				return moelua.Nil(), fmt.Errorf("bot_names[%d] must be a string", i)
 			}
-			str, _ := s.ToString(item)
 			botNames = append(botNames, str)
 		}
 	}
-	agentID, err := lualib.ArgString(s, args, 2)
+	agentID, err := lualib.ArgStringView(s, args, 2)
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	workspace, err := lualib.ArgString(s, args, 3)
+	workspace, err := lualib.ArgStringView(s, args, 3)
 	if err != nil {
 		return moelua.Nil(), err
 	}
 	mode := "session"
 	if v := lualib.Arg(args, 4); !v.IsNil() {
-		mode, err = lualib.ArgString(s, args, 4)
+		mode, err = lualib.ArgStringView(s, args, 4)
 		if err != nil {
 			return moelua.Nil(), err
 		}
@@ -119,10 +119,10 @@ func luaRenderInboxNotice(s *moelua.State, args []moelua.Value) (moelua.Value, e
 			if item.IsNil() {
 				break
 			}
-			if !item.IsString() {
+			str, ok := s.StringView(item)
+			if !ok {
 				return moelua.Nil(), fmt.Errorf("notices[%d] must be a string", i)
 			}
-			str, _ := s.ToString(item)
 			notices = append(notices, str)
 		}
 	}
@@ -135,11 +135,7 @@ func luaRenderInboxNotice(s *moelua.State, args []moelua.Value) (moelua.Value, e
 
 func noticeMessageFromLua(s *moelua.State, tbl *moelua.Table) (NoticeMessage, error) {
 	getStr := func(key string) string {
-		v := tbl.GetString(key)
-		if !v.IsString() {
-			return ""
-		}
-		str, _ := s.ToString(v)
+		str, _ := s.StringView(tbl.GetString(key))
 		return str
 	}
 	getInt := func(key string) (int64, bool) {
@@ -171,13 +167,10 @@ func noticeMessageFromLua(s *moelua.State, tbl *moelua.Table) (NoticeMessage, er
 	if sv := tbl.GetString("sender"); sv.IsTable() {
 		st := s.TableOf(sv)
 		for _, field := range []string{"name", "display_name", "id"} {
-			if fv := st.GetString(field); fv.IsString() {
-				str, _ := s.ToString(fv)
-				if str != "" {
-					hasSender = true
-					senderLabel = str
-					break
-				}
+			if str, ok := s.StringView(st.GetString(field)); ok && str != "" {
+				hasSender = true
+				senderLabel = str
+				break
 			}
 		}
 	}
@@ -195,7 +188,7 @@ func noticeMessageFromLua(s *moelua.State, tbl *moelua.Table) (NoticeMessage, er
 }
 
 func luaRenderRuntimeFailed(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
-	errText, err := lualib.ArgString(s, args, 0)
+	errText, err := lualib.ArgStringView(s, args, 0)
 	if err != nil {
 		return moelua.Nil(), err
 	}

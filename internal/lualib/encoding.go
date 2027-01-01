@@ -14,9 +14,10 @@ import (
 )
 
 // These value transformations execute in the calling VM, without actor messages.
+// fn must not retain the input string past return (including inside returned errors).
 func stringTransform(fn func(string) (string, error)) moelua.GoFunc1 {
 	return func(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
-		text, err := ArgString(s, args, 0)
+		text, err := ArgStringView(s, args, 0)
 		if err != nil {
 			return moelua.Nil(), err
 		}
@@ -32,7 +33,7 @@ func base64Encoding(s *moelua.State, args []moelua.Value) (*base64.Encoding, err
 	variant := "standard"
 	if !Arg(args, 1).IsNil() {
 		var err error
-		variant, err = ArgString(s, args, 1)
+		variant, err = ArgStringView(s, args, 1)
 		if err != nil {
 			return nil, err
 		}
@@ -52,7 +53,7 @@ func base64Encoding(s *moelua.State, args []moelua.Value) (*base64.Encoding, err
 }
 
 func hexEncode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
-	v, err := ArgString(s, args, 0)
+	v, err := ArgStringView(s, args, 0)
 	if err != nil {
 		return moelua.Nil(), err
 	}
@@ -62,7 +63,7 @@ func hexEncode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 }
 
 func hexDecode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
-	v, err := ArgString(s, args, 0)
+	v, err := ArgStringView(s, args, 0)
 	if err != nil {
 		return moelua.Nil(), err
 	}
@@ -74,7 +75,7 @@ func hexDecode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 }
 
 func base64Encode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
-	data, err := ArgString(s, args, 0)
+	data, err := ArgStringView(s, args, 0)
 	if err != nil {
 		return moelua.Nil(), err
 	}
@@ -88,7 +89,7 @@ func base64Encode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 }
 
 func base64Decode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
-	data, err := ArgString(s, args, 0)
+	data, err := ArgStringView(s, args, 0)
 	if err != nil {
 		return moelua.Nil(), err
 	}
@@ -110,16 +111,17 @@ func queryEncode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	}
 	values := url.Values{}
 	err := s.TableOf(v).ForEach(func(k, v moelua.Value) error {
-		key, err := ArgString(s, []moelua.Value{k}, 0)
-		if err != nil {
-			return err
+		key, ok := s.StringView(k)
+		if !ok {
+			return fmt.Errorf("argument 1 must be a string")
 		}
 		add := func(v moelua.Value) error {
-			text, err := ArgString(s, []moelua.Value{v}, 0)
-			if err == nil {
-				values.Add(key, text)
+			text, ok := s.StringView(v)
+			if !ok {
+				return fmt.Errorf("argument 1 must be a string")
 			}
-			return err
+			values.Add(key, text)
+			return nil
 		}
 		if v.IsTable() {
 			t := s.TableOf(v)
@@ -174,13 +176,23 @@ func encodingFields() map[string]any {
 				return Namespace(s, map[string]any{"scheme": u.Scheme, "host": u.Host, "hostname": u.Hostname(), "port": u.Port(), "path": u.Path, "raw_query": u.RawQuery, "fragment": u.Fragment})
 			}),
 			// QueryEscape covers every reserved byte; percent encoding uses %20 rather than +.
-			"quote":        stringTransform(func(v string) (string, error) { return strings.ReplaceAll(url.QueryEscape(v), "+", "%20"), nil }),
-			"unquote":      stringTransform(url.PathUnescape),
+			"quote": stringTransform(func(v string) (string, error) { return strings.ReplaceAll(url.QueryEscape(v), "+", "%20"), nil }),
+			"unquote": moelua.GoFunc1(func(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
+				text, err := ArgString(s, args, 0)
+				if err != nil {
+					return moelua.Nil(), err
+				}
+				out, err := url.PathUnescape(text)
+				if err != nil {
+					return moelua.Nil(), err
+				}
+				return s.NewString(out)
+			}),
 			"query_encode": moelua.GoFunc1(queryEncode), "query_decode": moelua.GoFunc1(queryDecode),
 		},
 		"mime": map[string]any{
 			"parse": moelua.GoFunc1(func(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
-				text, err := ArgString(s, args, 0)
+				text, err := ArgStringView(s, args, 0)
 				if err != nil {
 					return moelua.Nil(), err
 				}

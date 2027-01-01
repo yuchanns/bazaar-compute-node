@@ -30,6 +30,13 @@ func Load(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 	return []moelua.Value{module}, nil
 }
 
+func argStringView(s *moelua.State, args []moelua.Value, idx int) (string, error) {
+	if str, ok := s.StringView(lualib.Arg(args, idx)); ok {
+		return str, nil
+	}
+	return "", fmt.Errorf("argument %d must be a string", idx+1)
+}
+
 // protobufCompile compiles package-owned source strings once. The compiler never
 // accesses the filesystem; wire handling is entirely google.golang.org/protobuf.
 func protobufCompile(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
@@ -77,7 +84,7 @@ func protobufCompile(s *moelua.State, args []moelua.Value) (moelua.Value, error)
 		}
 	}
 	message := func(s *moelua.State, args []moelua.Value) (*dynamicpb.Message, error) {
-		name, err := lualib.ArgString(s, args, 0)
+		name, err := argStringView(s, args, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -104,14 +111,14 @@ func protobufCompile(s *moelua.State, args []moelua.Value) (moelua.Value, error)
 			if err != nil {
 				return moelua.Nil(), err
 			}
-			return s.NewString(string(data))
+			return lualib.NewOwnedString(s, data)
 		}),
 		"decode": moelua.GoFunc1(func(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 			m, err := message(s, args)
 			if err != nil {
 				return moelua.Nil(), err
 			}
-			data, err := lualib.ArgString(s, args, 1)
+			data, err := argStringView(s, args, 1)
 			if err != nil {
 				return moelua.Nil(), err
 			}
@@ -131,9 +138,9 @@ func fillProto(s *moelua.State, m protoreflect.Message, value moelua.Value, dept
 		return fmt.Errorf("protobuf: recursion limit exceeded")
 	}
 	return s.TableOf(value).ForEach(func(key, value moelua.Value) error {
-		name, err := lualib.ArgString(s, []moelua.Value{key}, 0)
-		if err != nil {
-			return err
+		name, ok := s.StringView(key)
+		if !ok {
+			return fmt.Errorf("argument 1 must be a string")
 		}
 		f := m.Descriptor().Fields().ByName(protoreflect.Name(name))
 		if f == nil {
@@ -184,16 +191,15 @@ func fillProto(s *moelua.State, m protoreflect.Message, value moelua.Value, dept
 }
 
 func protoValue(s *moelua.State, f protoreflect.FieldDescriptor, v moelua.Value, depth int) (protoreflect.Value, error) {
-	errType := fmt.Errorf("protobuf: invalid %s value for %s", v.TypeName(), f.FullName())
 	switch f.Kind() {
 	case protoreflect.MessageKind, protoreflect.GroupKind:
 		m := dynamicpb.NewMessage(f.Message())
 		err := fillProto(s, m, v, depth)
 		return protoreflect.ValueOfMessage(m), err
 	case protoreflect.StringKind, protoreflect.BytesKind:
-		str, err := lualib.ArgString(s, []moelua.Value{v}, 0)
-		if err != nil {
-			return protoreflect.Value{}, err
+		str, ok := s.StringView(v)
+		if !ok {
+			return protoreflect.Value{}, fmt.Errorf("argument 1 must be a string")
 		}
 		if f.Kind() == protoreflect.BytesKind {
 			return protoreflect.ValueOfBytes([]byte(str)), nil
@@ -204,19 +210,14 @@ func protoValue(s *moelua.State, f protoreflect.FieldDescriptor, v moelua.Value,
 			return protoreflect.ValueOfBool(v.IsTrue()), nil
 		}
 	case protoreflect.FloatKind, protoreflect.DoubleKind:
-		if v.IsNumber() {
-			n := v.Float()
-			if v.IsInt() {
-				n = float64(v.Int())
-			}
+		if n, ok := v.ToFloat(); ok {
 			if f.Kind() == protoreflect.FloatKind {
 				return protoreflect.ValueOfFloat32(float32(n)), nil
 			}
 			return protoreflect.ValueOfFloat64(n), nil
 		}
 	case protoreflect.EnumKind:
-		if v.IsString() {
-			text, _ := s.ToString(v)
+		if text, ok := s.StringView(v); ok {
 			if e := f.Enum().Values().ByName(protoreflect.Name(text)); e != nil {
 				return protoreflect.ValueOfEnum(e.Number()), nil
 			}
@@ -225,8 +226,7 @@ func protoValue(s *moelua.State, f protoreflect.FieldDescriptor, v moelua.Value,
 			return protoreflect.ValueOfEnum(protoreflect.EnumNumber(v.Int())), nil
 		}
 	case protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
-		if v.IsString() {
-			text, _ := s.ToString(v)
+		if text, ok := s.StringView(v); ok {
 			n, err := strconv.ParseUint(text, 10, 64)
 			return protoreflect.ValueOfUint64(n), err
 		}
@@ -246,20 +246,22 @@ func protoValue(s *moelua.State, f protoreflect.FieldDescriptor, v moelua.Value,
 			return protoreflect.ValueOfInt32(int32(v.Int())), nil
 		}
 	}
-	return protoreflect.Value{}, errType
+	return protoreflect.Value{}, fmt.Errorf("protobuf: invalid %s value for %s", v.TypeName(), f.FullName())
 }
 
 func readProto(s *moelua.State, m protoreflect.Message) (moelua.Value, error) {
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
 	t, err := s.NewTable(0, m.Descriptor().Fields().Len())
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	pin, err := s.Pin(t.Value())
-	if err != nil {
+	if err := s.PinTemp(t.Value()); err != nil {
 		return moelua.Nil(), err
 	}
-	defer pin.Release()
 	m.Range(func(f protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		fieldMark := s.PinTempMark()
+		defer s.UnpinTemp(fieldMark)
 		var value moelua.Value
 		switch {
 		case f.IsList():
@@ -270,12 +272,9 @@ func readProto(s *moelua.State, m protoreflect.Message) (moelua.Value, error) {
 			if err != nil {
 				return false
 			}
-			var listPin *moelua.Handle
-			listPin, err = s.Pin(list.Value())
-			if err != nil {
+			if err = s.PinTemp(list.Value()); err != nil {
 				return false
 			}
-			defer listPin.Release()
 			err = lualib.MarkArray(s, list)
 			if err != nil {
 				return false
@@ -298,12 +297,9 @@ func readProto(s *moelua.State, m protoreflect.Message) (moelua.Value, error) {
 			if err != nil {
 				return false
 			}
-			var mapPin *moelua.Handle
-			mapPin, err = s.Pin(dst.Value())
-			if err != nil {
+			if err = s.PinTemp(dst.Value()); err != nil {
 				return false
 			}
-			defer mapPin.Release()
 			stringKeys := f.MapKey().Kind() == protoreflect.StringKind
 			mp.Range(func(k protoreflect.MapKey, v protoreflect.Value) bool {
 				if stringKeys {
@@ -313,17 +309,18 @@ func readProto(s *moelua.State, m protoreflect.Message) (moelua.Value, error) {
 					}
 					return err == nil
 				}
+				keyMark := s.PinTempMark()
+				defer s.UnpinTemp(keyMark)
 				var key moelua.Value
 				key, err = readProtoValue(s, f.MapKey(), k.Value())
 				if err != nil {
 					return false
 				}
-				var keyPin *moelua.Handle
-				keyPin, err = s.Pin(key)
-				if err != nil {
+				// uint64/fixed64 keys above math.MaxInt64 decode as GC-managed Lua strings
+				// and must stay rooted across nested readProtoValue allocations.
+				if err = s.PinTemp(key); err != nil {
 					return false
 				}
-				defer keyPin.Release()
 				value, err = readProtoValue(s, f.MapValue(), v)
 				if err == nil {
 					err = dst.Set(key, value)
