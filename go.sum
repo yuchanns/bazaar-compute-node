@@ -72,10 +72,10 @@ github.com/tklauser/go-sysconf v0.4.0 h1:7H0uAN+7RkwWRaxhYXDLqa5V3LPrJeV8wmD9dRU
 github.com/tklauser/go-sysconf v0.4.0/go.mod h1:8mTNWyog7H+MpKijp4VmKJAd2bbYQ2zuUwkYRbUArPI=
 github.com/tklauser/numcpus v0.12.0 h1:NR85qdvHA9pFse3x3weVZ0r0ST8R6l5RHbZrlRaqob4=
 github.com/tklauser/numcpus v0.12.0/go.mod h1:ABHeXzJnr/qqwguhClkZKT1/8VABcYrsyUiUGobwWJg=
-github.com/yuchanns/moelua v0.2.0-alpha.3 h1:uMwySXS6yh4WHXhdXcnHqMuBvTBbHEpwzGKvbVk20xs=
-github.com/yuchanns/moelua v0.2.0-alpha.3/go.mod h1:ezhZR6E+sTXsytPbRMafK4S26Hj3vEYmrehPIf8eFmU=
-github.com/yuchanns/spacenet v0.1.0-alpha.2 h1:2bfBLh5/Zf41d0U/Pas9kPBrtBE8u0K05N0gCOxc4vY=
-github.com/yuchanns/spacenet v0.1.0-alpha.2/go.mod h1:Qcj4WDZzXEegagkjs4n7Xpy+oGTvmuy30KyMWztfj18=
+github.com/yuchanns/moelua v0.2.0-alpha.5 h1:e5LPMMAN3lL7gZlfDjJgVoUdhO9OeA9L5+rw6sLAKME=
+github.com/yuchanns/moelua v0.2.0-alpha.5/go.mod h1:ezhZR6E+sTXsytPbRMafK4S26Hj3vEYmrehPIf8eFmU=
+github.com/yuchanns/spacenet v0.1.0-alpha.3 h1:AZjBmGuBOWfcdPDASu5ohGd5b9KuCat1CSRf10Ao1w8=
+github.com/yuchanns/spacenet v0.1.0-alpha.3/go.mod h1:X6OXlRuFqZqMf8JVvoIQ07Asxg3CMwUyxYnusyG5gXQ=
 github.com/yusufpapurcu/wmi v1.2.4 h1:zFUKzehAFReQwLys1b/iSMl+JQGSCSjtVqQn9bBrPo0=
 github.com/yusufpapurcu/wmi v1.2.4/go.mod h1:SBZ9tNy3G9/m5Oi98Zks0QjeHVDvuK0qfxQmPyzfmi0=
 go.yaml.in/yaml/v3 v3.0.4/go.mod h1:DhzuOOF2ATzADvBadXxruRBLzYTpT36CKvDb3+aBEFg=
