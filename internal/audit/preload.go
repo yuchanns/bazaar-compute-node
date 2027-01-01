@@ -76,7 +76,7 @@ func newPreload(logger *slog.Logger) moelua.GoFunc {
 		logFn := func(st *moelua.State, args []moelua.Value) (moelua.Value, error) {
 			lvlName := ""
 			if v := lualib.Arg(args, 0); v.IsString() {
-				lvlName, _ = st.ToString(v)
+				lvlName, _ = st.StringView(v)
 			}
 			pub := ""
 			if v := lualib.Arg(args, 1); v.IsString() {
@@ -107,7 +107,11 @@ func newPreload(logger *slog.Logger) moelua.GoFunc {
 				if i > 3 {
 					sb.WriteByte('\t')
 				}
-				part, err := valueToString(st, args[i])
+				if str, ok := st.StringView(args[i]); ok {
+					sb.WriteString(str)
+					continue
+				}
+				part, err := st.Unprotected().ToStringValue(args[i])
 				if err != nil {
 					return moelua.Nil(), err
 				}
@@ -135,18 +139,14 @@ func newPreload(logger *slog.Logger) moelua.GoFunc {
 }
 
 func valueToString(s *moelua.State, v moelua.Value) (string, error) {
-	if v.IsString() {
-		str, _ := s.ToString(v)
+	if str, ok := s.ToString(v); ok {
 		return str, nil
 	}
-	return s.ToStringValue(v)
+	return s.Unprotected().ToStringValue(v)
 }
 
 func formatSource(s *moelua.State, srcVal, lineVal moelua.Value) string {
-	src := ""
-	if srcVal.IsString() {
-		src, _ = s.ToString(srcVal)
-	}
+	src, _ := s.StringView(srcVal)
 	if src == "" {
 		return ""
 	}
