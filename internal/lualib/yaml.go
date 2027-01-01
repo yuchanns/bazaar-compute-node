@@ -26,7 +26,7 @@ func yamlEncode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 }
 
 func yamlDecode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
-	str, err := ArgString(s, args, 0)
+	str, err := ArgStringView(s, args, 0)
 	if err != nil {
 		return moelua.Nil(), err
 	}
@@ -73,15 +73,15 @@ func yamlToLua(s *moelua.State, v any, depth int) (moelua.Value, error) {
 	case time.Time:
 		return s.NewString(x.Format(time.RFC3339Nano))
 	case []any:
+		mark := s.PinTempMark()
+		defer s.UnpinTemp(mark)
 		tbl, err := s.NewTable(len(x), 0)
 		if err != nil {
 			return moelua.Nil(), err
 		}
-		pin, err := s.Pin(tbl.Value())
-		if err != nil {
+		if err := s.PinTemp(tbl.Value()); err != nil {
 			return moelua.Nil(), err
 		}
-		defer pin.Release()
 		if err := MarkArray(s, tbl); err != nil {
 			return moelua.Nil(), err
 		}
@@ -96,15 +96,15 @@ func yamlToLua(s *moelua.State, v any, depth int) (moelua.Value, error) {
 		}
 		return tbl.Value(), nil
 	case map[string]any:
+		mark := s.PinTempMark()
+		defer s.UnpinTemp(mark)
 		tbl, err := s.NewTable(0, len(x))
 		if err != nil {
 			return moelua.Nil(), err
 		}
-		pin, err := s.Pin(tbl.Value())
-		if err != nil {
+		if err := s.PinTemp(tbl.Value()); err != nil {
 			return moelua.Nil(), err
 		}
-		defer pin.Release()
 		for k, item := range x {
 			lv, err := yamlToLua(s, item, depth+1)
 			if err != nil {
@@ -116,15 +116,15 @@ func yamlToLua(s *moelua.State, v any, depth int) (moelua.Value, error) {
 		}
 		return tbl.Value(), nil
 	case map[any]any:
+		mark := s.PinTempMark()
+		defer s.UnpinTemp(mark)
 		tbl, err := s.NewTable(0, len(x))
 		if err != nil {
 			return moelua.Nil(), err
 		}
-		pin, err := s.Pin(tbl.Value())
-		if err != nil {
+		if err := s.PinTemp(tbl.Value()); err != nil {
 			return moelua.Nil(), err
 		}
-		defer pin.Release()
 		for k, item := range x {
 			ks, err := yamlKeyString(k)
 			if err != nil {

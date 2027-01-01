@@ -40,7 +40,7 @@ func sandbox(s *moelua.State, _ []moelua.Value, modules map[string]moelua.GoFunc
 }
 
 func lookupActor(s *moelua.State, args []moelua.Value) (*instance, *Registry, *runtime.Actor, error) {
-	id, err := lualib.ArgString(s, args, 0)
+	id, err := lualib.ArgStringView(s, args, 0)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -143,22 +143,22 @@ func callCheck(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	var addr string
 	switch v := args[1]; {
 	case v.IsString():
-		addr, _ = s.ToString(v)
+		addr, _ = s.StringView(v)
 	case v.IsInt():
-		addr = fmt.Sprintf(":%08x", uint32(v.Int()))
+		addr = runtime.FormatHandle(uint32(v.Int()))
 	case v.IsNumber():
-		addr = fmt.Sprintf(":%08x", uint32(v.Float()))
+		addr = runtime.FormatHandle(uint32(v.Float()))
 	default:
 		return s.NewString("sandbox: invalid target address")
 	}
 	if addr == "" {
 		return s.NewString("sandbox: invalid target address")
 	}
-	if len(args) < 3 || !args[2].IsString() {
+	if len(args) < 3 {
 		return s.NewString("sandbox: missing command")
 	}
-	cmd, _ := s.ToString(args[2])
-	if cmd == "" {
+	cmd, ok := s.StringView(args[2])
+	if !ok || cmd == "" {
 		return s.NewString("sandbox: missing command")
 	}
 
@@ -178,16 +178,17 @@ func callCheck(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 
 	service, method := strings.TrimPrefix(addr, "."), cmd
 	if (addr == ".supervisor" && cmd == "remote") || (addr == ".ipc" && cmd == "call") {
-		if len(args) < 5 || !args[3].IsString() || !args[4].IsString() {
+		if len(args) < 5 {
 			return s.NewString("sandbox: malformed remote call")
 		}
-		service, _ = s.ToString(args[3])
-		method, _ = s.ToString(args[4])
-		if service == "" || method == "" {
+		var okSvc, okMethod bool
+		service, okSvc = s.StringView(args[3])
+		method, okMethod = s.StringView(args[4])
+		if !okSvc || !okMethod || service == "" || method == "" {
 			return s.NewString("sandbox: malformed remote call")
 		}
 	}
-	if err := i.grant.Call(service, method); err != nil {
+	if err := i.grant.Call(strings.Clone(service), strings.Clone(method)); err != nil {
 		return s.NewString(err.Error())
 	}
 	return moelua.Nil(), nil

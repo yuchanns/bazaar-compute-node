@@ -201,14 +201,23 @@ func Arg(args []moelua.Value, idx int) moelua.Value {
 	return args[idx]
 }
 
-// ArgString returns the string argument at idx.
+// ArgString returns an owned copy of the string argument at idx.
 func ArgString(s *moelua.State, args []moelua.Value, idx int) (string, error) {
-	v := Arg(args, idx)
-	if !v.IsString() {
-		return "", fmt.Errorf("argument %d must be a string", idx+1)
+	if str, ok := s.ToString(Arg(args, idx)); ok {
+		return str, nil
 	}
-	str, _ := s.ToString(v)
-	return str, nil
+	return "", fmt.Errorf("argument %d must be a string", idx+1)
+}
+
+// ArgStringView returns a zero-copy read-only view of the string argument at idx.
+// The returned string aliases Lua Arena memory and is valid only while args[idx]
+// remains rooted and s remains open; consume it synchronously and never retain it
+// past the callback (including inside returned Go errors).
+func ArgStringView(s *moelua.State, args []moelua.Value, idx int) (string, error) {
+	if str, ok := s.StringView(Arg(args, idx)); ok {
+		return str, nil
+	}
+	return "", fmt.Errorf("argument %d must be a string", idx+1)
 }
 
 // ArgInt returns the integral int64 argument at idx, rejecting NaN, ±Inf, non-integers,

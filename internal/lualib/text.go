@@ -30,7 +30,7 @@ func textFields() map[string]any {
 }
 
 func textTrim(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
-	text, err := ArgString(s, args, 0)
+	text, err := ArgStringView(s, args, 0)
 	if err != nil {
 		return moelua.Nil(), err
 	}
@@ -41,7 +41,7 @@ func textTrim(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 }
 
 func textIsBlank(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
-	text, err := ArgString(s, args, 0)
+	text, err := ArgStringView(s, args, 0)
 	if err != nil {
 		return moelua.Nil(), err
 	}
@@ -49,7 +49,7 @@ func textIsBlank(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 }
 
 func textIndexFunc(s *moelua.State, args []moelua.Value, pred func(rune) bool) (moelua.Value, error) {
-	text, err := ArgString(s, args, 0)
+	text, err := ArgStringView(s, args, 0)
 	if err != nil {
 		return moelua.Nil(), err
 	}
@@ -82,7 +82,7 @@ func textFirstSpace(s *moelua.State, args []moelua.Value) (moelua.Value, error) 
 }
 
 func textIsSpaceAt(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
-	text, err := ArgString(s, args, 0)
+	text, err := ArgStringView(s, args, 0)
 	if err != nil {
 		return moelua.Nil(), err
 	}
@@ -98,7 +98,7 @@ func textIsSpaceAt(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 }
 
 func textLastSpaceEnd(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
-	text, err := ArgString(s, args, 0)
+	text, err := ArgStringView(s, args, 0)
 	if err != nil {
 		return moelua.Nil(), err
 	}
@@ -141,15 +141,15 @@ func textLastSpaceEnd(s *moelua.State, args []moelua.Value) (moelua.Value, error
 }
 
 func textReplace(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
-	text, err := ArgString(s, args, 0)
+	text, err := ArgStringView(s, args, 0)
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	old, err := ArgString(s, args, 1)
+	old, err := ArgStringView(s, args, 1)
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	repl, err := ArgString(s, args, 2)
+	repl, err := ArgStringView(s, args, 2)
 	if err != nil {
 		return moelua.Nil(), err
 	}
@@ -181,19 +181,19 @@ func lineBreakWidth(s string, i int) int {
 }
 
 func textSplitLines(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
-	text, err := ArgString(s, args, 0)
+	text, err := ArgStringView(s, args, 0)
 	if err != nil {
 		return moelua.Nil(), err
 	}
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
 	tbl, err := s.NewTable(0, 0)
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	pin, err := s.Pin(tbl.Value())
-	if err != nil {
+	if err := s.PinTemp(tbl.Value()); err != nil {
 		return moelua.Nil(), err
 	}
-	defer pin.Release()
 	if err := MarkArray(s, tbl); err != nil {
 		return moelua.Nil(), err
 	}

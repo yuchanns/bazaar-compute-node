@@ -14,35 +14,27 @@ const CoreModule = "bcn.reminder.core"
 
 // Preload loads bcn.reminder.core into a Lua state without IPC overhead.
 func Preload(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
 	tbl, err := s.NewTable(0, 9)
 	if err != nil {
 		return nil, err
 	}
-	pin, err := s.Pin(tbl.Value())
-	if err != nil {
+	if err := s.PinTemp(tbl.Value()); err != nil {
 		return nil, err
 	}
-	defer pin.Release()
-
-	funcs := map[string]moelua.GoFunc{
-		"resolve_schedule":     luaResolveSchedule,
-		"parse_duration":       luaParseDuration,
-		"parse_fire_at":        luaParseFireAt,
-		"parse_repeat_rule":    luaParseRepeatRule,
-		"next_recurrence_ms":   luaNextRecurrenceMs,
-		"canonical_id":         luaCanonicalID,
-		"validate_title":       luaValidateTitle,
-		"render_fire_body":     luaRenderFireBody,
-		"format_utc_timestamp": luaFormatUTCTimestamp,
-	}
-	for name, fn := range funcs {
-		f, err := s.NewFunc(name, fn)
-		if err != nil {
-			return nil, err
-		}
-		if err := tbl.SetString(name, f); err != nil {
-			return nil, err
-		}
+	if err := s.SetFuncs(tbl, []moelua.FuncReg{
+		{Name: "resolve_schedule", Fn: luaResolveSchedule},
+		{Name: "parse_duration", Fn: luaParseDuration},
+		{Name: "parse_fire_at", Fn: luaParseFireAt},
+		{Name: "parse_repeat_rule", Fn: luaParseRepeatRule},
+		{Name: "next_recurrence_ms", Fn: luaNextRecurrenceMs},
+		{Name: "canonical_id", Fn: luaCanonicalID},
+		{Name: "validate_title", Fn: luaValidateTitle},
+		{Name: "render_fire_body", Fn: luaRenderFireBody},
+		{Name: "format_utc_timestamp", Fn: luaFormatUTCTimestamp},
+	}); err != nil {
+		return nil, err
 	}
 	return []moelua.Value{tbl.Value()}, nil
 }
@@ -54,11 +46,11 @@ func luaErrPair(s *moelua.State, err error) ([]moelua.Value, error) {
 	}
 	var ce *codedError
 	if errors.As(err, &ce) && ce.code != "" {
-		pin, pinErr := s.Pin(msg)
-		if pinErr != nil {
+		mark := s.PinTempMark()
+		defer s.UnpinTemp(mark)
+		if pinErr := s.PinTemp(msg); pinErr != nil {
 			return nil, pinErr
 		}
-		defer pin.Release()
 		code, codeErr := s.NewString(ce.code)
 		if codeErr != nil {
 			return nil, codeErr
@@ -130,15 +122,15 @@ func luaResolveSchedule(s *moelua.State, args []moelua.Value) ([]moelua.Value, e
 	if err != nil {
 		return luaErrPair(s, err)
 	}
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
 	tbl, err := s.NewTable(0, 3)
 	if err != nil {
 		return nil, err
 	}
-	pin, err := s.Pin(tbl.Value())
-	if err != nil {
+	if err := s.PinTemp(tbl.Value()); err != nil {
 		return nil, err
 	}
-	defer pin.Release()
 	if err := tbl.SetString("next_fire_at_ms", moelua.Int(sched.NextFireAtMs)); err != nil {
 		return nil, err
 	}
@@ -171,15 +163,15 @@ func luaParseDuration(s *moelua.State, args []moelua.Value) ([]moelua.Value, err
 	if err != nil {
 		return luaErrPair(s, err)
 	}
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
 	tbl, err := s.NewTable(0, 2)
 	if err != nil {
 		return nil, err
 	}
-	pin, err := s.Pin(tbl.Value())
-	if err != nil {
+	if err := s.PinTemp(tbl.Value()); err != nil {
 		return nil, err
 	}
-	defer pin.Release()
 	if err := tbl.SetString("milliseconds", moelua.Int(d.Milliseconds)); err != nil {
 		return nil, err
 	}
@@ -216,15 +208,15 @@ func luaParseRepeatRule(s *moelua.State, args []moelua.Value) ([]moelua.Value, e
 	if err != nil {
 		return luaErrPair(s, err)
 	}
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
 	tbl, err := s.NewTable(0, 3)
 	if err != nil {
 		return nil, err
 	}
-	pin, err := s.Pin(tbl.Value())
-	if err != nil {
+	if err := s.PinTemp(tbl.Value()); err != nil {
 		return nil, err
 	}
-	defer pin.Release()
 	kindVal, err := s.NewString(string(rec.Kind))
 	if err != nil {
 		return nil, err
