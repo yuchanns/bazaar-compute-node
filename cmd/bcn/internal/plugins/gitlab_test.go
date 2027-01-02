@@ -360,4 +360,50 @@ func TestGitLabReleasePaginationAndCustomGitHubRegistrySource(t *testing.T) {
 	if gotRelAuth != "Bearer ghe-secret-tok-99" || gotAssetAuth != "Bearer ghe-secret-tok-99" {
 		t.Fatalf("Resolve/Download Authorization = %q / %q, want Bearer ghe-secret-tok-99", gotRelAuth, gotAssetAuth)
 	}
+
+	// Configured public GitHub registry (omitted url or api.github.com) with credentials must preserve
+	// its registry identity in stored Source so updates recover its token instead of falling back to GITHUB_TOKEN.
+	t.Setenv("TEST_PUBLIC_GH_REG_TOKEN", "pub-gh-reg-tok-77")
+	pubRegs, err := ParseRegistries([]any{
+		map[string]any{
+			"name":      "private-gh",
+			"type":      "github",
+			"token_env": "TEST_PUBLIC_GH_REG_TOKEN",
+		},
+		map[string]any{
+			"name":      "api-gh",
+			"type":      "github",
+			"url":       "https://api.github.com",
+			"token_env": "TEST_PUBLIC_GH_REG_TOKEN",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubTgt, err := ResolveTarget("private-gh:org/ghe-demo", "", pubRegs)
+	if err != nil || pubTgt.Registry == nil || pubTgt.Registry.Name != "private-gh" {
+		t.Fatalf("ResolveTarget(private-gh) = %+v %v", pubTgt, err)
+	}
+	gotRelAuth, gotAssetAuth = "", ""
+	pkg2, src2, err := FetchTarget(context.Background(), pubTgt, "", false, store, GitHub{API: gheSrv.URL, Client: gheSrv.Client()})
+	if err != nil {
+		t.Fatalf("FetchTarget(private-gh) = %v", err)
+	}
+	defer store.Discard(pkg2)
+	if src2 != "private-gh:org/ghe-demo" {
+		t.Fatalf("FetchTarget(private-gh) source = %q, want private-gh:org/ghe-demo", src2)
+	}
+	if gotRelAuth != "Bearer pub-gh-reg-tok-77" || gotAssetAuth != "Bearer pub-gh-reg-tok-77" {
+		t.Fatalf("private-gh Authorization = %q / %q, want Bearer pub-gh-reg-tok-77", gotRelAuth, gotAssetAuth)
+	}
+	recovered, ok := ResolveStoredSource(src2, pubRegs)
+	if !ok || recovered.Registry == nil || recovered.Registry.Name != "private-gh" || recovered.Registry.EffectiveToken() != "pub-gh-reg-tok-77" || recovered.Repo != "org/ghe-demo" {
+		t.Fatalf("ResolveStoredSource(%q) = %+v %v", src2, recovered, ok)
+	}
+	if got := pubRegs[1].GitHubSource("org/ghe-demo"); got != "api-gh:org/ghe-demo" {
+		t.Fatalf("api-gh GitHubSource = %q, want api-gh:org/ghe-demo", got)
+	}
+	if _, ok := ResolveStoredSource(src2, nil); ok {
+		t.Fatalf("ResolveStoredSource(%q, nil) unexpectedly fell back to public GitHub", src2)
+	}
 }

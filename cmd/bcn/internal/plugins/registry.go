@@ -132,15 +132,15 @@ func ResolveTarget(raw, registryName string, registries []RegistryConfig) (Targe
 
 	// Explicit registry flag (e.g. --registry mingyuan group/sub/plugin).
 	if registryName != "" {
-		if strings.EqualFold(registryName, "github") {
-			repo, ok := ParseRepository(s)
-			if !ok {
-				return Target{}, fmt.Errorf("%q is not a valid GitHub owner/repo", raw)
-			}
-			return Target{Repo: repo}, nil
-		}
 		rc, ok := findRegistry(registries, registryName)
 		if !ok {
+			if strings.EqualFold(registryName, "github") {
+				repo, ok := ParseRepository(s)
+				if !ok {
+					return Target{}, fmt.Errorf("%q is not a valid GitHub owner/repo", raw)
+				}
+				return Target{Repo: repo}, nil
+			}
 			return Target{}, fmt.Errorf("unknown plugin registry %q", registryName)
 		}
 		if rc.Type == "github" {
@@ -191,7 +191,8 @@ func ResolveTarget(raw, registryName string, registries []RegistryConfig) (Targe
 }
 
 // ResolveStoredSource resolves a receipt's Source string (e.g. "github.com/owner/repo",
-// "github.corp.local/owner/repo", or "git.myscrm.cn/group/plugin") back into a Target for updates.
+// "private-gh:owner/repo", "github.corp.local/owner/repo", or "git.myscrm.cn/group/plugin")
+// back into a Target for updates.
 func ResolveStoredSource(source string, registries []RegistryConfig) (Target, bool) {
 	for i := range registries {
 		rc := registries[i]
@@ -201,9 +202,19 @@ func ResolveStoredSource(source string, registries []RegistryConfig) (Target, bo
 			}
 			continue
 		}
-		if rc.Type == "github" && rc.URL != "" {
+		if rc.Type == "github" && rc.GitHubSourcePrefix() != "github.com" {
 			if repoPath, matched := matchGitHubRegistryTarget(source, rc); matched {
 				return Target{Registry: &rc, Repo: repoPath}, true
+			}
+		}
+	}
+	if !strings.Contains(source, "://") {
+		if regName, rest, ok := strings.Cut(source, ":"); ok && regName != "" && rest != "" && !strings.Contains(regName, "/") {
+			if rc, found := findRegistry(registries, regName); found {
+				t, err := ResolveTarget(rest, rc.Name, registries)
+				if err == nil {
+					return t, true
+				}
 			}
 		}
 	}
@@ -218,10 +229,25 @@ func ResolveStoredSource(source string, registries []RegistryConfig) (Target, bo
 func (r RegistryConfig) GitHubSourcePrefix() string {
 	if r.URL != "" {
 		if u, err := url.Parse(strings.TrimSpace(r.URL)); err == nil && u.Host != "" {
-			return strings.ToLower(u.Host)
+			host := strings.ToLower(u.Host)
+			if host == "api.github.com" {
+				return "github.com"
+			}
+			return host
 		}
 	}
 	return "github.com"
+}
+
+// GitHubSource returns the canonical stored source for repo under this configured
+// GitHub registry. Registries targeting public github.com include their registry
+// name ("<name>:owner/repo") so updates retain their configured credentials.
+func (r RegistryConfig) GitHubSource(repo string) string {
+	prefix := r.GitHubSourcePrefix()
+	if prefix == "github.com" {
+		return r.Name + ":" + repo
+	}
+	return prefix + "/" + repo
 }
 
 func matchGitHubRegistryTarget(raw string, rc RegistryConfig) (string, bool) {
@@ -312,10 +338,10 @@ func FetchTarget(ctx context.Context, target Target, version string, pre bool, s
 		}
 		return pkg, rel.Source, nil
 	}
-	sourcePrefix := "github.com"
+	source := "github.com/" + target.Repo
 	if target.Registry != nil && target.Registry.Type == "github" {
 		gh = target.Registry.GitHubClient(gh)
-		sourcePrefix = target.Registry.GitHubSourcePrefix()
+		source = target.Registry.GitHubSource(target.Repo)
 	}
 	rel, err := gh.Resolve(ctx, target.Repo, version, pre)
 	if err != nil {
@@ -325,5 +351,5 @@ func FetchTarget(ctx context.Context, target Target, version string, pre bool, s
 	if err != nil {
 		return nil, "", err
 	}
-	return pkg, sourcePrefix + "/" + target.Repo, nil
+	return pkg, source, nil
 }
