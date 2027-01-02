@@ -161,6 +161,7 @@ func init() {
 		"http.request":           (*service).request,
 		"websocket.connect":      (*service).connect,
 		"websocket.send":         (*service).wsSend,
+		"websocket.close":        (*service).wsClose,
 		"close":                  (*service).closeHandle,
 		"fs.read":                (*service).read,
 		"fs.write":               (*service).writeFile,

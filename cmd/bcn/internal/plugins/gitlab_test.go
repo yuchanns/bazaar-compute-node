@@ -1,0 +1,233 @@
+package plugins
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func buildTestPluginZipBytes(t *testing.T, version string) ([]byte, string) {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	files := map[string]string{
+		"plugin.toml": fmt.Sprintf("name = \"corp-bridge\"\nversion = %q\nkind = \"harness\"\nmain = \"main.lua\"\n[permissions]\nexec = [\"corp\"]\n", version),
+		"main.lua":    "local bcn = require \"bcn\"\nbcn.start({})\n",
+	}
+	for name, content := range files {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(content)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(buf.Bytes())
+	return buf.Bytes(), hex.EncodeToString(sum[:])
+}
+
+func TestGitLabSubpathSubgroupTokenStripAndChecksum(t *testing.T) {
+	zipV1, shaV1 := buildTestPluginZipBytes(t, "1.0.0")
+	zipV2Pre, shaV2Pre := buildTestPluginZipBytes(t, "2.0.0-alpha.1")
+
+	// Cross-host object storage server (simulates S3/MinIO pre-signed redirect)
+	var storageSawToken string
+	storageSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		storageSawToken = r.Header.Get("PRIVATE-TOKEN") + r.Header.Get("Authorization")
+		switch r.URL.Path {
+		case "/bucket/v1.zip":
+			_, _ = w.Write(zipV1)
+		case "/bucket/v2pre.zip":
+			_, _ = w.Write(zipV2Pre)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer storageSrv.Close()
+
+	const wantToken = "glpat-secret-token"
+	var glURL string
+	glSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("PRIVATE-TOKEN") != wantToken {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		switch {
+		// Simulate subpath /gitlab + corporate proxy rejecting %2F lookup with 404
+		case strings.HasPrefix(r.URL.RawPath, "/gitlab/api/v4/projects/team%2Fsub%2Fplugin-corp"):
+			http.Error(w, "proxy rejects encoded slash", http.StatusNotFound)
+			return
+		case r.URL.Path == "/gitlab/api/v4/projects":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[
+				{"id": 42, "path_with_namespace": "team/sub/plugin-corp", "description": "Corp plugin", "star_count": 7, "last_activity_at": "2027-01-01T00:00:00Z"}
+			]`))
+		case r.URL.Path == "/gitlab/api/v4/projects/42/releases":
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `[
+				{
+					"tag_name": "v3.0.0",
+					"upcoming_release": true,
+					"assets": {"links": [{"name": "plugin.zip", "url": "%s/gitlab/api/v4/projects/42/packages/generic/plugin-corp/3.0.0/plugin.zip"}]}
+				},
+				{
+					"tag_name": "v2.0.0-alpha.1",
+					"upcoming_release": false,
+					"assets": {"links": [
+						{"name": "plugin.zip", "url": "%s/gitlab/api/v4/projects/42/packages/generic/plugin-corp/2.0.0-alpha.1/plugin.zip", "direct_asset_url": "%s/gitlab/team/sub/plugin-corp/-/releases/v2.0.0-alpha.1/downloads/plugin.zip"},
+						{"name": "SHA256SUMS.txt", "url": "%s/gitlab/api/v4/projects/42/packages/generic/plugin-corp/2.0.0-alpha.1/SHA256SUMS.txt"}
+					]}
+				},
+				{
+					"tag_name": "v1.0.0",
+					"upcoming_release": false,
+					"assets": {"links": [
+						{"name": "plugin.zip", "url": "%s/gitlab/api/v4/projects/42/packages/generic/plugin-corp/1.0.0/plugin.zip", "direct_asset_url": "%s/gitlab/users/sign_in"},
+						{"name": "SHA256SUMS.txt", "url": "%s/gitlab/api/v4/projects/42/packages/generic/plugin-corp/1.0.0/SHA256SUMS.txt"}
+					]}
+				}
+			]`, glURL, glURL, glURL, glURL, glURL, glURL, glURL)
+		case r.URL.Path == "/gitlab/api/v4/projects/42/packages/generic/plugin-corp/1.0.0/plugin.zip":
+			http.Redirect(w, r, storageSrv.URL+"/bucket/v1.zip", http.StatusFound)
+		case r.URL.Path == "/gitlab/api/v4/projects/42/packages/generic/plugin-corp/1.0.0/SHA256SUMS.txt":
+			fmt.Fprintf(w, "%s  plugin.zip\n", shaV1)
+		case r.URL.Path == "/gitlab/api/v4/projects/42/packages/generic/plugin-corp/2.0.0-alpha.1/plugin.zip":
+			http.Redirect(w, r, storageSrv.URL+"/bucket/v2pre.zip", http.StatusFound)
+		case r.URL.Path == "/gitlab/api/v4/projects/42/packages/generic/plugin-corp/2.0.0-alpha.1/SHA256SUMS.txt":
+			fmt.Fprintf(w, "%s  plugin.zip\n", shaV2Pre)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer glSrv.Close()
+	glURL = glSrv.URL
+
+	gl := GitLab{
+		Name:    "corp",
+		BaseURL: glURL + "/gitlab",
+		Token:   wantToken,
+	}
+
+	// 1. Search returns topic-tagged projects with canonical source
+	repos, err := gl.Search(context.Background(), "")
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if len(repos) != 1 || repos[0].FullName != "team/sub/plugin-corp" || repos[0].Registry != "corp" {
+		t.Fatalf("unexpected search repos: %+v", repos)
+	}
+
+	// 2. Resolve stable skips upcoming v3.0.0 and prerelease v2.0.0-alpha.1, uses numeric project ID + Generic Package API URL
+	rel, err := gl.Resolve(context.Background(), "team/sub/plugin-corp", "", false)
+	if err != nil {
+		t.Fatalf("Resolve stable: %v", err)
+	}
+	if rel.Tag != "v1.0.0" || rel.ProjectID != 42 || !strings.Contains(rel.AssetURL, "/api/v4/projects/42/packages/generic/") {
+		t.Fatalf("unexpected stable release: %+v", rel)
+	}
+
+	// 3. Download follows cross-host redirect while stripping PRIVATE-TOKEN and verifying SHA256SUMS.txt
+	store := Store{Dir: t.TempDir()}
+	pkg, err := gl.Download(context.Background(), rel, store)
+	if err != nil {
+		t.Fatalf("Download stable: %v", err)
+	}
+	defer store.Discard(pkg)
+	if pkg.Manifest.Version != "1.0.0" || pkg.SHA256 != shaV1 {
+		t.Fatalf("unexpected package: ver=%s sha=%s", pkg.Manifest.Version, pkg.SHA256)
+	}
+	if storageSawToken != "" {
+		t.Fatalf("cross-host redirect leaked auth headers: %q", storageSawToken)
+	}
+
+	// 4. Resolve with pre=true picks v2.0.0-alpha.1
+	preRel, err := gl.Resolve(context.Background(), "team/sub/plugin-corp", "", true)
+	if err != nil {
+		t.Fatalf("Resolve pre: %v", err)
+	}
+	if preRel.Tag != "v2.0.0-alpha.1" || !preRel.Prerelease {
+		t.Fatalf("unexpected pre release: %+v", preRel)
+	}
+	prePkg, err := gl.Download(context.Background(), preRel, store)
+	if err != nil {
+		t.Fatalf("Download pre: %v", err)
+	}
+	store.Discard(prePkg)
+
+	// 5. Registry parsing + target resolution + stored source round-trip
+	regs, err := ParseRegistries([]any{
+		map[string]any{"name": "corp", "type": "gitlab", "url": glURL + "/gitlab", "token": wantToken},
+	})
+	if err != nil || len(regs) != 1 {
+		t.Fatalf("ParseRegistries = %+v %v", regs, err)
+	}
+	for _, raw := range []string{
+		"corp:team/sub/plugin-corp",
+		glURL + "/gitlab/team/sub/plugin-corp.git",
+		rel.Source,
+	} {
+		tgt, err := ResolveTarget(raw, "", regs)
+		if err != nil || tgt.Registry == nil || tgt.Registry.Name != "corp" || tgt.Repo != "team/sub/plugin-corp" {
+			t.Fatalf("ResolveTarget(%q) = %+v %v", raw, tgt, err)
+		}
+	}
+	stored, ok := ResolveStoredSource(rel.Source, regs)
+	if !ok || stored.Registry == nil || stored.Repo != "team/sub/plugin-corp" {
+		t.Fatalf("ResolveStoredSource(%q) = %+v %v", rel.Source, stored, ok)
+	}
+}
+
+func TestGitLabRejectsHTTPSDowngradeAndBadChecksum(t *testing.T) {
+	zipBytes, _ := buildTestPluginZipBytes(t, "1.0.0")
+
+	plainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(zipBytes)
+	}))
+	defer plainSrv.Close()
+
+	// TLS server redirecting to http:// (downgrade must be refused)
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v4/projects/1/packages/generic/p/1.0.0/plugin.zip":
+			http.Redirect(w, r, plainSrv.URL+"/dl.zip", http.StatusFound)
+		case "/api/v4/projects/1/packages/generic/p/1.0.0/bad.zip":
+			_, _ = w.Write(zipBytes)
+		case "/api/v4/projects/1/packages/generic/p/1.0.0/SHA256SUMS.txt":
+			_, _ = w.Write([]byte("0000000000000000000000000000000000000000000000000000000000000000  plugin.zip\n"))
+		}
+	}))
+	defer tlsSrv.Close()
+
+	gl := GitLab{
+		Name:    "tls",
+		BaseURL: tlsSrv.URL,
+		Client:  tlsSrv.Client(),
+	}
+	store := Store{Dir: t.TempDir()}
+
+	if _, err := gl.Download(context.Background(), GitLabRelease{
+		Tag:      "v1.0.0",
+		AssetURL: tlsSrv.URL + "/api/v4/projects/1/packages/generic/p/1.0.0/plugin.zip",
+	}, store); err == nil || !strings.Contains(err.Error(), "downgrade") {
+		t.Fatalf("expected https->http downgrade refusal, got %v", err)
+	}
+
+	if _, err := gl.Download(context.Background(), GitLabRelease{
+		Tag:         "v1.0.0",
+		AssetURL:    tlsSrv.URL + "/api/v4/projects/1/packages/generic/p/1.0.0/bad.zip",
+		ChecksumURL: tlsSrv.URL + "/api/v4/projects/1/packages/generic/p/1.0.0/SHA256SUMS.txt",
+	}, store); err == nil || !strings.Contains(err.Error(), "SHA256SUMS.txt") {
+		t.Fatalf("expected SHA256SUMS mismatch error, got %v", err)
+	}
+}

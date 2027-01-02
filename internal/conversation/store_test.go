@@ -545,3 +545,114 @@ func testConversationsFull(t *testing.T, prefix string) {
 		}
 	}
 }
+
+func TestConversationSyncIncrementalAndScopedDetail(t *testing.T) {
+	f := newFixture(t, "")
+	agentID := "agent-sync"
+	t1, t2, t3 := "thread-sync-1", "thread-sync-2", "thread-sync-3"
+	s1, s2, s3 := "sess-sync-1", "sess-sync-2", "sess-sync-3"
+
+	rec := func(ms *messages.Store, threadID, sessID, ch, kind, provThread, provMsg, body string, atMs int64, review string, sender messages.Sender) error {
+		_, err := ms.RecordInbound(messages.Message{
+			Direction:         messages.Inbound,
+			MessageID:         uuid.NewV7().String(),
+			ThreadID:          threadID,
+			ChannelSessionID:  sessID,
+			Target:            kind + ":" + sessID,
+			Body:              body,
+			Sender:            &sender,
+			MessageType:       "text",
+			TargetKind:        kind,
+			Channel:           &ch,
+			ProviderThreadID:  &provThread,
+			ProviderMessageID: &provMsg,
+			ProviderTimeMs:    &atMs,
+			ReceivedAtMs:      &atMs,
+			NotifiesRuntime:   true,
+			Metadata:          map[string]any{"sender_kind": "human"},
+		}, atMs, review)
+		return err
+	}
+
+	alice := messages.Sender{ID: ptr("u1"), Name: ptr("alice"), DisplayName: ptr("Alice")}
+	bob := messages.Sender{ID: ptr("u2"), Name: ptr("bob"), DisplayName: ptr("Bob")}
+	carol := messages.Sender{ID: ptr("u3"), Name: ptr("carol"), DisplayName: ptr("Carol")}
+
+	f.write(agentID, func(ms *messages.Store, _ *reminders.Store) error {
+		if err := rec(ms, t1, s1, "telegram", "dm", "u1", "pm1", "hello 1", 1000, "approved", alice); err != nil {
+			return err
+		}
+		if err := rec(ms, t2, s2, "telegram", "group", "g1", "pm2", "hello 2", 2000, "pending", bob); err != nil {
+			return err
+		}
+		return rec(ms, t3, s3, "lark", "dm", "u3", "pm3", "hello 3", 3000, "denied", carol)
+	})
+
+	// 1. Paginated initial sync (limit=2 -> 2 rows + has_more=true, then 1 row + has_more=false)
+	var cursor *SyncCursor
+	f.read(agentID, func(s *Store) error {
+		p1, err := s.Sync(0, "", 2)
+		if err != nil {
+			return err
+		}
+		if len(p1.Conversations) != 2 || !p1.HasMore || p1.NextCursor == nil {
+			t.Fatalf("unexpected sync page 1: %+v", p1)
+		}
+		if p1.Conversations[0].ThreadID != t1 || p1.Conversations[1].ThreadID != t2 {
+			t.Fatalf("sync page 1 order mismatch: got %s, %s; want %s, %s", p1.Conversations[0].ThreadID, p1.Conversations[1].ThreadID, t1, t2)
+		}
+		if p1.Totals["approved"] != 1 || p1.Totals["pending"] != 1 || p1.Totals["denied"] != 1 {
+			t.Fatalf("unexpected totals: %+v", p1.Totals)
+		}
+
+		p2, err := s.Sync(p1.NextCursor.AfterMs, p1.NextCursor.AfterThreadID, 2)
+		if err != nil {
+			return err
+		}
+		if len(p2.Conversations) != 1 || p2.HasMore || p2.Conversations[0].ThreadID != t3 || p2.NextCursor == nil {
+			t.Fatalf("unexpected sync page 2: %+v", p2)
+		}
+		cursor = p2.NextCursor
+
+		// No changes -> empty batch
+		p3, err := s.Sync(cursor.AfterMs, cursor.AfterThreadID, 10)
+		if err != nil {
+			return err
+		}
+		if len(p3.Conversations) != 0 || p3.HasMore || p3.NextCursor != nil {
+			t.Fatalf("expected empty incremental sync, got: %+v", p3)
+		}
+
+		// Scoped Detail still returns exact thread stats without scanning other threads
+		d1, err := s.Detail(t1)
+		if err != nil {
+			return err
+		}
+		if d1.Conversation.ThreadID != t1 || d1.MessageCount != 1 || d1.Conversation.PendingCount != 1 || d1.Conversation.Review != "approved" {
+			t.Fatalf("unexpected detail for t1: %+v", d1)
+		}
+		d2, err := s.Detail(t2)
+		if err != nil {
+			return err
+		}
+		if d2.Conversation.ThreadID != t2 || d2.MessageCount != 1 || d2.Conversation.PendingCount != 0 || d2.Conversation.Review != "pending" {
+			t.Fatalf("unexpected detail for t2: %+v", d2)
+		}
+		return nil
+	})
+
+	// 2. New message on t1 advances its last_activity_at_ms -> incremental sync returns only t1!
+	f.write(agentID, func(ms *messages.Store, _ *reminders.Store) error {
+		return rec(ms, t1, s1, "telegram", "dm", "u1", "pm4", "follow up", 4000, "approved", alice)
+	})
+	f.read(agentID, func(s *Store) error {
+		p4, err := s.Sync(cursor.AfterMs, cursor.AfterThreadID, 10)
+		if err != nil {
+			return err
+		}
+		if len(p4.Conversations) != 1 || p4.Conversations[0].ThreadID != t1 || p4.Conversations[0].LastActivityAtMs != 4000 || p4.Conversations[0].PendingCount != 2 {
+			t.Fatalf("unexpected incremental delta: %+v", p4)
+		}
+		return nil
+	})
+}

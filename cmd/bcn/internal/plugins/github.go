@@ -39,6 +39,8 @@ type Repository struct {
 	Description string `json:"description"`
 	Stars       int    `json:"stargazers_count"`
 	UpdatedAt   string `json:"updated_at"`
+	Registry    string `json:"registry,omitempty"`
+	Source      string `json:"source,omitempty"`
 }
 
 // Search lists the repositories tagged Topic that are not archived, matching query
@@ -70,6 +72,8 @@ func (g GitHub) Search(ctx context.Context, query string) ([]Repository, error) 
 			Description: r.GetDescription(),
 			Stars:       r.GetStargazersCount(),
 			UpdatedAt:   updated,
+			Registry:    "github",
+			Source:      "github.com/" + r.GetFullName(),
 		})
 	}
 	return out, nil

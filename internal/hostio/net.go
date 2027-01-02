@@ -243,7 +243,7 @@ func (w *socket) close() {
 	w.conn.CloseNow()
 }
 
-// connect(url[, {headers, timeout_ms, connect_timeout_ms, heartbeat_ms, pong_timeout_ms}])
+// connect(url[, {headers, subprotocols, max_message_bytes, timeout_ms, connect_timeout_ms, heartbeat_ms, pong_timeout_ms}])
 // opens a WebSocket and answers its id. timeout_ms bounds the entire handshake;
 // connect_timeout_ms bounds DNS, TCP, and TLS establishment without capping the
 // HTTP 101 upgrade response; heartbeat_ms enables idle protocol PING/PONG.
@@ -270,6 +270,20 @@ func (s *service) connect(c caller, session int32, args []any) {
 		s.reply(c.source, session, nil, err)
 		return
 	}
+	subprotocols, err := optStringList(opts, "subprotocols")
+	if err != nil {
+		s.reply(c.source, session, nil, err)
+		return
+	}
+	maxMsgBytes := int64(-1)
+	if rawMax, present := opts["max_message_bytes"]; present && rawMax != nil {
+		v, ok := rawMax.(int64)
+		if !ok || (v <= 0 && v != -1) {
+			s.reply(c.source, session, nil, codef(CodeInvalidArgument, "io: max_message_bytes must be a positive integer or -1"))
+			return
+		}
+		maxMsgBytes = v
+	}
 	hc := s.client(c)
 	dialCtx, cancelDial := context.WithCancel(context.Background())
 	pendingID := s.open(c, cancelDial)
@@ -294,7 +308,11 @@ func (s *service) connect(c caller, session int32, args []any) {
 		}
 		var lastActivity *atomic.Int64
 		var wireConn atomic.Pointer[phaseConn]
-		dialOpts := &websocket.DialOptions{HTTPClient: wsClient(hc), HTTPHeader: header(opts)}
+		dialOpts := &websocket.DialOptions{
+			HTTPClient:   wsClient(hc),
+			HTTPHeader:   header(opts),
+			Subprotocols: subprotocols,
+		}
 		if heartbeatDur > 0 {
 			lastActivity = &atomic.Int64{}
 			recordActivity := func() {
@@ -313,7 +331,10 @@ func (s *service) connect(c caller, session int32, args []any) {
 				},
 			})
 		}
-		conn, _, err := websocket.Dial(reqCtx, url, dialOpts)
+		conn, resp, err := websocket.Dial(reqCtx, url, dialOpts)
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
 		if guard != nil {
 			guard.finish()
 		}
@@ -323,16 +344,20 @@ func (s *service) connect(c caller, session int32, args []any) {
 			} else if guard != nil {
 				if timeoutErr := guard.timeoutErr(ctx); timeoutErr != nil {
 					err = timeoutErr
+				} else if resp != nil && resp.StatusCode > 0 && resp.StatusCode != http.StatusSwitchingProtocols {
+					err = codefOpts(CodeHTTPStatus, map[string]any{"status": int64(resp.StatusCode)}, "io: websocket handshake returned %s", resp.Status)
 				} else {
 					err = transportError(err)
 				}
+			} else if resp != nil && resp.StatusCode > 0 && resp.StatusCode != http.StatusSwitchingProtocols {
+				err = codefOpts(CodeHTTPStatus, map[string]any{"status": int64(resp.StatusCode)}, "io: websocket handshake returned %s", resp.Status)
 			} else {
 				err = transportError(err)
 			}
 			s.reply(c.source, session, nil, err)
 			return
 		}
-		conn.SetReadLimit(-1)
+		conn.SetReadLimit(maxMsgBytes)
 		if lastActivity != nil {
 			lastActivity.Store(monoNowNS())
 		}
@@ -508,6 +533,75 @@ func (s *service) wsSend(c caller, session int32, args []any) {
 		}
 		s.reply(c.source, session, nil, err)
 	}()
+}
+
+// wsClose(id[, code[, reason]]) sends an RFC 6455 Close frame before tearing
+// down the underlying connection.
+func (s *service) wsClose(c caller, session int32, args []any) {
+	id := arg[int64](args, 0)
+	code := int64(websocket.StatusNormalClosure)
+	if len(args) > 1 && args[1] != nil {
+		v, ok := args[1].(int64)
+		if !ok || v < 1000 || v > 4999 {
+			s.reply(c.source, session, nil, codef(CodeInvalidArgument, "io: websocket close code must be in 1000..4999"))
+			return
+		}
+		code = v
+	}
+	reason := ""
+	if len(args) > 2 && args[2] != nil {
+		v, ok := args[2].(string)
+		if !ok {
+			s.reply(c.source, session, nil, codef(CodeInvalidArgument, "io: websocket close reason must be a string"))
+			return
+		}
+		reason = v
+	}
+	w, ok := s.sockets[id]
+	if _, mine := s.owners[c.source][id]; !ok || !mine {
+		s.reply(c.source, session, nil, nil)
+		return
+	}
+	delete(s.owners[c.source], id)
+	delete(s.sockets, id)
+	go func() {
+		// Bound the RFC 6455 close handshake so a stalled peer cannot hold close forever.
+		handle, err := s.node.Timer().After(2*time.Second, w.close)
+		_ = w.conn.Close(websocket.StatusCode(code), reason)
+		if err == nil {
+			handle.Cancel()
+		}
+		w.close()
+		s.reply(c.source, session, nil, nil)
+	}()
+}
+
+// optStringList validates an optional Lua sequence of strings.
+func optStringList(opts table, key string) ([]string, error) {
+	if opts == nil {
+		return nil, nil
+	}
+	raw, present := opts[key]
+	if !present || raw == nil {
+		return nil, nil
+	}
+	seq, ok := raw.(table)
+	if !ok {
+		return nil, codef(CodeInvalidArgument, "io: %s must be a list of strings", key)
+	}
+	out := make([]string, 0, len(seq))
+	for i := int64(1); i <= int64(len(seq)); i++ {
+		v, ok := seq[i]
+		if !ok {
+			return nil, codef(CodeInvalidArgument, "io: %s must be a contiguous list of strings", key)
+		}
+		str, ok := v.(string)
+		if !ok {
+			return nil, codef(CodeInvalidArgument, "io: %s[%d] must be a string", key, i)
+		}
+		out = append(out, str)
+	}
+	return out, nil
 }
 
 // closeHandle(id) closes one of c's handles: a socket, or a process it ends.

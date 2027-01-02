@@ -42,7 +42,7 @@ func upgradeCommand(n *node) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			mgr := &upgrade.Manager{
-				Running:           version,
+				Running:           resolveVersion(),
 				Repo:              repo,
 				IncludePrerelease: includePrerelease,
 			}

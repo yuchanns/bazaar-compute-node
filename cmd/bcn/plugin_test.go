@@ -4,6 +4,13 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json/v2"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -432,5 +439,235 @@ bcn.start({
 	}
 	if !reflect.DeepEqual(cfg.Starlink, wantStarlinks) {
 		t.Fatalf("starlink=%#v, want %#v", cfg.Starlink, wantStarlinks)
+	}
+}
+
+func TestPluginsRemoteLifecycleAndApprovalSafety(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	n := startTestNode(t, "")
+	dir := t.TempDir()
+
+	readB64 := func(path string) string {
+		t.Helper()
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return base64.StdEncoding.EncodeToString(raw)
+	}
+
+	v1B64 := readB64(pluginZip(t, dir, "1.0.0", `"codex"`))
+	v2B64 := readB64(pluginZip(t, dir, "2.0.0", `"codex", "git"`))
+
+	// 1. plugins.inspect returns preview + permissions_hash without installing
+	inspRaw, err := n.remote(t.Context(), "plugins", "inspect", map[string]any{
+		"archive_base64": v1B64,
+		"source":         "git.corp.local/team/echo",
+	})
+	if err != nil {
+		t.Fatalf("plugins.inspect: %v", err)
+	}
+	insp := inspRaw.(map[string]any)
+	v1Hash, _ := insp["permissions_hash"].(string)
+	if insp["name"] != "echo" || insp["version"] != "1.0.0" || insp["needs_approval"] != true || v1Hash == "" {
+		t.Fatalf("unexpected inspect: %#v", insp)
+	}
+
+	// Verify nothing was installed by inspect
+	list0Raw, err := n.remote(t.Context(), "plugins", "list")
+	if err != nil {
+		t.Fatalf("plugins.list(0): %v", err)
+	}
+	if len(list0Raw.([]any)) != 0 {
+		t.Fatalf("inspect unexpectedly installed plugin: %#v", list0Raw)
+	}
+
+	// 2. plugins.install rejects missing or mismatched approved_permissions_hash on first install
+	if _, err := n.remote(t.Context(), "plugins", "install", map[string]any{
+		"archive_base64": v1B64,
+		"source":         "git.corp.local/team/echo",
+	}); err == nil || !strings.Contains(err.Error(), "approval") {
+		t.Fatalf("expected approval rejection without hash, got %v", err)
+	}
+	if _, err := n.remote(t.Context(), "plugins", "install", map[string]any{
+		"archive_base64":            v1B64,
+		"source":                    "git.corp.local/team/echo",
+		"approved_permissions_hash": "deadbeef",
+	}); err == nil || !strings.Contains(err.Error(), "approval") {
+		t.Fatalf("expected approval rejection with wrong hash, got %v", err)
+	}
+
+	// 3. plugins.install with matching approved_permissions_hash + options succeeds and applies
+	inst1Raw, err := n.remote(t.Context(), "plugins", "install", map[string]any{
+		"archive_base64":            v1B64,
+		"source":                    "git.corp.local/team/echo",
+		"approved_permissions_hash": v1Hash,
+		"options":                   map[string]any{"model": "gpt-5"},
+	})
+	if err != nil {
+		t.Fatalf("plugins.install v1: %v", err)
+	}
+	inst1 := inst1Raw.(map[string]any)
+	if inst1["version"] != "1.0.0" || inst1["pending"] != false {
+		t.Fatalf("unexpected install v1 result: %#v", inst1)
+	}
+	cfgAfterInstall, _, err := n.load(t.Context())
+	if err != nil {
+		t.Fatalf("load config after remote install: %v", err)
+	}
+	if cfgAfterInstall.Plugins["echo"]["model"] != "gpt-5" {
+		t.Fatalf("remote install did not persist options: %#v", cfgAfterInstall.Plugins)
+	}
+
+	// 4. Widening upgrade without hash stores Pending and keeps v1 running
+	inst2Raw, err := n.remote(t.Context(), "plugins", "install", map[string]any{
+		"archive_base64": v2B64,
+		"source":         "git.corp.local/team/echo",
+	})
+	if err != nil {
+		t.Fatalf("plugins.install v2 pending: %v", err)
+	}
+	inst2 := inst2Raw.(map[string]any)
+	v2Hash, _ := inst2["permissions_hash"].(string)
+	if inst2["pending"] != true || inst2["pending_version"] != "2.0.0" || v2Hash == "" || v2Hash == v1Hash {
+		t.Fatalf("unexpected pending install v2: %#v", inst2)
+	}
+
+	// 5. plugins.list reflects running v1.0.0 + pending v2.0.0
+	list1Raw, err := n.remote(t.Context(), "plugins", "list")
+	if err != nil {
+		t.Fatalf("plugins.list(1): %v", err)
+	}
+	items := list1Raw.([]any)
+	if len(items) != 1 {
+		t.Fatalf("expected 1 plugin, got %#v", items)
+	}
+	item := items[0].(map[string]any)
+	if item["version"] != "1.0.0" || item["pending"] == nil {
+		t.Fatalf("unexpected list item: %#v", item)
+	}
+
+	// 6. plugins.approve rejects wrong hash and succeeds with exact pending hash
+	if _, err := n.remote(t.Context(), "plugins", "approve", "echo", v1Hash); err == nil || !strings.Contains(err.Error(), "mismatch") {
+		t.Fatalf("expected hash mismatch error on approve, got %v", err)
+	}
+	appRaw, err := n.remote(t.Context(), "plugins", "approve", "echo", v2Hash)
+	if err != nil {
+		t.Fatalf("plugins.approve v2: %v", err)
+	}
+	if appRaw.(map[string]any)["version"] != "2.0.0" {
+		t.Fatalf("unexpected approve result: %#v", appRaw)
+	}
+
+	// 7. plugins.remove uninstalls and applies
+	remRaw, err := n.remote(t.Context(), "plugins", "remove", "echo")
+	if err != nil {
+		t.Fatalf("plugins.remove: %v", err)
+	}
+	if remRaw.(map[string]any)["removed"] != true {
+		t.Fatalf("unexpected remove result: %#v", remRaw)
+	}
+	list2Raw, err := n.remote(t.Context(), "plugins", "list")
+	if err != nil || len(list2Raw.([]any)) != 0 {
+		t.Fatalf("expected empty list after remove: %#v %v", list2Raw, err)
+	}
+}
+
+func TestPluginsRemoteInstallFromPrivateGitLabRegistry(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	dir := t.TempDir()
+	zipPath := pluginZip(t, dir, "1.0.0", `"codex"`)
+	zipBytes, err := os.ReadFile(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(zipBytes)
+	zipSum := hex.EncodeToString(sum[:])
+
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("PRIVATE-TOKEN") != "glpat-remote-test" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/api/v4/projects/team/echo":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.MarshalWrite(w, map[string]any{
+				"id":                  77,
+				"path_with_namespace": "team/echo",
+			})
+		case "/api/v4/projects/77/releases":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.MarshalWrite(w, []map[string]any{{
+				"tag_name": "v1.0.0",
+				"assets": map[string]any{
+					"links": []map[string]any{
+						{
+							"name": "plugin.zip",
+							"url":  srvURL + "/api/v4/projects/77/packages/generic/echo/1.0.0/plugin.zip",
+						},
+						{
+							"name": "SHA256SUMS.txt",
+							"url":  srvURL + "/api/v4/projects/77/packages/generic/echo/1.0.0/SHA256SUMS.txt",
+						},
+					},
+				},
+			}})
+		case "/api/v4/projects/77/packages/generic/echo/1.0.0/plugin.zip":
+			w.Header().Set("Content-Type", "application/zip")
+			w.Header().Set("X-Checksum-SHA256", zipSum)
+			_, _ = w.Write(zipBytes)
+		case "/api/v4/projects/77/packages/generic/echo/1.0.0/SHA256SUMS.txt":
+			_, _ = fmt.Fprintf(w, "%s  plugin.zip\n", zipSum)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	t.Setenv("CORP_GL_TOKEN", "glpat-remote-test")
+	initialCfg := fmt.Sprintf("version = \"6\"\n\n[[plugin_registries]]\nname = \"corp\"\ntype = \"gitlab\"\nurl = %q\ntoken_env = \"CORP_GL_TOKEN\"\n", srvURL)
+	n := startTestNode(t, initialCfg)
+
+	inspRaw, err := n.remote(t.Context(), "plugins", "inspect", map[string]any{
+		"registry": "corp",
+		"repo":     "team/echo",
+	})
+	if err != nil {
+		t.Fatalf("plugins.inspect gitlab: %v", err)
+	}
+	insp := inspRaw.(map[string]any)
+	permHash, _ := insp["permissions_hash"].(string)
+	if insp["name"] != "echo" || permHash == "" {
+		t.Fatalf("unexpected gitlab inspect: %#v", insp)
+	}
+
+	instRaw, err := n.remote(t.Context(), "plugins", "install", map[string]any{
+		"registry":                  "corp",
+		"repo":                      "team/echo",
+		"approved_permissions_hash": permHash,
+	})
+	if err != nil {
+		t.Fatalf("plugins.install gitlab: %v", err)
+	}
+	inst := instRaw.(map[string]any)
+	if inst["name"] != "echo" || inst["version"] != "1.0.0" || !strings.HasSuffix(inst["source"].(string), "/team/echo") {
+		t.Fatalf("unexpected gitlab install: %#v", inst)
+	}
+}
+
+func TestResolveVersion(t *testing.T) {
+	orig := version
+	t.Cleanup(func() { version = orig })
+
+	version = "0.6.0-rc.1"
+	if got := resolveVersion(); got != "0.6.0-rc.1" {
+		t.Fatalf("resolveVersion() with ldflags = %q, want 0.6.0-rc.1", got)
+	}
+	version = "dev"
+	if got := resolveVersion(); got == "" {
+		t.Fatal("resolveVersion() returned empty string")
 	}
 }

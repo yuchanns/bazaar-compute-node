@@ -53,6 +53,22 @@ type Page struct {
 	HasMore       bool           `json:"has_more"`
 }
 
+// SyncCursor identifies the last conversation returned by Sync so callers can
+// resume incrementally from that watermark.
+type SyncCursor struct {
+	AfterMs       int64  `json:"after_ms"`
+	AfterThreadID string `json:"after_thread_id"`
+}
+
+// SyncPage is one incremental batch of conversations ordered ascending by
+// (last_activity_at_ms, thread_id) across all review states.
+type SyncPage struct {
+	Conversations []Conversation   `json:"conversations"`
+	Totals        map[string]int64 `json:"totals"`
+	NextCursor    *SyncCursor      `json:"next_cursor"`
+	HasMore       bool             `json:"has_more"`
+}
+
 // Member is a participant who has spoken in a conversation, newest first.
 type Member struct {
 	Sender     *Sender `json:"sender"`

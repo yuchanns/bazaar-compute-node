@@ -52,6 +52,34 @@ func Ops(workspacesDir string, tables db.Tables) []db.Op {
 			},
 		},
 		{
+			Name: "conversation.sync",
+			Run: func(ctx context.Context, q db.Querier, d db.Dialect, args []any) ([]any, error) {
+				agentID, err := reqString(args, 0, "agent_id")
+				if err != nil {
+					return nil, err
+				}
+				afterMs, err := optInt(args, 1, 0, "after_ms")
+				if err != nil {
+					return nil, err
+				}
+				afterThreadID := ""
+				if s, err := optString(args, 2, "after_thread_id"); err != nil {
+					return nil, err
+				} else if s != nil {
+					afterThreadID = *s
+				}
+				limit, err := optInt(args, 3, 200, "limit")
+				if err != nil {
+					return nil, err
+				}
+				synced, err := NewStore(ctx, q, d, tables, agentID).Sync(afterMs, afterThreadID, limit)
+				if err != nil {
+					return nil, err
+				}
+				return marshalResult(synced)
+			},
+		},
+		{
 			Name: "conversation.detail",
 			Run: func(ctx context.Context, q db.Querier, d db.Dialect, args []any) ([]any, error) {
 				agentID, err := reqString(args, 0, "agent_id")

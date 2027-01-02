@@ -1,0 +1,256 @@
+package plugins
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"strings"
+)
+
+// RegistryConfig describes one configured plugin registry in config.toml's [[plugin_registries]].
+type RegistryConfig struct {
+	Name     string `json:"name"`
+	Type     string `json:"type"` // "github" or "gitlab"
+	URL      string `json:"url"`
+	Token    string `json:"-"`
+	TokenEnv string `json:"token_env,omitempty"`
+	CACert   string `json:"ca_cert,omitempty"`
+}
+
+// EffectiveToken resolves the registry's token from Token or TokenEnv.
+func (r RegistryConfig) EffectiveToken() string {
+	if r.Token != "" {
+		return r.Token
+	}
+	if r.TokenEnv != "" {
+		return os.Getenv(r.TokenEnv)
+	}
+	return ""
+}
+
+// GitLabClient builds a GitLab client from r.
+func (r RegistryConfig) GitLabClient() GitLab {
+	return GitLab{
+		Name:    r.Name,
+		BaseURL: r.URL,
+		Token:   r.EffectiveToken(),
+		CACert:  r.CACert,
+	}
+}
+
+// ParseRegistries parses the raw config.Config.Section("plugin_registries") slice.
+func ParseRegistries(raw any) ([]RegistryConfig, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	var items []map[string]any
+	switch v := raw.(type) {
+	case []map[string]any:
+		items = v
+	case []any:
+		items = make([]map[string]any, 0, len(v))
+		for i, elem := range v {
+			m, ok := elem.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("plugin_registries[%d] must be a table", i)
+			}
+			items = append(items, m)
+		}
+	default:
+		return nil, errors.New("plugin_registries must be an array of tables")
+	}
+	out := make([]RegistryConfig, 0, len(items))
+	seen := make(map[string]bool, len(items))
+	for i, m := range items {
+		rc := RegistryConfig{
+			Name:     strings.TrimSpace(strField(m, "name")),
+			Type:     strings.ToLower(strings.TrimSpace(strField(m, "type"))),
+			URL:      strings.TrimSpace(strField(m, "url")),
+			Token:    strField(m, "token"),
+			TokenEnv: strings.TrimSpace(strField(m, "token_env")),
+			CACert:   strings.TrimSpace(strField(m, "ca_cert")),
+		}
+		if rc.Name == "" {
+			return nil, fmt.Errorf("plugin_registries[%d]: name is required", i)
+		}
+		if seen[rc.Name] {
+			return nil, fmt.Errorf("plugin_registries: duplicate registry name %q", rc.Name)
+		}
+		seen[rc.Name] = true
+		if rc.Type == "" {
+			rc.Type = "gitlab"
+		}
+		switch rc.Type {
+		case "github", "gitlab":
+		default:
+			return nil, fmt.Errorf("plugin_registries[%q]: unsupported type %q (expected github or gitlab)", rc.Name, rc.Type)
+		}
+		if rc.Type == "gitlab" && rc.URL == "" {
+			return nil, fmt.Errorf("plugin_registries[%q]: url is required for gitlab", rc.Name)
+		}
+		out = append(out, rc)
+	}
+	return out, nil
+}
+
+func strField(m map[string]any, key string) string {
+	s, _ := m[key].(string)
+	return s
+}
+
+// Target identifies a resolved plugin repository target on GitHub or a configured GitLab registry.
+type Target struct {
+	Registry *RegistryConfig // nil means default public GitHub
+	Repo     string
+}
+
+// ResolveTarget parses raw (URL, "registry:path", or "owner/repo") using optional
+// registryName and configured registries.
+func ResolveTarget(raw, registryName string, registries []RegistryConfig) (Target, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return Target{}, errors.New("empty plugin target")
+	}
+
+	// Explicit registry flag (e.g. --registry mingyuan group/sub/plugin).
+	if registryName != "" {
+		if strings.EqualFold(registryName, "github") {
+			repo, ok := ParseRepository(s)
+			if !ok {
+				return Target{}, fmt.Errorf("%q is not a valid GitHub owner/repo", raw)
+			}
+			return Target{Repo: repo}, nil
+		}
+		rc, ok := findRegistry(registries, registryName)
+		if !ok {
+			return Target{}, fmt.Errorf("unknown plugin registry %q", registryName)
+		}
+		if rc.Type == "github" {
+			repo, ok := ParseRepository(s)
+			if !ok {
+				return Target{}, fmt.Errorf("%q is not a valid GitHub owner/repo", raw)
+			}
+			return Target{Registry: &rc, Repo: repo}, nil
+		}
+		repoPath := stripGitLabPrefix(s, rc)
+		if repoPath == "" || !strings.Contains(repoPath, "/") {
+			return Target{}, fmt.Errorf("%q is not a valid GitLab project path", raw)
+		}
+		return Target{Registry: &rc, Repo: repoPath}, nil
+	}
+
+	// Check "registry:path" shorthand (ignoring http:// and https://).
+	if !strings.Contains(s, "://") {
+		if regName, rest, ok := strings.Cut(s, ":"); ok && regName != "" && rest != "" && !strings.Contains(regName, "/") {
+			if rc, found := findRegistry(registries, regName); found {
+				return ResolveTarget(rest, rc.Name, registries)
+			}
+		}
+	}
+
+	// Match configured GitLab registries by URL or host[/subpath] prefix.
+	for i := range registries {
+		rc := registries[i]
+		if rc.Type != "gitlab" {
+			continue
+		}
+		if repoPath, matched := matchGitLabTarget(s, rc); matched {
+			return Target{Registry: &rc, Repo: repoPath}, nil
+		}
+	}
+
+	// Fallback to GitHub owner/repo or github.com URL.
+	if repo, ok := ParseRepository(s); ok {
+		return Target{Repo: repo}, nil
+	}
+	return Target{}, fmt.Errorf("%q is neither a GitHub owner/repo, a configured GitLab repository, nor a plugin.zip", raw)
+}
+
+// ResolveStoredSource resolves a receipt's Source string (e.g. "github.com/owner/repo"
+// or "git.myscrm.cn/group/plugin") back into a Target for updates.
+func ResolveStoredSource(source string, registries []RegistryConfig) (Target, bool) {
+	if repo, ok := strings.CutPrefix(source, "github.com/"); ok && repo != "" {
+		return Target{Repo: repo}, true
+	}
+	for i := range registries {
+		rc := registries[i]
+		if rc.Type != "gitlab" {
+			continue
+		}
+		if repoPath, matched := matchGitLabTarget(source, rc); matched {
+			return Target{Registry: &rc, Repo: repoPath}, true
+		}
+	}
+	return Target{}, false
+}
+
+func findRegistry(registries []RegistryConfig, name string) (RegistryConfig, bool) {
+	for _, rc := range registries {
+		if rc.Name == name {
+			return rc, true
+		}
+	}
+	return RegistryConfig{}, false
+}
+
+func matchGitLabTarget(raw string, rc RegistryConfig) (string, bool) {
+	prefix, err := rc.GitLabClient().sourcePrefix()
+	if err != nil || prefix == "" {
+		return "", false
+	}
+	s := strings.TrimSuffix(strings.Trim(strings.TrimSpace(raw), "/"), ".git")
+	if strings.Contains(s, "://") {
+		u, err := url.Parse(s)
+		if err != nil || u.Host == "" {
+			return "", false
+		}
+		s = strings.ToLower(u.Host) + strings.TrimRight(u.Path, "/")
+	}
+	lowerS := strings.ToLower(s)
+	lowerPrefix := strings.ToLower(prefix) + "/"
+	if !strings.HasPrefix(lowerS, lowerPrefix) {
+		return "", false
+	}
+	rest := strings.Trim(s[len(lowerPrefix):], "/")
+	if rest == "" || !strings.Contains(rest, "/") {
+		return "", false
+	}
+	return rest, true
+}
+
+func stripGitLabPrefix(raw string, rc RegistryConfig) string {
+	if repo, ok := matchGitLabTarget(raw, rc); ok {
+		return repo
+	}
+	return strings.Trim(strings.TrimSuffix(strings.TrimSpace(raw), ".git"), "/")
+}
+
+// FetchTarget resolves and downloads a Target into store, returning (pkg, canonicalSource, version, err).
+func FetchTarget(ctx context.Context, target Target, version string, pre bool, store Store, gh GitHub) (*Package, string, error) {
+	if target.Registry != nil && target.Registry.Type == "gitlab" {
+		gl := target.Registry.GitLabClient()
+		rel, err := gl.Resolve(ctx, target.Repo, version, pre)
+		if err != nil {
+			return nil, "", err
+		}
+		pkg, err := gl.Download(ctx, rel, store)
+		if err != nil {
+			return nil, "", err
+		}
+		return pkg, rel.Source, nil
+	}
+	if target.Registry != nil && target.Registry.Type == "github" && target.Registry.URL != "" {
+		gh.API = target.Registry.URL
+	}
+	rel, err := gh.Resolve(ctx, target.Repo, version, pre)
+	if err != nil {
+		return nil, "", err
+	}
+	pkg, err := gh.Download(ctx, rel, store)
+	if err != nil {
+		return nil, "", err
+	}
+	return pkg, "github.com/" + target.Repo, nil
+}

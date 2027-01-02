@@ -966,6 +966,16 @@ local remotes = {
 				return hydrate_page(agent_id, raw)
 			end,
 		},
+		sync = {
+			params = { "agent_id", "after_ms", "after_thread_id", "limit", "metadata" },
+			required = 1,
+			raw_json = true,
+			fn = function(agent_id, after_ms, after_thread_id, limit, metadata)
+				require_db()
+				local raw = bcn.db.conversation.sync(validate_metadata(metadata), agent_id, after_ms, after_thread_id, limit)
+				return hydrate_page(agent_id, raw)
+			end,
+		},
 		conversation = {
 			params = { "agent_id", "thread_id", "metadata" },
 			required = 2,

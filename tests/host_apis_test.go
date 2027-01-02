@@ -582,10 +582,29 @@ kind = "codex"
 		}
 		return detail["conversation"].(map[string]any)["conversation_key"]
 	}
+	getKeyFromSync := func(agentID, threadID string) any {
+		t.Helper()
+		raw, err := remote(socket, "conversation", "sync", agentID, int64(0), "", int64(20))
+		if err != nil {
+			t.Fatalf("sync(%s): %v", agentID, err)
+		}
+		page := raw.(map[string]any)
+		for _, item := range page["conversations"].([]any) {
+			c := item.(map[string]any)
+			if c["thread_id"] == threadID {
+				return c["conversation_key"]
+			}
+		}
+		t.Fatalf("thread %s not found in sync for %s: %#v", threadID, agentID, page)
+		return nil
+	}
 
 	wantRun, _ := json.Marshal([]string{"ep-1", "g-100"})
 	if got := getKeyFromPage("agent-running", runGroupTh); got != string(wantRun) {
 		t.Fatalf("running page group key = %#v, want %s", got, wantRun)
+	}
+	if got := getKeyFromSync("agent-running", runGroupTh); got != string(wantRun) {
+		t.Fatalf("running sync group key = %#v, want %s", got, wantRun)
 	}
 	if got := getKeyFromDetail("agent-running", runGroupTh); got != string(wantRun) {
 		t.Fatalf("running detail group key = %#v, want %s", got, wantRun)
