@@ -580,10 +580,18 @@ func (s *Store) IngestAuditBatch(
 			}
 		}
 		if droppedCount > 0 {
-			if _, err := s.execTx(ctx, tx, `
+			insertGap := `
 				INSERT INTO audit_gaps (computer_id, run_id, seq_start, seq_end, dropped_count, recorded_at_ms)
 				VALUES (?, ?, ?, ?, ?, ?)
-			`, computerID, runID, seqStart, seqEnd, droppedCount, now); err != nil {
+				ON CONFLICT (computer_id, run_id, seq_start, seq_end) DO NOTHING
+			`
+			if s.dialect == DialectMySQL {
+				insertGap = `
+					INSERT IGNORE INTO audit_gaps (computer_id, run_id, seq_start, seq_end, dropped_count, recorded_at_ms)
+					VALUES (?, ?, ?, ?, ?, ?)
+				`
+			}
+			if _, err := s.execTx(ctx, tx, insertGap, computerID, runID, seqStart, seqEnd, droppedCount, now); err != nil {
 				return err
 			}
 		}

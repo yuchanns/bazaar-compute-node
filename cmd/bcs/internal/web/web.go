@@ -990,9 +990,13 @@ func (h *Handler) handleSettingsAccountDelete(w http.ResponseWriter, r *http.Req
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	if err := h.store.DeleteAccount(r.Context(), r.PathValue("id")); err != nil {
+	ownedComputers, err := h.store.DeleteAccount(r.Context(), r.PathValue("id"))
+	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
+	}
+	for _, cid := range ownedComputers {
+		h.hub.RemoveComputer(cid)
 	}
 	http.Redirect(w, r, "/settings/accounts", http.StatusSeeOther)
 }

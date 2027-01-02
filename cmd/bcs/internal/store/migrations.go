@@ -131,6 +131,7 @@ var migrations = []migration{
 					seq_end BIGINT NOT NULL,
 					dropped_count BIGINT NOT NULL,
 					recorded_at_ms BIGINT NOT NULL,
+					UNIQUE (computer_id, run_id, seq_start, seq_end),
 					FOREIGN KEY (computer_id) REFERENCES computers(id) ON DELETE CASCADE
 				)`,
 				idxPrefix + ` idx_audit_gaps_comp ON audit_gaps(computer_id, recorded_at_ms)`,

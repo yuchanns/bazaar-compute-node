@@ -43,6 +43,7 @@ type Hub struct {
 	closed   bool
 	sessions map[string]*wsSession // computerID -> active session
 	bridges  map[string]string     // computerID -> SpaceNet actor address ":xxxxxxxx"
+	stateMu  map[string]*sync.Mutex
 }
 
 // NewHub builds a Hub backed by an embedded SpaceNet v0.1.0-alpha.4 node with contrib/http.
@@ -56,6 +57,7 @@ func NewHub(st *store.Store, logger *slog.Logger) (*Hub, error) {
 		logger:   logger,
 		sessions: make(map[string]*wsSession),
 		bridges:  make(map[string]string),
+		stateMu:  make(map[string]*sync.Mutex),
 	}
 
 	edgeContrib := contrib.New("bcs_edge",
@@ -291,12 +293,26 @@ func (h *Hub) TriggerSync(computerID string) {
 	}
 }
 
+func (h *Hub) computerStateLock(computerID string) *sync.Mutex {
+	h.mu.Lock()
+	m := h.stateMu[computerID]
+	if m == nil {
+		m = &sync.Mutex{}
+		h.stateMu[computerID] = m
+	}
+	h.mu.Unlock()
+	return m
+}
+
 // detachSession atomically removes sess if it is still the active session for its computer
-// and runs the generation-fenced offline DB/bridge/SSE transition exactly once.
+// and runs the generation-fenced offline DB/bridge/SSE transition exactly once under the
+// per-computer state lock so a stale disconnect can never overwrite a newer online reconnect.
 func (h *Hub) detachSession(sess *wsSession) {
 	if sess == nil {
 		return
 	}
+	compLock := h.computerStateLock(sess.computerID)
+	compLock.Lock()
 	h.mu.Lock()
 	stillCurrent := h.sessions[sess.computerID] == sess
 	if stillCurrent {
@@ -305,9 +321,12 @@ func (h *Hub) detachSession(sess *wsSession) {
 	closed := h.closed
 	h.mu.Unlock()
 	if !stillCurrent {
+		compLock.Unlock()
 		return
 	}
 	_ = h.store.SetComputerConnectionState(context.Background(), sess.computerID, "offline", "")
+	compLock.Unlock()
+
 	if !closed && h.node != nil && sess.bridgeAddr != "" {
 		_ = h.node.Send(sess.bridgeAddr, "disconnect", int64(sess.serverGen))
 	}
@@ -340,6 +359,7 @@ func (h *Hub) RemoveComputer(computerID string) {
 	h.KickComputer(computerID, 4001, "computer deleted")
 	h.mu.Lock()
 	delete(h.bridges, computerID)
+	delete(h.stateMu, computerID)
 	closed := h.closed
 	h.mu.Unlock()
 	if !closed && h.node != nil {

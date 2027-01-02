@@ -207,7 +207,7 @@ func TestStoreComputerTokenAuthRotationRBACAndAuditBatch(t *testing.T) {
 	if err != nil || n != 2 {
 		t.Fatalf("IngestAuditBatch #1 = (%d, %v), want (2, nil)", n, err)
 	}
-	n2, err := st.IngestAuditBatch(ctx, comp.ID, "run-1", 1, 2, 0, []AuditRecordInput{
+	n2, err := st.IngestAuditBatch(ctx, comp.ID, "run-1", 1, 2, 3, []AuditRecordInput{
 		{Seq: 1, EventName: "node.started", OccurredAtMs: 100, PayloadJSON: `{"ok":1}`},
 		{Seq: 2, EventName: "turn.completed", AgentID: "bot-1", ThreadID: "t1", OccurredAtMs: 200, PayloadJSON: `{"ok":2}`},
 	})
@@ -216,7 +216,7 @@ func TestStoreComputerTokenAuthRotationRBACAndAuditBatch(t *testing.T) {
 	}
 	gaps, err := st.ListRecentAuditGaps(ctx, comp.ID, 10)
 	if err != nil || len(gaps) != 1 || gaps[0].DroppedCount != 3 {
-		t.Fatalf("ListRecentAuditGaps = %+v, %v", gaps, err)
+		t.Fatalf("ListRecentAuditGaps after replay = %+v, %v (want exactly 1 deduplicated gap)", gaps, err)
 	}
 	deleted, err := st.SweepAuditBatch(ctx, time.Now().UnixMilli()+60_000, 1)
 	if err != nil || deleted != 1 {

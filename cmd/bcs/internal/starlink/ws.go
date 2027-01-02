@@ -345,8 +345,10 @@ func (s *wsSession) runWriter() {
 func (s *wsSession) closeWithCode(code websocket.StatusCode, reason string) {
 	s.closeOnce.Do(func() {
 		s.failAllStreams(ErrOffline)
-		s.cancel()
+		// Transmit the RFC 6455 close frame BEFORE canceling s.ctx so the reader
+		// goroutine cannot exit and drop the TCP socket before the status code is written.
 		_ = s.conn.Close(code, reason)
+		s.cancel()
 	})
 }
 
@@ -552,10 +554,13 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Atomically install this session, kicking any superseded older connection for this computer.
+	// Serialize install + DB online state per computer so stale teardown can never overwrite online.
+	compLock := h.computerStateLock(comp.ID)
+	compLock.Lock()
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
+		compLock.Unlock()
 		sessCancel()
 		_ = conn.Close(websocket.StatusGoingAway, "server shutting down")
 		return
@@ -563,23 +568,29 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
 	prev := h.sessions[comp.ID]
 	h.sessions[comp.ID] = sess
 	h.mu.Unlock()
-	if prev != nil {
-		prev.closeWithCode(websocket.StatusGoingAway, "superseded by newer connection")
-	}
 
 	// Synchronously transition the computer's node_bridge actor to online BEFORE
 	// flushing HELLO_ACK onto the socket so callers reacting to HELLO_ACK never race.
 	if _, err := h.node.Call(sessCtx, bridgeAddr, "connect", int64(serverGen), helloMeta.Version); err != nil {
 		h.mu.Lock()
 		if h.sessions[comp.ID] == sess {
-			delete(h.sessions, comp.ID)
+			if prev != nil {
+				h.sessions[comp.ID] = prev
+			} else {
+				delete(h.sessions, comp.ID)
+			}
 		}
 		h.mu.Unlock()
+		compLock.Unlock()
 		sessCancel()
 		_ = conn.Close(websocket.StatusInternalError, "bridge connect failed")
 		return
 	}
 	_ = h.store.SetComputerConnectionState(context.Background(), comp.ID, "online", helloMeta.Version)
+	compLock.Unlock()
+	if prev != nil {
+		prev.closeWithCode(websocket.StatusGoingAway, "superseded by newer connection")
+	}
 
 	// Start single writer goroutine now that HELLO_ACK is queued first and bridge is ready.
 	go sess.runWriter()
@@ -612,10 +623,8 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	sess.failAllStreams(ErrOffline)
-	sessCancel()
+	sess.closeWithCode(websocket.StatusNormalClosure, "closed")
 	<-sess.writerDone
-	_ = conn.Close(websocket.StatusNormalClosure, "closed")
 
 	// Generation-fenced teardown: mark offline if this session is still active.
 	h.detachSession(sess)

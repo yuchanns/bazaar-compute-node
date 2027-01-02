@@ -207,8 +207,11 @@ func (s *Store) UpdateAppearance(ctx context.Context, accountID, language, theme
 	})
 }
 
-func (s *Store) DeleteAccount(ctx context.Context, accountID string) error {
-	return s.withTx(ctx, func(tx *sql.Tx) error {
+// DeleteAccount deletes a non-admin account and returns the IDs of any owned computers
+// removed by cascading foreign keys so callers can tear down their live sessions/actors.
+func (s *Store) DeleteAccount(ctx context.Context, accountID string) ([]string, error) {
+	var ownedComputers []string
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
 		var name, authType string
 		err := tx.QueryRowContext(ctx, s.dialect.Rebind(`SELECT name, auth_type FROM accounts WHERE id = ?`), accountID).Scan(&name, &authType)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -220,9 +223,28 @@ func (s *Store) DeleteAccount(ctx context.Context, accountID string) error {
 		if name == AdminAccountName && authType == AuthTypeLocal {
 			return errors.New("cannot delete built-in admin account")
 		}
+		rows, err := tx.QueryContext(ctx, s.dialect.Rebind(`SELECT id FROM computers WHERE owner_id = ?`), accountID)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var cid string
+			if err := rows.Scan(&cid); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			ownedComputers = append(ownedComputers, cid)
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
 		_, err = s.execTx(ctx, tx, `DELETE FROM accounts WHERE id = ?`, accountID)
 		return err
 	})
+	if err != nil {
+		return nil, err
+	}
+	return ownedComputers, nil
 }
 
 func (s *Store) ListRoles(ctx context.Context) ([]Role, error) {

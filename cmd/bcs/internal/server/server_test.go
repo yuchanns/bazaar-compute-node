@@ -459,4 +459,50 @@ func TestEndToEndServerUIAuthRBACShareSSEAndWorkspaceDownload(t *testing.T) {
 	if swept != 7 {
 		t.Fatalf("sweepExpiredAudit drained %d rows, want 7", swept)
 	}
+
+	// 13. Deleting an account that owns an online computer tears down its live WS session (4001) and OnlineCount.
+	ownedComp, ownedTok, err := srv.Store.EnrolComputer(ctx, "viewer-owned-node", viewerAcc.ID)
+	if err != nil {
+		t.Fatalf("EnrolComputer viewer-owned: %v", err)
+	}
+	ownedWS, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader:   http.Header{"Authorization": {"Bearer " + ownedTok}},
+		Subprotocols: []string{starlink.Subprotocol},
+	})
+	if err != nil {
+		t.Fatalf("dial ownedWS: %v", err)
+	}
+	defer ownedWS.CloseNow()
+	_ = ownedWS.Write(ctx, websocket.MessageBinary, starlink.EncodeFrame(&starlink.Frame{
+		Version: starlink.ProtocolVersion, Kind: starlink.KindHello, Gen: 1,
+	}))
+	_, _, _ = ownedWS.Read(ctx) // HELLO_ACK
+	if !srv.Hub.IsOnline(ownedComp.ID) {
+		t.Fatal("expected viewer-owned computer online")
+	}
+	ownedClosed := make(chan error, 1)
+	go func() {
+		for {
+			if _, _, err := ownedWS.Read(context.Background()); err != nil {
+				ownedClosed <- err
+				return
+			}
+		}
+	}()
+	resp = postForm(t, adminClient, ts.URL, "/settings/accounts/"+viewerAcc.ID+"/delete", url.Values{})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("delete viewer account failed: %d", resp.StatusCode)
+	}
+	select {
+	case err := <-ownedClosed:
+		if websocket.CloseStatus(err) != 4001 {
+			t.Fatalf("owned computer expected WS 4001 on owner delete, got %d (%v)", websocket.CloseStatus(err), err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("owned computer session was not torn down when owner account was deleted")
+	}
+	if srv.Hub.IsOnline(ownedComp.ID) {
+		t.Fatal("deleted owner's computer still marked online")
+	}
 }
