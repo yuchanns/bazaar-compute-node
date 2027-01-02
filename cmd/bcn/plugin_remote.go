@@ -403,22 +403,12 @@ func (n *node) makePluginsRemote(nodeRef **bcn.Node) bcn.Remote {
 				return nil, &bcn.RemoteError{Type: "TypeError", Message: "plugins.approve requires non-empty name and approved_permissions_hash"}
 			}
 			store := n.plugins()
-			current, err := store.Get(name)
+			receipt, err := store.ApproveWithHash(name, wantHash)
 			if err != nil {
-				return nil, err
-			}
-			if current.Pending == nil {
-				return nil, &bcn.RemoteError{Type: "ValueError", Message: fmt.Sprintf("%s has no upgrade waiting for approval", name)}
-			}
-			actualHash := current.Pending.Permissions.Hash()
-			if actualHash != strings.TrimSpace(wantHash) {
-				return nil, &bcn.RemoteError{
-					Type:    "PermissionError",
-					Message: fmt.Sprintf("%s pending permissions hash mismatch (got %s, current %s)", name, wantHash, actualHash),
+				var mismatch *plugins.ErrPermissionHashMismatch
+				if errors.As(err, &mismatch) {
+					return nil, &bcn.RemoteError{Type: "PermissionError", Message: mismatch.Error()}
 				}
-			}
-			receipt, err := store.Approve(name)
-			if err != nil {
 				return nil, err
 			}
 			if err := applyInstalled(ctx); err != nil {

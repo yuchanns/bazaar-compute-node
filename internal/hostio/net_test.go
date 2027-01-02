@@ -134,6 +134,13 @@ bcn.start({
 		end)
 		return ok
 	end,
+	invalid_close_then_valid_close = function(url)
+		local ws = websocket.connect(url)
+		ws:send("hi", false)
+		local ok_bad, bad_err = pcall(ws.close, ws, "not-a-code")
+		ws:close(1000, "recovered")
+		return ok_bad, type(bad_err) == "table" and bad_err.code or tostring(bad_err)
+	end,
 })
 `
 	closeCh := make(chan websocket.CloseError, 4)
@@ -257,6 +264,20 @@ bcn.start({
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for <close> close frame")
+	}
+
+	// 6. Invalid close arguments must not mark socket closed, so subsequent valid close still succeeds
+	resBadClose, err := call(addr, "invalid_close_then_valid_close", wsBase+"/tbc")
+	if err != nil || resBadClose[0] != false || resBadClose[1] != CodeInvalidArgument {
+		t.Fatalf("invalid_close_then_valid_close = %v %v", resBadClose, err)
+	}
+	select {
+	case ce := <-closeCh:
+		if ce.Code != websocket.StatusNormalClosure || ce.Reason != "recovered" {
+			t.Fatalf("recovered close = (%d, %q), want (1000, \"recovered\")", ce.Code, ce.Reason)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for recovered close frame after invalid close args")
 	}
 }
 

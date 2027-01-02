@@ -128,7 +128,8 @@ func ResolveTarget(raw, registryName string, registries []RegistryConfig) (Targe
 			return Target{}, fmt.Errorf("unknown plugin registry %q", registryName)
 		}
 		if rc.Type == "github" {
-			repo, ok := ParseRepository(s)
+			repoPath := stripGitHubRegistryPrefix(s, rc)
+			repo, ok := ParseRepository(repoPath)
 			if !ok {
 				return Target{}, fmt.Errorf("%q is not a valid GitHub owner/repo", raw)
 			}
@@ -150,14 +151,19 @@ func ResolveTarget(raw, registryName string, registries []RegistryConfig) (Targe
 		}
 	}
 
-	// Match configured GitLab registries by URL or host[/subpath] prefix.
+	// Match configured registries by URL or host[/subpath] prefix.
 	for i := range registries {
 		rc := registries[i]
-		if rc.Type != "gitlab" {
+		if rc.Type == "gitlab" {
+			if repoPath, matched := matchGitLabTarget(s, rc); matched {
+				return Target{Registry: &rc, Repo: repoPath}, nil
+			}
 			continue
 		}
-		if repoPath, matched := matchGitLabTarget(s, rc); matched {
-			return Target{Registry: &rc, Repo: repoPath}, nil
+		if rc.Type == "github" && rc.URL != "" {
+			if repoPath, matched := matchGitHubRegistryTarget(s, rc); matched {
+				return Target{Registry: &rc, Repo: repoPath}, nil
+			}
 		}
 	}
 
@@ -168,22 +174,71 @@ func ResolveTarget(raw, registryName string, registries []RegistryConfig) (Targe
 	return Target{}, fmt.Errorf("%q is neither a GitHub owner/repo, a configured GitLab repository, nor a plugin.zip", raw)
 }
 
-// ResolveStoredSource resolves a receipt's Source string (e.g. "github.com/owner/repo"
-// or "git.myscrm.cn/group/plugin") back into a Target for updates.
+// ResolveStoredSource resolves a receipt's Source string (e.g. "github.com/owner/repo",
+// "github.corp.local/owner/repo", or "git.myscrm.cn/group/plugin") back into a Target for updates.
 func ResolveStoredSource(source string, registries []RegistryConfig) (Target, bool) {
+	for i := range registries {
+		rc := registries[i]
+		if rc.Type == "gitlab" {
+			if repoPath, matched := matchGitLabTarget(source, rc); matched {
+				return Target{Registry: &rc, Repo: repoPath}, true
+			}
+			continue
+		}
+		if rc.Type == "github" && rc.URL != "" {
+			if repoPath, matched := matchGitHubRegistryTarget(source, rc); matched {
+				return Target{Registry: &rc, Repo: repoPath}, true
+			}
+		}
+	}
 	if repo, ok := strings.CutPrefix(source, "github.com/"); ok && repo != "" {
 		return Target{Repo: repo}, true
 	}
-	for i := range registries {
-		rc := registries[i]
-		if rc.Type != "gitlab" {
-			continue
-		}
-		if repoPath, matched := matchGitLabTarget(source, rc); matched {
-			return Target{Registry: &rc, Repo: repoPath}, true
+	return Target{}, false
+}
+
+// GitHubSourcePrefix returns the canonical host prefix for a configured GitHub registry
+// (e.g. "github.corp.local" for "https://github.corp.local/api/v3", or "github.com" by default).
+func (r RegistryConfig) GitHubSourcePrefix() string {
+	if r.URL != "" {
+		if u, err := url.Parse(strings.TrimSpace(r.URL)); err == nil && u.Host != "" {
+			return strings.ToLower(u.Host)
 		}
 	}
-	return Target{}, false
+	return "github.com"
+}
+
+func matchGitHubRegistryTarget(raw string, rc RegistryConfig) (string, bool) {
+	prefix := rc.GitHubSourcePrefix()
+	if prefix == "" || prefix == "github.com" {
+		return "", false
+	}
+	s := strings.TrimSuffix(strings.Trim(strings.TrimSpace(raw), "/"), ".git")
+	if strings.Contains(s, "://") {
+		u, err := url.Parse(s)
+		if err != nil || u.Host == "" {
+			return "", false
+		}
+		s = strings.ToLower(u.Host) + strings.TrimRight(u.Path, "/")
+	}
+	lowerS := strings.ToLower(s)
+	lowerPrefix := prefix + "/"
+	if !strings.HasPrefix(lowerS, lowerPrefix) {
+		return "", false
+	}
+	rest := strings.Trim(s[len(lowerPrefix):], "/")
+	repo, ok := ParseRepository(rest)
+	if !ok {
+		return "", false
+	}
+	return repo, true
+}
+
+func stripGitHubRegistryPrefix(raw string, rc RegistryConfig) string {
+	if repo, ok := matchGitHubRegistryTarget(raw, rc); ok {
+		return repo
+	}
+	return raw
 }
 
 func findRegistry(registries []RegistryConfig, name string) (RegistryConfig, bool) {
@@ -241,8 +296,10 @@ func FetchTarget(ctx context.Context, target Target, version string, pre bool, s
 		}
 		return pkg, rel.Source, nil
 	}
+	sourcePrefix := "github.com"
 	if target.Registry != nil && target.Registry.Type == "github" && target.Registry.URL != "" {
 		gh.API = target.Registry.URL
+		sourcePrefix = target.Registry.GitHubSourcePrefix()
 	}
 	rel, err := gh.Resolve(ctx, target.Repo, version, pre)
 	if err != nil {
@@ -252,5 +309,5 @@ func FetchTarget(ctx context.Context, target Target, version string, pre bool, s
 	if err != nil {
 		return nil, "", err
 	}
-	return pkg, "github.com/" + target.Repo, nil
+	return pkg, sourcePrefix + "/" + target.Repo, nil
 }

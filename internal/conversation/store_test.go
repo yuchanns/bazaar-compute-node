@@ -638,6 +638,10 @@ func TestConversationSyncIncrementalAndScopedDetail(t *testing.T) {
 		if d2.Conversation.ThreadID != t2 || d2.MessageCount != 1 || d2.Conversation.PendingCount != 0 || d2.Conversation.Review != "pending" {
 			t.Fatalf("unexpected detail for t2: %+v", d2)
 		}
+		// Empty thread_id must return not found instead of falling back to an unscoped row
+		if _, err := s.Detail(""); err == nil {
+			t.Fatal("expected Detail(\"\") to return not found error")
+		}
 		return nil
 	})
 
@@ -650,8 +654,31 @@ func TestConversationSyncIncrementalAndScopedDetail(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if len(p4.Conversations) != 1 || p4.Conversations[0].ThreadID != t1 || p4.Conversations[0].LastActivityAtMs != 4000 || p4.Conversations[0].PendingCount != 2 {
+		if len(p4.Conversations) != 1 || p4.Conversations[0].ThreadID != t1 || p4.Conversations[0].LastActivityAtMs != 4000 || p4.Conversations[0].PendingCount != 2 || p4.NextCursor == nil {
 			t.Fatalf("unexpected incremental delta: %+v", p4)
+		}
+		cursor = p4.NextCursor
+		return nil
+	})
+
+	// 3. Consumer-cursor advance (without new message) advances sync watermark so pending_count=0 syncs!
+	f.write(agentID, func(ms *messages.Store, _ *reminders.Store) error {
+		return ms.SaveConsumerCursor(messages.ConsumerCursor{
+			ThreadID:            t1,
+			DeliveredThroughSeq: 2,
+			UpdatedAtMs:         5000,
+		})
+	})
+	f.read(agentID, func(s *Store) error {
+		p5, err := s.Sync(cursor.AfterMs, cursor.AfterThreadID, 10)
+		if err != nil {
+			return err
+		}
+		if len(p5.Conversations) != 1 || p5.Conversations[0].ThreadID != t1 || p5.Conversations[0].PendingCount != 0 || p5.Conversations[0].LastActivityAtMs != 4000 {
+			t.Fatalf("expected cursor update delta with pending=0 and preserved last_activity=4000, got: %+v", p5)
+		}
+		if p5.NextCursor == nil || p5.NextCursor.AfterMs != 5000 {
+			t.Fatalf("expected NextCursor.AfterMs=5000 after cursor update, got: %+v", p5.NextCursor)
 		}
 		return nil
 	})

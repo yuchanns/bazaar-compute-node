@@ -36,10 +36,10 @@ function Socket:close(code, reason)
 	if self.closed then
 		return
 	end
+	io.call("websocket.close", self.id, code, reason)
 	self.closed = true
 	self.reason = self.reason or "closed"
 	io.forget(self.id)
-	io.call("websocket.close", self.id, code, reason)
 end
 
 Socket.__close = function(self)

@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json/v2"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -229,5 +230,66 @@ func TestGitLabRejectsHTTPSDowngradeAndBadChecksum(t *testing.T) {
 		ChecksumURL: tlsSrv.URL + "/api/v4/projects/1/packages/generic/p/1.0.0/SHA256SUMS.txt",
 	}, store); err == nil || !strings.Contains(err.Error(), "SHA256SUMS.txt") {
 		t.Fatalf("expected SHA256SUMS mismatch error, got %v", err)
+	}
+}
+
+func TestGitLabReleasePaginationAndCustomGitHubRegistrySource(t *testing.T) {
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v4/projects/team/paged":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.MarshalWrite(w, map[string]any{"id": 99, "path_with_namespace": "team/paged"})
+		case "/api/v4/projects/99/releases":
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Query().Get("page") == "2" {
+				_ = json.MarshalWrite(w, []map[string]any{{
+					"tag_name": "v1.4.0",
+					"assets": map[string]any{"links": []map[string]any{{
+						"name": "plugin.zip",
+						"url":  srvURL + "/api/v4/projects/99/packages/generic/p/1.4.0/plugin.zip",
+					}}},
+				}})
+				return
+			}
+			w.Header().Set("X-Next-Page", "2")
+			// Page 1 contains only prereleases so stable resolution MUST fetch page 2.
+			_ = json.MarshalWrite(w, []map[string]any{{
+				"tag_name": "v2.0.0-alpha.1",
+				"assets": map[string]any{"links": []map[string]any{{
+					"name": "plugin.zip",
+					"url":  srvURL + "/api/v4/projects/99/packages/generic/p/2.0.0-alpha.1/plugin.zip",
+				}}},
+			}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	gl := GitLab{Name: "paged", BaseURL: srvURL, Client: srv.Client()}
+	rel, err := gl.Resolve(context.Background(), "team/paged", "", false)
+	if err != nil || rel.Tag != "v1.4.0" {
+		t.Fatalf("paginated Resolve() = %+v %v, want v1.4.0", rel, err)
+	}
+
+	// Custom GitHub Enterprise registry preserves its own host prefix in stored source & round-trips.
+	regs, err := ParseRegistries([]any{
+		map[string]any{"name": "ghe", "type": "github", "url": "https://github.corp.local/api/v3"},
+	})
+	if err != nil || len(regs) != 1 {
+		t.Fatalf("ParseRegistries(ghe) = %+v %v", regs, err)
+	}
+	if got := regs[0].GitHubSourcePrefix(); got != "github.corp.local" {
+		t.Fatalf("GitHubSourcePrefix = %q, want github.corp.local", got)
+	}
+	tgt, err := ResolveTarget("https://github.corp.local/org/my-plugin.git", "", regs)
+	if err != nil || tgt.Registry == nil || tgt.Registry.Name != "ghe" || tgt.Repo != "org/my-plugin" {
+		t.Fatalf("ResolveTarget(ghe url) = %+v %v", tgt, err)
+	}
+	stored, ok := ResolveStoredSource("github.corp.local/org/my-plugin", regs)
+	if !ok || stored.Registry == nil || stored.Registry.Name != "ghe" || stored.Repo != "org/my-plugin" {
+		t.Fatalf("ResolveStoredSource(ghe) = %+v %v", stored, ok)
 	}
 }

@@ -146,10 +146,10 @@ func (g GitLab) httpClient(origin *url.URL) (*http.Client, error) {
 	return baseClient, nil
 }
 
-func (g GitLab) doJSON(ctx context.Context, client *http.Client, origin *url.URL, endpoint string, dst any) (int, error) {
+func (g GitLab) doJSON(ctx context.Context, client *http.Client, origin *url.URL, endpoint string, dst any) (int, http.Header, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	req.Header.Set("Accept", "application/json")
 	if g.Token != "" && strings.EqualFold(req.URL.Host, origin.Host) {
@@ -157,21 +157,21 @@ func (g GitLab) doJSON(ctx context.Context, client *http.Client, origin *url.URL
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return resp.StatusCode, fmt.Errorf("gitlab: %s returned %s: %s", endpoint, resp.Status, strings.TrimSpace(string(body)))
+		return resp.StatusCode, resp.Header, fmt.Errorf("gitlab: %s returned %s: %s", endpoint, resp.Status, strings.TrimSpace(string(body)))
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return resp.StatusCode, err
+		return resp.StatusCode, resp.Header, err
 	}
 	if err := json.Unmarshal(data, dst); err != nil {
-		return resp.StatusCode, fmt.Errorf("gitlab: decode response: %w", err)
+		return resp.StatusCode, resp.Header, fmt.Errorf("gitlab: decode response: %w", err)
 	}
-	return resp.StatusCode, nil
+	return resp.StatusCode, resp.Header, nil
 }
 
 // Search lists non-archived GitLab projects tagged Topic matching query when provided.
@@ -197,7 +197,7 @@ func (g GitLab) Search(ctx context.Context, query string) ([]Repository, error) 
 		q.Set("search", strings.TrimSpace(query))
 	}
 	var projects []gitlabProject
-	if _, err := g.doJSON(ctx, client, origin, api+"/projects?"+q.Encode(), &projects); err != nil {
+	if _, _, err := g.doJSON(ctx, client, origin, api+"/projects?"+q.Encode(), &projects); err != nil {
 		return nil, err
 	}
 	out := make([]Repository, 0, len(projects))
@@ -220,7 +220,7 @@ func (g GitLab) lookupProject(ctx context.Context, client *http.Client, api stri
 		return gitlabProject{}, fmt.Errorf("gitlab: invalid project path %q", repoPath)
 	}
 	var proj gitlabProject
-	status, err := g.doJSON(ctx, client, origin, api+"/projects/"+url.PathEscape(cleanPath), &proj)
+	status, _, err := g.doJSON(ctx, client, origin, api+"/projects/"+url.PathEscape(cleanPath), &proj)
 	if err == nil && proj.ID > 0 {
 		return proj, nil
 	}
@@ -230,7 +230,7 @@ func (g GitLab) lookupProject(ctx context.Context, client *http.Client, api stri
 		q.Set("search", path.Base(cleanPath))
 		q.Set("per_page", "50")
 		var list []gitlabProject
-		if _, serr := g.doJSON(ctx, client, origin, api+"/projects?"+q.Encode(), &list); serr == nil {
+		if _, _, serr := g.doJSON(ctx, client, origin, api+"/projects?"+q.Encode(), &list); serr == nil {
 			for _, item := range list {
 				if strings.EqualFold(item.PathWithNamespace, cleanPath) {
 					return item, nil
@@ -276,9 +276,21 @@ func (g GitLab) Resolve(ctx context.Context, repoPath, version string, pre bool)
 		return GitLabRelease{}, err
 	}
 	var releases []gitlabRelease
-	endpoint := fmt.Sprintf("%s/projects/%d/releases?per_page=50", api, proj.ID)
-	if _, err := g.doJSON(ctx, client, origin, endpoint, &releases); err != nil {
-		return GitLabRelease{}, err
+	const maxReleasePages = 100
+	page := "1"
+	for range maxReleasePages {
+		var pageItems []gitlabRelease
+		endpoint := fmt.Sprintf("%s/projects/%d/releases?per_page=50&page=%s", api, proj.ID, url.QueryEscape(page))
+		_, hdr, err := g.doJSON(ctx, client, origin, endpoint, &pageItems)
+		if err != nil {
+			return GitLabRelease{}, err
+		}
+		releases = append(releases, pageItems...)
+		nextPage := strings.TrimSpace(hdr.Get("X-Next-Page"))
+		if nextPage == "" || nextPage == page {
+			break
+		}
+		page = nextPage
 	}
 
 	var best *GitLabRelease

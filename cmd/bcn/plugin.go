@@ -140,6 +140,11 @@ func pluginCommand(n *node) *cobra.Command {
 					if err != nil {
 						return err
 					}
+					prefix := rc.GitHubSourcePrefix()
+					for i := range ghRepos {
+						ghRepos[i].Registry = rc.Name
+						ghRepos[i].Source = prefix + "/" + ghRepos[i].FullName
+					}
 					repos = append(repos, ghRepos...)
 				}
 			}

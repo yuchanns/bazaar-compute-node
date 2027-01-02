@@ -77,6 +77,7 @@ type dirRow struct {
 	createdAtMs      int64
 	pendingCount     int64
 	lastActivityAtMs int64
+	syncAtMs         int64
 }
 
 type threadName struct {
@@ -165,6 +166,27 @@ func scanDirRow(rows *sql.Rows) (dirRow, error) {
 	r.createdAtMs = created.Int64
 	r.pendingCount = pending.Int64
 	r.lastActivityAtMs = lastAct.Int64
+	r.syncAtMs = lastAct.Int64
+	return r, nil
+}
+
+func scanSyncDirRow(rows *sql.Rows) (dirRow, error) {
+	var r dirRow
+	var identity, display, handle sql.NullString
+	var created, pending, lastAct, syncAct sql.NullInt64
+	if err := rows.Scan(
+		&r.threadID, &r.kind, &r.channel, &r.providerThreadID, &identity,
+		&r.review, &display, &handle, &created, &pending, &lastAct, &syncAct,
+	); err != nil {
+		return r, err
+	}
+	r.channelIdentity = nullString(identity)
+	r.displayName = nullString(display)
+	r.handle = nullString(handle)
+	r.createdAtMs = created.Int64
+	r.pendingCount = pending.Int64
+	r.lastActivityAtMs = lastAct.Int64
+	r.syncAtMs = syncAct.Int64
 	return r, nil
 }
 
@@ -178,6 +200,10 @@ func (s *Store) directoryCTE(threadID string) (string, []any) {
 		"COALESCE(channel.updated_at_ms, 0)",
 		"COALESCE(thread.created_at_ms, 0)",
 		"COALESCE(channel.created_at_ms, 0)",
+	)
+	syncActivity := s.d.Greatest(
+		lastActivity,
+		"COALESCE(cc.updated_at_ms, 0)",
 	)
 	endsWhere := historyFilter
 	unreadWhere := `message.agent_id = ?
@@ -219,12 +245,14 @@ func (s *Store) directoryCTE(threadID string) (string, []any) {
 			channel.target_handle AS handle,
 			COALESCE(channel.created_at_ms, 0) AS created_at_ms,
 			COALESCE(unread.pending_count, 0) AS pending_count,
-			` + lastActivity + ` AS last_activity_at_ms
+			` + lastActivity + ` AS last_activity_at_ms,
+			` + syncActivity + ` AS sync_at_ms
 		FROM ` + s.t.Threads + ` AS thread
 		JOIN ` + s.t.ChannelSessions + ` AS channel
 			ON channel.agent_id = ? AND channel.id = thread.channel_session_id
 		LEFT JOIN ends ON ends.thread_id = thread.id
 		LEFT JOIN unread ON unread.thread_id = thread.id
+		LEFT JOIN ` + s.t.ConsumerCursors + ` AS cc ON cc.thread_id = thread.id
 		LEFT JOIN ` + s.t.Messages + ` AS latest ON latest.thread_id = ends.thread_id AND latest.seq = ends.seq
 		WHERE ` + dirWhere + `
 	)`
@@ -518,10 +546,10 @@ func (s *Store) Sync(afterMs int64, afterThreadID string, limit int64) (SyncPage
 	args := append(cteArgs, afterMs, afterMs, afterThreadID, limit+1)
 	rows, err := s.query(cte+`
 		SELECT thread_id, kind, channel, provider_thread_id, channel_identity, review,
-			display_name, handle, created_at_ms, pending_count, last_activity_at_ms
+			display_name, handle, created_at_ms, pending_count, last_activity_at_ms, sync_at_ms
 		FROM directory
-		WHERE last_activity_at_ms > ? OR (last_activity_at_ms = ? AND thread_id > ?)
-		ORDER BY last_activity_at_ms ASC, thread_id ASC
+		WHERE sync_at_ms > ? OR (sync_at_ms = ? AND thread_id > ?)
+		ORDER BY sync_at_ms ASC, thread_id ASC
 		LIMIT ?`, args...)
 	if err != nil {
 		return SyncPage{}, err
@@ -530,7 +558,7 @@ func (s *Store) Sync(afterMs int64, afterThreadID string, limit int64) (SyncPage
 	var dir []dirRow
 	var threads []string
 	for rows.Next() {
-		r, err := scanDirRow(rows)
+		r, err := scanSyncDirRow(rows)
 		if err != nil {
 			return SyncPage{}, err
 		}
@@ -562,11 +590,11 @@ func (s *Store) Sync(afterMs int64, afterThreadID string, limit int64) (SyncPage
 		convs = append(convs, buildConversation(r, spoken[r.threadID], first[r.threadID]))
 	}
 	var nextCursor *SyncCursor
-	if len(convs) > 0 {
-		last := convs[len(convs)-1]
+	if len(dir) > 0 {
+		last := dir[len(dir)-1]
 		nextCursor = &SyncCursor{
-			AfterMs:       last.LastActivityAtMs,
-			AfterThreadID: last.ThreadID,
+			AfterMs:       last.syncAtMs,
+			AfterThreadID: last.threadID,
 		}
 	}
 	return SyncPage{
@@ -579,11 +607,16 @@ func (s *Store) Sync(afterMs int64, afterThreadID string, limit int64) (SyncPage
 
 // Detail expands one conversation with its message count and members (newest speaker first).
 func (s *Store) Detail(threadID string) (Detail, error) {
+	if threadID == "" {
+		return Detail{}, fmt.Errorf("conversation not found: %s", threadID)
+	}
 	cte, cteArgs := s.directoryCTE(threadID)
+	args := append(cteArgs, threadID)
 	rows, err := s.query(cte+`
 		SELECT thread_id, kind, channel, provider_thread_id, channel_identity, review,
 			display_name, handle, created_at_ms, pending_count, last_activity_at_ms
-		FROM directory`, cteArgs...)
+		FROM directory
+		WHERE thread_id = ?`, args...)
 	if err != nil {
 		return Detail{}, err
 	}

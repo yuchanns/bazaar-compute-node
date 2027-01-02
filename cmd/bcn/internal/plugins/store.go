@@ -49,6 +49,18 @@ type Installed struct {
 
 var ErrNotInstalled = errors.New("plugin is not installed")
 
+// ErrPermissionHashMismatch is returned by ApproveWithHash when the pending
+// package's permissions changed before approval acquired the store lock.
+type ErrPermissionHashMismatch struct {
+	Name   string
+	Want   string
+	Actual string
+}
+
+func (e *ErrPermissionHashMismatch) Error() string {
+	return fmt.Sprintf("%s pending permissions hash mismatch (got %s, current %s)", e.Name, e.Want, e.Actual)
+}
+
 func (s Store) dir(name string) string { return filepath.Join(s.Dir, name) }
 
 // Get reads one installed plugin, checking its package against the receipt.
@@ -235,6 +247,19 @@ func (s Store) install(pkg *Package, source string, approve bool) (Receipt, erro
 
 // Approve runs the upgrade waiting for approval.
 func (s Store) Approve(name string) (Receipt, error) {
+	return s.approve(name, "")
+}
+
+// ApproveWithHash atomically verifies under the store mutation lock that the
+// pending upgrade's permissions hash matches expectedHash before promoting it.
+func (s Store) ApproveWithHash(name, expectedHash string) (Receipt, error) {
+	if strings.TrimSpace(expectedHash) == "" {
+		return Receipt{}, errors.New("expected permissions hash is required")
+	}
+	return s.approve(name, strings.TrimSpace(expectedHash))
+}
+
+func (s Store) approve(name, expectedHash string) (Receipt, error) {
 	unlock, err := s.lock()
 	if err != nil {
 		return Receipt{}, err
@@ -247,12 +272,21 @@ func (s Store) Approve(name string) (Receipt, error) {
 	if current.Pending == nil {
 		return Receipt{}, fmt.Errorf("%s has no upgrade waiting for approval", name)
 	}
+	if expectedHash != "" {
+		actualHash := current.Pending.Permissions.Hash()
+		if actualHash != expectedHash {
+			return Receipt{}, &ErrPermissionHashMismatch{Name: name, Want: expectedHash, Actual: actualHash}
+		}
+	}
 	pkg, err := OpenFile(s.file(name, current.Pending.SHA256))
 	if err != nil {
 		return Receipt{}, err
 	}
 	if pkg.SHA256 != current.Pending.SHA256 {
 		return Receipt{}, fmt.Errorf("%s: its waiting package changed since it was downloaded", name)
+	}
+	if expectedHash != "" && pkg.Manifest.Permissions.Hash() != expectedHash {
+		return Receipt{}, &ErrPermissionHashMismatch{Name: name, Want: expectedHash, Actual: pkg.Manifest.Permissions.Hash()}
 	}
 	return s.install(pkg, current.Source, true)
 }
