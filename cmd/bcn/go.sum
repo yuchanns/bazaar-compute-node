@@ -112,8 +112,8 @@ github.com/tklauser/numcpus v0.12.0 h1:NR85qdvHA9pFse3x3weVZ0r0ST8R6l5RHbZrlRaqo
 github.com/tklauser/numcpus v0.12.0/go.mod h1:ABHeXzJnr/qqwguhClkZKT1/8VABcYrsyUiUGobwWJg=
 github.com/xo/terminfo v0.0.0-20220910002029-abceb7e1c41e h1:JVG44RsyaB9T2KIHavMF/ppJZNG9ZpyihvCd0w101no=
 github.com/xo/terminfo v0.0.0-20220910002029-abceb7e1c41e/go.mod h1:RbqR21r5mrJuqunuUZ/Dhy/avygyECGrLceyNeo4LiM=
-github.com/yuchanns/bazaar-compute-node v0.5.0-alpha.16 h1:/nIFm8DaFLXdPdNk3f+d9L5NCUsQgBc1JXytzakTq4E=
-github.com/yuchanns/bazaar-compute-node v0.5.0-alpha.16/go.mod h1:mfgDPtPr1Mhxmb/XRHYUw2PHV/PoI6wKnv+VpMb1kok=
+github.com/yuchanns/bazaar-compute-node v0.5.0-alpha.16.0.20270102172710-662c8224705d h1:wp7KgnK2/3txPvXO386MGo4updwkLosE2KOzMdnzAWs=
+github.com/yuchanns/bazaar-compute-node v0.5.0-alpha.16.0.20270102172710-662c8224705d/go.mod h1:V4qk1q4ZEVYao0MYjvxrBdur6G5yMD1SYM+wx/VZ62o=
 github.com/yuchanns/bazaar-compute-node/contrib/protobuf v0.5.0-alpha.3 h1:dLmvEM5nEGEspTwwE5PBhXlD0DdxQJdmC79SMK3wUeA=
 github.com/yuchanns/bazaar-compute-node/contrib/protobuf v0.5.0-alpha.3/go.mod h1:GN0oeNcG2XEFbcQnW2vOeGDhzU+AmZZz+/BjMXQTpjQ=
 github.com/yuchanns/moelua v0.2.0-alpha.5 h1:e5LPMMAN3lL7gZlfDjJgVoUdhO9OeA9L5+rw6sLAKME=
