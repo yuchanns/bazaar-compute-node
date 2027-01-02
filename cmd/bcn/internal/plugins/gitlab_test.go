@@ -351,10 +351,12 @@ func TestGitLabReleasePaginationAndCustomGitHubRegistrySource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pkg, src, err := FetchTarget(context.Background(), tgt2, "", false, Store{Dir: t.TempDir()}, GitHub{Client: gheSrv.Client()})
+	store := Store{Dir: t.TempDir()}
+	pkg, src, err := FetchTarget(context.Background(), tgt2, "", false, store, GitHub{Client: gheSrv.Client()})
 	if err != nil || pkg.Manifest.Name != "corp-bridge" {
 		t.Fatalf("FetchTarget(corp-gh) = %+v %q %v", pkg, src, err)
 	}
+	defer store.Discard(pkg)
 	if gotRelAuth != "Bearer ghe-secret-tok-99" || gotAssetAuth != "Bearer ghe-secret-tok-99" {
 		t.Fatalf("Resolve/Download Authorization = %q / %q, want Bearer ghe-secret-tok-99", gotRelAuth, gotAssetAuth)
 	}
