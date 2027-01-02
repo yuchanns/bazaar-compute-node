@@ -509,7 +509,11 @@ func (s *Store) Page(review string, offset, limit int64) (Page, error) {
 }
 
 // Sync returns conversations across all review states ordered ascending by
-// (last_activity_at_ms, thread_id) strictly after (afterMs, afterThreadID).
+// (sync_at_ms, thread_id). When afterThreadID is non-empty (mid-pagination
+// while HasMore is true), selection advances strictly past (afterMs, afterThreadID).
+// When afterThreadID is empty (initial sync or steady-state sync after reaching
+// HasMore == false), selection is inclusive (sync_at_ms >= afterMs) so
+// same-millisecond updates on the boundary millisecond are never discarded.
 func (s *Store) Sync(afterMs int64, afterThreadID string, limit int64) (SyncPage, error) {
 	if afterMs < 0 || limit < 0 {
 		return SyncPage{}, errors.New("conversation: after_ms and limit must be non-negative")
@@ -545,12 +549,20 @@ func (s *Store) Sync(afterMs int64, afterThreadID string, limit int64) (SyncPage
 	}
 
 	cte, cteArgs := s.directoryCTE("")
-	args := append(cteArgs, afterMs, afterMs, afterThreadID, limit+1)
+	var whereClause string
+	var args []any
+	if afterThreadID != "" {
+		whereClause = `WHERE sync_at_ms > ? OR (sync_at_ms = ? AND thread_id > ?)`
+		args = append(cteArgs, afterMs, afterMs, afterThreadID, limit+1)
+	} else {
+		whereClause = `WHERE sync_at_ms >= ?`
+		args = append(cteArgs, afterMs, limit+1)
+	}
 	rows, err := s.query(cte+`
 		SELECT thread_id, kind, channel, provider_thread_id, channel_identity, review,
 			display_name, handle, created_at_ms, pending_count, last_activity_at_ms, sync_at_ms
 		FROM directory
-		WHERE sync_at_ms > ? OR (sync_at_ms = ? AND thread_id > ?)
+		`+whereClause+`
 		ORDER BY sync_at_ms ASC, thread_id ASC
 		LIMIT ?`, args...)
 	if err != nil {
@@ -594,9 +606,18 @@ func (s *Store) Sync(afterMs int64, afterThreadID string, limit int64) (SyncPage
 	var nextCursor *SyncCursor
 	if len(dir) > 0 {
 		last := dir[len(dir)-1]
+		nextThreadID := ""
+		if hasMore {
+			nextThreadID = last.threadID
+		}
 		nextCursor = &SyncCursor{
 			AfterMs:       last.syncAtMs,
-			AfterThreadID: last.threadID,
+			AfterThreadID: nextThreadID,
+		}
+	} else if !hasMore && afterThreadID != "" {
+		nextCursor = &SyncCursor{
+			AfterMs:       afterMs,
+			AfterThreadID: "",
 		}
 	}
 	return SyncPage{

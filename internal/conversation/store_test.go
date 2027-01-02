@@ -612,15 +612,18 @@ func TestConversationSyncIncrementalAndScopedDetail(t *testing.T) {
 		if len(p2.Conversations) != 1 || p2.HasMore || p2.Conversations[0].ThreadID != t3 || p2.NextCursor == nil {
 			t.Fatalf("unexpected sync page 2: %+v", p2)
 		}
+		if p2.NextCursor.AfterMs != 3000 || p2.NextCursor.AfterThreadID != "" {
+			t.Fatalf("expected boundary replay cursor {3000, \"\"} when HasMore=false, got: %+v", p2.NextCursor)
+		}
 		cursor = p2.NextCursor
 
-		// No changes -> empty batch
+		// Boundary replay with no changes re-emits only the boundary millisecond thread (t3), not earlier threads (t1, t2)
 		p3, err := s.Sync(cursor.AfterMs, cursor.AfterThreadID, 10)
 		if err != nil {
 			return err
 		}
-		if len(p3.Conversations) != 0 || p3.HasMore || p3.NextCursor != nil {
-			t.Fatalf("expected empty incremental sync, got: %+v", p3)
+		if len(p3.Conversations) != 1 || p3.Conversations[0].ThreadID != t3 || p3.HasMore || p3.NextCursor == nil || p3.NextCursor.AfterMs != 3000 || p3.NextCursor.AfterThreadID != "" {
+			t.Fatalf("expected boundary replay of t3 only, got: %+v", p3)
 		}
 
 		// Scoped Detail still returns exact thread stats without scanning other threads
@@ -645,7 +648,7 @@ func TestConversationSyncIncrementalAndScopedDetail(t *testing.T) {
 		return nil
 	})
 
-	// 2. New message on t1 advances its last_activity_at_ms -> incremental sync returns only t1!
+	// 2. New message on t1 advances its last_activity_at_ms -> incremental sync returns t3@3000 boundary + t1@4000!
 	f.write(agentID, func(ms *messages.Store, _ *reminders.Store) error {
 		return rec(ms, t1, s1, "telegram", "dm", "u1", "pm4", "follow up", 4000, "approved", alice)
 	})
@@ -654,14 +657,76 @@ func TestConversationSyncIncrementalAndScopedDetail(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if len(p4.Conversations) != 1 || p4.Conversations[0].ThreadID != t1 || p4.Conversations[0].LastActivityAtMs != 4000 || p4.Conversations[0].PendingCount != 2 || p4.NextCursor == nil {
+		if len(p4.Conversations) != 2 || p4.Conversations[0].ThreadID != t3 || p4.Conversations[1].ThreadID != t1 || p4.Conversations[1].LastActivityAtMs != 4000 || p4.Conversations[1].PendingCount != 2 || p4.NextCursor == nil {
 			t.Fatalf("unexpected incremental delta: %+v", p4)
+		}
+		if p4.NextCursor.AfterMs != 4000 || p4.NextCursor.AfterThreadID != "" {
+			t.Fatalf("expected boundary cursor {4000, \"\"}, got: %+v", p4.NextCursor)
 		}
 		cursor = p4.NextCursor
 		return nil
 	})
 
-	// 3. Consumer-cursor advance (without new message) advances sync watermark so pending_count=0 syncs!
+	// 3. Same-millisecond consumer-cursor advance (at exact same ms=4000!) MUST NOT be discarded!
+	f.write(agentID, func(ms *messages.Store, _ *reminders.Store) error {
+		return ms.SaveConsumerCursor(messages.ConsumerCursor{
+			ThreadID:            t1,
+			DeliveredThroughSeq: 2,
+			UpdatedAtMs:         4000,
+		})
+	})
+	f.read(agentID, func(s *Store) error {
+		p5SameMs, err := s.Sync(cursor.AfterMs, cursor.AfterThreadID, 10)
+		if err != nil {
+			return err
+		}
+		if len(p5SameMs.Conversations) != 1 || p5SameMs.Conversations[0].ThreadID != t1 || p5SameMs.Conversations[0].PendingCount != 0 || p5SameMs.Conversations[0].LastActivityAtMs != 4000 {
+			t.Fatalf("expected same-millisecond cursor update delta with pending=0, got: %+v", p5SameMs)
+		}
+		if p5SameMs.NextCursor == nil || p5SameMs.NextCursor.AfterMs != 4000 || p5SameMs.NextCursor.AfterThreadID != "" {
+			t.Fatalf("expected boundary cursor {4000, \"\"} after same-ms cursor update, got: %+v", p5SameMs.NextCursor)
+		}
+		cursor = p5SameMs.NextCursor
+		return nil
+	})
+
+	// 3b. Same-millisecond update on a lexicographically earlier thread (t2@4000 while cursor came from t1/t3)
+	// AND pagination across >limit threads sharing the exact same sync_at_ms=4000 must terminate cleanly!
+	f.write(agentID, func(ms *messages.Store, _ *reminders.Store) error {
+		if err := rec(ms, t2, s2, "telegram", "group", "g1", "pm5", "same-ms burst t2", 4000, "pending", bob); err != nil {
+			return err
+		}
+		return rec(ms, t3, s3, "lark", "dm", "u3", "pm6", "same-ms burst t3", 4000, "denied", carol)
+	})
+	f.read(agentID, func(s *Store) error {
+		// All three threads (t1, t2, t3) now share sync_at_ms=4000; paginating with limit=2 must complete in 2 pages!
+		b1, err := s.Sync(cursor.AfterMs, cursor.AfterThreadID, 2)
+		if err != nil {
+			return err
+		}
+		if len(b1.Conversations) != 2 || !b1.HasMore || b1.NextCursor == nil || b1.NextCursor.AfterMs != 4000 || b1.NextCursor.AfterThreadID == "" {
+			t.Fatalf("expected first same-ms page with strict pagination cursor, got: %+v", b1)
+		}
+		b2, err := s.Sync(b1.NextCursor.AfterMs, b1.NextCursor.AfterThreadID, 2)
+		if err != nil {
+			return err
+		}
+		if len(b2.Conversations) != 1 || b2.HasMore || b2.NextCursor == nil || b2.NextCursor.AfterMs != 4000 || b2.NextCursor.AfterThreadID != "" {
+			t.Fatalf("expected second same-ms page to finish with boundary cursor, got: %+v", b2)
+		}
+		seen := map[string]bool{
+			b1.Conversations[0].ThreadID: true,
+			b1.Conversations[1].ThreadID: true,
+			b2.Conversations[0].ThreadID: true,
+		}
+		if !seen[t1] || !seen[t2] || !seen[t3] {
+			t.Fatalf("expected all 3 same-ms threads across pages, got: %+v", seen)
+		}
+		cursor = b2.NextCursor
+		return nil
+	})
+
+	// 3c. Later consumer-cursor advance (without new message) advances sync watermark to 5000.
 	f.write(agentID, func(ms *messages.Store, _ *reminders.Store) error {
 		return ms.SaveConsumerCursor(messages.ConsumerCursor{
 			ThreadID:            t1,
@@ -674,11 +739,13 @@ func TestConversationSyncIncrementalAndScopedDetail(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if len(p5.Conversations) != 1 || p5.Conversations[0].ThreadID != t1 || p5.Conversations[0].PendingCount != 0 || p5.Conversations[0].LastActivityAtMs != 4000 {
+		// Boundary 4000 includes t2, t3 plus advanced t1@5000 (last)
+		last := p5.Conversations[len(p5.Conversations)-1]
+		if last.ThreadID != t1 || last.PendingCount != 0 || last.LastActivityAtMs != 4000 {
 			t.Fatalf("expected cursor update delta with pending=0 and preserved last_activity=4000, got: %+v", p5)
 		}
-		if p5.NextCursor == nil || p5.NextCursor.AfterMs != 5000 {
-			t.Fatalf("expected NextCursor.AfterMs=5000 after cursor update, got: %+v", p5.NextCursor)
+		if p5.NextCursor == nil || p5.NextCursor.AfterMs != 5000 || p5.NextCursor.AfterThreadID != "" {
+			t.Fatalf("expected NextCursor={5000, \"\"} after cursor update, got: %+v", p5.NextCursor)
 		}
 		cursor = p5.NextCursor
 		return nil
@@ -715,8 +782,8 @@ func TestConversationSyncIncrementalAndScopedDetail(t *testing.T) {
 		if len(p6.Conversations) != 1 || p6.Conversations[0].ThreadID != t1 || p6.Conversations[0].Latest == nil || p6.Conversations[0].Latest.Text != "late outbound reply" {
 			t.Fatalf("expected late outbound reply in incremental sync, got: %+v", p6)
 		}
-		if p6.NextCursor == nil || p6.NextCursor.AfterMs != 6000 {
-			t.Fatalf("expected NextCursor.AfterMs=6000 after late outbound completion, got: %+v", p6.NextCursor)
+		if p6.NextCursor == nil || p6.NextCursor.AfterMs != 6000 || p6.NextCursor.AfterThreadID != "" {
+			t.Fatalf("expected NextCursor={6000, \"\"} after late outbound completion, got: %+v", p6.NextCursor)
 		}
 		return nil
 	})
