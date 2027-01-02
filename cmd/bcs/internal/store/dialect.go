@@ -134,23 +134,41 @@ func Open(ctx context.Context, driver, dsn string, secrets *config.SecretBox) (*
 	return s, nil
 }
 
-func sqliteURI(path string, readOnly bool) string {
-	if path == ":memory:" {
+func sqliteURI(dsn string, readOnly bool) string {
+	if dsn == ":memory:" {
 		return "file::memory:?cache=shared&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_txlock=immediate"
 	}
+	base := "file:" + filepath.ToSlash(dsn)
 	q := url.Values{}
-	q.Add("_pragma", "busy_timeout(5000)")
-	q.Add("_pragma", "foreign_keys(ON)")
-	q.Add("_pragma", "temp_store(MEMORY)")
-	q.Add("_pragma", "cache_size(-32000)")
-	if readOnly {
-		q.Add("_pragma", "query_only(ON)")
-	} else {
-		q.Add("_txlock", "immediate")
-		q.Add("_pragma", "journal_mode(WAL)")
-		q.Add("_pragma", "synchronous(NORMAL)")
+	if strings.HasPrefix(dsn, "file:") {
+		var rawQuery string
+		base, rawQuery, _ = strings.Cut(dsn, "?")
+		if parsed, err := url.ParseQuery(rawQuery); err == nil {
+			q = parsed
+		}
 	}
-	return "file:" + filepath.ToSlash(path) + "?" + q.Encode()
+	ensurePragma := func(prefix, full string) {
+		for _, v := range q["_pragma"] {
+			if strings.HasPrefix(strings.ToLower(v), prefix) {
+				return
+			}
+		}
+		q.Add("_pragma", full)
+	}
+	ensurePragma("busy_timeout(", "busy_timeout(5000)")
+	ensurePragma("foreign_keys(", "foreign_keys(ON)")
+	ensurePragma("temp_store(", "temp_store(MEMORY)")
+	ensurePragma("cache_size(", "cache_size(-32000)")
+	if readOnly {
+		ensurePragma("query_only(", "query_only(ON)")
+	} else {
+		if !q.Has("_txlock") {
+			q.Set("_txlock", "immediate")
+		}
+		ensurePragma("journal_mode(", "journal_mode(WAL)")
+		ensurePragma("synchronous(", "synchronous(NORMAL)")
+	}
+	return base + "?" + q.Encode()
 }
 
 func configureSQLite(ctx context.Context, db *sql.DB, readOnly bool) error {

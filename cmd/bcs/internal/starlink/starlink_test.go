@@ -184,9 +184,10 @@ func TestStarlinkAgentSyncChunkedRPCStreamAuditAndKick(t *testing.T) {
 				Payload: []byte(`{"kind":"result","value":[{"id":"kana","name":"Kana","workspace":"/tmp/ws","channel":[{"kind":"telegram"}],"harness":[{"kind":"codex"}]}]}`),
 			}}
 		case "agent-activity.agents":
+			// Use real BCN lua/lualib/agent/activity.lua schema: state="running" with working=true.
 			return []*Frame{{
 				Kind: KindRPCResponse, ID: req.ID, EOF: true,
-				Payload: []byte(`{"kind":"result","value":{"kana":{"state":"working","turns":[{"id":"t1"}]}}}`),
+				Payload: []byte(`{"kind":"result","value":{"kana":{"state":"running","working":true,"turns":[{"id":"t1"}]}}}`),
 			}}
 		case "echo.large":
 			// Echo back in two >256KiB chunks.
@@ -232,20 +233,23 @@ func TestStarlinkAgentSyncChunkedRPCStreamAuditAndKick(t *testing.T) {
 		t.Fatalf("unexpected chunked RPC result len=%d err=%v", len(echoed), err)
 	}
 
-	// 3. Raw binary STREAM_CHUNK file streaming (400 KiB with null bytes & 0xFF).
-	stream, err := hub.StreamFile(ctx, comp.ID, "/tmp/ws/blob.bin", 2<<20)
-	if err != nil {
-		t.Fatalf("StreamFile: %v", err)
-	}
-	if stream.ContentType != "application/octet-stream" || stream.TotalBytes != uint64(len(bigBinary)) {
-		t.Fatalf("unexpected stream metadata: ct=%s total=%d", stream.ContentType, stream.TotalBytes)
-	}
-	gotBlob, err := DrainStream(ctx, stream, 2<<20)
-	if err != nil || !bytes.Equal(gotBlob, bigBinary) {
-		t.Fatalf("binary stream mismatch: len=%d err=%v", len(gotBlob), err)
+	// 3. Raw binary STREAM_CHUNK file streaming (400 KiB multi-chunk, repeated to catch EOF/cancel races).
+	for iter := range 10 {
+		stream, err := hub.StreamFile(ctx, comp.ID, "/tmp/ws/blob.bin", 2<<20)
+		if err != nil {
+			t.Fatalf("StreamFile iter %d: %v", iter, err)
+		}
+		if stream.ContentType != "application/octet-stream" || stream.TotalBytes != uint64(len(bigBinary)) {
+			t.Fatalf("unexpected stream metadata: ct=%s total=%d", stream.ContentType, stream.TotalBytes)
+		}
+		gotBlob, err := DrainStream(ctx, stream, 2<<20)
+		if err != nil || !bytes.Equal(gotBlob, bigBinary) {
+			t.Fatalf("binary stream iter %d mismatch: len=%d err=%v", iter, len(gotBlob), err)
+		}
 	}
 
-	// 4. EVENT_BATCH -> single-tx DB persistence + gap + EVENT_ACK + SSE event.
+	// 4. EVENT_BATCH using canonical BCN audit.go fields (event_name, occurred_at_ms, context.*).
+	const wantOccurredMs int64 = 1735820001234
 	batchFrame := EncodeFrame(&Frame{
 		Version:      ProtocolVersion,
 		Kind:         KindEventBatch,
@@ -255,20 +259,23 @@ func TestStarlinkAgentSyncChunkedRPCStreamAuditAndKick(t *testing.T) {
 		SeqEnd:       2,
 		DroppedCount: 3,
 		Items: [][]byte{
-			[]byte(`{"sequence":1,"event":"node.started","agent_id":"kana"}`),
-			[]byte(`{"sequence":2,"event":"turn.finished","agent_id":"kana","thread_id":"th-1"}`),
+			[]byte(`{"sequence":1,"event_name":"node.started","occurred_at_ms":1735820001000,"context":{"agent_id":"kana"}}`),
+			[]byte(`{"sequence":2,"event_name":"harness.turn.finished","occurred_at_ms":1735820001234,"context":{"agent_id":"kana","thread_id":"th-1"}}`),
 		},
 	})
 	if err := conn.Write(ctx, websocket.MessageBinary, batchFrame); err != nil {
 		t.Fatalf("write EVENT_BATCH: %v", err)
 	}
 
-	// Wait for persisted audit events + gap.
+	// Wait for persisted audit events + gap and verify canonical field extraction.
 	deadline = time.Now().Add(3 * time.Second)
 	for {
 		evs, _ := st.ListRecentAuditEvents(ctx, comp.ID, 10)
 		gaps, _ := st.ListRecentAuditGaps(ctx, comp.ID, 10)
 		if len(evs) == 2 && len(gaps) == 1 && gaps[0].DroppedCount == 3 {
+			if evs[0].EventName != "harness.turn.finished" || evs[0].OccurredAtMs != wantOccurredMs || evs[0].AgentID != "kana" || evs[0].ThreadID != "th-1" {
+				t.Fatalf("canonical audit fields not decoded: %+v", evs[0])
+			}
 			break
 		}
 		if time.Now().After(deadline) {
@@ -292,7 +299,7 @@ func TestStarlinkAgentSyncChunkedRPCStreamAuditAndKick(t *testing.T) {
 		t.Fatal("expected SSE invalidation events for computer")
 	}
 
-	// 5. KickComputer (e.g. token rotation) closes WS with RFC 6455 close code 4001.
+	// 5. KickComputer closes WS with 4001 AND runs offline transition (DB offline + bridge ErrOffline + SSE offline).
 	hub.KickComputer(comp.ID, 4001, "token rotated")
 	select {
 	case err := <-peerDone:
@@ -301,6 +308,13 @@ func TestStarlinkAgentSyncChunkedRPCStreamAuditAndKick(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for peer 4001 close")
+	}
+	afterKick, err := st.GetComputer(ctx, comp.ID)
+	if err != nil || afterKick.Status != "offline" {
+		t.Fatalf("computer should transition to offline on KickComputer, got status=%q err=%v", afterKick.Status, err)
+	}
+	if _, err := hub.CallRPC(ctx, comp.ID, "echo", "large", nil, nil, time.Second); !errors.Is(err, ErrOffline) {
+		t.Fatalf("bridge RPC after KickComputer should fail with ErrOffline, got %v", err)
 	}
 }
 

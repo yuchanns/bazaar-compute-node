@@ -291,16 +291,42 @@ func (h *Hub) TriggerSync(computerID string) {
 	}
 }
 
-// KickComputer terminates any active WebSocket session for computerID with an explicit RFC 6455 close code
-// (e.g. 4001 on token rotation or deletion so plugin-bridge-starlink stops retrying).
-func (h *Hub) KickComputer(computerID string, code websocket.StatusCode, reason string) {
-	h.mu.Lock()
-	sess := h.sessions[computerID]
-	if sess != nil {
-		delete(h.sessions, computerID)
+// detachSession atomically removes sess if it is still the active session for its computer
+// and runs the generation-fenced offline DB/bridge/SSE transition exactly once.
+func (h *Hub) detachSession(sess *wsSession) {
+	if sess == nil {
+		return
 	}
+	h.mu.Lock()
+	stillCurrent := h.sessions[sess.computerID] == sess
+	if stillCurrent {
+		delete(h.sessions, sess.computerID)
+	}
+	closed := h.closed
 	h.mu.Unlock()
+	if !stillCurrent {
+		return
+	}
+	_ = h.store.SetComputerConnectionState(context.Background(), sess.computerID, "offline", "")
+	if !closed && h.node != nil && sess.bridgeAddr != "" {
+		_ = h.node.Send(sess.bridgeAddr, "disconnect", int64(sess.serverGen))
+	}
+	h.bus.Publish(Event{
+		Topic:      "computer.status",
+		ComputerID: sess.computerID,
+		Data:       map[string]any{"status": "offline"},
+	})
+}
+
+// KickComputer terminates any active WebSocket session for computerID with an explicit RFC 6455 close code
+// (e.g. 4001 on token rotation or deletion so plugin-bridge-starlink stops retrying) and immediately
+// runs the generation-fenced offline transition.
+func (h *Hub) KickComputer(computerID string, code websocket.StatusCode, reason string) {
+	h.mu.RLock()
+	sess := h.sessions[computerID]
+	h.mu.RUnlock()
 	if sess != nil {
+		h.detachSession(sess)
 		sess.closeWithCode(code, reason)
 	}
 }
@@ -454,22 +480,27 @@ func extractProviderKinds(v any) []string {
 }
 
 func normalizeAgentState(act map[string]any) string {
+	// Real BCN snapshots (lua/lualib/agent/activity.lua) keep state="running" during active
+	// turns and signal work via working=true and non-empty turns. Check active work first.
+	if w, ok := act["working"].(bool); ok && w {
+		return "working"
+	}
+	if turns, ok := act["turns"].([]any); ok && len(turns) > 0 {
+		return "working"
+	}
 	if s, ok := act["state"].(string); ok && s != "" {
 		switch strings.ToLower(s) {
 		case "working", "busy", "running_turn":
 			return "working"
 		case "failed", "error":
 			return "failed"
-		case "stopped", "offline":
+		case "stopped", "stopping", "offline":
 			return "stopped"
 		case "idle", "ready", "running":
 			return "idle"
 		default:
 			return strings.ToLower(s)
 		}
-	}
-	if turns, ok := act["turns"].([]any); ok && len(turns) > 0 {
-		return "working"
 	}
 	return "idle"
 }

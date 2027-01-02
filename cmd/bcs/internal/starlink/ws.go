@@ -92,19 +92,20 @@ type streamReceiver struct {
 	contentType string
 	readyOnce   sync.Once
 	readyCh     chan error
-	doneCh      chan struct{}
+	cancelCh    chan struct{}
 	ch          chan streamMsg
 	firstData   []byte
 	firstEOF    bool
 	mu          sync.Mutex
 	closed      bool
+	cancelled   bool
 }
 
 func newStreamReceiver() *streamReceiver {
 	return &streamReceiver{
-		readyCh: make(chan error, 1),
-		doneCh:  make(chan struct{}),
-		ch:      make(chan streamMsg, 8),
+		readyCh:  make(chan error, 1),
+		cancelCh: make(chan struct{}),
+		ch:       make(chan streamMsg, 8),
 	}
 }
 
@@ -116,7 +117,10 @@ func (r *streamReceiver) deliverChunk(f *Frame) (done bool, timedOut bool) {
 	}
 	if f.ChunkIndex != r.nextIdx {
 		r.closed = true
-		close(r.doneCh)
+		if !r.cancelled {
+			r.cancelled = true
+			close(r.cancelCh)
+		}
 		r.mu.Unlock()
 		r.failUnlocked(errors.New("out-of-order stream chunk"))
 		return true, false
@@ -129,7 +133,6 @@ func (r *streamReceiver) deliverChunk(f *Frame) (done bool, timedOut bool) {
 		r.nextIdx = 1
 		if f.EOF {
 			r.closed = true
-			close(r.doneCh)
 		}
 		r.mu.Unlock()
 		r.readyOnce.Do(func() { r.readyCh <- nil })
@@ -137,11 +140,12 @@ func (r *streamReceiver) deliverChunk(f *Frame) (done bool, timedOut bool) {
 	}
 	r.nextIdx++
 	if f.EOF {
+		// Mark closed so no further chunks are accepted, but do NOT close cancelCh:
+		// normal EOF must deliver its final payload into ch rather than racing with abort.
 		r.closed = true
-		close(r.doneCh)
 	}
 	ch := r.ch
-	doneCh := r.doneCh
+	cancelCh := r.cancelCh
 	r.mu.Unlock()
 
 	timer := time.NewTimer(10 * time.Second)
@@ -149,7 +153,7 @@ func (r *streamReceiver) deliverChunk(f *Frame) (done bool, timedOut bool) {
 	select {
 	case ch <- streamMsg{data: f.Payload, eof: f.EOF}:
 		return f.EOF, false
-	case <-doneCh:
+	case <-cancelCh:
 		return true, false
 	case <-timer.C:
 		r.fail(errors.New("download consumer timed out"))
@@ -159,12 +163,13 @@ func (r *streamReceiver) deliverChunk(f *Frame) (done bool, timedOut bool) {
 
 func (r *streamReceiver) fail(err error) {
 	r.mu.Lock()
-	if r.closed {
+	if r.cancelled {
 		r.mu.Unlock()
 		return
 	}
 	r.closed = true
-	close(r.doneCh)
+	r.cancelled = true
+	close(r.cancelCh)
 	r.mu.Unlock()
 	r.failUnlocked(err)
 }
@@ -592,23 +597,8 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
 	<-sess.writerDone
 	_ = conn.Close(websocket.StatusNormalClosure, "closed")
 
-	// Generation-fenced teardown: ONLY mark offline if this session is still active!
-	h.mu.Lock()
-	stillCurrent := h.sessions[comp.ID] == sess
-	if stillCurrent {
-		delete(h.sessions, comp.ID)
-	}
-	h.mu.Unlock()
-
-	if stillCurrent {
-		_ = h.store.SetComputerConnectionState(context.Background(), comp.ID, "offline", "")
-		_ = h.node.Send(bridgeAddr, "disconnect", int64(serverGen))
-		h.bus.Publish(Event{
-			Topic:      "computer.status",
-			ComputerID: comp.ID,
-			Data:       map[string]any{"status": "offline"},
-		})
-	}
+	// Generation-fenced teardown: mark offline if this session is still active.
+	h.detachSession(sess)
 }
 
 func (s *wsSession) handleInbound(f *Frame) (stop bool) {
@@ -741,7 +731,7 @@ func (s *wsSession) handleEventBatch(f *Frame) {
 	for idx, raw := range items {
 		rec := parseAuditItem(raw, clampInt64(f.SeqStart)+int64(idx))
 		records = append(records, rec)
-		if strings.HasPrefix(rec.EventName, "agent.") || strings.HasPrefix(rec.EventName, "turn.") {
+		if shouldSyncAgentsForEvent(rec.EventName) {
 			needAgentSync = true
 		}
 	}
@@ -786,6 +776,13 @@ func (s *wsSession) handleEventBatch(f *Frame) {
 	}
 }
 
+func shouldSyncAgentsForEvent(name string) bool {
+	return strings.HasPrefix(name, "agent.") ||
+		strings.HasPrefix(name, "turn.") ||
+		strings.Contains(name, ".turn.") ||
+		strings.HasPrefix(name, "channel.connection.")
+}
+
 func parseAuditItem(raw []byte, fallbackSeq int64) store.AuditRecordInput {
 	rec := store.AuditRecordInput{
 		Seq:          fallbackSeq,
@@ -797,7 +794,9 @@ func parseAuditItem(raw []byte, fallbackSeq int64) store.AuditRecordInput {
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return rec
 	}
-	if v, ok := m["event"].(string); ok && v != "" {
+	if v, ok := m["event_name"].(string); ok && v != "" {
+		rec.EventName = v
+	} else if v, ok := m["event"].(string); ok && v != "" {
 		rec.EventName = v
 	} else if v, ok := m["kind"].(string); ok && v != "" {
 		rec.EventName = v
@@ -825,7 +824,11 @@ func parseAuditItem(raw []byte, fallbackSeq int64) store.AuditRecordInput {
 			}
 		}
 	}
-	if ts := asInt64(m["timestamp_ms"]); ts > 0 {
+	if ts := asInt64(m["occurred_at_ms"]); ts > 0 {
+		rec.OccurredAtMs = ts
+	} else if ts := asInt64(m["observed_at_ms"]); ts > 0 {
+		rec.OccurredAtMs = ts
+	} else if ts := asInt64(m["timestamp_ms"]); ts > 0 {
 		rec.OccurredAtMs = ts
 	} else if ts := asInt64(m["ts"]); ts > 0 {
 		rec.OccurredAtMs = ts

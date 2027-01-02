@@ -202,6 +202,22 @@ func (s *Store) CanManageComputer(ctx context.Context, acc Account, computerID s
 	return ownerID == acc.ID, nil
 }
 
+// CanAccessAgent evaluates whether acc may view agents hosted on computerID, matching
+// ListAccessibleAgents by honoring agents.view / agents.manage in addition to computer access.
+func (s *Store) CanAccessAgent(ctx context.Context, acc Account, computerID string) (bool, error) {
+	if acc.IsAdmin() {
+		return true, nil
+	}
+	perms, err := s.EffectivePermissions(ctx, acc)
+	if err != nil {
+		return false, err
+	}
+	if perms[PermAgentsManage] || perms[PermAgentsView] || perms[PermComputersManage] || perms[PermComputersView] {
+		return true, nil
+	}
+	return s.CanAccessComputer(ctx, acc, computerID, false)
+}
+
 // CanAccessComputer evaluates owner, share, and RBAC permission in a single query.
 func (s *Store) CanAccessComputer(ctx context.Context, acc Account, computerID string, write bool) (bool, error) {
 	if acc.IsAdmin() {

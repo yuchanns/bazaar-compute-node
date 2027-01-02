@@ -232,3 +232,21 @@ func TestStoreComputerTokenAuthRotationRBACAndAuditBatch(t *testing.T) {
 		t.Fatalf("GetSecret = (%q, %v)", sec, err)
 	}
 }
+
+func TestOpenSQLiteURIDSNPreserved(t *testing.T) {
+	t.Setenv("BCS_MASTER_KEY", "")
+	dir := filepath.Join(t.TempDir(), ".bcs")
+	box, err := config.OpenSecretBox(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawURI := "file:" + filepath.ToSlash(filepath.Join(dir, "uri.sqlite3")) + "?cache=shared"
+	st, err := Open(context.Background(), "sqlite", rawURI, box)
+	if err != nil {
+		t.Fatalf("Open(file: URI): %v", err)
+	}
+	defer st.Close()
+	if _, err := st.CreateAccount(context.Background(), "admin", "Admin", AuthTypeLocal, "h"); err != nil {
+		t.Fatalf("CreateAccount on URI sqlite: %v", err)
+	}
+}

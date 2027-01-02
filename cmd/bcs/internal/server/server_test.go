@@ -125,6 +125,20 @@ func TestEndToEndServerUIAuthRBACShareSSEAndWorkspaceDownload(t *testing.T) {
 		t.Fatal("missing HTMX allowEval/allowScriptTags hardening meta tag")
 	}
 
+	// 4b. Verify HTMX 4 target header ("main#main-view") returns fragment only (no duplicated shell/sidebar).
+	hxReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/computers", nil)
+	hxReq.Header.Set("HX-Request", "true")
+	hxReq.Header.Set("HX-Target", "main#main-view")
+	hxResp, err := adminClient.Do(hxReq)
+	if err != nil || hxResp.StatusCode != http.StatusOK {
+		t.Fatalf("HTMX GET /computers: %v", err)
+	}
+	hxBody, _ := io.ReadAll(hxResp.Body)
+	hxResp.Body.Close()
+	if strings.Contains(strings.ToLower(string(hxBody)), "<!doctype html>") || strings.Contains(string(hxBody), `<aside class="side">`) {
+		t.Fatal("HTMX main#main-view navigation must return fragment only without full shell")
+	}
+
 	// 5. Enrol a computer through the UI and extract the one-time token.
 	resp = postForm(t, adminClient, ts.URL, "/computers", url.Values{"name": {"studio-mac"}})
 	enrolBody, _ := io.ReadAll(resp.Body)
@@ -210,7 +224,7 @@ func TestEndToEndServerUIAuthRBACShareSSEAndWorkspaceDownload(t *testing.T) {
 			case "agent-activity.agents":
 				out = &starlink.Frame{
 					Kind: starlink.KindRPCResponse, ID: f.ID, Gen: 1, EOF: true,
-					Payload: []byte(`{"kind":"result","value":{"kana":{"state":"working"}}}`),
+					Payload: []byte(`{"kind":"result","value":{"kana":{"state":"running","working":true,"turns":[{"id":"t1"}]}}}`),
 				}
 			case "starlink-file.list":
 				out = &starlink.Frame{
@@ -321,6 +335,29 @@ func TestEndToEndServerUIAuthRBACShareSSEAndWorkspaceDownload(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("non-admin should get 403 on /settings/accounts, got %d", resp.StatusCode)
+	}
+
+	// Grant viewer1 an agents.view-only role and verify /agents/{cid}/{aid} returns 200
+	// even while /computers/{cid} remains 403.
+	agentViewerRole, err := srv.Store.SaveRole(ctx, "", "agent-observer", "View agents only", []string{"agents.view"})
+	if err != nil {
+		t.Fatalf("SaveRole agent-observer: %v", err)
+	}
+	if err := srv.Store.SetAccountRoles(ctx, viewerAcc.ID, []string{agentViewerRole.ID}); err != nil {
+		t.Fatalf("SetAccountRoles: %v", err)
+	}
+	resp, _ = viewerClient.Get(ts.URL + "/agents/" + compID + "/kana")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("agents.view role should open agent detail (200), got %d", resp.StatusCode)
+	}
+	resp, _ = viewerClient.Get(ts.URL + "/computers/" + compID)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("agents.view-only role should still get 403 on computer detail, got %d", resp.StatusCode)
+	}
+	if err := srv.Store.SetAccountRoles(ctx, viewerAcc.ID, nil); err != nil {
+		t.Fatalf("clear viewer roles: %v", err)
 	}
 
 	// Admin shares computer as viewer.

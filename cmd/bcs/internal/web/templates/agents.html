@@ -5,7 +5,7 @@
   </header>
 
   <div class="content">
-    <form class="filters" method="get" action="/agents" hx-get="/agents/table" hx-target="#agents-table" hx-trigger="submit, change, input delay:250ms">
+    <form id="agents-filter-form" class="filters" method="get" action="/agents" hx-get="/agents/table" hx-target="#agents-table" hx-trigger="submit, change, input delay:250ms">
       <div class="input search">
         <span class="i">{{ icon "search" }}</span>
         <input type="search" name="q" value="{{ .Query }}" placeholder="{{ t .Lang "agents.search" }}">
@@ -40,7 +40,8 @@
     </form>
 
     <div id="agents-table"
-         hx-get="/agents/table?q={{ urlQuery .Query }}&state={{ urlQuery .StateFilter }}&computer={{ urlQuery .ComputerFilter }}"
+         hx-get="/agents/table"
+         hx-include="#agents-filter-form"
          hx-trigger="bcs:agents-updated from:body throttle:400ms, bcs:computer-status from:body throttle:500ms"
          hx-swap="innerHTML">
       {{ template "agents_table.html" . }}

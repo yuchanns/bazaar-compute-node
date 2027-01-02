@@ -352,7 +352,7 @@ func (h *Handler) renderPage(
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	if r.Header.Get("HX-Request") == "true" && r.Header.Get("HX-Target") == "main-view" {
+	if isMainViewHTMXTarget(r) {
 		_, _ = w.Write(body.Bytes())
 		return
 	}
@@ -824,7 +824,7 @@ func (h *Handler) handleAgentsTable(w http.ResponseWriter, r *http.Request, acc 
 func (h *Handler) handleAgentDetail(w http.ResponseWriter, r *http.Request, acc store.Account) {
 	cid := r.PathValue("computer_id")
 	aid := r.PathValue("agent_id")
-	if ok, _ := h.store.CanAccessComputer(r.Context(), acc, cid, false); !ok {
+	if ok, _ := h.store.CanAccessAgent(r.Context(), acc, cid); !ok {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
@@ -1029,6 +1029,15 @@ func (h *Handler) handleSettingsRoleDelete(w http.ResponseWriter, r *http.Reques
 }
 
 // --- Helpers ---
+
+// isMainViewHTMXTarget matches both HTMX 4's tag#id format ("main#main-view") and bare IDs ("main-view").
+func isMainViewHTMXTarget(r *http.Request) bool {
+	if r.Header.Get("HX-Request") != "true" {
+		return false
+	}
+	target := strings.TrimSpace(r.Header.Get("HX-Target"))
+	return target == "main-view" || target == "main#main-view" || strings.HasSuffix(target, "#main-view")
+}
 
 func safeRedirectPath(raw, fallback string) string {
 	raw = strings.TrimSpace(raw)

@@ -94,7 +94,7 @@ func newRunCmd(homeFlag *string) *cobra.Command {
 			defer srv.Close(context.Background())
 
 			if adminPass != "" {
-				fmt.Fprintf(os.Stderr, "BCS initialized default admin account:\n  username: admin\n  password: %s\n(Save this password now — run `bcs admin reset-password` to rotate it.)\n", adminPass)
+				printInitialAdmin(cmd.ErrOrStderr(), adminPass)
 			}
 
 			ln, err := net.Listen("tcp", cfg.Server.Listen)
@@ -184,9 +184,12 @@ func newComputerCmd(homeFlag *string) *cobra.Command {
 			defer st.Close()
 
 			mgr := auth.NewManager(st, box, cfg.Server)
-			admin, _, _, err := mgr.EnsureAdmin(cmd.Context())
+			admin, adminPass, created, err := mgr.EnsureAdmin(cmd.Context())
 			if err != nil {
 				return err
+			}
+			if created && adminPass != "" {
+				printInitialAdmin(cmd.ErrOrStderr(), adminPass)
 			}
 			comp, token, err := st.EnrolComputer(cmd.Context(), args[0], admin.ID)
 			if err != nil {
@@ -218,9 +221,11 @@ func newComputerCmd(homeFlag *string) *cobra.Command {
 			}
 			defer st.Close()
 
-			mgr := auth.NewManager(st, box, cfg.Server)
-			admin, _, _, err := mgr.EnsureAdmin(cmd.Context())
+			admin, err := st.GetAccountByName(cmd.Context(), store.AdminAccountName)
 			if err != nil {
+				if err == store.ErrNotFound {
+					return nil
+				}
 				return err
 			}
 			list, err := st.ListAccessibleComputers(cmd.Context(), admin)
@@ -235,6 +240,10 @@ func newComputerCmd(homeFlag *string) *cobra.Command {
 	}
 	compCmd.AddCommand(enrolCmd, listCmd)
 	return compCmd
+}
+
+func printInitialAdmin(w interface{ Write([]byte) (int, error) }, pass string) {
+	fmt.Fprintf(w, "BCS initialized default admin account:\n  username: admin\n  password: %s\n(Save this password now — run `bcs admin reset-password` to rotate it.)\n", pass)
 }
 
 func parseLogLevel(raw string) slog.Level {
