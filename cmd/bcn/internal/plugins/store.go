@@ -263,13 +263,7 @@ func (e *ErrApprovalRequired) Error() string {
 // does waits as pending until Approve. A plugin stays bound to the source and kind it
 // was first installed with.
 func (s Store) Install(pkg *Package, source string, approve bool) (Receipt, error) {
-	return s.InstallFromRegistry(pkg, source, "", approve)
-}
-
-// InstallFromRegistry installs pkg recording an optional configured registry name
-// alongside source so updates unambiguously recover the originating registry.
-func (s Store) InstallFromRegistry(pkg *Package, source, registry string, approve bool) (Receipt, error) {
-	return s.InstallWithOrigin(pkg, Origin{Source: source, Registry: registry}, approve)
+	return s.InstallWithOrigin(pkg, Origin{Source: source}, approve)
 }
 
 // InstallWithOrigin installs pkg recording its full provenance (source, registry,

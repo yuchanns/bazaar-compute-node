@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -371,5 +372,95 @@ bcn.start({
 	}
 	if maxTick > 500*time.Millisecond {
 		t.Fatalf("concurrent bcn.sleep(80) stalled for %s during ws:close timeout", maxTick)
+	}
+}
+
+func TestWebSocketCloseInterruptedOnStopAndShutdown(t *testing.T) {
+	for _, mode := range []string{"stop", "shutdown"} {
+		t.Run(mode, func(t *testing.T) {
+			type connKey struct{}
+			frameCh := make(chan time.Time, 1)
+			eofCh := make(chan time.Time, 1)
+			readyCh := make(chan struct{})
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				c, err := websocket.Accept(w, r, nil)
+				if err != nil {
+					t.Errorf("accept: %v", err)
+					return
+				}
+				defer c.CloseNow()
+				nc := r.Context().Value(connKey{}).(net.Conn)
+				_ = nc.SetReadDeadline(time.Now().Add(8 * time.Second))
+				close(readyCh)
+				var hdr [2]byte
+				if _, err := io.ReadFull(nc, hdr[:]); err != nil || hdr[0] != 0x88 || hdr[1]&0x80 == 0 {
+					t.Errorf("close header = %x err=%v", hdr, err)
+					return
+				}
+				if _, err := io.CopyN(io.Discard, nc, int64(4+(hdr[1]&0x7f))); err != nil {
+					t.Errorf("close payload: %v", err)
+					return
+				}
+				frameCh <- time.Now()
+				_, _ = io.Copy(io.Discard, nc)
+				eofCh <- time.Now()
+			}))
+			srv.Config.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
+				return context.WithValue(ctx, connKey{}, c)
+			}
+			srv.Start()
+			defer srv.Close()
+
+			var start time.Time
+			var elapsed time.Duration
+			awaitEOF := func() {
+				select {
+				case closed := <-eofCh:
+					elapsed = closed.Sub(start)
+				case <-time.After(4 * time.Second):
+					t.Fatal("timed out waiting for peer TCP EOF")
+				}
+			}
+
+			t.Run("node", func(t *testing.T) {
+				_, addr, call := startHostIOTestPlugin(t, `
+local bcn = require "bcn"
+local ws = require "bcn.websocket"
+local sock
+bcn.start({
+	connect = function(url) sock = ws.connect(url); return true end,
+	finish = function() bcn.fork(function() sock:close(1000, "bye") end); return true end,
+})
+`)
+				if _, err := call(addr, "connect", "ws"+strings.TrimPrefix(srv.URL, "http")); err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case <-readyCh:
+				case <-time.After(2 * time.Second):
+					t.Fatal("timed out waiting for peer connection")
+				}
+				if _, err := call(addr, "finish"); err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case start = <-frameCh:
+				case <-time.After(2 * time.Second):
+					t.Fatal("timed out waiting for Close frame")
+				}
+				if mode == "stop" {
+					if _, err := call(".plugins", "stop", "agent-1/channel:iotest"); err != nil {
+						t.Fatal(err)
+					}
+					awaitEOF()
+				}
+			})
+			if mode == "shutdown" {
+				awaitEOF()
+			}
+			if elapsed > 1500*time.Millisecond {
+				t.Fatalf("%s took %s from Close frame to TCP EOF, want prompt interruption", mode, elapsed)
+			}
+		})
 	}
 }

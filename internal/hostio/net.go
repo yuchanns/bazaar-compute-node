@@ -597,7 +597,9 @@ func (s *service) wsClose(c caller, session int32, args []any) {
 	}
 	delete(s.owners[c.source], id)
 	delete(s.sockets, id)
-	go func() {
+	closeID := s.open(c, w.interrupt)
+	s.runCleanup(func() {
+		defer s.push(forget{c.source, closeID})
 		// Bound the RFC 6455 close handshake so a stalled peer cannot hold close
 		// for coder/websocket's 5s internal wait. Keep the node timerwheel callback
 		// non-blocking and expire the underlying net.Conn deadline directly so
@@ -605,13 +607,16 @@ func (s *service) wsClose(c caller, session int32, args []any) {
 		handle, err := s.node.Timer().After(2*time.Second, func() {
 			go w.interrupt()
 		})
-		_ = w.conn.Close(websocket.StatusCode(code), reason)
-		if err == nil {
-			handle.Cancel()
+		if err != nil {
+			w.close()
+			s.reply(c.source, session, nil, nil)
+			return
 		}
+		_ = w.conn.Close(websocket.StatusCode(code), reason)
+		handle.Cancel()
 		w.close()
 		s.reply(c.source, session, nil, nil)
-	}()
+	})
 }
 
 // optStringList validates an optional Lua sequence of strings.

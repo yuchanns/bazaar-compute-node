@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/plugins"
 	"github.com/yuchanns/bazaar-compute-node/internal/config"
 )
 
@@ -763,7 +764,7 @@ func TestRemoteRegistryBindingAndCLIUpdateRejectsSourceChange(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := store.InstallFromRegistry(pkg, "github.com/team/echo", "corp", true); err != nil {
+		if _, err := store.InstallWithOrigin(pkg, plugins.Origin{Source: "github.com/team/echo", Registry: "corp"}, true); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := bcnCommand(t, n, "plugin", "update", "echo"); err == nil {

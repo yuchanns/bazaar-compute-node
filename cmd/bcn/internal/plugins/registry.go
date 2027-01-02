@@ -159,6 +159,13 @@ type Target struct {
 
 // ResolveTarget parses raw (URL, "registry:path", or "owner/repo") using optional
 // registryName and configured registries.
+//
+// Shorthand "registry:path" (as printed by `bcn plugin search`) always treats the
+// portion after ":" as a relative project path on that registry. Explicit
+// registryName (e.g. CLI `--registry` or remote `{repo, registry}`) accepts a full
+// URL, a stored canonical Source ("<host>[/<subpath>]/<repo>"), or a relative path,
+// stripping the registry's host[/subpath] prefix when present; use "registry:path"
+// or a full URL if a top-level GitLab group shares the exact registry hostname.
 func ResolveTarget(raw, registryName string, registries []RegistryConfig) (Target, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -194,10 +201,11 @@ func ResolveTarget(raw, registryName string, registries []RegistryConfig) (Targe
 	}
 
 	// Check "registry:path" shorthand (ignoring http:// and https://).
+	// Everything after the colon is always a relative project path on that registry.
 	if !strings.Contains(s, "://") {
 		if regName, rest, ok := strings.Cut(s, ":"); ok && regName != "" && rest != "" && !strings.Contains(regName, "/") {
 			if rc, found := findRegistry(registries, regName); found {
-				return ResolveTarget(rest, rc.Name, registries)
+				return resolveRegistryRepo(raw, rest, rc)
 			}
 		}
 	}
@@ -242,7 +250,7 @@ func checkStoredReceipt(source, registry string, registries []RegistryConfig) (T
 	if !strings.Contains(source, "://") {
 		if regName, rest, ok := strings.Cut(source, ":"); ok && regName != "" && rest != "" && !strings.Contains(regName, "/") {
 			if rc, found := findRegistry(registries, regName); found {
-				if t, err := ResolveTarget(rest, rc.Name, registries); err == nil {
+				if t, err := resolveRegistryRepo(source, rest, rc); err == nil {
 					return t, nil
 				}
 			}
@@ -308,9 +316,6 @@ func normalizeRegistryURL(raw, defaultURL string) (string, error) {
 		return "", fmt.Errorf("invalid registry url %q", raw)
 	}
 	p := strings.TrimRight(path.Clean("/"+u.EscapedPath()), "/")
-	if p == "/" {
-		p = ""
-	}
 	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host) + p, nil
 }
 
@@ -409,6 +414,22 @@ func stripGitHubRegistryPrefix(raw string, rc RegistryConfig) string {
 		return repo
 	}
 	return raw
+}
+
+func resolveRegistryRepo(raw, rest string, rc RegistryConfig) (Target, error) {
+	if rc.Type == "github" {
+		s := strings.Trim(strings.TrimSuffix(strings.TrimSpace(rest), ".git"), "/")
+		owner, repo, ok := strings.Cut(s, "/")
+		if !ok || owner == "" || repo == "" || strings.ContainsAny(owner+repo, "/ ") {
+			return Target{}, fmt.Errorf("%q is not a valid GitHub owner/repo", raw)
+		}
+		return Target{Registry: &rc, Repo: owner + "/" + repo}, nil
+	}
+	repoPath := strings.Trim(strings.TrimSuffix(strings.TrimSpace(rest), ".git"), "/")
+	if repoPath == "" || !strings.Contains(repoPath, "/") {
+		return Target{}, fmt.Errorf("%q is not a valid GitLab project path", raw)
+	}
+	return Target{Registry: &rc, Repo: repoPath}, nil
 }
 
 func findRegistry(registries []RegistryConfig, name string) (RegistryConfig, bool) {

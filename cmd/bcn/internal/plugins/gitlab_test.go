@@ -494,4 +494,22 @@ func TestGitLabReleasePaginationAndCustomGitHubRegistrySource(t *testing.T) {
 	if _, err := CheckReceipt(Receipt{Source: "git-old.example.test/team/echo", Registry: "corp"}, movedGL); err == nil || !strings.Contains(err.Error(), "now resolves to") {
 		t.Fatalf("CheckReceipt(movedGL) = %v, want descriptive source-changed error", err)
 	}
+
+	// Shorthand "registry:path" always keeps the relative project path intact even when
+	// the top-level GitLab group shares the same name as the registry host.
+	sameHostGL := []RegistryConfig{
+		{Name: "corp", Type: "gitlab", URL: "http://acme"},
+	}
+	if tgt, err := ResolveTarget("corp:acme/team/echo", "", sameHostGL); err != nil || tgt.Registry == nil || tgt.Repo != "acme/team/echo" {
+		t.Fatalf("ResolveTarget(corp:acme/team/echo) = %+v %v, want acme/team/echo", tgt, err)
+	}
+	if tgt, err := ResolveTarget("http://acme/acme/team/echo", "", sameHostGL); err != nil || tgt.Registry == nil || tgt.Repo != "acme/team/echo" {
+		t.Fatalf("ResolveTarget(url acme/acme/team/echo) = %+v %v, want acme/team/echo", tgt, err)
+	}
+	if tgt, err := CheckReceipt(Receipt{Source: "acme/acme/team/echo", Registry: "corp", RegistryPrefix: "gitlab:http://acme/api/v4"}, sameHostGL); err != nil || tgt.Repo != "acme/team/echo" {
+		t.Fatalf("CheckReceipt(acme/acme/team/echo) = %+v %v, want acme/team/echo", tgt, err)
+	}
+	if tgt, err := CheckReceipt(Receipt{Source: "acme/team/echo", Registry: "corp", RegistryPrefix: "gitlab:http://acme/api/v4"}, sameHostGL); err != nil || tgt.Repo != "team/echo" {
+		t.Fatalf("CheckReceipt(acme/team/echo) = %+v %v, want team/echo", tgt, err)
+	}
 }

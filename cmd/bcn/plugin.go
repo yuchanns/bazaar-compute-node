@@ -125,7 +125,6 @@ func pluginCommand(n *node) *cobra.Command {
 				}
 				for i := range ghRepos {
 					ghRepos[i].Registry = rc.Name
-					ghRepos[i].Source = rc.GitHubSource(ghRepos[i].FullName)
 				}
 				return ghRepos, nil
 			}

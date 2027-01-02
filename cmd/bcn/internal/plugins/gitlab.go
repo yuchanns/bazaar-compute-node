@@ -164,10 +164,6 @@ func (g GitLab) Search(ctx context.Context, query string) ([]Repository, error) 
 	if err != nil {
 		return nil, err
 	}
-	prefix, err := g.sourcePrefix()
-	if err != nil {
-		return nil, err
-	}
 	var out []Repository
 	seenPages := map[string]bool{}
 	page := "1"
@@ -194,7 +190,6 @@ func (g GitLab) Search(ctx context.Context, query string) ([]Repository, error) 
 				Stars:       p.StarCount,
 				UpdatedAt:   p.LastActivityAt,
 				Registry:    g.Name,
-				Source:      prefix + "/" + p.PathWithNamespace,
 			})
 		}
 		nextPage := strings.TrimSpace(hdr.Get("X-Next-Page"))
