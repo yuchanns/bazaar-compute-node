@@ -12,7 +12,7 @@
     {{ end }}
     <div class="actions">
       {{ if .DefaultBrowsePath }}
-      <a class="btn sm" href="/computers/{{ .Computer.ID }}/files?path={{ urlQuery .DefaultBrowsePath }}" hx-get="/computers/{{ .Computer.ID }}/files?path={{ urlQuery .DefaultBrowsePath }}" hx-target="#main-view" hx-push-url="true">
+      <a class="btn sm" href="/computers/{{ .Computer.ID }}/files?path={{ .DefaultBrowsePath }}" hx-get="/computers/{{ .Computer.ID }}/files?path={{ urlQuery .DefaultBrowsePath }}" hx-target="#main-view" hx-push-url="true">
         <span class="i">{{ icon "folder" }}</span>
         <span>{{ t .Lang "computers.files" }}</span>
       </a>
@@ -77,7 +77,7 @@
             </a>
             <span class="status {{ lanternClass .State }}">{{ stateLabel $.Lang .State }}</span>
             {{ if .Workspace }}
-            <a class="btn sm" href="/computers/{{ .ComputerID }}/files?path={{ urlQuery .Workspace }}" hx-get="/computers/{{ .ComputerID }}/files?path={{ urlQuery .Workspace }}" hx-target="#main-view" hx-push-url="true">{{ icon "folder" }}</a>
+            <a class="btn sm" href="/computers/{{ .ComputerID }}/files?path={{ .Workspace }}" hx-get="/computers/{{ .ComputerID }}/files?path={{ urlQuery .Workspace }}" hx-target="#main-view" hx-push-url="true">{{ icon "folder" }}</a>
             {{ end }}
           </div>
           {{ end }}

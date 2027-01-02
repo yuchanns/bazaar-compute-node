@@ -7,7 +7,7 @@
     <h1>{{ .Agent.Name }}</h1>
     <div class="actions">
       {{ if .Agent.Workspace }}
-      <a class="btn primary sm" href="/computers/{{ .Agent.ComputerID }}/files?path={{ urlQuery .Agent.Workspace }}" hx-get="/computers/{{ .Agent.ComputerID }}/files?path={{ urlQuery .Agent.Workspace }}" hx-target="#main-view" hx-push-url="true">
+      <a class="btn primary sm" href="/computers/{{ .Agent.ComputerID }}/files?path={{ .Agent.Workspace }}" hx-get="/computers/{{ .Agent.ComputerID }}/files?path={{ urlQuery .Agent.Workspace }}" hx-target="#main-view" hx-push-url="true">
         <span class="i">{{ icon "folder" }}</span>
         <span>{{ t .Lang "agents.detail.browse" }}</span>
       </a>

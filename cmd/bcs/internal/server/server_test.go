@@ -279,11 +279,16 @@ func TestEndToEndServerUIAuthRBACShareSSEAndWorkspaceDownload(t *testing.T) {
 	}
 	filesHTML, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if !strings.Contains(string(filesHTML), "avatar.png") {
-		t.Fatalf("files listing missing avatar.png:\n%s", string(filesHTML))
+	filesStr := string(filesHTML)
+	wantDLHref := "/computers/" + compID + "/files/download?path=%2fsrv%2fws%2fkana%2favatar.png"
+	if !strings.Contains(filesStr, "avatar.png") || !strings.Contains(filesStr, wantDLHref) || strings.Contains(filesStr, "%252") {
+		t.Fatalf("files listing missing single-escaped download link %q:\n%s", wantDLHref, filesStr)
+	}
+	if !strings.Contains(filesStr, "hx-history-elt") || !strings.Contains(filesStr, "__bcsSSE") {
+		t.Fatal("shell missing hx-history-elt or singleton SSE guard")
 	}
 
-	resp, err = adminClient.Get(ts.URL + "/computers/" + compID + "/files/download?path=/srv/ws/kana/avatar.png")
+	resp, err = adminClient.Get(ts.URL + wantDLHref)
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET download: status=%v err=%v", resp, err)
 	}

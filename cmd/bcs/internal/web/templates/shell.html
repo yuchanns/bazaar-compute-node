@@ -86,12 +86,17 @@
         </form>
       </div>
     </aside>
-    <main class="main" id="main-view">
+    <main class="main" id="main-view" hx-history-elt>
       {{ .BodyHTML }}
     </main>
   </div>
   <script>
     (function(){
+      if (window.__bcsShellInit) {
+        return;
+      }
+      window.__bcsShellInit = true;
+
       function updateActiveNav(path) {
         var nav = 'computers';
         if (path.indexOf('/agents') === 0) nav = 'agents';
@@ -108,7 +113,11 @@
       });
 
       if (window.EventSource) {
+        if (window.__bcsSSE) {
+          try { window.__bcsSSE.close(); } catch (_) {}
+        }
         var es = new EventSource('/events');
+        window.__bcsSSE = es;
         ['computer.status', 'agents.updated', 'audit.batch'].forEach(function(name){
           es.addEventListener(name, function(ev){
             var detail = {};
@@ -116,6 +125,12 @@
             var evtName = 'bcs:' + name.replace('.', '-');
             document.body.dispatchEvent(new CustomEvent(evtName, { detail: detail, bubbles: true }));
           });
+        });
+        window.addEventListener('pagehide', function(){
+          if (window.__bcsSSE) {
+            try { window.__bcsSSE.close(); } catch (_) {}
+            window.__bcsSSE = null;
+          }
         });
       }
     })();

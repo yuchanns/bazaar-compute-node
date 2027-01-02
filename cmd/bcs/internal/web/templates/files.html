@@ -8,7 +8,7 @@
     <span class="count mono">{{ .CurrentPath }}</span>
     <div class="actions">
       {{ if .ParentPath }}
-      <a class="btn sm" href="/computers/{{ .Computer.ID }}/files?path={{ urlQuery .ParentPath }}" hx-get="/computers/{{ .Computer.ID }}/files?path={{ urlQuery .ParentPath }}" hx-target="#main-view" hx-push-url="true">
+      <a class="btn sm" href="/computers/{{ .Computer.ID }}/files?path={{ .ParentPath }}" hx-get="/computers/{{ .Computer.ID }}/files?path={{ urlQuery .ParentPath }}" hx-target="#main-view" hx-push-url="true">
         <span class="i">{{ icon "chevron-left" }}</span>
         <span>{{ t .Lang "files.up" }}</span>
       </a>
@@ -33,7 +33,7 @@
         <div class="row-inline">
           <span class="i">{{ if .Dir }}{{ icon "folder" }}{{ else }}{{ icon "file-text" }}{{ end }}</span>
           {{ if .Dir }}
-          <a href="/computers/{{ $.Computer.ID }}/files?path={{ urlQuery .FullPath }}" hx-get="/computers/{{ $.Computer.ID }}/files?path={{ urlQuery .FullPath }}" hx-target="#main-view" hx-push-url="true"><b>{{ .Name }}/</b></a>
+          <a href="/computers/{{ $.Computer.ID }}/files?path={{ .FullPath }}" hx-get="/computers/{{ $.Computer.ID }}/files?path={{ urlQuery .FullPath }}" hx-target="#main-view" hx-push-url="true"><b>{{ .Name }}/</b></a>
           {{ else }}
           <span class="mono">{{ .Name }}</span>
           {{ end }}
@@ -42,7 +42,7 @@
         <div class="mono muted hide-narrow">{{ formatTime $.Lang .ModTimeMs }}</div>
         <div style="text-align:right">
           {{ if not .Dir }}
-          <a class="btn sm" href="/computers/{{ $.Computer.ID }}/files/download?path={{ urlQuery .FullPath }}">{{ t $.Lang "files.download" }}</a>
+          <a class="btn sm" href="/computers/{{ $.Computer.ID }}/files/download?path={{ .FullPath }}">{{ t $.Lang "files.download" }}</a>
           {{ end }}
         </div>
       </div>
