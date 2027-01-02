@@ -317,10 +317,10 @@ func pluginCommand(n *node) *cobra.Command {
 				if len(wanted) > 0 && !wanted[p.Name] {
 					continue
 				}
-				if p.Source == "local" && p.Registry == "" {
+				if (p.Source == "local" || p.Source == "remote") && p.Registry == "" {
 					if len(wanted) > 0 {
 						delete(wanted, p.Name)
-						return fmt.Errorf("%s was installed from a local archive and cannot be updated", p.Name)
+						return fmt.Errorf("%s was installed from a %s archive and cannot be updated", p.Name, p.Source)
 					}
 					continue
 				}

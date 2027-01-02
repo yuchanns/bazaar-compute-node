@@ -779,6 +779,24 @@ func TestRemoteRegistryBindingAndCLIUpdateRejectsSourceChange(t *testing.T) {
 			t.Fatalf("receipt was unexpectedly altered: %+v", cur.Receipt)
 		}
 	})
+
+	t.Run("BulkUpdateSkipsUploadedRemoteArchives", func(t *testing.T) {
+		n := startTestNode(t, "")
+		store := n.plugins()
+		pkg, err := store.Stage(strings.NewReader(string(versions[1])))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Install(pkg, "remote", true); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := bcnCommand(t, n, "plugin", "update"); err != nil {
+			t.Fatalf("bulk update should skip uploaded remote archives, got: %v", err)
+		}
+		if _, err := bcnCommand(t, n, "plugin", "update", "echo"); err == nil || !strings.Contains(err.Error(), "remote archive") {
+			t.Fatalf("named update on remote archive = %v, want explicit archive error", err)
+		}
+	})
 }
 
 func TestResolveVersion(t *testing.T) {
