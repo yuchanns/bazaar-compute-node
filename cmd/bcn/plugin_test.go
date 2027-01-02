@@ -519,7 +519,17 @@ func TestPluginsRemoteLifecycleAndApprovalSafety(t *testing.T) {
 		t.Fatalf("remote install did not persist options: %#v", cfgAfterInstall.Plugins)
 	}
 
-	// 4. Widening upgrade without hash stores Pending and keeps v1 running
+	// 4. Widening upgrade with options but without approved_permissions_hash must be rejected
+	// instead of silently discarding the options.
+	if _, err := n.remote(t.Context(), "plugins", "install", map[string]any{
+		"archive_base64": v2B64,
+		"source":         "git.corp.local/team/echo",
+		"options":        map[string]any{"model": "gpt-6"},
+	}); err == nil || !strings.Contains(err.Error(), "approval") {
+		t.Fatalf("expected PermissionError when passing options on unapproved upgrade, got %v", err)
+	}
+
+	// 4b. Widening upgrade without hash (and without options) stores Pending and keeps v1 running
 	inst2Raw, err := n.remote(t.Context(), "plugins", "install", map[string]any{
 		"archive_base64": v2B64,
 		"source":         "git.corp.local/team/echo",

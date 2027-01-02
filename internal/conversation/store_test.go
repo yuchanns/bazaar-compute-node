@@ -680,6 +680,44 @@ func TestConversationSyncIncrementalAndScopedDetail(t *testing.T) {
 		if p5.NextCursor == nil || p5.NextCursor.AfterMs != 5000 {
 			t.Fatalf("expected NextCursor.AfterMs=5000 after cursor update, got: %+v", p5.NextCursor)
 		}
+		cursor = p5.NextCursor
+		return nil
+	})
+
+	// 4. Slow outbound send started before cursor (created_at_ms=1500) and persisted/completed after
+	// cursor (completed_at_ms=6000) MUST advance sync watermark and be returned by Sync(5000, ...).
+	f.write(agentID, func(ms *messages.Store, _ *reminders.Store) error {
+		created := int64(1500)
+		attempted := int64(1500)
+		completed := int64(6000)
+		sent := messages.DeliverySent
+		_, err := ms.SaveMessage(messages.Message{
+			MessageID:        "out-late-1",
+			Direction:        messages.Outbound,
+			ThreadID:         t1,
+			ChannelSessionID: s1,
+			Target:           "dm:" + s1,
+			Body:             "late outbound reply",
+			MessageType:      "text",
+			DeliveryState:    &sent,
+			CreatedAtMs:      &created,
+			AttemptedAtMs:    &attempted,
+			CompletedAtMs:    &completed,
+			Metadata:         map[string]any{},
+		})
+		return err
+	})
+	f.read(agentID, func(s *Store) error {
+		p6, err := s.Sync(cursor.AfterMs, cursor.AfterThreadID, 10)
+		if err != nil {
+			return err
+		}
+		if len(p6.Conversations) != 1 || p6.Conversations[0].ThreadID != t1 || p6.Conversations[0].Latest == nil || p6.Conversations[0].Latest.Text != "late outbound reply" {
+			t.Fatalf("expected late outbound reply in incremental sync, got: %+v", p6)
+		}
+		if p6.NextCursor == nil || p6.NextCursor.AfterMs != 6000 {
+			t.Fatalf("expected NextCursor.AfterMs=6000 after late outbound completion, got: %+v", p6.NextCursor)
+		}
 		return nil
 	})
 }

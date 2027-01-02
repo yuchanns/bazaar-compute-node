@@ -40,6 +40,22 @@ func (r RegistryConfig) GitLabClient() GitLab {
 	}
 }
 
+// GitHubClient applies r's API URL, credentials, and CA certificate onto base.
+func (r RegistryConfig) GitHubClient(base GitHub) GitHub {
+	if r.URL != "" {
+		base.API = r.URL
+	}
+	tok := r.EffectiveToken()
+	if tok != "" || r.URL != "" {
+		base.Token = tok
+		base.UseExplicitToken = true
+	}
+	if r.CACert != "" {
+		base.CACert = r.CACert
+	}
+	return base
+}
+
 // ParseRegistries parses the raw config.Config.Section("plugin_registries") slice.
 func ParseRegistries(raw any) ([]RegistryConfig, error) {
 	if raw == nil {
@@ -297,8 +313,8 @@ func FetchTarget(ctx context.Context, target Target, version string, pre bool, s
 		return pkg, rel.Source, nil
 	}
 	sourcePrefix := "github.com"
-	if target.Registry != nil && target.Registry.Type == "github" && target.Registry.URL != "" {
-		gh.API = target.Registry.URL
+	if target.Registry != nil && target.Registry.Type == "github" {
+		gh = target.Registry.GitHubClient(gh)
 		sourcePrefix = target.Registry.GitHubSourcePrefix()
 	}
 	rel, err := gh.Resolve(ctx, target.Repo, version, pre)

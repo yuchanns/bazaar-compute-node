@@ -14,6 +14,12 @@ import (
 // New builds a go-github client configured with User-Agent "bcn", $GITHUB_TOKEN
 // when present, an optional custom http.Client, and an optional custom API base URL.
 func New(api string, hc *http.Client) (*github.Client, error) {
+	return NewWithToken(api, os.Getenv("GITHUB_TOKEN"), hc)
+}
+
+// NewWithToken builds a go-github client configured with User-Agent "bcn", an explicit
+// auth token (empty means unauthenticated), an optional custom http.Client, and an optional API base URL.
+func NewWithToken(api, token string, hc *http.Client) (*github.Client, error) {
 	var opts []github.ClientOptionsFunc
 	if hc != nil {
 		// Copy the client value so auth transport wrapping never mutates the caller's client.
@@ -21,7 +27,7 @@ func New(api string, hc *http.Client) (*github.Client, error) {
 		opts = append(opts, github.WithHTTPClient(&copied))
 	}
 	opts = append(opts, github.WithUserAgent("bcn"))
-	if token := os.Getenv("GITHUB_TOKEN"); token != "" {
+	if token != "" {
 		opts = append(opts, github.WithAuthToken(token))
 	}
 	if api != "" {

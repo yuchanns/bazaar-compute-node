@@ -343,6 +343,13 @@ func (n *node) makePluginsRemote(nodeRef **bcn.Node) bcn.Remote {
 			}
 			permHash := m.Permissions.Hash()
 			approved := asks.Empty() || (approvedHash != "" && approvedHash == permHash)
+			if !approved && len(optValues) > 0 {
+				store.Discard(pkg)
+				return nil, &bcn.RemoteError{
+					Type:    "PermissionError",
+					Message: fmt.Sprintf("%s %s requires explicit permission approval before applying options (permissions_hash=%s)", m.Name, m.Version, permHash),
+				}
+			}
 			if !approved && !upgrade {
 				store.Discard(pkg)
 				return nil, &bcn.RemoteError{

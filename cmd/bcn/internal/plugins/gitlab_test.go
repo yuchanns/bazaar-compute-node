@@ -292,4 +292,70 @@ func TestGitLabReleasePaginationAndCustomGitHubRegistrySource(t *testing.T) {
 	if !ok || stored.Registry == nil || stored.Registry.Name != "ghe" || stored.Repo != "org/my-plugin" {
 		t.Fatalf("ResolveStoredSource(ghe) = %+v %v", stored, ok)
 	}
+
+	// Configured GitHub registry credentials (token_env) must be sent on Search, Resolve, and Download.
+	t.Setenv("TEST_GHE_REGISTRY_TOKEN", "ghe-secret-tok-99")
+	zipBytes, _ := buildTestPluginZipBytes(t, "1.0.0")
+	var gotSearchAuth, gotRelAuth, gotAssetAuth string
+	gheSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/search/repositories":
+			gotSearchAuth = r.Header.Get("Authorization")
+			_ = json.MarshalWrite(w, map[string]any{
+				"items": []map[string]any{{
+					"full_name":        "org/ghe-demo",
+					"description":      "private plugin",
+					"stargazers_count": 3,
+				}},
+			})
+		case "/repos/org/ghe-demo/releases":
+			gotRelAuth = r.Header.Get("Authorization")
+			_ = json.MarshalWrite(w, []map[string]any{{
+				"tag_name": "v1.0.0",
+				"assets": []map[string]any{{
+					"id":   42,
+					"name": "plugin.zip",
+				}},
+			}})
+		case "/repos/org/ghe-demo/releases/assets/42":
+			gotAssetAuth = r.Header.Get("Authorization")
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(zipBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer gheSrv.Close()
+
+	gheRegs, err := ParseRegistries([]any{
+		map[string]any{
+			"name":      "corp-gh",
+			"type":      "github",
+			"url":       gheSrv.URL,
+			"token_env": "TEST_GHE_REGISTRY_TOKEN",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gheGH := gheRegs[0].GitHubClient(GitHub{Client: gheSrv.Client()})
+	repos, err := gheGH.Search(context.Background(), "ghe")
+	if err != nil || len(repos) != 1 || repos[0].FullName != "org/ghe-demo" {
+		t.Fatalf("GitHubClient.Search = %+v %v", repos, err)
+	}
+	if gotSearchAuth != "Bearer ghe-secret-tok-99" {
+		t.Fatalf("Search Authorization = %q, want Bearer ghe-secret-tok-99", gotSearchAuth)
+	}
+	tgt2, err := ResolveTarget("corp-gh:org/ghe-demo", "", gheRegs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg, src, err := FetchTarget(context.Background(), tgt2, "", false, Store{Dir: t.TempDir()}, GitHub{Client: gheSrv.Client()})
+	if err != nil || pkg.Manifest.Name != "corp-bridge" {
+		t.Fatalf("FetchTarget(corp-gh) = %+v %q %v", pkg, src, err)
+	}
+	if gotRelAuth != "Bearer ghe-secret-tok-99" || gotAssetAuth != "Bearer ghe-secret-tok-99" {
+		t.Fatalf("Resolve/Download Authorization = %q / %q, want Bearer ghe-secret-tok-99", gotRelAuth, gotAssetAuth)
+	}
 }

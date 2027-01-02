@@ -203,6 +203,8 @@ func (s *Store) directoryCTE(threadID string) (string, []any) {
 	)
 	syncActivity := s.d.Greatest(
 		lastActivity,
+		"COALESCE(latest.completed_at_ms, 0)",
+		"COALESCE(latest.provider_attempted_at_ms, 0)",
 		"COALESCE(cc.updated_at_ms, 0)",
 	)
 	endsWhere := historyFilter

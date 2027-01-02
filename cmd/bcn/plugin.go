@@ -135,7 +135,7 @@ func pluginCommand(n *node) *cobra.Command {
 					}
 					repos = append(repos, glRepos...)
 				} else if rc.Type == "github" {
-					customGH := plugins.GitHub{API: rc.URL}
+					customGH := rc.GitHubClient(plugins.GitHub{})
 					ghRepos, err := customGH.Search(c.Context(), q)
 					if err != nil {
 						return err
@@ -337,8 +337,8 @@ func pluginCommand(n *node) *cobra.Command {
 					}
 				} else {
 					gh := github
-					if target.Registry != nil && target.Registry.Type == "github" && target.Registry.URL != "" {
-						gh.API = target.Registry.URL
+					if target.Registry != nil && target.Registry.Type == "github" {
+						gh = target.Registry.GitHubClient(gh)
 					}
 					release, err := gh.Resolve(c.Context(), target.Repo, "", wantPre)
 					if err != nil {

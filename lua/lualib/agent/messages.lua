@@ -568,6 +568,7 @@ function Messages:transmit(scope, outbound, channel_session, opts)
 			cs.provider_thread_id = part_result.provider_thread_id or cs.provider_thread_id
 			cs.created_at_ms = now
 			cs.updated_at_ms = now
+			cs.last_outbound_at_ms = now
 			channel_session = cs
 			self.db(scope, "save_channel_session", cs)
 			self.db(scope, "save_thread", {
@@ -608,6 +609,9 @@ function Messages:transmit(scope, outbound, channel_session, opts)
 		meta.outbound_send_id = outbound.message_id
 		meta.outbound_part = { index = delivery.index, id = delivery.id }
 		msg.metadata = meta
+		if part_result.state == "queued" and (msg.provider_attempted_at_ms == nil or now > msg.provider_attempted_at_ms) then
+			msg.provider_attempted_at_ms = now
+		end
 		local saved = self.db(scope, "save_message", answered(msg, part_result, now))
 		persisted[#persisted + 1] = saved
 	end
