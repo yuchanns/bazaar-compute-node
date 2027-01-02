@@ -316,6 +316,10 @@ func (h *Hub) detachSession(sess *wsSession) {
 		ComputerID: sess.computerID,
 		Data:       map[string]any{"status": "offline"},
 	})
+	h.bus.Publish(Event{
+		Topic:      "agents.updated",
+		ComputerID: sess.computerID,
+	})
 }
 
 // KickComputer terminates any active WebSocket session for computerID with an explicit RFC 6455 close code

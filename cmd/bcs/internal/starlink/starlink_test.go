@@ -418,3 +418,35 @@ func TestSpaceNetHTTPContribLoaded(t *testing.T) {
 	}
 	var _ = json.Marshal
 }
+
+func TestFileStreamFailureObservableWhenQueueFull(t *testing.T) {
+	recv := newStreamReceiver()
+	recv.deliverChunk(&Frame{ChunkIndex: 0, Payload: []byte("head"), EOF: false})
+	// Fill the 8-message queue completely.
+	for i := uint32(1); i <= 8; i++ {
+		recv.deliverChunk(&Frame{ChunkIndex: i, Payload: []byte("chunk"), EOF: false})
+	}
+	wantErr := errors.New("download consumer timed out")
+	recv.fail(wantErr)
+
+	fs := &FileStream{
+		recv:     recv,
+		ch:       recv.ch,
+		cancelCh: recv.cancelCh,
+		first:    recv.firstData,
+		firstEOF: recv.firstEOF,
+		hasFirst: true,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	for range 12 {
+		_, _, err := fs.Next(ctx)
+		if err != nil {
+			if !errors.Is(err, wantErr) {
+				t.Fatalf("got err %v, want %v", err, wantErr)
+			}
+			return
+		}
+	}
+	t.Fatal("FileStream.Next never observed failure on full queue")
+}

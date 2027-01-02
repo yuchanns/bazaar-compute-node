@@ -37,7 +37,9 @@ type FileStream struct {
 	ContentType string
 	TotalBytes  uint64
 
+	recv     *streamReceiver
 	ch       chan streamMsg
+	cancelCh <-chan struct{}
 	first    []byte
 	firstEOF bool
 	hasFirst bool
@@ -72,6 +74,14 @@ func (s *FileStream) Next(ctx context.Context) ([]byte, bool, error) {
 			s.done = true
 		}
 		return msg.data, msg.eof, nil
+	case <-s.cancelCh:
+		s.done = true
+		if s.recv != nil {
+			if err := s.recv.failureErr(); err != nil {
+				return nil, true, err
+			}
+		}
+		return nil, true, ErrStreamAborted
 	case <-ctx.Done():
 		s.Close()
 		return nil, true, ctx.Err()
@@ -99,6 +109,7 @@ type streamReceiver struct {
 	mu          sync.Mutex
 	closed      bool
 	cancelled   bool
+	err         error
 }
 
 func newStreamReceiver() *streamReceiver {
@@ -169,9 +180,16 @@ func (r *streamReceiver) fail(err error) {
 	}
 	r.closed = true
 	r.cancelled = true
+	r.err = err
 	close(r.cancelCh)
 	r.mu.Unlock()
 	r.failUnlocked(err)
+}
+
+func (r *streamReceiver) failureErr() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.err
 }
 
 func (r *streamReceiver) failUnlocked(err error) {
@@ -422,7 +440,9 @@ func (h *Hub) StreamFile(ctx context.Context, computerID, path string, maxBytes 
 	fs := &FileStream{
 		ContentType: ct,
 		TotalBytes:  recv.totalBytes,
+		recv:        recv,
 		ch:          recv.ch,
+		cancelCh:    recv.cancelCh,
 		first:       recv.firstData,
 		firstEOF:    recv.firstEOF,
 		hasFirst:    true,

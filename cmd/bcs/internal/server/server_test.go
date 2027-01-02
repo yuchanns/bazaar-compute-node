@@ -17,6 +17,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/yuchanns/bazaar-compute-node/cmd/bcs/internal/starlink"
+	"github.com/yuchanns/bazaar-compute-node/cmd/bcs/internal/store"
 )
 
 func newClient(t *testing.T, baseURL string) *http.Client {
@@ -356,6 +357,36 @@ func TestEndToEndServerUIAuthRBACShareSSEAndWorkspaceDownload(t *testing.T) {
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("agents.view-only role should still get 403 on computer detail, got %d", resp.StatusCode)
 	}
+	// Verify agents.view-only account receives agents.updated SSE invalidations (while not receiving computer.status).
+	agSSECtx, agSSECancel := context.WithCancel(ctx)
+	agSSEReq, _ := http.NewRequestWithContext(agSSECtx, http.MethodGet, ts.URL+"/events", nil)
+	agSSEResp, err := viewerClient.Do(agSSEReq)
+	if err != nil || agSSEResp.StatusCode != http.StatusOK {
+		t.Fatalf("viewer GET /events: %v", err)
+	}
+	agSSECh := make(chan string, 8)
+	go func() {
+		sc := bufio.NewScanner(agSSEResp.Body)
+		for sc.Scan() {
+			if strings.HasPrefix(sc.Text(), "event: ") {
+				agSSECh <- strings.TrimPrefix(sc.Text(), "event: ")
+			}
+		}
+	}()
+	// Publish both computer.status (must be filtered out) and agents.updated (must be delivered).
+	time.Sleep(50 * time.Millisecond)
+	srv.Hub.Bus().Publish(starlink.Event{Topic: "computer.status", ComputerID: compID})
+	srv.Hub.Bus().Publish(starlink.Event{Topic: "agents.updated", ComputerID: compID})
+	select {
+	case ev := <-agSSECh:
+		if ev != "agents.updated" {
+			t.Fatalf("agents.view SSE got unexpected event %q, want agents.updated", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("agents.view SSE did not receive agents.updated")
+	}
+	agSSECancel()
+	agSSEResp.Body.Close()
 	if err := srv.Store.SetAccountRoles(ctx, viewerAcc.ID, nil); err != nil {
 		t.Fatalf("clear viewer roles: %v", err)
 	}
@@ -414,5 +445,18 @@ func TestEndToEndServerUIAuthRBACShareSSEAndWorkspaceDownload(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("peer was not closed after token rotation")
+	}
+
+	// 12. Verify multi-batch audit retention sweeper drains >1 batch cleanly.
+	records := make([]store.AuditRecordInput, 7)
+	for i := range records {
+		records[i] = store.AuditRecordInput{Seq: int64(100 + i), EventName: "test.ev", OccurredAtMs: 1, PayloadJSON: "{}"}
+	}
+	if _, err := srv.Store.IngestAuditBatch(ctx, compID, "run-sweep", 100, 106, 0, records); err != nil {
+		t.Fatalf("IngestAuditBatch: %v", err)
+	}
+	swept := srv.sweepExpiredAudit(ctx, time.Now().UnixMilli()+60_000, 3)
+	if swept != 7 {
+		t.Fatalf("sweepExpiredAudit drained %d rows, want 7", swept)
 	}
 }

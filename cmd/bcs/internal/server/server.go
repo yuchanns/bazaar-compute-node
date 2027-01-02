@@ -142,12 +142,39 @@ func (s *Server) startAuditSweeper(ctx context.Context) {
 				return
 			case <-ticker.C:
 				cutoff := time.Now().Add(-time.Duration(keepDays) * 24 * time.Hour).UnixMilli()
-				sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-				_, _ = s.Store.SweepAuditBatch(sctx, cutoff, 500)
+				sctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+				s.sweepExpiredAudit(sctx, cutoff, 500)
 				cancel()
 			}
 		}
 	}()
+}
+
+// sweepExpiredAudit drains multiple bounded batches within ctx's time budget so high-volume
+// audit streams catch up cleanly without holding long SQLite write locks.
+func (s *Server) sweepExpiredAudit(ctx context.Context, cutoffMs int64, batchLimit int) int64 {
+	if batchLimit <= 0 {
+		batchLimit = 500
+	}
+	var total int64
+	for ctx.Err() == nil {
+		deleted, err := s.Store.SweepAuditBatch(ctx, cutoffMs, batchLimit)
+		if err != nil || deleted == 0 {
+			return total
+		}
+		total += deleted
+		if deleted < int64(batchLimit) {
+			return total
+		}
+		timer := time.NewTimer(50 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return total
+		case <-timer.C:
+		}
+	}
+	return total
 }
 
 // Serve runs the HTTP/HTTPS server on ln until ctx is canceled or Serve fails.

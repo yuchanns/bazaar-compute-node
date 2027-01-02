@@ -315,7 +315,13 @@ func (h *Handler) handleSSE(w http.ResponseWriter, r *http.Request, acc store.Ac
 			flusher.Flush()
 		case ev := <-evCh:
 			if ev.ComputerID != "" {
-				allowed, err := h.store.CanAccessComputer(r.Context(), acc, ev.ComputerID, false)
+				var allowed bool
+				var err error
+				if ev.Topic == "agents.updated" {
+					allowed, err = h.store.CanAccessAgent(r.Context(), acc, ev.ComputerID)
+				} else {
+					allowed, err = h.store.CanAccessComputer(r.Context(), acc, ev.ComputerID, false)
+				}
 				if err != nil || !allowed {
 					continue
 				}
