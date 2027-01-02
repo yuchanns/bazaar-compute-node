@@ -55,12 +55,14 @@ type Page struct {
 
 // SyncCursor identifies the watermark returned by Sync so callers can resume
 // pagination or incremental boundary-replay syncs without losing same-millisecond
-// mutations. When HasMore is true, AfterThreadID is non-empty so the next page
-// advances strictly past (AfterMs, AfterThreadID); when HasMore is false,
-// AfterThreadID is empty so the next incremental sync replays sync_at_ms >= AfterMs.
+// mutations. When HasMore is true during a multi-page pass, AfterThreadID and
+// UntilMs pin the pass's visible upper watermark; once the pass reaches UntilMs
+// (or finishes with HasMore == false), AfterThreadID and UntilMs reset to zero so
+// the next sync replays sync_at_ms >= AfterMs.
 type SyncCursor struct {
 	AfterMs       int64  `json:"after_ms"`
 	AfterThreadID string `json:"after_thread_id"`
+	UntilMs       int64  `json:"until_ms,omitempty"`
 }
 
 // SyncPage is one incremental batch of conversations ordered ascending by

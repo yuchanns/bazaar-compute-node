@@ -72,7 +72,15 @@ func Ops(workspacesDir string, tables db.Tables) []db.Op {
 				if err != nil {
 					return nil, err
 				}
-				synced, err := NewStore(ctx, q, d, tables, agentID).Sync(afterMs, afterThreadID, limit)
+				untilMs, err := optInt(args, 4, 0, "until_ms")
+				if err != nil {
+					return nil, err
+				}
+				synced, err := NewStore(ctx, q, d, tables, agentID).Sync(SyncCursor{
+					AfterMs:       afterMs,
+					AfterThreadID: afterThreadID,
+					UntilMs:       untilMs,
+				}, limit)
 				if err != nil {
 					return nil, err
 				}

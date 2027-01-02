@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -138,8 +139,26 @@ bcn.start({
 		local ws = websocket.connect(url)
 		ws:send("hi", false)
 		local ok_bad, bad_err = pcall(ws.close, ws, "not-a-code")
+		local ok_1006, err_1006 = pcall(ws.close, ws, 1006, "bad")
+		local ok_long, err_long = pcall(ws.close, ws, 4002, string.rep("x", 124))
 		ws:close(1000, "recovered")
-		return ok_bad, type(bad_err) == "table" and bad_err.code or tostring(bad_err)
+		return ok_bad, type(bad_err) == "table" and bad_err.code or tostring(bad_err),
+			ok_1006, type(err_1006) == "table" and err_1006.code or tostring(err_1006),
+			ok_long, type(err_long) == "table" and err_long.code or tostring(err_long)
+	end,
+	close_max_reason = function(url)
+		local ws = websocket.connect(url)
+		ws:close(4002, string.rep("r", 123))
+		return true
+	end,
+	stalled_close = function(url)
+		local ws = websocket.connect(url)
+		ws:close(1000, "bye")
+		return true
+	end,
+	tick_sleep = function()
+		bcn.sleep(80)
+		return 1
 	end,
 })
 `
@@ -169,7 +188,7 @@ bcn.start({
 			// Wait for client's RFC 6455 Close frame.
 			_, _, rerr := c.Read(r.Context())
 			var ce websocket.CloseError
-			if errorsAsCloseError(rerr, &ce) {
+			if errors.As(rerr, &ce) {
 				closeCh <- ce
 			} else {
 				closeCh <- websocket.CloseError{Code: websocket.StatusAbnormalClosure, Reason: fmt.Sprint(rerr)}
@@ -183,7 +202,7 @@ bcn.start({
 			_ = c.Write(r.Context(), websocket.MessageText, []byte(strings.Repeat("x", 128)))
 			_, _, rerr := c.Read(r.Context())
 			var ce websocket.CloseError
-			if errorsAsCloseError(rerr, &ce) {
+			if errors.As(rerr, &ce) {
 				closeCh <- ce
 			}
 		case "/tbc":
@@ -195,8 +214,31 @@ bcn.start({
 			_, _, _ = c.Read(r.Context())
 			_, _, rerr := c.Read(r.Context())
 			var ce websocket.CloseError
-			if errorsAsCloseError(rerr, &ce) {
+			if errors.As(rerr, &ce) {
 				closeCh <- ce
+			}
+		case "/close-only":
+			c, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			_, _, rerr := c.Read(r.Context())
+			var ce websocket.CloseError
+			if errors.As(rerr, &ce) {
+				closeCh <- ce
+			}
+		case "/late-stall":
+			c, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			time.Sleep(150 * time.Millisecond)
+			_ = c.Write(r.Context(), websocket.MessageText, []byte("late-frame"))
+			select {
+			case <-r.Context().Done():
+			case <-time.After(5500 * time.Millisecond):
 			}
 		}
 	}))
@@ -266,9 +308,13 @@ bcn.start({
 		t.Fatal("timed out waiting for <close> close frame")
 	}
 
-	// 6. Invalid close arguments must not mark socket closed, so subsequent valid close still succeeds
+	// 6. Invalid close arguments (bad type, unsendable wire code 1006, >123B reason)
+	// must fail with CodeInvalidArgument without closing the handle, so valid close succeeds.
 	resBadClose, err := call(addr, "invalid_close_then_valid_close", wsBase+"/tbc")
-	if err != nil || resBadClose[0] != false || resBadClose[1] != CodeInvalidArgument {
+	if err != nil || len(resBadClose) != 6 ||
+		resBadClose[0] != false || resBadClose[1] != CodeInvalidArgument ||
+		resBadClose[2] != false || resBadClose[3] != CodeInvalidArgument ||
+		resBadClose[4] != false || resBadClose[5] != CodeInvalidArgument {
 		t.Fatalf("invalid_close_then_valid_close = %v %v", resBadClose, err)
 	}
 	select {
@@ -279,26 +325,51 @@ bcn.start({
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for recovered close frame after invalid close args")
 	}
-}
 
-func errorsAsCloseError(err error, target *websocket.CloseError) bool {
-	if err == nil {
-		return false
+	// 7. Max RFC 6455 close reason (123 bytes) succeeds and delivers intact to peer.
+	resMaxReason, err := call(addr, "close_max_reason", wsBase+"/close-only")
+	if err != nil || resMaxReason[0] != true {
+		t.Fatalf("close_max_reason = %v %v", resMaxReason, err)
 	}
-	if status := websocket.CloseStatus(err); status != -1 {
-		for e := err; e != nil; {
-			if ce, ok := e.(websocket.CloseError); ok {
-				*target = ce
-				return true
-			}
-			u, ok := e.(interface{ Unwrap() error })
-			if !ok {
+	select {
+	case ce := <-closeCh:
+		if ce.Code != 4002 || ce.Reason != strings.Repeat("r", 123) {
+			t.Fatalf("max reason close = (%d, len=%d), want (4002, 123)", ce.Code, len(ce.Reason))
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for max reason close frame")
+	}
+
+	// 8. Stalled peer sending a late frame during ws:close() must unblock at ~2s
+	// without stalling concurrent node timers (bcn.sleep(80)).
+	maxTickCh := make(chan time.Duration, 1)
+	go func() {
+		time.Sleep(1900 * time.Millisecond)
+		var maxD time.Duration
+		for range 4 {
+			t0 := time.Now()
+			res, err := call(addr, "tick_sleep")
+			if err != nil || len(res) == 0 || res[0] != int64(1) {
+				t.Errorf("tick_sleep = %v %v", res, err)
 				break
 			}
-			e = u.Unwrap()
+			if d := time.Since(t0); d > maxD {
+				maxD = d
+			}
 		}
-		target.Code = status
-		return true
+		maxTickCh <- maxD
+	}()
+	startClose := time.Now()
+	resStall, err := call(addr, "stalled_close", wsBase+"/late-stall")
+	closeDur := time.Since(startClose)
+	maxTick := <-maxTickCh
+	if err != nil || len(resStall) == 0 || resStall[0] != true {
+		t.Fatalf("stalled_close = %v %v", resStall, err)
 	}
-	return false
+	if closeDur > 3*time.Second {
+		t.Fatalf("stalled ws:close took %s, want ~2s (not 5s coder/websocket handshake timeout)", closeDur)
+	}
+	if maxTick > 500*time.Millisecond {
+		t.Fatalf("concurrent bcn.sleep(80) stalled for %s during ws:close timeout", maxTick)
+	}
 }

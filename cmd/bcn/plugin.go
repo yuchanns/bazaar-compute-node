@@ -190,7 +190,7 @@ func pluginCommand(n *node) *cobra.Command {
 		return slices.Contains([]string{"y", "yes"}, answer), nil
 	}
 	// install shows what pkg asks for beyond what is approved and installs it
-	install := func(c *cobra.Command, pkg *plugins.Package, source string, rawOptions []string) error {
+	install := func(c *cobra.Command, pkg *plugins.Package, source, registry string, rawOptions []string) error {
 		store := n.plugins()
 		m := pkg.Manifest
 		var optValues map[string]any
@@ -240,7 +240,7 @@ func pluginCommand(n *node) *cobra.Command {
 			store.Discard(pkg)
 			return errors.New("not installed: its permissions are not approved; run again with --approve to approve them")
 		}
-		r, err := store.Install(pkg, source, ok)
+		r, err := store.InstallFromRegistry(pkg, source, registry, ok)
 		if err != nil {
 			return err
 		}
@@ -257,22 +257,22 @@ func pluginCommand(n *node) *cobra.Command {
 		}
 		return nil
 	}
-	fetch := func(c *cobra.Command, target string) (*plugins.Package, string, error) {
+	fetch := func(c *cobra.Command, target string) (*plugins.Package, string, string, error) {
 		if installRegistry == "" && strings.HasSuffix(target, ".zip") {
 			if f, err := os.Open(target); err == nil {
 				defer f.Close()
 				// every local package is one source: the operator's own
 				pkg, err := n.plugins().Stage(f)
-				return pkg, "local", err
+				return pkg, "local", "", err
 			}
 		}
 		registries, err := n.loadRegistries(c.Context())
 		if err != nil {
-			return nil, "", err
+			return nil, "", "", err
 		}
 		resolved, err := plugins.ResolveTarget(target, installRegistry, registries)
 		if err != nil {
-			return nil, "", err
+			return nil, "", "", err
 		}
 		return plugins.FetchTarget(c.Context(), resolved, version, pre, n.plugins(), github)
 	}
@@ -282,11 +282,11 @@ func pluginCommand(n *node) *cobra.Command {
 		Short: "Install a plugin from GitHub, a configured GitLab registry, or a plugin.zip",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
-			pkg, source, err := fetch(c, args[0])
+			pkg, source, registry, err := fetch(c, args[0])
 			if err != nil {
 				return err
 			}
-			return install(c, pkg, source, options)
+			return install(c, pkg, source, registry, options)
 		},
 	}
 	installCmd.Flags().StringVar(&version, "version", "", "Install this release instead of the latest")
@@ -314,7 +314,7 @@ func pluginCommand(n *node) *cobra.Command {
 			}
 			updated := false
 			for _, p := range installed {
-				target, ok := plugins.ResolveStoredSource(p.Source, registries)
+				target, ok := plugins.ResolveStoredReceipt(p.Source, p.Registry, registries)
 				if (len(wanted) > 0 && !wanted[p.Name]) || !ok {
 					continue
 				}
@@ -351,7 +351,7 @@ func pluginCommand(n *node) *cobra.Command {
 						return err
 					}
 				}
-				if err := install(c, pkg, p.Source, nil); err != nil {
+				if err := install(c, pkg, p.Source, p.Registry, nil); err != nil {
 					return err
 				}
 				updated = true

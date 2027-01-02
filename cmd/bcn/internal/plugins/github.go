@@ -2,12 +2,9 @@ package plugins
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 
@@ -39,23 +36,7 @@ func (g GitHub) httpClient() (*http.Client, error) {
 	if g.CACert == "" {
 		return nil, nil
 	}
-	pemBytes, err := os.ReadFile(g.CACert)
-	if err != nil {
-		return nil, fmt.Errorf("github: read ca_cert %q: %w", g.CACert, err)
-	}
-	pool, err := x509.SystemCertPool()
-	if err != nil || pool == nil {
-		pool = x509.NewCertPool()
-	}
-	if !pool.AppendCertsFromPEM(pemBytes) {
-		return nil, fmt.Errorf("github: no valid PEM certificates in %q", g.CACert)
-	}
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.TLSClientConfig = &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		RootCAs:    pool,
-	}
-	return &http.Client{Transport: tr}, nil
+	return httpClientWithCA(g.CACert, "github", 0)
 }
 
 func (g GitHub) newClient() (*github.Client, *http.Client, error) {

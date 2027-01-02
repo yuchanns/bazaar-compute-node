@@ -364,17 +364,17 @@ func TestGitLabReleasePaginationAndCustomGitHubRegistrySource(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := Store{Dir: t.TempDir()}
-	pkg, src, err := FetchTarget(context.Background(), tgt2, "", false, store, GitHub{Client: gheSrv.Client()})
-	if err != nil || pkg.Manifest.Name != "corp-bridge" {
-		t.Fatalf("FetchTarget(corp-gh) = %+v %q %v", pkg, src, err)
+	pkg, src, regName, err := FetchTarget(context.Background(), tgt2, "", false, store, GitHub{Client: gheSrv.Client()})
+	if err != nil || pkg.Manifest.Name != "corp-bridge" || regName != "corp-gh" {
+		t.Fatalf("FetchTarget(corp-gh) = %+v %q %q %v", pkg, src, regName, err)
 	}
 	defer store.Discard(pkg)
 	if gotRelAuth != "Bearer ghe-secret-tok-99" || gotAssetAuth != "Bearer ghe-secret-tok-99" {
 		t.Fatalf("Resolve/Download Authorization = %q / %q, want Bearer ghe-secret-tok-99", gotRelAuth, gotAssetAuth)
 	}
 
-	// Configured public GitHub registry (omitted url or api.github.com) with credentials must preserve
-	// its registry identity in stored Source so updates recover its token instead of falling back to GITHUB_TOKEN.
+	// Configured public GitHub registry (omitted url or api.github.com) with credentials keeps clean
+	// github.com/owner/repo Source while recording Registry so updates recover its token.
 	t.Setenv("TEST_PUBLIC_GH_REG_TOKEN", "pub-gh-reg-tok-77")
 	pubRegs, err := ParseRegistries([]any{
 		map[string]any{
@@ -397,25 +397,58 @@ func TestGitLabReleasePaginationAndCustomGitHubRegistrySource(t *testing.T) {
 		t.Fatalf("ResolveTarget(private-gh) = %+v %v", pubTgt, err)
 	}
 	gotRelAuth, gotAssetAuth = "", ""
-	pkg2, src2, err := FetchTarget(context.Background(), pubTgt, "", false, store, GitHub{API: gheSrv.URL, Client: gheSrv.Client()})
+	pkg2, src2, reg2, err := FetchTarget(context.Background(), pubTgt, "", false, store, GitHub{API: gheSrv.URL, Client: gheSrv.Client()})
 	if err != nil {
 		t.Fatalf("FetchTarget(private-gh) = %v", err)
 	}
 	defer store.Discard(pkg2)
-	if src2 != "private-gh:org/ghe-demo" {
-		t.Fatalf("FetchTarget(private-gh) source = %q, want private-gh:org/ghe-demo", src2)
+	if src2 != "github.com/org/ghe-demo" || reg2 != "private-gh" {
+		t.Fatalf("FetchTarget(private-gh) = (%q, %q), want (github.com/org/ghe-demo, private-gh)", src2, reg2)
 	}
 	if gotRelAuth != "Bearer pub-gh-reg-tok-77" || gotAssetAuth != "Bearer pub-gh-reg-tok-77" {
 		t.Fatalf("private-gh Authorization = %q / %q, want Bearer pub-gh-reg-tok-77", gotRelAuth, gotAssetAuth)
 	}
-	recovered, ok := ResolveStoredSource(src2, pubRegs)
+	recovered, ok := ResolveStoredReceipt(src2, reg2, pubRegs)
 	if !ok || recovered.Registry == nil || recovered.Registry.Name != "private-gh" || recovered.Registry.EffectiveToken() != "pub-gh-reg-tok-77" || recovered.Repo != "org/ghe-demo" {
-		t.Fatalf("ResolveStoredSource(%q) = %+v %v", src2, recovered, ok)
+		t.Fatalf("ResolveStoredReceipt(%q, %q) = %+v %v", src2, reg2, recovered, ok)
 	}
-	if got := pubRegs[1].GitHubSource("org/ghe-demo"); got != "api-gh:org/ghe-demo" {
-		t.Fatalf("api-gh GitHubSource = %q, want api-gh:org/ghe-demo", got)
+	if _, ok := ResolveStoredReceipt(src2, reg2, nil); ok {
+		t.Fatalf("ResolveStoredReceipt(%q, %q, nil) unexpectedly fell back to public GitHub", src2, reg2)
 	}
-	if _, ok := ResolveStoredSource(src2, nil); ok {
-		t.Fatalf("ResolveStoredSource(%q, nil) unexpectedly fell back to public GitHub", src2)
+
+	// Paginated GitLab.Search must follow X-Next-Page and return items beyond page 1.
+	searchRepos, err := gl.Search(context.Background(), "")
+	if err != nil || len(searchRepos) != 2 || searchRepos[1].FullName != "team/paged" {
+		t.Fatalf("paginated Search() = %+v %v, want 2 repos ending with team/paged", searchRepos, err)
+	}
+
+	// Same-host multiple GitLab registries: longest path prefix wins regardless of config order,
+	// AND Receipt.Registry disambiguates a root registry group colliding with a subpath name.
+	for _, rootFirst := range []bool{true, false} {
+		pair := []RegistryConfig{
+			{Name: "root", Type: "gitlab", URL: "https://git.example.test"},
+			{Name: "dev", Type: "gitlab", URL: "https://git.example.test/dev"},
+		}
+		if !rootFirst {
+			pair[0], pair[1] = pair[1], pair[0]
+		}
+		byURL, err := ResolveTarget("https://git.example.test/dev/org/team/plugin", "", pair)
+		if err != nil || byURL.Registry == nil || byURL.Registry.Name != "dev" || byURL.Repo != "org/team/plugin" {
+			t.Fatalf("ResolveTarget(rootFirst=%v) = %+v %v, want dev/org/team/plugin", rootFirst, byURL, err)
+		}
+		bySource, ok := ResolveStoredSource("git.example.test/dev/org/team/plugin", pair)
+		if !ok || bySource.Registry == nil || bySource.Registry.Name != "dev" || bySource.Repo != "org/team/plugin" {
+			t.Fatalf("ResolveStoredSource(rootFirst=%v) = %+v %v, want dev/org/team/plugin", rootFirst, bySource, ok)
+		}
+		// Ambiguous collision: group named "dev" under root instance has identical Source string,
+		// recovered unambiguously via Receipt.Registry="root" vs "dev".
+		fromRoot, ok := ResolveStoredReceipt("git.example.test/dev/org/team/plugin", "root", pair)
+		if !ok || fromRoot.Registry == nil || fromRoot.Registry.Name != "root" || fromRoot.Repo != "dev/org/team/plugin" {
+			t.Fatalf("ResolveStoredReceipt(root, rootFirst=%v) = %+v %v", rootFirst, fromRoot, ok)
+		}
+		fromDev, ok := ResolveStoredReceipt("git.example.test/dev/org/team/plugin", "dev", pair)
+		if !ok || fromDev.Registry == nil || fromDev.Registry.Name != "dev" || fromDev.Repo != "org/team/plugin" {
+			t.Fatalf("ResolveStoredReceipt(dev, rootFirst=%v) = %+v %v", rootFirst, fromDev, ok)
+		}
 	}
 }

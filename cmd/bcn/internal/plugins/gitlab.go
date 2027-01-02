@@ -3,15 +3,12 @@ package plugins
 import (
 	"bufio"
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"path"
 	"strings"
 	"time"
@@ -105,27 +102,10 @@ func (g GitLab) httpClient(origin *url.URL) (*http.Client, error) {
 		cp := *g.Client
 		baseClient = &cp
 	} else {
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		if g.CACert != "" {
-			pemBytes, err := os.ReadFile(g.CACert)
-			if err != nil {
-				return nil, fmt.Errorf("gitlab: read ca_cert %q: %w", g.CACert, err)
-			}
-			pool, err := x509.SystemCertPool()
-			if err != nil || pool == nil {
-				pool = x509.NewCertPool()
-			}
-			if !pool.AppendCertsFromPEM(pemBytes) {
-				return nil, fmt.Errorf("gitlab: no valid PEM certificates in %q", g.CACert)
-			}
-			tr.TLSClientConfig = &tls.Config{
-				MinVersion: tls.VersionTLS12,
-				RootCAs:    pool,
-			}
-		}
-		baseClient = &http.Client{
-			Transport: tr,
-			Timeout:   60 * time.Second,
+		var err error
+		baseClient, err = httpClientWithCA(g.CACert, "gitlab", 60*time.Second)
+		if err != nil {
+			return nil, err
 		}
 	}
 	originHost := strings.ToLower(origin.Host)
@@ -174,7 +154,7 @@ func (g GitLab) doJSON(ctx context.Context, client *http.Client, origin *url.URL
 	return resp.StatusCode, resp.Header, nil
 }
 
-// Search lists non-archived GitLab projects tagged Topic matching query when provided.
+// Search lists all non-archived GitLab projects tagged Topic matching query when provided.
 func (g GitLab) Search(ctx context.Context, query string) ([]Repository, error) {
 	api, origin, err := g.apiBase()
 	if err != nil {
@@ -188,28 +168,40 @@ func (g GitLab) Search(ctx context.Context, query string) ([]Repository, error) 
 	if err != nil {
 		return nil, err
 	}
-	q := url.Values{}
-	q.Set("topic", Topic)
-	q.Set("archived", "false")
-	q.Set("per_page", "50")
-	q.Set("order_by", "last_activity_at")
-	if strings.TrimSpace(query) != "" {
-		q.Set("search", strings.TrimSpace(query))
-	}
-	var projects []gitlabProject
-	if _, _, err := g.doJSON(ctx, client, origin, api+"/projects?"+q.Encode(), &projects); err != nil {
-		return nil, err
-	}
-	out := make([]Repository, 0, len(projects))
-	for _, p := range projects {
-		out = append(out, Repository{
-			FullName:    p.PathWithNamespace,
-			Description: p.Description,
-			Stars:       p.StarCount,
-			UpdatedAt:   p.LastActivityAt,
-			Registry:    g.Name,
-			Source:      prefix + "/" + p.PathWithNamespace,
-		})
+	var out []Repository
+	seenPages := map[string]bool{}
+	page := "1"
+	for !seenPages[page] {
+		seenPages[page] = true
+		q := url.Values{}
+		q.Set("topic", Topic)
+		q.Set("archived", "false")
+		q.Set("per_page", "50")
+		q.Set("order_by", "last_activity_at")
+		q.Set("page", page)
+		if strings.TrimSpace(query) != "" {
+			q.Set("search", strings.TrimSpace(query))
+		}
+		var projects []gitlabProject
+		_, hdr, err := g.doJSON(ctx, client, origin, api+"/projects?"+q.Encode(), &projects)
+		if err != nil {
+			return nil, err
+		}
+		for _, p := range projects {
+			out = append(out, Repository{
+				FullName:    p.PathWithNamespace,
+				Description: p.Description,
+				Stars:       p.StarCount,
+				UpdatedAt:   p.LastActivityAt,
+				Registry:    g.Name,
+				Source:      prefix + "/" + p.PathWithNamespace,
+			})
+		}
+		nextPage := strings.TrimSpace(hdr.Get("X-Next-Page"))
+		if nextPage == "" {
+			break
+		}
+		page = nextPage
 	}
 	return out, nil
 }
@@ -226,9 +218,10 @@ func (g GitLab) lookupProject(ctx context.Context, client *http.Client, api stri
 	}
 	// Some reverse proxies reject %2F in path segments (400/404); fall back to paginated search and exact match.
 	if status == http.StatusBadRequest || status == http.StatusNotFound {
-		const maxLookupPages = 100
+		seenPages := map[string]bool{}
 		page := "1"
-		for range maxLookupPages {
+		for !seenPages[page] {
+			seenPages[page] = true
 			q := url.Values{}
 			q.Set("search", path.Base(cleanPath))
 			q.Set("per_page", "50")
@@ -244,7 +237,7 @@ func (g GitLab) lookupProject(ctx context.Context, client *http.Client, api stri
 				}
 			}
 			nextPage := strings.TrimSpace(hdr.Get("X-Next-Page"))
-			if nextPage == "" || nextPage == page {
+			if nextPage == "" {
 				break
 			}
 			page = nextPage
@@ -287,66 +280,65 @@ func (g GitLab) Resolve(ctx context.Context, repoPath, version string, pre bool)
 	if err != nil {
 		return GitLabRelease{}, err
 	}
-	var releases []gitlabRelease
-	const maxReleasePages = 100
+	var best *GitLabRelease
+	wantVer := strings.TrimPrefix(version, "v")
+	seenPages := map[string]bool{}
 	page := "1"
-	for range maxReleasePages {
+	for !seenPages[page] {
+		seenPages[page] = true
 		var pageItems []gitlabRelease
 		endpoint := fmt.Sprintf("%s/projects/%d/releases?per_page=50&page=%s", api, proj.ID, url.QueryEscape(page))
 		_, hdr, err := g.doJSON(ctx, client, origin, endpoint, &pageItems)
 		if err != nil {
 			return GitLabRelease{}, err
 		}
-		releases = append(releases, pageItems...)
+		for _, raw := range pageItems {
+			if raw.UpcomingRelease {
+				continue
+			}
+			ver := strings.TrimPrefix(raw.TagName, "v")
+			if !semverPattern.MatchString(ver) {
+				continue
+			}
+			var assetURL, checksumURL string
+			for _, link := range raw.Assets.Links {
+				switch link.Name {
+				case Asset:
+					assetURL = selectGitLabAssetURL(link, origin.Host, proj.ID)
+				case "SHA256SUMS.txt":
+					checksumURL = selectGitLabAssetURL(link, origin.Host, proj.ID)
+				}
+			}
+			if assetURL == "" {
+				continue
+			}
+			rel := GitLabRelease{
+				Tag:         raw.TagName,
+				Prerelease:  semver.Prerelease("v"+ver) != "",
+				ProjectID:   proj.ID,
+				AssetURL:    assetURL,
+				ChecksumURL: checksumURL,
+				Source:      prefix + "/" + proj.PathWithNamespace,
+			}
+			if version != "" {
+				if rel.Version() == wantVer {
+					return rel, nil
+				}
+				continue
+			}
+			if rel.Prerelease && !pre {
+				continue
+			}
+			if best == nil || semver.Compare("v"+rel.Version(), "v"+best.Version()) > 0 {
+				cp := rel
+				best = &cp
+			}
+		}
 		nextPage := strings.TrimSpace(hdr.Get("X-Next-Page"))
-		if nextPage == "" || nextPage == page {
+		if nextPage == "" {
 			break
 		}
 		page = nextPage
-	}
-
-	var best *GitLabRelease
-	for _, raw := range releases {
-		if raw.UpcomingRelease {
-			continue
-		}
-		ver := strings.TrimPrefix(raw.TagName, "v")
-		if !semverPattern.MatchString(ver) {
-			continue
-		}
-		var assetURL, checksumURL string
-		for _, link := range raw.Assets.Links {
-			switch link.Name {
-			case Asset:
-				assetURL = selectGitLabAssetURL(link, origin.Host, proj.ID)
-			case "SHA256SUMS.txt":
-				checksumURL = selectGitLabAssetURL(link, origin.Host, proj.ID)
-			}
-		}
-		if assetURL == "" {
-			continue
-		}
-		rel := GitLabRelease{
-			Tag:         raw.TagName,
-			Prerelease:  semver.Prerelease("v"+ver) != "",
-			ProjectID:   proj.ID,
-			AssetURL:    assetURL,
-			ChecksumURL: checksumURL,
-			Source:      prefix + "/" + proj.PathWithNamespace,
-		}
-		if version != "" {
-			if rel.Version() == strings.TrimPrefix(version, "v") {
-				return rel, nil
-			}
-			continue
-		}
-		if rel.Prerelease && !pre {
-			continue
-		}
-		if best == nil || semver.Compare("v"+rel.Version(), "v"+best.Version()) > 0 {
-			cp := rel
-			best = &cp
-		}
 	}
 	if best == nil {
 		if version != "" {

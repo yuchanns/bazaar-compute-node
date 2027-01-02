@@ -7,7 +7,6 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"io"
 	"strings"
 
 	bcn "github.com/yuchanns/bazaar-compute-node"
@@ -86,36 +85,36 @@ func (n *node) resolveLang(ctx context.Context, lang string) (string, error) {
 	return cfg.Lang, nil
 }
 
-func (n *node) stageFromSpec(ctx context.Context, spec map[string]any) (*plugins.Package, string, error) {
+func (n *node) stageFromSpec(ctx context.Context, spec map[string]any) (*plugins.Package, string, string, error) {
 	store := n.plugins()
 	if b64, _ := spec["archive_base64"].(string); b64 != "" {
 		// Reject oversized base64 payload before decoding.
 		if len(b64) > base64.StdEncoding.EncodedLen(maxRemoteArchiveBytes)+4 {
-			return nil, "", &bcn.RemoteError{Type: "ValueError", Message: "archive_base64 exceeds 32 MiB limit"}
+			return nil, "", "", &bcn.RemoteError{Type: "ValueError", Message: "archive_base64 exceeds 32 MiB limit"}
 		}
 		raw, err := base64.StdEncoding.DecodeString(b64)
 		if err != nil {
-			return nil, "", &bcn.RemoteError{Type: "ValueError", Message: fmt.Sprintf("invalid archive_base64: %v", err)}
+			return nil, "", "", &bcn.RemoteError{Type: "ValueError", Message: fmt.Sprintf("invalid archive_base64: %v", err)}
 		}
 		if len(raw) > maxRemoteArchiveBytes {
-			return nil, "", &bcn.RemoteError{Type: "ValueError", Message: "archive exceeds 32 MiB limit"}
+			return nil, "", "", &bcn.RemoteError{Type: "ValueError", Message: "archive exceeds 32 MiB limit"}
 		}
-		pkg, err := store.Stage(io.LimitReader(bytes.NewReader(raw), maxRemoteArchiveBytes+1))
+		pkg, err := store.Stage(bytes.NewReader(raw))
 		if err != nil {
-			return nil, "", err
+			return nil, "", "", err
 		}
 		source, _ := spec["source"].(string)
 		source = strings.TrimSpace(source)
 		if source == "" {
 			source = "remote"
 		}
-		return pkg, source, nil
+		return pkg, source, "", nil
 	}
 
 	repo, _ := spec["repo"].(string)
 	repo = strings.TrimSpace(repo)
 	if repo == "" {
-		return nil, "", &bcn.RemoteError{Type: "ValueError", Message: "spec requires either repo or archive_base64"}
+		return nil, "", "", &bcn.RemoteError{Type: "ValueError", Message: "spec requires either repo or archive_base64"}
 	}
 	registryName, _ := spec["registry"].(string)
 	ver, _ := spec["version"].(string)
@@ -123,17 +122,17 @@ func (n *node) stageFromSpec(ctx context.Context, spec map[string]any) (*plugins
 
 	registries, err := n.loadRegistries(ctx)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 	target, err := plugins.ResolveTarget(repo, strings.TrimSpace(registryName), registries)
 	if err != nil {
-		return nil, "", &bcn.RemoteError{Type: "ValueError", Message: err.Error()}
+		return nil, "", "", &bcn.RemoteError{Type: "ValueError", Message: err.Error()}
 	}
-	pkg, source, err := plugins.FetchTarget(ctx, target, strings.TrimSpace(ver), pre, store, plugins.GitHub{})
+	pkg, source, reg, err := plugins.FetchTarget(ctx, target, strings.TrimSpace(ver), pre, store, plugins.GitHub{})
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
-	return pkg, source, nil
+	return pkg, source, reg, nil
 }
 
 func parseSpecArg(r bcn.Request, method string) (map[string]any, error) {
@@ -253,7 +252,7 @@ func (n *node) makePluginsRemote(nodeRef **bcn.Node) bcn.Remote {
 			if err != nil {
 				return nil, err
 			}
-			pkg, source, err := n.stageFromSpec(ctx, spec)
+			pkg, source, _, err := n.stageFromSpec(ctx, spec)
 			if err != nil {
 				return nil, err
 			}
@@ -315,7 +314,7 @@ func (n *node) makePluginsRemote(nodeRef **bcn.Node) bcn.Remote {
 			}
 
 			store := n.plugins()
-			pkg, source, err := n.stageFromSpec(ctx, spec)
+			pkg, source, registry, err := n.stageFromSpec(ctx, spec)
 			if err != nil {
 				return nil, err
 			}
@@ -332,33 +331,15 @@ func (n *node) makePluginsRemote(nodeRef **bcn.Node) bcn.Remote {
 				}
 			}
 
-			asks := m.Permissions
-			current, err := store.Get(m.Name)
-			upgrade := err == nil
-			if upgrade {
-				asks = current.Approved.Added(m.Permissions)
-			} else if !errors.Is(err, plugins.ErrNotInstalled) {
-				store.Discard(pkg)
-				return nil, err
-			}
-			permHash := m.Permissions.Hash()
-			approved := asks.Empty() || (approvedHash != "" && approvedHash == permHash)
-			if !approved && len(optValues) > 0 {
-				store.Discard(pkg)
-				return nil, &bcn.RemoteError{
-					Type:    "PermissionError",
-					Message: fmt.Sprintf("%s %s requires explicit permission approval before applying options (permissions_hash=%s)", m.Name, m.Version, permHash),
-				}
-			}
-			if !approved && !upgrade {
-				store.Discard(pkg)
-				return nil, &bcn.RemoteError{
-					Type:    "PermissionError",
-					Message: fmt.Sprintf("%s %s requires explicit permission approval (permissions_hash=%s)", m.Name, m.Version, permHash),
-				}
-			}
-			receipt, err := store.Install(pkg, source, approved)
+			receipt, err := store.InstallRemote(pkg, source, registry, approvedHash, len(optValues) > 0)
 			if err != nil {
+				var needApproval *plugins.ErrApprovalRequired
+				if errors.As(err, &needApproval) {
+					return nil, &bcn.RemoteError{
+						Type:    "PermissionError",
+						Message: needApproval.Error(),
+					}
+				}
 				return nil, err
 			}
 			if receipt.Pending != nil {
