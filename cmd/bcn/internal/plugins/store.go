@@ -23,15 +23,55 @@ import (
 // reading the one it started from is not disturbed by an upgrade.
 type Store struct{ Dir string }
 
+// Origin records the provenance of an installed plugin so upgrades and updates
+// verify that neither the registry instance prefix nor the install mode changed.
+type Origin struct {
+	Source         string
+	Registry       string
+	RegistryPrefix string
+	Archive        bool
+}
+
 // Receipt is what was installed from where, and what was approved.
 type Receipt struct {
-	Name     string      `json:"name"`
-	Version  string      `json:"version"`
-	Kind     bcn.Kind    `json:"kind"`
-	Source   string      `json:"source"`
-	SHA256   string      `json:"sha256"`
-	Approved Permissions `json:"approved"`
-	Pending  *Pending    `json:"pending,omitempty"`
+	Name           string      `json:"name"`
+	Version        string      `json:"version"`
+	Kind           bcn.Kind    `json:"kind"`
+	Source         string      `json:"source"`
+	Registry       string      `json:"registry,omitempty"`
+	RegistryPrefix string      `json:"registry_prefix,omitempty"`
+	Archive        bool        `json:"archive,omitempty"`
+	SHA256         string      `json:"sha256"`
+	Approved       Permissions `json:"approved"`
+	Pending        *Pending    `json:"pending,omitempty"`
+}
+
+// IsArchive reports whether the receipt came from a local .zip or uploaded
+// archive_base64 payload rather than a registry or GitHub repository.
+func (r Receipt) IsArchive() bool {
+	return r.Archive || ((r.Source == "local" || r.Source == "remote") && r.Registry == "")
+}
+
+// CheckUpgradeOrigin reports whether a candidate package with (name, kind, origin)
+// is allowed to upgrade this receipt without silently switching source, registry,
+// registry instance prefix, install mode, or plugin kind.
+func (r Receipt) CheckUpgradeOrigin(name string, kind bcn.Kind, origin Origin) error {
+	switch {
+	case r.Source != origin.Source:
+		return fmt.Errorf("%s was installed from %s, not %s", name, r.Source, origin.Source)
+	case r.IsArchive() != origin.Archive && !(r.IsArchive() && origin.Source == r.Source && origin.Registry == "" && origin.RegistryPrefix == ""):
+		return fmt.Errorf("%s cannot switch between archive and registry installation", name)
+	case r.Registry != "" && r.Registry != origin.Registry:
+		if origin.Registry == "" {
+			return fmt.Errorf("%s was installed from registry %s", name, r.Registry)
+		}
+		return fmt.Errorf("%s was installed from registry %s, not %s", name, r.Registry, origin.Registry)
+	case r.RegistryPrefix != "" && origin.RegistryPrefix != "" && r.RegistryPrefix != origin.RegistryPrefix:
+		return fmt.Errorf("%s was installed from registry %s (%s), not %s", name, r.Registry, r.RegistryPrefix, origin.RegistryPrefix)
+	case r.Kind != kind:
+		return fmt.Errorf("%s is a %s plugin; an upgrade cannot make it %s", name, r.Kind, kind)
+	}
+	return nil
 }
 
 // Pending is an upgrade that asks for more than was approved.
@@ -48,6 +88,18 @@ type Installed struct {
 }
 
 var ErrNotInstalled = errors.New("plugin is not installed")
+
+// ErrPermissionHashMismatch is returned by ApproveWithHash when the pending
+// package's permissions changed before approval acquired the store lock.
+type ErrPermissionHashMismatch struct {
+	Name   string
+	Want   string
+	Actual string
+}
+
+func (e *ErrPermissionHashMismatch) Error() string {
+	return fmt.Sprintf("%s pending permissions hash mismatch (got %s, current %s)", e.Name, e.Want, e.Actual)
+}
 
 func (s Store) dir(name string) string { return filepath.Join(s.Dir, name) }
 
@@ -190,11 +242,33 @@ func (s Store) List() ([]Installed, error) {
 	return out, nil
 }
 
+// ErrApprovalRequired is returned by InstallRemote when an install or an
+// option-bearing upgrade requires explicit permission approval for PermHash.
+type ErrApprovalRequired struct {
+	Name       string
+	Version    string
+	PermHash   string
+	HasOptions bool
+}
+
+func (e *ErrApprovalRequired) Error() string {
+	if e.HasOptions {
+		return fmt.Sprintf("%s %s requires explicit permission approval before applying options (permissions_hash=%s)", e.Name, e.Version, e.PermHash)
+	}
+	return fmt.Sprintf("%s %s requires explicit permission approval (permissions_hash=%s)", e.Name, e.Version, e.PermHash)
+}
+
 // Install takes the staged pkg from source. A first install runs once approve is true;
 // an upgrade that asks for nothing new replaces the running package, and one that
 // does waits as pending until Approve. A plugin stays bound to the source and kind it
 // was first installed with.
 func (s Store) Install(pkg *Package, source string, approve bool) (Receipt, error) {
+	return s.InstallWithOrigin(pkg, Origin{Source: source}, approve)
+}
+
+// InstallWithOrigin installs pkg recording its full provenance (source, registry,
+// canonical registry host[/subpath] prefix, and whether it came from an archive).
+func (s Store) InstallWithOrigin(pkg *Package, origin Origin, approve bool) (Receipt, error) {
 	unlock, err := s.lock()
 	if err != nil {
 		s.Discard(pkg)
@@ -202,28 +276,82 @@ func (s Store) Install(pkg *Package, source string, approve bool) (Receipt, erro
 	}
 	defer unlock()
 	defer s.Discard(pkg)
-	return s.install(pkg, source, approve)
+	return s.install(pkg, origin, approve)
 }
 
-func (s Store) install(pkg *Package, source string, approve bool) (Receipt, error) {
+// InstallRemote atomically evaluates the current receipt, approvedHash, and
+// whether options were supplied under the store mutation lock before installing
+// or staging a pending upgrade.
+func (s Store) InstallRemote(pkg *Package, origin Origin, approvedHash string, hasOptions bool) (Receipt, error) {
+	unlock, err := s.lock()
+	if err != nil {
+		s.Discard(pkg)
+		return Receipt{}, err
+	}
+	defer unlock()
+	defer s.Discard(pkg)
+
 	m := pkg.Manifest
+	permHash := m.Permissions.Hash()
+	asks := m.Permissions
 	current, err := s.Get(m.Name)
+	upgrade := err == nil
+	if upgrade {
+		asks = current.Approved.Added(m.Permissions)
+	} else if !errors.Is(err, ErrNotInstalled) {
+		return Receipt{}, err
+	}
+	approved := asks.Empty() || (approvedHash != "" && approvedHash == permHash)
+	if !approved && (hasOptions || !upgrade) {
+		return Receipt{}, &ErrApprovalRequired{
+			Name:       m.Name,
+			Version:    m.Version,
+			PermHash:   permHash,
+			HasOptions: hasOptions,
+		}
+	}
+	return s.installKnown(pkg, origin, approved, current, err)
+}
+
+func (s Store) install(pkg *Package, origin Origin, approve bool) (Receipt, error) {
+	current, err := s.Get(pkg.Manifest.Name)
+	return s.installKnown(pkg, origin, approve, current, err)
+}
+
+func (s Store) installKnown(pkg *Package, origin Origin, approve bool, current Installed, err error) (Receipt, error) {
+	m := pkg.Manifest
 	if errors.Is(err, ErrNotInstalled) {
 		if !approve {
 			return Receipt{}, errors.New("its permissions are not approved")
 		}
-		r := Receipt{Name: m.Name, Version: m.Version, Kind: m.Kind, Source: source, SHA256: pkg.SHA256, Approved: m.Permissions.normalized()}
+		r := Receipt{
+			Name:           m.Name,
+			Version:        m.Version,
+			Kind:           m.Kind,
+			Source:         origin.Source,
+			Registry:       origin.Registry,
+			RegistryPrefix: origin.RegistryPrefix,
+			Archive:        origin.Archive,
+			SHA256:         pkg.SHA256,
+			Approved:       m.Permissions.normalized(),
+		}
 		return r, s.write(r, pkg)
 	}
 	if err != nil {
 		return Receipt{}, err
 	}
 	r := current.Receipt
-	switch {
-	case r.Source != source:
-		return Receipt{}, fmt.Errorf("%s was installed from %s, not %s", m.Name, r.Source, source)
-	case r.Kind != m.Kind:
-		return Receipt{}, fmt.Errorf("%s is a %s plugin; an upgrade cannot make it %s", m.Name, r.Kind, m.Kind)
+	if err := r.CheckUpgradeOrigin(m.Name, m.Kind, origin); err != nil {
+		return Receipt{}, err
+	}
+	if r.Registry == "" && origin.Registry != "" {
+		r.Registry = origin.Registry
+	}
+	if r.RegistryPrefix == "" && origin.RegistryPrefix != "" {
+		r.RegistryPrefix = origin.RegistryPrefix
+	}
+	if origin.Archive {
+		r.Archive = true
 	}
 	if !r.Approved.Added(m.Permissions).Empty() && !approve {
 		r.Pending = &Pending{Version: m.Version, SHA256: pkg.SHA256, Permissions: m.Permissions.normalized()}
@@ -235,6 +363,19 @@ func (s Store) install(pkg *Package, source string, approve bool) (Receipt, erro
 
 // Approve runs the upgrade waiting for approval.
 func (s Store) Approve(name string) (Receipt, error) {
+	return s.approve(name, "")
+}
+
+// ApproveWithHash atomically verifies under the store mutation lock that the
+// pending upgrade's permissions hash matches expectedHash before promoting it.
+func (s Store) ApproveWithHash(name, expectedHash string) (Receipt, error) {
+	if strings.TrimSpace(expectedHash) == "" {
+		return Receipt{}, errors.New("expected permissions hash is required")
+	}
+	return s.approve(name, strings.TrimSpace(expectedHash))
+}
+
+func (s Store) approve(name, expectedHash string) (Receipt, error) {
 	unlock, err := s.lock()
 	if err != nil {
 		return Receipt{}, err
@@ -247,6 +388,12 @@ func (s Store) Approve(name string) (Receipt, error) {
 	if current.Pending == nil {
 		return Receipt{}, fmt.Errorf("%s has no upgrade waiting for approval", name)
 	}
+	if expectedHash != "" {
+		actualHash := current.Pending.Permissions.Hash()
+		if actualHash != expectedHash {
+			return Receipt{}, &ErrPermissionHashMismatch{Name: name, Want: expectedHash, Actual: actualHash}
+		}
+	}
 	pkg, err := OpenFile(s.file(name, current.Pending.SHA256))
 	if err != nil {
 		return Receipt{}, err
@@ -254,7 +401,15 @@ func (s Store) Approve(name string) (Receipt, error) {
 	if pkg.SHA256 != current.Pending.SHA256 {
 		return Receipt{}, fmt.Errorf("%s: its waiting package changed since it was downloaded", name)
 	}
-	return s.install(pkg, current.Source, true)
+	if expectedHash != "" && pkg.Manifest.Permissions.Hash() != expectedHash {
+		return Receipt{}, &ErrPermissionHashMismatch{Name: name, Want: expectedHash, Actual: pkg.Manifest.Permissions.Hash()}
+	}
+	return s.installKnown(pkg, Origin{
+		Source:         current.Source,
+		Registry:       current.Registry,
+		RegistryPrefix: current.RegistryPrefix,
+		Archive:        current.Archive,
+	}, true, current, nil)
 }
 
 // Remove uninstalls name by removing its receipt; package archives remain on disk

@@ -22,13 +22,43 @@ const Asset = "plugin.zip"
 
 // GitHub finds plugin repositories and their releases.
 type GitHub struct {
-	API    string
-	Client *http.Client
+	API              string
+	Token            string
+	UseExplicitToken bool
+	CACert           string
+	Client           *http.Client
 }
 
-func (g GitHub) followClient() *http.Client {
+func (g GitHub) httpClient() (*http.Client, error) {
 	if g.Client != nil {
-		return g.Client
+		return g.Client, nil
+	}
+	if g.CACert == "" {
+		return nil, nil
+	}
+	return httpClientWithCA(g.CACert, "github", 0)
+}
+
+func (g GitHub) newClient() (*github.Client, *http.Client, error) {
+	hc, err := g.httpClient()
+	if err != nil {
+		return nil, nil, err
+	}
+	var client *github.Client
+	if g.UseExplicitToken || g.Token != "" {
+		client, err = ghclient.NewWithToken(g.API, g.Token, hc)
+	} else {
+		client, err = ghclient.New(g.API, hc)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	return client, hc, nil
+}
+
+func followOrDefault(hc *http.Client) *http.Client {
+	if hc != nil {
+		return hc
 	}
 	return http.DefaultClient
 }
@@ -39,12 +69,13 @@ type Repository struct {
 	Description string `json:"description"`
 	Stars       int    `json:"stargazers_count"`
 	UpdatedAt   string `json:"updated_at"`
+	Registry    string `json:"registry,omitempty"`
 }
 
 // Search lists the repositories tagged Topic that are not archived, matching query
 // when it is given, most starred first.
 func (g GitHub) Search(ctx context.Context, query string) ([]Repository, error) {
-	client, err := ghclient.New(g.API, g.Client)
+	client, _, err := g.newClient()
 	if err != nil {
 		return nil, err
 	}
@@ -131,7 +162,7 @@ func (g GitHub) Resolve(ctx context.Context, repo, version string, pre bool) (Re
 	if err != nil {
 		return Release{}, err
 	}
-	client, err := ghclient.New(g.API, g.Client)
+	client, _, err := g.newClient()
 	if err != nil {
 		return Release{}, err
 	}
@@ -195,11 +226,11 @@ func (g GitHub) Download(ctx context.Context, r Release, store Store) (*Package,
 	if err != nil {
 		return nil, err
 	}
-	client, err := ghclient.New(g.API, g.Client)
+	client, hc, err := g.newClient()
 	if err != nil {
 		return nil, err
 	}
-	rc, _, err := client.Repositories.DownloadReleaseAsset(ctx, owner, name, asset.ID, g.followClient())
+	rc, _, err := client.Repositories.DownloadReleaseAsset(ctx, owner, name, asset.ID, followOrDefault(hc))
 	if err != nil {
 		return nil, err
 	}

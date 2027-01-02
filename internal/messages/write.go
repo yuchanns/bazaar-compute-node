@@ -458,7 +458,7 @@ func (s *Store) insertOutbound(m Message, session ChannelSession) (Message, erro
 	if err != nil {
 		return m, err
 	}
-	return m, s.exec(`INSERT INTO `+s.t.Messages+` (message_id, seq, direction, agent_id, thread_id, channel_session_id, channel,
+	if err := s.exec(`INSERT INTO `+s.t.Messages+` (message_id, seq, direction, agent_id, thread_id, channel_session_id, channel,
 		provider_thread_id, provider_message_id, sender, sender_id, sender_display_name, message_type, target,
 		target_kind, reply_to_message_id, body, delivery_state, provider_receipt_ref, created_at_ms,
 		provider_attempted_at_ms, completed_at_ms, error_kind, error_message, metadata_json, attachments_json)
@@ -466,7 +466,28 @@ func (s *Store) insertOutbound(m Message, session ChannelSession) (Message, erro
 		m.MessageID, m.Seq, m.Direction, s.agent, m.ThreadID, m.ChannelSessionID, m.Channel,
 		m.ProviderThreadID, m.ProviderMessageID, m.Sender.Name, m.Sender.ID, m.Sender.DisplayName, m.MessageType, m.Target,
 		m.TargetKind, m.ReplyToMessageID, m.Body, m.DeliveryState, m.ProviderReceiptRef, m.CreatedAtMs,
-		m.AttemptedAtMs, m.CompletedAtMs, m.ErrorKind, m.ErrorMessage, encodedMeta, string(encoded))
+		m.AttemptedAtMs, m.CompletedAtMs, m.ErrorKind, m.ErrorMessage, encodedMeta, string(encoded)); err != nil {
+		return m, err
+	}
+	return m, s.bumpLastOutbound(m.ChannelSessionID, outboundWatermark(m))
+}
+
+func outboundWatermark(m Message) int64 {
+	var wm int64
+	for _, p := range []*int64{m.CreatedAtMs, m.AttemptedAtMs, m.CompletedAtMs} {
+		if p != nil && *p > wm {
+			wm = *p
+		}
+	}
+	return wm
+}
+
+func (s *Store) bumpLastOutbound(channelSessionID string, atMs int64) error {
+	if atMs <= 0 {
+		return nil
+	}
+	return s.exec(`UPDATE `+s.t.ChannelSessions+` SET last_outbound_at_ms = `+s.d.Greatest("COALESCE(last_outbound_at_ms, 0)", "?")+`
+		WHERE agent_id = ? AND id = ?`, atMs, s.agent, channelSessionID)
 }
 
 func sameOutboundAttachments(a, b []Attachment) bool {
@@ -538,9 +559,15 @@ func (s *Store) updateOutbound(existing, m Message) (Message, error) {
 	if err != nil {
 		return m, err
 	}
-	return next, s.exec(`UPDATE `+s.t.Messages+` SET delivery_state = ?, provider_message_id = ?, provider_receipt_ref = ?,
+	if err := s.exec(`UPDATE `+s.t.Messages+` SET delivery_state = ?, provider_message_id = ?, provider_receipt_ref = ?,
 		provider_attempted_at_ms = ?, completed_at_ms = ?, error_kind = ?, error_message = ?, metadata_json = ?
 		WHERE agent_id = ? AND direction = 'outbound' AND message_id = ?`,
 		next.DeliveryState, next.ProviderMessageID, next.ProviderReceiptRef, next.AttemptedAtMs, next.CompletedAtMs,
-		next.ErrorKind, next.ErrorMessage, encodedMeta, s.agent, next.MessageID)
+		next.ErrorKind, next.ErrorMessage, encodedMeta, s.agent, next.MessageID); err != nil {
+		return next, err
+	}
+	if nextWM := outboundWatermark(next); nextWM > outboundWatermark(existing) {
+		return next, s.bumpLastOutbound(next.ChannelSessionID, nextWM)
+	}
+	return next, nil
 }

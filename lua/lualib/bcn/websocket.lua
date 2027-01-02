@@ -6,7 +6,7 @@ Socket.__index = Socket
 
 local websocket = {}
 
--- websocket.connect(url, {headers, timeout_ms, connect_timeout_ms, heartbeat_ms, pong_timeout_ms}) opens a connection.
+-- websocket.connect(url, {headers, subprotocols, max_message_bytes, timeout_ms, connect_timeout_ms, heartbeat_ms, pong_timeout_ms}) opens a connection.
 function websocket.connect(url, opts)
 	local id = io.open("websocket.connect", url, opts)
 	return setmetatable({ id = id }, Socket)
@@ -32,17 +32,19 @@ function Socket:send(data, binary, timeout_ms)
 	io.call("websocket.send", self.id, data, binary == true, timeout_ms)
 end
 
-function Socket:close()
+function Socket:close(code, reason)
 	if self.closed then
 		return
 	end
+	io.call("websocket.close", self.id, code, reason)
 	self.closed = true
 	self.reason = self.reason or "closed"
 	io.forget(self.id)
-	io.call("close", self.id)
 end
 
-Socket.__close = Socket.close
+Socket.__close = function(self)
+	self:close()
+end
 
 function Socket:__gc()
 	if not self.closed then

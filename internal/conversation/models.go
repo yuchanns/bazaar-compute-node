@@ -53,6 +53,27 @@ type Page struct {
 	HasMore       bool           `json:"has_more"`
 }
 
+// SyncCursor identifies the watermark returned by Sync so callers can resume
+// pagination or incremental boundary-replay syncs without losing same-millisecond
+// mutations. When HasMore is true during a multi-page pass, AfterThreadID and
+// UntilMs pin the pass's visible upper watermark; once the pass reaches UntilMs
+// (or finishes with HasMore == false), AfterThreadID and UntilMs reset to zero so
+// the next sync replays sync_at_ms >= AfterMs.
+type SyncCursor struct {
+	AfterMs       int64  `json:"after_ms"`
+	AfterThreadID string `json:"after_thread_id"`
+	UntilMs       int64  `json:"until_ms,omitempty"`
+}
+
+// SyncPage is one incremental batch of conversations ordered ascending by
+// sync watermark and thread_id across all review states.
+type SyncPage struct {
+	Conversations []Conversation   `json:"conversations"`
+	Totals        map[string]int64 `json:"totals"`
+	NextCursor    *SyncCursor      `json:"next_cursor"`
+	HasMore       bool             `json:"has_more"`
+}
+
 // Member is a participant who has spoken in a conversation, newest first.
 type Member struct {
 	Sender     *Sender `json:"sender"`

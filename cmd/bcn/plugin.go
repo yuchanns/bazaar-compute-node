@@ -103,14 +103,61 @@ func pluginCommand(n *node) *cobra.Command {
 	errOut := func(c *cobra.Command) ui { return newUI(c.ErrOrStderr()) }
 	github := plugins.GitHub{}
 
-	cmd.AddCommand(&cobra.Command{
+	var searchRegistry string
+	searchCmd := &cobra.Command{
 		Use:   "search [QUERY]",
-		Short: "Find plugins on GitHub",
+		Short: "Find plugins on GitHub and configured GitLab registries",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
-			repos, err := github.Search(c.Context(), strings.Join(args, " "))
+			q := strings.Join(args, " ")
+			registries, err := n.loadRegistries(c.Context())
 			if err != nil {
 				return err
+			}
+			searchConfigured := func(rc plugins.RegistryConfig) ([]plugins.Repository, error) {
+				if rc.Type == "gitlab" {
+					return rc.GitLabClient().Search(c.Context(), q)
+				}
+				customGH := rc.GitHubClient(plugins.GitHub{})
+				ghRepos, err := customGH.Search(c.Context(), q)
+				if err != nil {
+					return nil, err
+				}
+				for i := range ghRepos {
+					ghRepos[i].Registry = rc.Name
+				}
+				return ghRepos, nil
+			}
+			var repos []plugins.Repository
+			if searchRegistry != "" {
+				if idx := slices.IndexFunc(registries, func(rc plugins.RegistryConfig) bool { return rc.Name == searchRegistry }); idx >= 0 {
+					regRepos, err := searchConfigured(registries[idx])
+					if err != nil {
+						return err
+					}
+					repos = append(repos, regRepos...)
+				} else if strings.EqualFold(searchRegistry, "github") {
+					ghRepos, err := github.Search(c.Context(), q)
+					if err != nil {
+						return err
+					}
+					repos = append(repos, ghRepos...)
+				} else {
+					return fmt.Errorf("unknown plugin registry %q", searchRegistry)
+				}
+			} else {
+				ghRepos, err := github.Search(c.Context(), q)
+				if err != nil {
+					return err
+				}
+				repos = append(repos, ghRepos...)
+				for _, rc := range registries {
+					regRepos, err := searchConfigured(rc)
+					if err != nil {
+						return err
+					}
+					repos = append(repos, regRepos...)
+				}
 			}
 			if len(repos) == 0 {
 				out(c).println("No plugins found")
@@ -118,14 +165,20 @@ func pluginCommand(n *node) *cobra.Command {
 			}
 			var rows [][]string
 			for _, r := range repos {
-				rows = append(rows, []string{r.FullName, fmt.Sprint(r.Stars), r.Description})
+				label := r.FullName
+				if r.Registry != "" {
+					label = r.Registry + ":" + r.FullName
+				}
+				rows = append(rows, []string{label, fmt.Sprint(r.Stars), r.Description})
 			}
 			out(c).table([]string{"Repository", "Stars", "Description"}, rows)
 			return nil
 		},
-	})
+	}
+	searchCmd.Flags().StringVar(&searchRegistry, "registry", "", "Search only this configured registry (or \"github\")")
+	cmd.AddCommand(searchCmd)
 
-	var version string
+	var version, installRegistry string
 	var approve, pre bool
 	var options []string
 	// confirm asks whether to approve what pkg asks for, unless --approve already did
@@ -146,7 +199,7 @@ func pluginCommand(n *node) *cobra.Command {
 		return slices.Contains([]string{"y", "yes"}, answer), nil
 	}
 	// install shows what pkg asks for beyond what is approved and installs it
-	install := func(c *cobra.Command, pkg *plugins.Package, source string, rawOptions []string) error {
+	install := func(c *cobra.Command, pkg *plugins.Package, origin plugins.Origin, rawOptions []string) error {
 		store := n.plugins()
 		m := pkg.Manifest
 		var optValues map[string]any
@@ -176,7 +229,7 @@ func pluginCommand(n *node) *cobra.Command {
 			return err
 		}
 		lines := asks.Lines()
-		errOut(c).println(fmt.Sprintf("%s %s (%s) from %s", m.Name, m.Version, m.Kind, source))
+		errOut(c).println(fmt.Sprintf("%s %s (%s) from %s", m.Name, m.Version, m.Kind, origin.Source))
 		if len(lines) > 0 {
 			label := "It asks to:"
 			if upgrade {
@@ -196,7 +249,7 @@ func pluginCommand(n *node) *cobra.Command {
 			store.Discard(pkg)
 			return errors.New("not installed: its permissions are not approved; run again with --approve to approve them")
 		}
-		r, err := store.Install(pkg, source, ok)
+		r, err := store.InstallWithOrigin(pkg, origin, ok)
 		if err != nil {
 			return err
 		}
@@ -213,40 +266,40 @@ func pluginCommand(n *node) *cobra.Command {
 		}
 		return nil
 	}
-	fetch := func(c *cobra.Command, target string) (*plugins.Package, string, error) {
-		if strings.HasSuffix(target, ".zip") {
+	fetch := func(c *cobra.Command, target string) (*plugins.Package, plugins.Origin, error) {
+		if installRegistry == "" && strings.HasSuffix(target, ".zip") {
 			if f, err := os.Open(target); err == nil {
 				defer f.Close()
 				// every local package is one source: the operator's own
 				pkg, err := n.plugins().Stage(f)
-				return pkg, "local", err
+				return pkg, plugins.Origin{Source: "local", Archive: true}, err
 			}
 		}
-		repo, ok := plugins.ParseRepository(target)
-		if !ok {
-			return nil, "", fmt.Errorf("%q is neither owner/repo nor a plugin.zip", target)
-		}
-		release, err := github.Resolve(c.Context(), repo, version, pre)
+		registries, err := n.loadRegistries(c.Context())
 		if err != nil {
-			return nil, "", err
+			return nil, plugins.Origin{}, err
 		}
-		pkg, err := github.Download(c.Context(), release, n.plugins())
-		return pkg, "github.com/" + repo, err
+		resolved, err := plugins.ResolveTarget(target, installRegistry, registries)
+		if err != nil {
+			return nil, plugins.Origin{}, err
+		}
+		return plugins.FetchTarget(c.Context(), resolved, version, pre, n.plugins(), github)
 	}
 
 	installCmd := &cobra.Command{
 		Use:   "install OWNER/REPO|PLUGIN.ZIP",
-		Short: "Install a plugin from a GitHub repository or a plugin.zip",
+		Short: "Install a plugin from GitHub, a configured GitLab registry, or a plugin.zip",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
-			pkg, source, err := fetch(c, args[0])
+			pkg, origin, err := fetch(c, args[0])
 			if err != nil {
 				return err
 			}
-			return install(c, pkg, source, options)
+			return install(c, pkg, origin, options)
 		},
 	}
 	installCmd.Flags().StringVar(&version, "version", "", "Install this release instead of the latest")
+	installCmd.Flags().StringVar(&installRegistry, "registry", "", "Resolve target against this configured registry")
 	installCmd.Flags().BoolVar(&approve, "approve", false, "Approve the permissions it asks for")
 	installCmd.Flags().BoolVar(&pre, "pre", false, "Consider prereleases")
 	installCmd.Flags().StringArrayVar(&options, "option", nil, "Set a plugin option (KEY=VALUE)")
@@ -254,9 +307,13 @@ func pluginCommand(n *node) *cobra.Command {
 
 	updateCmd := &cobra.Command{
 		Use:   "update [NAME...]",
-		Short: "Upgrade plugins installed from GitHub to their latest release",
+		Short: "Upgrade installed plugins from GitHub or configured GitLab registries to their latest release",
 		RunE: func(c *cobra.Command, args []string) error {
 			installed, err := n.plugins().List()
+			if err != nil {
+				return err
+			}
+			registries, err := n.loadRegistries(c.Context())
 			if err != nil {
 				return err
 			}
@@ -266,23 +323,82 @@ func pluginCommand(n *node) *cobra.Command {
 			}
 			updated := false
 			for _, p := range installed {
-				repo, ok := strings.CutPrefix(p.Source, "github.com/")
-				if (len(wanted) > 0 && !wanted[p.Name]) || !ok {
+				if len(args) > 0 && !wanted[p.Name] {
 					continue
+				}
+				if p.IsArchive() {
+					if len(args) > 0 {
+						return fmt.Errorf("%s was installed from an archive and cannot be updated", p.Name)
+					}
+					continue
+				}
+				target, err := plugins.CheckReceipt(p.Receipt, registries)
+				if err != nil {
+					return fmt.Errorf("%s: %w", p.Name, err)
 				}
 				delete(wanted, p.Name)
-				release, err := github.Resolve(c.Context(), repo, "", pre || semver.Prerelease("v"+p.Version) != "")
+				wantPre := pre || semver.Prerelease("v"+p.Version) != ""
+				var pkg *plugins.Package
+				var fetchedOrigin plugins.Origin
+				targetPrefix, err := target.Prefix()
 				if err != nil {
-					return err
+					return fmt.Errorf("%s: %w", p.Name, err)
 				}
-				if semver.Compare("v"+release.Version(), "v"+p.Version) <= 0 {
-					continue
+				if target.Registry != nil && target.Registry.Type == "gitlab" {
+					gl := target.Registry.GitLabClient()
+					rel, err := gl.Resolve(c.Context(), target.Repo, "", wantPre)
+					if err != nil {
+						return err
+					}
+					if rel.Source != p.Source {
+						return fmt.Errorf("%s was installed from %s, not %s", p.Name, p.Source, rel.Source)
+					}
+					if semver.Compare("v"+rel.Version(), "v"+p.Version) <= 0 {
+						continue
+					}
+					pkg, err = gl.Download(c.Context(), rel, n.plugins())
+					if err != nil {
+						return err
+					}
+					fetchedOrigin = plugins.Origin{
+						Source:         rel.Source,
+						Registry:       target.Registry.Name,
+						RegistryPrefix: targetPrefix,
+					}
+				} else {
+					gh := github
+					fetchedSource := "github.com/" + target.Repo
+					fetchedRegistry := ""
+					if target.Registry != nil && target.Registry.Type == "github" {
+						gh = target.Registry.GitHubClient(gh)
+						fetchedSource = target.Registry.GitHubSource(target.Repo)
+						fetchedRegistry = target.Registry.Name
+					}
+					if fetchedSource != p.Source {
+						return fmt.Errorf("%s was installed from %s, not %s", p.Name, p.Source, fetchedSource)
+					}
+					release, err := gh.Resolve(c.Context(), target.Repo, "", wantPre)
+					if err != nil {
+						return err
+					}
+					if semver.Compare("v"+release.Version(), "v"+p.Version) <= 0 {
+						continue
+					}
+					pkg, err = gh.Download(c.Context(), release, n.plugins())
+					if err != nil {
+						return err
+					}
+					fetchedOrigin = plugins.Origin{
+						Source:         fetchedSource,
+						Registry:       fetchedRegistry,
+						RegistryPrefix: targetPrefix,
+					}
 				}
-				pkg, err := github.Download(c.Context(), release, n.plugins())
-				if err != nil {
-					return err
+				if pkg.Manifest.Name != p.Name {
+					n.plugins().Discard(pkg)
+					return fmt.Errorf("update for %s downloaded plugin %q instead", p.Name, pkg.Manifest.Name)
 				}
-				if err := install(c, pkg, p.Source, nil); err != nil {
+				if err := install(c, pkg, fetchedOrigin, nil); err != nil {
 					return err
 				}
 				updated = true

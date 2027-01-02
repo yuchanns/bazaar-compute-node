@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -24,6 +25,16 @@ import (
 
 var version = "dev"
 
+func resolveVersion() string {
+	if version != "" && version != "dev" {
+		return version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return version
+}
+
 func main() {
 	n := &node{}
 	if err := command(n).ExecuteContext(context.Background()); err != nil {
@@ -37,7 +48,7 @@ func command(n *node) *cobra.Command {
 	root := &cobra.Command{
 		Use:           "bcn",
 		Short:         "Bazaar Compute Node",
-		Version:       version,
+		Version:       resolveVersion(),
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
@@ -110,40 +121,7 @@ func run(ctx context.Context, n *node) error {
 		return err
 	}
 	var node *bcn.Node
-	// bcn plugin install, update, approve and remove ask the running node to run what
-	// is installed now; plugins.providers returns installed channel/harness contracts.
-	pluginsRemote := func(ctx context.Context, r bcn.Request) (any, error) {
-		switch r.Method {
-		case "apply":
-			installed, err := n.plugins().Plugins()
-			if err != nil {
-				return nil, err
-			}
-			return nil, node.Apply(ctx, installed...)
-		case "providers":
-			if len(r.Args) > 1 || len(r.Kwargs) > 0 {
-				return nil, &bcn.RemoteError{Type: "TypeError", Message: "plugins.providers takes at most one argument: lang"}
-			}
-			var lang string
-			if len(r.Args) == 1 && r.Args[0] != nil {
-				s, ok := r.Args[0].(string)
-				if !ok {
-					return nil, &bcn.RemoteError{Type: "TypeError", Message: "plugins.providers lang must be a string"}
-				}
-				lang = s
-			}
-			if lang == "" {
-				cfg, _, err := n.load(ctx)
-				if err != nil {
-					return nil, err
-				}
-				lang = cfg.Lang
-			}
-			return n.plugins().Providers(lang)
-		default:
-			return nil, &bcn.RemoteError{Type: "LookupError", Message: fmt.Sprintf("unknown plugins.%s", r.Method)}
-		}
-	}
+	pluginsRemote := n.makePluginsRemote(&node)
 	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	runCtx, cancelRun := context.WithCancel(sigCtx)
@@ -200,8 +178,9 @@ func run(ctx context.Context, n *node) error {
 	}
 	defer node.Close()
 
+	runningVersion := resolveVersion()
 	upgrader := &upgrade.Manager{
-		Running: version,
+		Running: runningVersion,
 		Logger:  logger,
 	}
 	watchCtx, cancelWatch := context.WithCancel(runCtx)
@@ -209,7 +188,7 @@ func run(ctx context.Context, n *node) error {
 	go func() {
 		defer close(watchDone)
 		upgrader.Watch(watchCtx, time.Hour, func(latest string) {
-			node.SetNotice(upgradeNoticeKey, formatUpgradeNotice(latest, upgrade.NormalizeVersion(version)))
+			node.SetNotice(upgradeNoticeKey, formatUpgradeNotice(latest, upgrade.NormalizeVersion(runningVersion)))
 		})
 	}()
 	defer func() {

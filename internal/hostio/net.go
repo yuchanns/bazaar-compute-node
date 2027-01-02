@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 
@@ -233,17 +234,25 @@ func parsePhaseTimeouts(opts table, allowRead bool) (phaseTimeouts, error) {
 // socket is an open WebSocket; messages arrive as message events, the last with no
 // data.
 type socket struct {
-	conn   *websocket.Conn
-	life   context.Context
-	cancel context.CancelFunc
+	conn    *websocket.Conn
+	rawConn net.Conn
+	life    context.Context
+	cancel  context.CancelFunc
+}
+
+func (w *socket) interrupt() {
+	w.cancel()
+	if w.rawConn != nil {
+		_ = w.rawConn.SetDeadline(time.Unix(1, 0))
+	}
 }
 
 func (w *socket) close() {
-	w.cancel()
-	w.conn.CloseNow()
+	w.interrupt()
+	_ = w.conn.CloseNow()
 }
 
-// connect(url[, {headers, timeout_ms, connect_timeout_ms, heartbeat_ms, pong_timeout_ms}])
+// connect(url[, {headers, subprotocols, max_message_bytes, timeout_ms, connect_timeout_ms, heartbeat_ms, pong_timeout_ms}])
 // opens a WebSocket and answers its id. timeout_ms bounds the entire handshake;
 // connect_timeout_ms bounds DNS, TCP, and TLS establishment without capping the
 // HTTP 101 upgrade response; heartbeat_ms enables idle protocol PING/PONG.
@@ -270,6 +279,20 @@ func (s *service) connect(c caller, session int32, args []any) {
 		s.reply(c.source, session, nil, err)
 		return
 	}
+	subprotocols, err := optStringList(opts, "subprotocols")
+	if err != nil {
+		s.reply(c.source, session, nil, err)
+		return
+	}
+	maxMsgBytes := int64(-1)
+	if rawMax, present := opts["max_message_bytes"]; present && rawMax != nil {
+		v, ok := rawMax.(int64)
+		if !ok || (v <= 0 && v != -1) {
+			s.reply(c.source, session, nil, codef(CodeInvalidArgument, "io: max_message_bytes must be a positive integer or -1"))
+			return
+		}
+		maxMsgBytes = v
+	}
 	hc := s.client(c)
 	dialCtx, cancelDial := context.WithCancel(context.Background())
 	pendingID := s.open(c, cancelDial)
@@ -294,7 +317,24 @@ func (s *service) connect(c caller, session int32, args []any) {
 		}
 		var lastActivity *atomic.Int64
 		var wireConn atomic.Pointer[phaseConn]
-		dialOpts := &websocket.DialOptions{HTTPClient: wsClient(hc), HTTPHeader: header(opts)}
+		var rawConn atomic.Pointer[net.Conn]
+		reqCtx = httptrace.WithClientTrace(reqCtx, &httptrace.ClientTrace{
+			GotConn: func(info httptrace.GotConnInfo) {
+				if pc := unwrapPhaseConn(info.Conn); pc != nil {
+					wireConn.Store(pc)
+					var nc net.Conn = pc
+					rawConn.Store(&nc)
+				} else if info.Conn != nil {
+					nc := info.Conn
+					rawConn.Store(&nc)
+				}
+			},
+		})
+		dialOpts := &websocket.DialOptions{
+			HTTPClient:   wsClient(hc),
+			HTTPHeader:   header(opts),
+			Subprotocols: subprotocols,
+		}
 		if heartbeatDur > 0 {
 			lastActivity = &atomic.Int64{}
 			recordActivity := func() {
@@ -307,18 +347,18 @@ func (s *service) connect(c caller, session int32, args []any) {
 			dialOpts.OnPongReceived = func(context.Context, []byte) {
 				recordActivity()
 			}
-			reqCtx = httptrace.WithClientTrace(reqCtx, &httptrace.ClientTrace{
-				GotConn: func(info httptrace.GotConnInfo) {
-					wireConn.Store(unwrapPhaseConn(info.Conn))
-				},
-			})
 		}
-		conn, _, err := websocket.Dial(reqCtx, url, dialOpts)
+		conn, resp, err := websocket.Dial(reqCtx, url, dialOpts)
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
 		if guard != nil {
 			guard.finish()
 		}
 		if err != nil {
-			if cause := context.Cause(ctx); cause != nil && errors.Is(cause, context.DeadlineExceeded) {
+			if resp != nil && resp.StatusCode > 0 && resp.StatusCode != http.StatusSwitchingProtocols {
+				err = codefOpts(CodeHTTPStatus, map[string]any{"status": int64(resp.StatusCode)}, "io: websocket handshake returned %s", resp.Status)
+			} else if cause := context.Cause(ctx); cause != nil && errors.Is(cause, context.DeadlineExceeded) {
 				err = codef(CodeTimeout, "io: timed out after %dms", timeout)
 			} else if guard != nil {
 				if timeoutErr := guard.timeoutErr(ctx); timeoutErr != nil {
@@ -332,15 +372,19 @@ func (s *service) connect(c caller, session int32, args []any) {
 			s.reply(c.source, session, nil, err)
 			return
 		}
-		conn.SetReadLimit(-1)
+		conn.SetReadLimit(maxMsgBytes)
 		if lastActivity != nil {
 			lastActivity.Store(monoNowNS())
+		}
+		var underlying net.Conn
+		if p := rawConn.Load(); p != nil {
+			underlying = *p
 		}
 		life, cancel := context.WithCancel(context.Background())
 		s.push(opened{
 			c:            c,
 			session:      session,
-			socket:       &socket{conn: conn, life: life, cancel: cancel},
+			socket:       &socket{conn: conn, rawConn: underlying, life: life, cancel: cancel},
 			life:         life,
 			heartbeatDur: heartbeatDur,
 			pongDur:      pongDur,
@@ -394,7 +438,12 @@ func (s *service) opened(o opened) {
 			if o.lastActivity != nil {
 				o.lastActivity.Store(monoNowNS())
 			}
-			s.event(o.c.source, id, "message", data, kind == websocket.MessageBinary)
+			if err := s.event(o.c.source, id, "message", data, kind == websocket.MessageBinary); err != nil {
+				s.push(forget{o.c.source, id})
+				s.push(gone{id})
+				_ = s.event(o.c.source, id, "message", nil, err.Error())
+				return
+			}
 		}
 	}()
 }
@@ -508,6 +557,97 @@ func (s *service) wsSend(c caller, session int32, args []any) {
 		}
 		s.reply(c.source, session, nil, err)
 	}()
+}
+
+// validWireCloseCode reports whether code may be sent on the wire in an
+// RFC 6455 Close frame (matching coder/websocket's validWireCloseCode).
+func validWireCloseCode(code websocket.StatusCode) bool {
+	return (code >= 1000 && code <= 1003) ||
+		(code >= 1007 && code <= 1014) ||
+		(code >= 3000 && code <= 4999)
+}
+
+// wsClose(id[, code[, reason]]) sends an RFC 6455 Close frame before tearing
+// down the underlying connection.
+func (s *service) wsClose(c caller, session int32, args []any) {
+	id := arg[int64](args, 0)
+	code := int64(websocket.StatusNormalClosure)
+	if len(args) > 1 && args[1] != nil {
+		v, ok := args[1].(int64)
+		if !ok || !validWireCloseCode(websocket.StatusCode(v)) {
+			s.reply(c.source, session, nil, codef(CodeInvalidArgument, "io: websocket close code %v is not a valid RFC 6455 wire code", args[1]))
+			return
+		}
+		code = v
+	}
+	reason := ""
+	if len(args) > 2 && args[2] != nil {
+		v, ok := args[2].(string)
+		if !ok {
+			s.reply(c.source, session, nil, codef(CodeInvalidArgument, "io: websocket close reason must be a string"))
+			return
+		}
+		if len(v) > 123 || !utf8.ValidString(v) {
+			s.reply(c.source, session, nil, codef(CodeInvalidArgument, "io: websocket close reason must be valid UTF-8 and at most 123 bytes"))
+			return
+		}
+		reason = v
+	}
+	w, ok := s.sockets[id]
+	if _, mine := s.owners[c.source][id]; !ok || !mine {
+		s.reply(c.source, session, nil, nil)
+		return
+	}
+	delete(s.owners[c.source], id)
+	delete(s.sockets, id)
+	closeID := s.open(c, w.interrupt)
+	s.runCleanup(func() {
+		defer s.push(forget{c.source, closeID})
+		// Bound the RFC 6455 close handshake so a stalled peer cannot hold close
+		// for coder/websocket's 5s internal wait. Keep the node timerwheel callback
+		// non-blocking and expire the underlying net.Conn deadline directly so
+		// Close() unblocks promptly at ~2s without stalling other timers.
+		handle, err := s.node.Timer().After(2*time.Second, func() {
+			go w.interrupt()
+		})
+		if err != nil {
+			w.close()
+			s.reply(c.source, session, nil, nil)
+			return
+		}
+		_ = w.conn.Close(websocket.StatusCode(code), reason)
+		handle.Cancel()
+		w.close()
+		s.reply(c.source, session, nil, nil)
+	})
+}
+
+// optStringList validates an optional Lua sequence of strings.
+func optStringList(opts table, key string) ([]string, error) {
+	if opts == nil {
+		return nil, nil
+	}
+	raw, present := opts[key]
+	if !present || raw == nil {
+		return nil, nil
+	}
+	seq, ok := raw.(table)
+	if !ok {
+		return nil, codef(CodeInvalidArgument, "io: %s must be a list of strings", key)
+	}
+	out := make([]string, 0, len(seq))
+	for i := int64(1); i <= int64(len(seq)); i++ {
+		v, ok := seq[i]
+		if !ok {
+			return nil, codef(CodeInvalidArgument, "io: %s must be a contiguous list of strings", key)
+		}
+		str, ok := v.(string)
+		if !ok {
+			return nil, codef(CodeInvalidArgument, "io: %s[%d] must be a string", key, i)
+		}
+		out = append(out, str)
+	}
+	return out, nil
 }
 
 // closeHandle(id) closes one of c's handles: a socket, or a process it ends.
