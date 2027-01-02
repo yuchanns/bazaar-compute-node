@@ -616,5 +616,77 @@ func TestMessagesAndReminderIPCRequestsPreserveEmptyArrays(t *testing.T) {
 	assertEmptyArray("reminder.list.reminders", remRes["reminders"])
 }
 
+func TestNodeStartIgnoresHostWorkingDirectoryOSFS(t *testing.T) {
+	runCase := func(t *testing.T, afterChdir func(t *testing.T, cwd string)) {
+		t.Helper()
+		cwd := t.TempDir()
+		t.Chdir(cwd)
+		t.Cleanup(func() { _ = os.Chmod(cwd, 0o700) })
+		afterChdir(t, cwd)
+
+		home := testHome(t)
+		_, done := runIsolationNode(t, home, "")
+		socket := ipc.Endpoint(home)
+		waitFor(t, func() bool {
+			select {
+			case err := <-done:
+				t.Fatalf("node exited before ready: %v", err)
+			default:
+			}
+			_, rpcErr := remote(socket, "agent-configuration", "list")
+			return rpcErr == nil
+		})
+	}
+
+	t.Run("service_is_regular_file", func(t *testing.T) {
+		runCase(t, func(t *testing.T, cwd string) {
+			if err := os.WriteFile(filepath.Join(cwd, "service"), []byte("not a directory"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+
+	t.Run("shadowing_lualib_and_service_files", func(t *testing.T) {
+		runCase(t, func(t *testing.T, cwd string) {
+			if err := os.MkdirAll(filepath.Join(cwd, "lualib"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Join(cwd, "service"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(cwd, "lualib", "loader.lua"), []byte(`error("cwd loader.lua leaked")`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(cwd, "service", "bcn.lua"), []byte(`error("cwd bcn.lua leaked")`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		t.Run("unreadable_lualib_dir", func(t *testing.T) {
+			runCase(t, func(t *testing.T, cwd string) {
+				lualib := filepath.Join(cwd, "lualib")
+				if err := os.MkdirAll(lualib, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(lualib, 0o000); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(lualib, 0o700) })
+			})
+		})
+
+		t.Run("unreadable_cwd", func(t *testing.T) {
+			runCase(t, func(t *testing.T, cwd string) {
+				if err := os.Chmod(cwd, 0o000); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(cwd, 0o700) })
+			})
+		})
+	}
+}
+
 func strp(s string) *string { return &s }
 func intp(i int64) *int64   { return &i }
