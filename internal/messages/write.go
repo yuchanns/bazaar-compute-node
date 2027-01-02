@@ -566,5 +566,8 @@ func (s *Store) updateOutbound(existing, m Message) (Message, error) {
 		next.ErrorKind, next.ErrorMessage, encodedMeta, s.agent, next.MessageID); err != nil {
 		return next, err
 	}
-	return next, s.bumpLastOutbound(next.ChannelSessionID, outboundWatermark(next))
+	if nextWM := outboundWatermark(next); nextWM > outboundWatermark(existing) {
+		return next, s.bumpLastOutbound(next.ChannelSessionID, nextWM)
+	}
+	return next, nil
 }

@@ -267,18 +267,45 @@ func CheckStoredReceipt(source, registry string, registries []RegistryConfig) (T
 	return Target{}, fmt.Errorf("cannot resolve update source %q", source)
 }
 
-func canonicalTargetSource(t Target) (string, error) {
-	if t.Registry != nil && t.Registry.Type == "gitlab" {
-		prefix, err := t.Registry.GitLabClient().sourcePrefix()
+// CheckReceipt resolves an installed Receipt back into a Target for updates,
+// enforcing both canonical source matching and (when recorded) exact registry
+// host[/subpath] prefix matching so retargeting a registry name to a subpath
+// instance (e.g. root -> /dev) is rejected even if source strings collide.
+func CheckReceipt(r Receipt, registries []RegistryConfig) (Target, error) {
+	t, err := CheckStoredReceipt(r.Source, r.Registry, registries)
+	if err != nil {
+		return Target{}, err
+	}
+	if r.RegistryPrefix != "" {
+		gotPrefix, err := t.Prefix()
 		if err != nil {
-			return "", err
+			return Target{}, err
 		}
-		return prefix + "/" + t.Repo, nil
+		if gotPrefix != r.RegistryPrefix {
+			return Target{}, fmt.Errorf("installed from %s (registry %q prefix %s), but registry %q now points to %s", r.Source, r.Registry, r.RegistryPrefix, r.Registry, gotPrefix)
+		}
+	}
+	return t, nil
+}
+
+// Prefix returns the canonical registry host[/subpath] prefix for t
+// (e.g. "github.com", "ghe.example.test", "git.example.test", or "git.example.test/dev").
+func (t Target) Prefix() (string, error) {
+	if t.Registry != nil && t.Registry.Type == "gitlab" {
+		return t.Registry.GitLabClient().sourcePrefix()
 	}
 	if t.Registry != nil && t.Registry.Type == "github" {
-		return t.Registry.GitHubSource(t.Repo), nil
+		return t.Registry.GitHubSourcePrefix(), nil
 	}
-	return "github.com/" + t.Repo, nil
+	return "github.com", nil
+}
+
+func canonicalTargetSource(t Target) (string, error) {
+	prefix, err := t.Prefix()
+	if err != nil {
+		return "", err
+	}
+	return prefix + "/" + t.Repo, nil
 }
 
 func matchLongestRegistry(raw string, registries []RegistryConfig) (Target, bool) {

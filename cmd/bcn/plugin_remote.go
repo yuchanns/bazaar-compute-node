@@ -56,6 +56,7 @@ type remoteInspectResult struct {
 	AlreadyInstalled     bool                      `json:"already_installed"`
 	CurrentVersion       string                    `json:"current_version,omitempty"`
 	NeedsApproval        bool                      `json:"needs_approval"`
+	SourceConflict       string                    `json:"source_conflict,omitempty"`
 	Options              map[string]plugins.Option `json:"options,omitempty"`
 }
 
@@ -91,36 +92,36 @@ func (n *node) resolveLang(ctx context.Context, lang string) (string, error) {
 	return cfg.Lang, nil
 }
 
-func (n *node) stageFromSpec(ctx context.Context, spec map[string]any) (*plugins.Package, string, string, error) {
+func (n *node) stageFromSpec(ctx context.Context, spec map[string]any) (*plugins.Package, plugins.Origin, error) {
 	store := n.plugins()
 	if b64, _ := spec["archive_base64"].(string); b64 != "" {
 		// Reject oversized base64 payload before decoding.
 		if len(b64) > base64.StdEncoding.EncodedLen(maxRemoteArchiveBytes)+4 {
-			return nil, "", "", &bcn.RemoteError{Type: "ValueError", Message: "archive_base64 exceeds 32 MiB limit"}
+			return nil, plugins.Origin{}, &bcn.RemoteError{Type: "ValueError", Message: "archive_base64 exceeds 32 MiB limit"}
 		}
 		raw, err := base64.StdEncoding.DecodeString(b64)
 		if err != nil {
-			return nil, "", "", &bcn.RemoteError{Type: "ValueError", Message: fmt.Sprintf("invalid archive_base64: %v", err)}
+			return nil, plugins.Origin{}, &bcn.RemoteError{Type: "ValueError", Message: fmt.Sprintf("invalid archive_base64: %v", err)}
 		}
 		if len(raw) > maxRemoteArchiveBytes {
-			return nil, "", "", &bcn.RemoteError{Type: "ValueError", Message: "archive exceeds 32 MiB limit"}
+			return nil, plugins.Origin{}, &bcn.RemoteError{Type: "ValueError", Message: "archive exceeds 32 MiB limit"}
 		}
 		pkg, err := store.Stage(bytes.NewReader(raw))
 		if err != nil {
-			return nil, "", "", err
+			return nil, plugins.Origin{}, err
 		}
 		source, _ := spec["source"].(string)
 		source = strings.TrimSpace(source)
 		if source == "" {
 			source = "remote"
 		}
-		return pkg, source, "", nil
+		return pkg, plugins.Origin{Source: source, Archive: true}, nil
 	}
 
 	repo, _ := spec["repo"].(string)
 	repo = strings.TrimSpace(repo)
 	if repo == "" {
-		return nil, "", "", &bcn.RemoteError{Type: "ValueError", Message: "spec requires either repo or archive_base64"}
+		return nil, plugins.Origin{}, &bcn.RemoteError{Type: "ValueError", Message: "spec requires either repo or archive_base64"}
 	}
 	registryName, _ := spec["registry"].(string)
 	ver, _ := spec["version"].(string)
@@ -128,17 +129,22 @@ func (n *node) stageFromSpec(ctx context.Context, spec map[string]any) (*plugins
 
 	registries, err := n.loadRegistries(ctx)
 	if err != nil {
-		return nil, "", "", err
+		return nil, plugins.Origin{}, err
 	}
 	target, err := plugins.ResolveTarget(repo, strings.TrimSpace(registryName), registries)
 	if err != nil {
-		return nil, "", "", &bcn.RemoteError{Type: "ValueError", Message: err.Error()}
+		return nil, plugins.Origin{}, &bcn.RemoteError{Type: "ValueError", Message: err.Error()}
 	}
 	pkg, source, reg, err := plugins.FetchTarget(ctx, target, strings.TrimSpace(ver), pre, store, plugins.GitHub{})
 	if err != nil {
-		return nil, "", "", err
+		return nil, plugins.Origin{}, err
 	}
-	return pkg, source, reg, nil
+	prefix, err := target.Prefix()
+	if err != nil {
+		store.Discard(pkg)
+		return nil, plugins.Origin{}, err
+	}
+	return pkg, plugins.Origin{Source: source, Registry: reg, RegistryPrefix: prefix}, nil
 }
 
 func parseSpecArg(r bcn.Request, method string) (map[string]any, error) {
@@ -153,6 +159,21 @@ func parseSpecArg(r bcn.Request, method string) (map[string]any, error) {
 		return r.Kwargs, nil
 	}
 	return nil, &bcn.RemoteError{Type: "TypeError", Message: fmt.Sprintf("plugins.%s takes one spec object", method)}
+}
+
+func (n *node) parseOptLang(ctx context.Context, r bcn.Request, method string) (string, error) {
+	if len(r.Args) > 1 || len(r.Kwargs) > 0 {
+		return "", &bcn.RemoteError{Type: "TypeError", Message: fmt.Sprintf("plugins.%s takes at most one argument: lang", method)}
+	}
+	var lang string
+	if len(r.Args) == 1 && r.Args[0] != nil {
+		s, ok := r.Args[0].(string)
+		if !ok {
+			return "", &bcn.RemoteError{Type: "TypeError", Message: fmt.Sprintf("plugins.%s lang must be a string", method)}
+		}
+		lang = s
+	}
+	return n.resolveLang(ctx, lang)
 }
 
 func (n *node) makePluginsRemote(nodeRef **bcn.Node) bcn.Remote {
@@ -172,36 +193,14 @@ func (n *node) makePluginsRemote(nodeRef **bcn.Node) bcn.Remote {
 			return nil, applyInstalled(ctx)
 
 		case "providers":
-			if len(r.Args) > 1 || len(r.Kwargs) > 0 {
-				return nil, &bcn.RemoteError{Type: "TypeError", Message: "plugins.providers takes at most one argument: lang"}
-			}
-			var lang string
-			if len(r.Args) == 1 && r.Args[0] != nil {
-				s, ok := r.Args[0].(string)
-				if !ok {
-					return nil, &bcn.RemoteError{Type: "TypeError", Message: "plugins.providers lang must be a string"}
-				}
-				lang = s
-			}
-			lang, err := n.resolveLang(ctx, lang)
+			lang, err := n.parseOptLang(ctx, r, "providers")
 			if err != nil {
 				return nil, err
 			}
 			return n.plugins().Providers(lang)
 
 		case "list":
-			if len(r.Args) > 1 || len(r.Kwargs) > 0 {
-				return nil, &bcn.RemoteError{Type: "TypeError", Message: "plugins.list takes at most one argument: lang"}
-			}
-			var lang string
-			if len(r.Args) == 1 && r.Args[0] != nil {
-				s, ok := r.Args[0].(string)
-				if !ok {
-					return nil, &bcn.RemoteError{Type: "TypeError", Message: "plugins.list lang must be a string"}
-				}
-				lang = s
-			}
-			lang, err := n.resolveLang(ctx, lang)
+			lang, err := n.parseOptLang(ctx, r, "list")
 			if err != nil {
 				return nil, err
 			}
@@ -259,7 +258,7 @@ func (n *node) makePluginsRemote(nodeRef **bcn.Node) bcn.Remote {
 			if err != nil {
 				return nil, err
 			}
-			pkg, source, registry, err := n.stageFromSpec(ctx, spec)
+			pkg, origin, err := n.stageFromSpec(ctx, spec)
 			if err != nil {
 				return nil, err
 			}
@@ -277,12 +276,16 @@ func (n *node) makePluginsRemote(nodeRef **bcn.Node) bcn.Remote {
 			addedLines := allLines
 			alreadyInstalled := false
 			currentVersion := ""
+			sourceConflict := ""
 			if cur, gerr := store.Get(m.Name); gerr == nil {
 				alreadyInstalled = true
 				currentVersion = cur.Version
 				addedLines = cur.Approved.Added(m.Permissions).Lines()
 				if addedLines == nil {
 					addedLines = []string{}
+				}
+				if cerr := cur.CheckUpgradeOrigin(m.Name, m.Kind, origin); cerr != nil {
+					sourceConflict = cerr.Error()
 				}
 			} else if !errors.Is(gerr, plugins.ErrNotInstalled) {
 				return nil, gerr
@@ -291,8 +294,8 @@ func (n *node) makePluginsRemote(nodeRef **bcn.Node) bcn.Remote {
 				Name:                 m.Name,
 				Version:              m.Version,
 				Kind:                 m.Kind,
-				Source:               source,
-				Registry:             registry,
+				Source:               origin.Source,
+				Registry:             origin.Registry,
 				SHA256:               pkg.SHA256,
 				Description:          m.Description,
 				Permissions:          m.Permissions,
@@ -302,6 +305,7 @@ func (n *node) makePluginsRemote(nodeRef **bcn.Node) bcn.Remote {
 				AlreadyInstalled:     alreadyInstalled,
 				CurrentVersion:       currentVersion,
 				NeedsApproval:        len(addedLines) > 0,
+				SourceConflict:       sourceConflict,
 				Options:              m.Options,
 			}, nil
 
@@ -322,7 +326,7 @@ func (n *node) makePluginsRemote(nodeRef **bcn.Node) bcn.Remote {
 			}
 
 			store := n.plugins()
-			pkg, source, registry, err := n.stageFromSpec(ctx, spec)
+			pkg, origin, err := n.stageFromSpec(ctx, spec)
 			if err != nil {
 				return nil, err
 			}
@@ -339,7 +343,7 @@ func (n *node) makePluginsRemote(nodeRef **bcn.Node) bcn.Remote {
 				}
 			}
 
-			receipt, err := store.InstallRemote(pkg, source, registry, approvedHash, len(optValues) > 0)
+			receipt, err := store.InstallRemote(pkg, origin, approvedHash, len(optValues) > 0)
 			if err != nil {
 				var needApproval *plugins.ErrApprovalRequired
 				if errors.As(err, &needApproval) {

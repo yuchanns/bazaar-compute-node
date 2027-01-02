@@ -866,71 +866,50 @@ func TestConversationSyncIncrementalAndScopedDetail(t *testing.T) {
 		return nil
 	})
 
-	// 5. On SQLite, Store.Detail's scoped directoryCTE and Store.Sync MUST use thread-scoped
-	// indexes (never scanning all inbound messages via idx_messages_agent_direction_seq).
+	// 5. On SQLite, Store.Detail and Store.Sync MUST use thread-scoped indexes
+	// (never scanning all inbound messages via idx_messages_agent_direction_seq),
+	// exercising the exact production query builders.
 	if os.Getenv("BCN_TEST_POSTGRES") == "" && os.Getenv("BCN_TEST_MYSQL") == "" {
 		f.read(agentID, func(s *Store) error {
-			cte, cteArgs := s.directoryCTE(t1, "", false)
-			args := append(cteArgs, t1)
-			rows, err := s.query("EXPLAIN QUERY PLAN "+cte+`
-				SELECT thread_id, kind, channel, provider_thread_id, channel_identity, review,
-					display_name, handle, created_at_ms, pending_count, last_activity_at_ms
-				FROM directory
-				WHERE thread_id = ?`, args...)
-			if err != nil {
-				return err
-			}
-			defer rows.Close()
-			var plan []string
-			for rows.Next() {
-				var id, parent, notused int
-				var detail string
-				if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
-					return err
+			explain := func(q string, args []any) string {
+				rows, err := s.query("EXPLAIN QUERY PLAN "+q, args...)
+				if err != nil {
+					t.Fatal(err)
 				}
-				plan = append(plan, detail)
-			}
-			joined := strings.Join(plan, "\n")
-			if strings.Contains(joined, "idx_messages_agent_direction_seq") {
-				t.Fatalf("Detail query scanned agent-wide direction index instead of thread index:\n%s", joined)
-			}
-			if !strings.Contains(joined, "idx_messages_agent_thread_target_seq") {
-				t.Fatalf("Detail query did not use idx_messages_agent_thread_target_seq:\n%s", joined)
+				defer rows.Close()
+				var plan []string
+				for rows.Next() {
+					var id, parent, notused int
+					var detail string
+					if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+						t.Fatal(err)
+					}
+					plan = append(plan, detail)
+				}
+				return strings.Join(plan, "\n")
 			}
 
-			syncCTE, syncCTEArgs := s.directoryCTE("", "", true)
-			syncArgs := append(syncCTEArgs, s.agent, int64(6000), int64(21))
-			srows, err := s.query("EXPLAIN QUERY PLAN "+syncCTE+`
-				SELECT page.thread_id, page.kind, page.channel, page.provider_thread_id, page.channel_identity,
-					page.review, page.display_name, page.handle, page.created_at_ms,
-					`+s.pendingCountExpr("page.thread_id")+` AS pending_count,
-					page.last_activity_at_ms, page.sync_at_ms, page.max_sync_at_ms
-				FROM (
-					SELECT thread_id, kind, channel, provider_thread_id, channel_identity, review,
-						display_name, handle, created_at_ms, last_activity_at_ms, sync_at_ms,
-						MAX(sync_at_ms) OVER () AS max_sync_at_ms
-					FROM directory
-					WHERE sync_at_ms >= ?
-					ORDER BY sync_at_ms ASC, thread_id ASC
-					LIMIT ?
-				) AS page
-				ORDER BY page.sync_at_ms ASC, page.thread_id ASC`, syncArgs...)
-			if err != nil {
-				return err
+			dq, dargs := s.detailQuery(t1)
+			dplan := explain(dq, dargs)
+			if strings.Contains(dplan, "idx_messages_agent_direction_seq") {
+				t.Fatalf("Detail query scanned agent-wide direction index instead of thread index:\n%s", dplan)
 			}
-			defer srows.Close()
-			var splan []string
-			for srows.Next() {
-				var id, parent, notused int
-				var detail string
-				if err := srows.Scan(&id, &parent, &notused, &detail); err != nil {
-					return err
+			if !strings.Contains(dplan, "idx_messages_agent_thread_target_seq") {
+				t.Fatalf("Detail query did not use idx_messages_agent_thread_target_seq:\n%s", dplan)
+			}
+
+			for _, cur := range []SyncCursor{
+				{AfterMs: 6000},
+				{AfterMs: 6000, AfterThreadID: t1, UntilMs: 6000},
+			} {
+				sq, sargs := s.syncQuery(cur, 20)
+				splan := explain(sq, sargs)
+				if strings.Contains(splan, "idx_messages_agent_direction_seq") {
+					t.Fatalf("Sync query (%+v) scanned agent-wide direction index:\n%s", cur, splan)
 				}
-				splan = append(splan, detail)
-			}
-			sjoined := strings.Join(splan, "\n")
-			if strings.Contains(sjoined, "idx_messages_agent_direction_seq") {
-				t.Fatalf("Sync query scanned agent-wide direction index:\n%s", sjoined)
+				if !strings.Contains(splan, "sqlite_autoindex_messages_2") {
+					t.Fatalf("Sync query (%+v) did not use (thread_id, seq) index:\n%s", cur, splan)
+				}
 			}
 			return nil
 		})

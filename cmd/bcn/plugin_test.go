@@ -793,8 +793,154 @@ func TestRemoteRegistryBindingAndCLIUpdateRejectsSourceChange(t *testing.T) {
 		if _, err := bcnCommand(t, n, "plugin", "update"); err != nil {
 			t.Fatalf("bulk update should skip uploaded remote archives, got: %v", err)
 		}
-		if _, err := bcnCommand(t, n, "plugin", "update", "echo"); err == nil || !strings.Contains(err.Error(), "remote archive") {
+		if _, err := bcnCommand(t, n, "plugin", "update", "echo"); err == nil || !strings.Contains(err.Error(), "archive") {
 			t.Fatalf("named update on remote archive = %v, want explicit archive error", err)
+		}
+	})
+
+	t.Run("NamedUpdateScopeArchiveSourceSubpathAndRenamedManifest", func(t *testing.T) {
+		zips := map[string][]byte{}
+		for _, name := range []string{"echo", "zeta"} {
+			for _, v := range []int{1, 2, 3} {
+				key := fmt.Sprintf("%s%d.zip", name, v)
+				raw, err := os.ReadFile(writePluginZip(t, dir, key, map[string]string{
+					"plugin.toml": fmt.Sprintf("name = %q\nversion = \"%d.0.0\"\nkind = \"harness\"\nmain = \"main.lua\"\n", name, v),
+					"main.lua":    "require('bcn').start({})",
+				}))
+				if err != nil {
+					t.Fatal(err)
+				}
+				zips["/"+key] = raw
+			}
+		}
+		var ver atomic.Int32
+		var swapEchoToZeta atomic.Bool
+		srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			p := r.URL.Path
+			if swapEchoToZeta.Load() && p == "/echo2.zip" {
+				p = "/zeta2.zip"
+			}
+			if raw, ok := zips[p]; ok {
+				w.Header().Set("Content-Type", "application/zip")
+				_, _ = w.Write(raw)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			switch p {
+			case "/api/v4/projects/dev/team/echo":
+				fmt.Fprint(w, `{"id":1,"path_with_namespace":"dev/team/echo"}`)
+			case "/dev/api/v4/projects/team/echo":
+				fmt.Fprint(w, `{"id":2,"path_with_namespace":"team/echo"}`)
+			case "/api/v4/projects/team/zeta":
+				fmt.Fprint(w, `{"id":3,"path_with_namespace":"team/zeta"}`)
+			case "/api/v4/projects/1/releases":
+				v := ver.Load()
+				fmt.Fprintf(w, `[{"tag_name":"v%d.0.0","assets":{"links":[{"name":"plugin.zip","url":"http://%s/echo%d.zip"}]}}]`, v, r.Host, v)
+			case "/dev/api/v4/projects/2/releases":
+				fmt.Fprintf(w, `[{"tag_name":"v3.0.0","assets":{"links":[{"name":"plugin.zip","url":"http://%s/echo3.zip"}]}}]`, r.Host)
+			case "/api/v4/projects/3/releases":
+				v := ver.Load()
+				fmt.Fprintf(w, `[{"tag_name":"v%d.0.0","assets":{"links":[{"name":"plugin.zip","url":"http://%s/zeta%d.zip"}]}}]`, v, r.Host, v)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv2.Close()
+
+		mkCfg := func(sub string) string {
+			return fmt.Sprintf("version = \"6\"\n[[plugin_registries]]\nname = \"corp\"\ntype = \"gitlab\"\nurl = %q\n", srv2.URL+sub)
+		}
+
+		// 1. Named `update echo` must leave zeta untouched.
+		ver.Store(1)
+		n1 := startTestNode(t, mkCfg(""))
+		if _, err := bcnCommand(t, n1, "plugin", "install", "--registry", "corp", "dev/team/echo"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := bcnCommand(t, n1, "plugin", "install", "--registry", "corp", "team/zeta"); err != nil {
+			t.Fatal(err)
+		}
+		ver.Store(2)
+		if _, err := bcnCommand(t, n1, "plugin", "update", "echo"); err != nil {
+			t.Fatalf("update echo: %v", err)
+		}
+		if got, err := n1.plugins().Get("echo"); err != nil || got.Version != "2.0.0" {
+			t.Fatalf("echo = %+v err=%v, want 2.0.0", got.Receipt, err)
+		}
+		if got, err := n1.plugins().Get("zeta"); err != nil || got.Version != "1.0.0" {
+			t.Fatalf("zeta was unexpectedly updated: %+v err=%v", got.Receipt, err)
+		}
+
+		// 2. Bulk update skips archive_base64 uploads even with a custom source label.
+		ver.Store(1)
+		n2 := startTestNode(t, mkCfg(""))
+		if _, err := n2.remote(t.Context(), "plugins", "install", map[string]any{
+			"archive_base64": base64.StdEncoding.EncodeToString(zips["/echo1.zip"]),
+			"source":         "git.corp.local/team/echo",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := bcnCommand(t, n2, "plugin", "install", "--registry", "corp", "team/zeta"); err != nil {
+			t.Fatal(err)
+		}
+		ver.Store(2)
+		if _, err := bcnCommand(t, n2, "plugin", "update"); err != nil {
+			t.Fatalf("bulk update blocked by labeled archive: %v", err)
+		}
+		if got, err := n2.plugins().Get("echo"); err != nil || got.Version != "1.0.0" {
+			t.Fatalf("echo = %+v err=%v", got.Receipt, err)
+		}
+		if got, err := n2.plugins().Get("zeta"); err != nil || got.Version != "2.0.0" {
+			t.Fatalf("zeta = %+v err=%v, want 2.0.0", got.Receipt, err)
+		}
+
+		// 3. Same registry name retargeted from root to /dev must be rejected in both CLI and remote inspect/install.
+		ver.Store(1)
+		n3 := startTestNode(t, mkCfg(""))
+		if _, err := bcnCommand(t, n3, "plugin", "install", "--registry", "corp", "dev/team/echo"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(n3.source().Path, []byte(mkCfg("/dev")), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := bcnCommand(t, n3, "plugin", "update", "echo"); err == nil {
+			t.Fatal("CLI update unexpectedly accepted root -> /dev subpath change")
+		}
+		listRaw, err := n3.remote(t.Context(), "plugins", "list")
+		if err != nil {
+			t.Fatal(err)
+		}
+		item := listRaw.([]any)[0].(map[string]any)
+		spec := map[string]any{"repo": item["source"], "registry": item["registry"]}
+		inspRaw, err := n3.remote(t.Context(), "plugins", "inspect", spec)
+		if err != nil {
+			t.Fatalf("remote inspect: %v", err)
+		}
+		if inspRaw.(map[string]any)["source_conflict"] == "" || inspRaw.(map[string]any)["source_conflict"] == nil {
+			t.Fatalf("remote inspect should report source_conflict on root -> /dev retarget: %#v", inspRaw)
+		}
+		if _, err := n3.remote(t.Context(), "plugins", "install", spec); err == nil {
+			t.Fatal("remote install unexpectedly accepted root -> /dev subpath change")
+		}
+		if got, err := n3.plugins().Get("echo"); err != nil || got.Version != "1.0.0" {
+			t.Fatalf("echo was unexpectedly modified: %+v err=%v", got.Receipt, err)
+		}
+
+		// 4. Update must reject and discard a release whose manifest name changed.
+		ver.Store(1)
+		n4 := startTestNode(t, mkCfg(""))
+		if _, err := bcnCommand(t, n4, "plugin", "install", "--registry", "corp", "dev/team/echo"); err != nil {
+			t.Fatal(err)
+		}
+		ver.Store(2)
+		swapEchoToZeta.Store(true)
+		defer swapEchoToZeta.Store(false)
+		if _, err := bcnCommand(t, n4, "plugin", "update", "echo"); err == nil {
+			t.Fatal("update echo unexpectedly accepted renamed manifest zeta")
+		}
+		installed, err := n4.plugins().List()
+		if err != nil || len(installed) != 1 || installed[0].Name != "echo" || installed[0].Version != "1.0.0" {
+			t.Fatalf("unexpected installed plugins after renamed update: %+v err=%v", installed, err)
 		}
 	})
 }

@@ -611,6 +611,50 @@ func (s *Store) Page(review string, offset, limit int64) (Page, error) {
 	}, nil
 }
 
+func (s *Store) syncQuery(cursor SyncCursor, limit int64) (string, []any) {
+	cte, cteArgs := s.directoryCTE("", "", true)
+	var whereClause string
+	args := append(cteArgs, s.agent)
+	if cursor.AfterThreadID != "" {
+		whereClause = `WHERE sync_at_ms > ? OR (sync_at_ms = ? AND thread_id > ?)`
+		args = append(args, cursor.AfterMs, cursor.AfterMs, cursor.AfterThreadID, limit+1)
+	} else {
+		whereClause = `WHERE sync_at_ms >= ?`
+		args = append(args, cursor.AfterMs, limit+1)
+	}
+	maxSelect := `MAX(sync_at_ms) OVER () AS max_sync_at_ms`
+	if cursor.UntilMs > 0 {
+		maxSelect = `0 AS max_sync_at_ms`
+	}
+	q := cte + `
+		SELECT page.thread_id, page.kind, page.channel, page.provider_thread_id, page.channel_identity,
+			page.review, page.display_name, page.handle, page.created_at_ms,
+			` + s.pendingCountExpr("page.thread_id") + ` AS pending_count,
+			page.last_activity_at_ms, page.sync_at_ms, page.max_sync_at_ms
+		FROM (
+			SELECT thread_id, kind, channel, provider_thread_id, channel_identity, review,
+				display_name, handle, created_at_ms, last_activity_at_ms, sync_at_ms,
+				` + maxSelect + `
+			FROM directory
+			` + whereClause + `
+			ORDER BY sync_at_ms ASC, thread_id ASC
+			LIMIT ?
+		) AS page
+		ORDER BY page.sync_at_ms ASC, page.thread_id ASC`
+	return q, args
+}
+
+func (s *Store) detailQuery(threadID string) (string, []any) {
+	cte, cteArgs := s.directoryCTE(threadID, "", false)
+	args := append(cteArgs, threadID)
+	q := cte + `
+		SELECT thread_id, kind, channel, provider_thread_id, channel_identity, review,
+			display_name, handle, created_at_ms, pending_count, last_activity_at_ms
+		FROM directory
+		WHERE thread_id = ?`
+	return q, args
+}
+
 // Sync returns conversations across all review states ordered ascending by
 // (sync_at_ms, thread_id). When cursor.AfterThreadID is non-empty (continuing a
 // paginated pass), selection advances strictly past (cursor.AfterMs, cursor.AfterThreadID)
@@ -630,35 +674,8 @@ func (s *Store) Sync(cursor SyncCursor, limit int64) (SyncPage, error) {
 		return SyncPage{}, err
 	}
 
-	cte, cteArgs := s.directoryCTE("", "", true)
-	var whereClause string
-	args := append(cteArgs, s.agent)
-	if cursor.AfterThreadID != "" {
-		whereClause = `WHERE sync_at_ms > ? OR (sync_at_ms = ? AND thread_id > ?)`
-		args = append(args, cursor.AfterMs, cursor.AfterMs, cursor.AfterThreadID, limit+1)
-	} else {
-		whereClause = `WHERE sync_at_ms >= ?`
-		args = append(args, cursor.AfterMs, limit+1)
-	}
-	maxSelect := `MAX(sync_at_ms) OVER () AS max_sync_at_ms`
-	if cursor.UntilMs > 0 {
-		maxSelect = `0 AS max_sync_at_ms`
-	}
-	rows, err := s.query(cte+`
-		SELECT page.thread_id, page.kind, page.channel, page.provider_thread_id, page.channel_identity,
-			page.review, page.display_name, page.handle, page.created_at_ms,
-			`+s.pendingCountExpr("page.thread_id")+` AS pending_count,
-			page.last_activity_at_ms, page.sync_at_ms, page.max_sync_at_ms
-		FROM (
-			SELECT thread_id, kind, channel, provider_thread_id, channel_identity, review,
-				display_name, handle, created_at_ms, last_activity_at_ms, sync_at_ms,
-				`+maxSelect+`
-			FROM directory
-			`+whereClause+`
-			ORDER BY sync_at_ms ASC, thread_id ASC
-			LIMIT ?
-		) AS page
-		ORDER BY page.sync_at_ms ASC, page.thread_id ASC`, args...)
+	q, args := s.syncQuery(cursor, limit)
+	rows, err := s.query(q, args...)
 	if err != nil {
 		return SyncPage{}, err
 	}
@@ -749,13 +766,8 @@ func (s *Store) Detail(threadID string) (Detail, error) {
 	if threadID == "" {
 		return Detail{}, fmt.Errorf("conversation not found: %s", threadID)
 	}
-	cte, cteArgs := s.directoryCTE(threadID, "", false)
-	args := append(cteArgs, threadID)
-	rows, err := s.query(cte+`
-		SELECT thread_id, kind, channel, provider_thread_id, channel_identity, review,
-			display_name, handle, created_at_ms, pending_count, last_activity_at_ms
-		FROM directory
-		WHERE thread_id = ?`, args...)
+	q, args := s.detailQuery(threadID)
+	rows, err := s.query(q, args...)
 	if err != nil {
 		return Detail{}, err
 	}
