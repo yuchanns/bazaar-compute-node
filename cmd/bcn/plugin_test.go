@@ -1144,15 +1144,24 @@ func TestRemotePluginsConcurrentRemoveDoesNotResurrect(t *testing.T) {
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		errCh := make(chan error, 2)
-		for _, name := range []string{"echo", "demo"} {
-			go func(name string) {
-				v, err := n.remote(ctx, "plugins", "remove", name)
-				if err == nil && v.(map[string]any)["removed"] != true {
-					err = fmt.Errorf("remove %s = %#v", name, v)
-				}
-				errCh <- err
-			}(name)
+		remove := func(name string) {
+			v, err := n.remote(ctx, "plugins", "remove", name)
+			if err == nil && v.(map[string]any)["removed"] != true {
+				err = fmt.Errorf("remove %s = %#v", name, v)
+			}
+			errCh <- err
 		}
+		echoReceipt := filepath.Join(n.home, "plugins", "echo", "receipt.json")
+		go remove("echo")
+		// Wait until the first remove drops echo's receipt so remove("demo") overlaps
+		// with the first call's Plugins() scan of demo's 8 MiB archive.
+		for ctx.Err() == nil {
+			if _, statErr := os.Stat(echoReceipt); os.IsNotExist(statErr) {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		remove("demo")
 		for range 2 {
 			if err := <-errCh; err != nil {
 				cancel()

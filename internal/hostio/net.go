@@ -356,18 +356,16 @@ func (s *service) connect(c caller, session int32, args []any) {
 			guard.finish()
 		}
 		if err != nil {
-			if cause := context.Cause(ctx); cause != nil && errors.Is(cause, context.DeadlineExceeded) {
+			if resp != nil && resp.StatusCode > 0 && resp.StatusCode != http.StatusSwitchingProtocols {
+				err = codefOpts(CodeHTTPStatus, map[string]any{"status": int64(resp.StatusCode)}, "io: websocket handshake returned %s", resp.Status)
+			} else if cause := context.Cause(ctx); cause != nil && errors.Is(cause, context.DeadlineExceeded) {
 				err = codef(CodeTimeout, "io: timed out after %dms", timeout)
 			} else if guard != nil {
 				if timeoutErr := guard.timeoutErr(ctx); timeoutErr != nil {
 					err = timeoutErr
-				} else if resp != nil && resp.StatusCode > 0 && resp.StatusCode != http.StatusSwitchingProtocols {
-					err = codefOpts(CodeHTTPStatus, map[string]any{"status": int64(resp.StatusCode)}, "io: websocket handshake returned %s", resp.Status)
 				} else {
 					err = transportError(err)
 				}
-			} else if resp != nil && resp.StatusCode > 0 && resp.StatusCode != http.StatusSwitchingProtocols {
-				err = codefOpts(CodeHTTPStatus, map[string]any{"status": int64(resp.StatusCode)}, "io: websocket handshake returned %s", resp.Status)
 			} else {
 				err = transportError(err)
 			}

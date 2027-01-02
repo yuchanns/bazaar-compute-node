@@ -508,3 +508,57 @@ bcn.start({
 		}
 	}
 }
+
+func TestWebSocketSlowRejectPreservesHTTPStatus(t *testing.T) {
+	_, addr, call := startHostIOTestPlugin(t, `
+local bcn = require "bcn"
+local ws = require "bcn.websocket"
+bcn.start({
+	dial = function(url, opts)
+		local ok, err = pcall(ws.connect, url, opts)
+		if ok then
+			err:close()
+			return "connected", 0
+		end
+		return err.code, err.status or 0
+	end,
+})
+`)
+	for _, tc := range []struct {
+		code     int
+		wantCode string
+	}{
+		{401, CodeHTTPStatus},
+		{403, CodeHTTPStatus},
+		{429, CodeHTTPStatus},
+		{0, CodeTimeout},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if tc.code != 0 {
+				w.Header().Set("Content-Type", "text/plain")
+				w.WriteHeader(tc.code)
+				_, _ = fmt.Fprint(w, "rejected")
+				if fl, ok := w.(http.Flusher); ok {
+					fl.Flush()
+				}
+			}
+			select {
+			case <-r.Context().Done():
+			case <-time.After(time.Second):
+			}
+		}))
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+		for _, withGuard := range []bool{false, true} {
+			opts := map[string]any{"timeout_ms": int64(150)}
+			if withGuard {
+				opts["connect_timeout_ms"] = int64(400)
+			}
+			res, err := call(addr, "dial", wsURL, opts)
+			if err != nil || len(res) != 2 || res[0] != tc.wantCode || res[1] != int64(tc.code) {
+				srv.Close()
+				t.Fatalf("code=%d guard=%t -> %v %v, want [%s %d]", tc.code, withGuard, res, err, tc.wantCode, tc.code)
+			}
+		}
+		srv.Close()
+	}
+}
