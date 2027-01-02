@@ -616,5 +616,115 @@ func TestMessagesAndReminderIPCRequestsPreserveEmptyArrays(t *testing.T) {
 	assertEmptyArray("reminder.list.reminders", remRes["reminders"])
 }
 
+func TestNodeStartIgnoresHostWorkingDirectoryOSFS(t *testing.T) {
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	runCase := func(t *testing.T, afterChdir func(t *testing.T, cwd string)) {
+		t.Helper()
+		cwd := t.TempDir()
+
+		home, err := os.MkdirTemp("", "bcn-osfs-")
+		if err != nil {
+			t.Fatalf("MkdirTemp: %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(home) })
+
+		if err := os.Chdir(cwd); err != nil {
+			t.Fatalf("Chdir(%q): %v", cwd, err)
+		}
+		defer func() {
+			_ = os.Chmod(cwd, 0o700)
+			_ = os.Chdir(origWD)
+		}()
+		afterChdir(t, cwd)
+
+		node, err := bcn.New(bcn.WithHome(home), bcn.WithConfigSource(&memory{}))
+		if err != nil {
+			t.Fatalf("bcn.New: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- node.Run(ctx) }()
+
+		socket := ipc.Endpoint(home)
+		deadline := time.Now().Add(15 * time.Second)
+		for {
+			if _, rpcErr := remote(socket, "agent-configuration", "list"); rpcErr == nil {
+				break
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("node exited before ready: %v", err)
+			default:
+			}
+			if time.Now().After(deadline) {
+				cancel()
+				_ = node.Close()
+				<-done
+				t.Fatal("timed out waiting for node IPC ready")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		cancel()
+		_ = node.Close()
+		if err := <-done; err != nil {
+			t.Fatalf("node.Run shutdown error: %v", err)
+		}
+	}
+
+	t.Run("service_is_regular_file", func(t *testing.T) {
+		runCase(t, func(t *testing.T, cwd string) {
+			if err := os.WriteFile(filepath.Join(cwd, "service"), []byte("not a directory"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+
+	t.Run("shadowing_lualib_and_service_files", func(t *testing.T) {
+		runCase(t, func(t *testing.T, cwd string) {
+			if err := os.MkdirAll(filepath.Join(cwd, "lualib"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Join(cwd, "service"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(cwd, "lualib", "loader.lua"), []byte(`error("cwd loader.lua leaked")`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(cwd, "service", "bcn.lua"), []byte(`error("cwd bcn.lua leaked")`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		t.Run("unreadable_lualib_dir", func(t *testing.T) {
+			runCase(t, func(t *testing.T, cwd string) {
+				lualib := filepath.Join(cwd, "lualib")
+				if err := os.MkdirAll(lualib, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(lualib, 0o000); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(lualib, 0o700) })
+			})
+		})
+
+		t.Run("unreadable_cwd", func(t *testing.T) {
+			runCase(t, func(t *testing.T, cwd string) {
+				if err := os.Chmod(cwd, 0o000); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(cwd, 0o700) })
+			})
+		})
+	}
+}
+
 func strp(s string) *string { return &s }
 func intp(i int64) *int64   { return &i }

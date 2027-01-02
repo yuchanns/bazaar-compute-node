@@ -315,6 +315,7 @@ func New(opts ...Option) (*Node, error) {
 	node.native = native
 	sn, err := spacenet.New(
 		spacenet.WithContrib(contribs...),
+		spacenet.WithDisableOSFS(),
 		spacenet.WithEnv("bcn_db", dbEnabled),
 		spacenet.WithEnv("bcn_reminder_dispatch", reminderDispatch),
 		spacenet.WithEnv("bcn_supervisor", supervisor),
