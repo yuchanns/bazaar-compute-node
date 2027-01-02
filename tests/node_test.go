@@ -617,63 +617,25 @@ func TestMessagesAndReminderIPCRequestsPreserveEmptyArrays(t *testing.T) {
 }
 
 func TestNodeStartIgnoresHostWorkingDirectoryOSFS(t *testing.T) {
-	origWD, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("Getwd: %v", err)
-	}
-	t.Cleanup(func() { _ = os.Chdir(origWD) })
-
 	runCase := func(t *testing.T, afterChdir func(t *testing.T, cwd string)) {
 		t.Helper()
 		cwd := t.TempDir()
-
-		home, err := os.MkdirTemp("", "bcn-osfs-")
-		if err != nil {
-			t.Fatalf("MkdirTemp: %v", err)
-		}
-		t.Cleanup(func() { _ = os.RemoveAll(home) })
-
-		if err := os.Chdir(cwd); err != nil {
-			t.Fatalf("Chdir(%q): %v", cwd, err)
-		}
-		defer func() {
-			_ = os.Chmod(cwd, 0o700)
-			_ = os.Chdir(origWD)
-		}()
+		t.Chdir(cwd)
+		t.Cleanup(func() { _ = os.Chmod(cwd, 0o700) })
 		afterChdir(t, cwd)
 
-		node, err := bcn.New(bcn.WithHome(home), bcn.WithConfigSource(&memory{}))
-		if err != nil {
-			t.Fatalf("bcn.New: %v", err)
-		}
-		ctx, cancel := context.WithCancel(context.Background())
-		done := make(chan error, 1)
-		go func() { done <- node.Run(ctx) }()
-
+		home := testHome(t)
+		_, done := runIsolationNode(t, home, "")
 		socket := ipc.Endpoint(home)
-		deadline := time.Now().Add(15 * time.Second)
-		for {
-			if _, rpcErr := remote(socket, "agent-configuration", "list"); rpcErr == nil {
-				break
-			}
+		waitFor(t, func() bool {
 			select {
 			case err := <-done:
 				t.Fatalf("node exited before ready: %v", err)
 			default:
 			}
-			if time.Now().After(deadline) {
-				cancel()
-				_ = node.Close()
-				<-done
-				t.Fatal("timed out waiting for node IPC ready")
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-		cancel()
-		_ = node.Close()
-		if err := <-done; err != nil {
-			t.Fatalf("node.Run shutdown error: %v", err)
-		}
+			_, rpcErr := remote(socket, "agent-configuration", "list")
+			return rpcErr == nil
+		})
 	}
 
 	t.Run("service_is_regular_file", func(t *testing.T) {

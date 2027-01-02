@@ -26,8 +26,8 @@ github.com/yuchanns/bazaar-compute-node v0.5.0-alpha.16 h1:/nIFm8DaFLXdPdNk3f+d9
 github.com/yuchanns/bazaar-compute-node v0.5.0-alpha.16/go.mod h1:mfgDPtPr1Mhxmb/XRHYUw2PHV/PoI6wKnv+VpMb1kok=
 github.com/yuchanns/moelua v0.2.0-alpha.5 h1:e5LPMMAN3lL7gZlfDjJgVoUdhO9OeA9L5+rw6sLAKME=
 github.com/yuchanns/moelua v0.2.0-alpha.5/go.mod h1:ezhZR6E+sTXsytPbRMafK4S26Hj3vEYmrehPIf8eFmU=
-github.com/yuchanns/spacenet v0.1.0-alpha.4 h1:ICPWBZABrRdZzj5n0WVMc1wimEeafdDWZHOfv4rdx6I=
-github.com/yuchanns/spacenet v0.1.0-alpha.4/go.mod h1:X6OXlRuFqZqMf8JVvoIQ07Asxg3CMwUyxYnusyG5gXQ=
+github.com/yuchanns/spacenet v0.1.0-alpha.3 h1:AZjBmGuBOWfcdPDASu5ohGd5b9KuCat1CSRf10Ao1w8=
+github.com/yuchanns/spacenet v0.1.0-alpha.3/go.mod h1:X6OXlRuFqZqMf8JVvoIQ07Asxg3CMwUyxYnusyG5gXQ=
 go.yaml.in/yaml/v3 v3.0.4/go.mod h1:DhzuOOF2ATzADvBadXxruRBLzYTpT36CKvDb3+aBEFg=
 go.yaml.in/yaml/v3 v3.0.5 h1:N6y/pJk8buWs9NY5ERU2HSMfm+IuD/OtfdAnq6kESPw=
 go.yaml.in/yaml/v3 v3.0.5/go.mod h1:HVTZu1O7/Vkt2N+BFy8Zza+lnLsABggaTM2ZpNIGuKg=
