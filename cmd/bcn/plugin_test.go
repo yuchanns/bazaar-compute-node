@@ -1104,3 +1104,71 @@ func TestResolveVersion(t *testing.T) {
 		t.Fatal("resolveVersion() returned empty string")
 	}
 }
+
+func TestRemotePluginsConcurrentRemoveDoesNotResurrect(t *testing.T) {
+	dir := t.TempDir()
+	out := filepath.Join(dir, "started")
+	demoPath := filepath.Join(dir, "demo.zip")
+	f, err := os.Create(demoPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	for name, body := range map[string]string{
+		"plugin.toml": fmt.Sprintf("name = \"demo\"\nversion = \"1.0.0\"\nkind = \"starlink\"\nmain = \"main.lua\"\n[permissions]\nfs_write = [%q]\n[options.server]\ntype = \"string\"\n", dir),
+		"main.lua":    fmt.Sprintf("local bcn = require \"bcn\"\nlocal fs = require \"bcn.fs\"\nbcn.start({ start = function(opts) fs.write(%q, opts.server); return true end })\n", out),
+		"data.bin":    strings.Repeat("a", 8<<20),
+	} {
+		w, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Store})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	echoPath := pluginZip(t, dir, "1.0.0", "")
+
+	n := startTestNode(t, "")
+	for i := range 3 {
+		for _, p := range []string{demoPath, echoPath} {
+			if _, err := bcnCommand(t, n, "plugin", "install", p, "--approve"); err != nil {
+				t.Fatalf("round %d install %s: %v", i, p, err)
+			}
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		errCh := make(chan error, 2)
+		for _, name := range []string{"echo", "demo"} {
+			go func(name string) {
+				v, err := n.remote(ctx, "plugins", "remove", name)
+				if err == nil && v.(map[string]any)["removed"] != true {
+					err = fmt.Errorf("remove %s = %#v", name, v)
+				}
+				errCh <- err
+			}(name)
+		}
+		for range 2 {
+			if err := <-errCh; err != nil {
+				cancel()
+				t.Fatalf("round %d remove: %v", i, err)
+			}
+		}
+		listRaw, err := n.remote(ctx, "plugins", "list")
+		cancel()
+		if err != nil || len(listRaw.([]any)) != 0 {
+			t.Fatalf("round %d list = %#v err=%v, want empty", i, listRaw, err)
+		}
+		if _, err := n.remote(t.Context(), "plugin-configuration", "set", "starlink", "demo", `{"server":"trial"}`); err == nil {
+			t.Fatalf("round %d: removed plugin demo remained active after concurrent remove", i)
+		}
+		if data, statErr := os.ReadFile(out); !os.IsNotExist(statErr) {
+			t.Fatalf("round %d: removed plugin demo ran start and wrote %q (err=%v)", i, string(data), statErr)
+		}
+	}
+}

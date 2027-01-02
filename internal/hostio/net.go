@@ -440,7 +440,12 @@ func (s *service) opened(o opened) {
 			if o.lastActivity != nil {
 				o.lastActivity.Store(monoNowNS())
 			}
-			s.event(o.c.source, id, "message", data, kind == websocket.MessageBinary)
+			if err := s.event(o.c.source, id, "message", data, kind == websocket.MessageBinary); err != nil {
+				s.push(forget{o.c.source, id})
+				s.push(gone{id})
+				_ = s.event(o.c.source, id, "message", nil, err.Error())
+				return
+			}
 		}
 	}()
 }

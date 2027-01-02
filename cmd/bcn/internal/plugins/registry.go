@@ -12,6 +12,8 @@ import (
 	"path"
 	"strings"
 	"time"
+
+	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/ghclient"
 )
 
 func httpClientWithCA(caCert, label string, timeout time.Duration) (*http.Client, error) {
@@ -193,11 +195,7 @@ func ResolveTarget(raw, registryName string, registries []RegistryConfig) (Targe
 			}
 			return Target{Registry: &rc, Repo: repo}, nil
 		}
-		repoPath := stripGitLabPrefix(s, rc)
-		if repoPath == "" || !strings.Contains(repoPath, "/") {
-			return Target{}, fmt.Errorf("%q is not a valid GitLab project path", raw)
-		}
-		return Target{Registry: &rc, Repo: repoPath}, nil
+		return resolveGitLabRepo(raw, stripGitLabPrefix(s, rc), rc)
 	}
 
 	// Check "registry:path" shorthand (ignoring http:// and https://).
@@ -417,15 +415,18 @@ func stripGitHubRegistryPrefix(raw string, rc RegistryConfig) string {
 }
 
 func resolveRegistryRepo(raw, rest string, rc RegistryConfig) (Target, error) {
+	cleaned := strings.Trim(strings.TrimSuffix(strings.TrimSpace(rest), ".git"), "/")
 	if rc.Type == "github" {
-		s := strings.Trim(strings.TrimSuffix(strings.TrimSpace(rest), ".git"), "/")
-		owner, repo, ok := strings.Cut(s, "/")
-		if !ok || owner == "" || repo == "" || strings.ContainsAny(owner+repo, "/ ") {
+		owner, repo, err := ghclient.SplitRepo(cleaned)
+		if err != nil {
 			return Target{}, fmt.Errorf("%q is not a valid GitHub owner/repo", raw)
 		}
 		return Target{Registry: &rc, Repo: owner + "/" + repo}, nil
 	}
-	repoPath := strings.Trim(strings.TrimSuffix(strings.TrimSpace(rest), ".git"), "/")
+	return resolveGitLabRepo(raw, cleaned, rc)
+}
+
+func resolveGitLabRepo(raw, repoPath string, rc RegistryConfig) (Target, error) {
 	if repoPath == "" || !strings.Contains(repoPath, "/") {
 		return Target{}, fmt.Errorf("%q is not a valid GitLab project path", raw)
 	}

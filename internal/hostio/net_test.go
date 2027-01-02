@@ -464,3 +464,47 @@ bcn.start({
 		})
 	}
 }
+
+func TestWebSocketOversizedActorEventTerminatesCleanly(t *testing.T) {
+	_, addr, call := startHostIOTestPlugin(t, `
+local bcn = require "bcn"
+local websocket = require "bcn.websocket"
+bcn.start({
+	read_first = function(url, cap)
+		local sock = websocket.connect(url, { max_message_bytes = cap })
+		local msg, second = sock:receive()
+		sock:close()
+		return msg and #msg or -1, second
+	end,
+})
+`)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			t.Errorf("accept: %v", err)
+			return
+		}
+		defer c.CloseNow()
+		if err := c.Write(r.Context(), websocket.MessageBinary, make([]byte, 16<<20)); err != nil {
+			return
+		}
+		_ = c.Write(r.Context(), websocket.MessageText, []byte("end"))
+		_ = c.Close(websocket.StatusNormalClosure, "")
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	for _, capBytes := range []int64{20 << 20, -1} {
+		res, err := call(addr, "read_first", wsURL, capBytes)
+		if err != nil || len(res) < 2 {
+			t.Fatalf("cap=%d call = %v %v", capBytes, res, err)
+		}
+		if res[0] != int64(-1) {
+			t.Fatalf("cap=%d expected terminal close (-1) instead of silently skipping frame, got %v", capBytes, res)
+		}
+		reason, _ := res[1].(string)
+		if !strings.Contains(reason, "actor payload limit") {
+			t.Fatalf("cap=%d reason = %q, want actor payload limit error", capBytes, reason)
+		}
+	}
+}

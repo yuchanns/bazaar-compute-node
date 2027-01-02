@@ -236,12 +236,18 @@ func (s *service) push(payload any) {
 }
 
 // event tells owner something happened on handle id.
-func (s *service) event(owner uint32, id int64, kind string, values ...any) {
+func (s *service) event(owner uint32, id int64, kind string, values ...any) error {
 	data, err := runtime.PackGoValues(append([]any{id, kind}, values...)...)
 	if err != nil {
-		return
+		return err
 	}
-	s.node.Send(nil, s.handle, owner, PType|runtime.PTypeTagDontCopy, 0, data)
+	switch s.node.Send(nil, s.handle, owner, PType|runtime.PTypeTagDontCopy, 0, data) {
+	case -2:
+		return errors.New("io: message exceeds actor payload limit")
+	case -1:
+		return errors.New("io: target actor gone")
+	}
+	return nil
 }
 
 // reply answers a call with ("ok", values...) or ("error", message, code[, opts]);

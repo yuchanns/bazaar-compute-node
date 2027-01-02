@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	bcn "github.com/yuchanns/bazaar-compute-node"
 	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/plugins"
@@ -168,7 +169,10 @@ func (n *node) parseOptLang(ctx context.Context, r bcn.Request, method string) (
 }
 
 func (n *node) makePluginsRemote(nodeRef **bcn.Node) bcn.Remote {
+	var applyMu sync.Mutex
 	applyInstalled := func(ctx context.Context) error {
+		applyMu.Lock()
+		defer applyMu.Unlock()
 		if nodeRef == nil || *nodeRef == nil {
 			return errors.New("node is not running")
 		}
