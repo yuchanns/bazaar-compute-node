@@ -943,6 +943,151 @@ func TestRemoteRegistryBindingAndCLIUpdateRejectsSourceChange(t *testing.T) {
 			t.Fatalf("unexpected installed plugins after renamed update: %+v err=%v", installed, err)
 		}
 	})
+
+	t.Run("SameHostGitHubAPIPathAndTypeSwitchRejected", func(t *testing.T) {
+		t.Setenv("GITHUB_TOKEN", "")
+		var oldV, otherHits atomic.Int32
+		srv3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			v := int(oldV.Load())
+			p := r.URL.Path
+			if strings.HasPrefix(p, "/dev/") {
+				v = 3
+				otherHits.Add(1)
+				p = strings.TrimPrefix(p, "/dev")
+			}
+			if strings.HasPrefix(p, "/api/v4/") {
+				v = 3
+				otherHits.Add(1)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			switch p {
+			case "/api/v3/repos/team/echo/releases":
+				fmt.Fprintf(w, `[{"tag_name":"v%d.0.0","assets":[{"id":8,"name":"plugin.zip"}]}]`, v)
+			case "/api/v3/repos/team/echo/releases/assets/8", "/3.zip":
+				if p == "/3.zip" {
+					v = 3
+				}
+				w.Header().Set("Content-Type", "application/zip")
+				_, _ = w.Write(versions[v])
+			case "/api/v4/projects/team/echo":
+				fmt.Fprint(w, `{"id":2,"path_with_namespace":"team/echo"}`)
+			case "/api/v4/projects/2/releases":
+				fmt.Fprintf(w, `[{"tag_name":"v3.0.0","assets":{"links":[{"name":"plugin.zip","url":"http://%s/3.zip"}]}}]`, r.Host)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv3.Close()
+
+		mkCfg := func(kind, sub string) string {
+			return fmt.Sprintf("version = \"6\"\n[[plugin_registries]]\nname = \"corp\"\ntype = %q\nurl = %q\n", kind, srv3.URL+sub)
+		}
+		initCfg := mkCfg("github", "/api/v3")
+		cases := []struct {
+			name   string
+			cfg    string
+			wantV  string
+			wantOK bool
+		}{
+			{"NoChange", initCfg, "2.0.0", true},
+			{"OtherPath", mkCfg("github", "/dev/api/v3"), "1.0.0", false},
+			{"OtherType", mkCfg("gitlab", ""), "1.0.0", false},
+		}
+		for _, tc := range cases {
+			for _, mode := range []string{"CLI", "Remote"} {
+				t.Run(tc.name+"/"+mode, func(t *testing.T) {
+					oldV.Store(1)
+					otherHits.Store(0)
+					n := startTestNode(t, initCfg)
+					if _, err := bcnCommand(t, n, "plugin", "install", "--registry", "corp", "team/echo"); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(n.source().Path, []byte(tc.cfg), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					oldV.Store(2)
+					var opErr error
+					if mode == "CLI" {
+						_, opErr = bcnCommand(t, n, "plugin", "update", "echo")
+						if !tc.wantOK && otherHits.Load() != 0 {
+							t.Fatalf("CLI update contacted switched registry %d times before failing", otherHits.Load())
+						}
+					} else {
+						listRaw, err := n.remote(t.Context(), "plugins", "list")
+						if err != nil {
+							t.Fatal(err)
+						}
+						item := listRaw.([]any)[0].(map[string]any)
+						spec := map[string]any{"repo": item["source"], "registry": item["registry"]}
+						inspRaw, err := n.remote(t.Context(), "plugins", "inspect", spec)
+						if err != nil {
+							t.Fatalf("remote inspect: %v", err)
+						}
+						conflict, _ := inspRaw.(map[string]any)["source_conflict"].(string)
+						if tc.wantOK != (conflict == "") {
+							t.Fatalf("inspect source_conflict = %q, wantOK=%v", conflict, tc.wantOK)
+						}
+						_, opErr = n.remote(t.Context(), "plugins", "install", spec)
+					}
+					if tc.wantOK != (opErr == nil) {
+						t.Fatalf("err = %v, wantOK=%v", opErr, tc.wantOK)
+					}
+					got, err := n.plugins().Get("echo")
+					if err != nil || got.Version != tc.wantV {
+						t.Fatalf("installed version = %q err=%v, want %s", got.Version, err, tc.wantV)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("CustomRegistryNamedGitHubSearchAndInstall", func(t *testing.T) {
+		t.Setenv("GITHUB_TOKEN", "")
+		t.Setenv("NO_COLOR", "1")
+		var searchHits atomic.Int32
+		corpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/search/repositories":
+				searchHits.Add(1)
+				fmt.Fprint(w, `{"items":[{"full_name":"team/echo","description":"COMPANY"}]}`)
+			case "/repos/team/echo/releases":
+				fmt.Fprint(w, `[{"tag_name":"v2.0.0","assets":[{"id":8,"name":"plugin.zip"}]}]`)
+			case "/repos/team/echo/releases/assets/8":
+				w.Header().Set("Content-Type", "application/zip")
+				_, _ = w.Write(versions[2])
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer corpSrv.Close()
+
+		for _, name := range []string{"corp", "github", "GitHub"} {
+			t.Run(name, func(t *testing.T) {
+				searchHits.Store(0)
+				cfg := fmt.Sprintf("version = \"6\"\n[[plugin_registries]]\nname = %q\ntype = \"github\"\nurl = %q\n", name, corpSrv.URL)
+				n := startTestNode(t, cfg)
+				out, err := bcnCommand(t, n, "plugin", "search", "--registry", name, "echo")
+				if err != nil {
+					t.Fatalf("search --registry %s: %v", name, err)
+				}
+				if searchHits.Load() != 1 {
+					t.Fatalf("searchHits = %d, want 1", searchHits.Load())
+				}
+				wantLabel := name + ":team/echo"
+				if !strings.Contains(out, wantLabel) {
+					t.Fatalf("search output missing %q: %q", wantLabel, out)
+				}
+				if _, err := bcnCommand(t, n, "plugin", "install", wantLabel); err != nil {
+					t.Fatalf("install %s: %v", wantLabel, err)
+				}
+				got, err := n.plugins().Get("echo")
+				if err != nil || got.Version != "2.0.0" || got.Registry != name {
+					t.Fatalf("installed = %+v err=%v, want 2.0.0 from %s", got.Receipt, err, name)
+				}
+			})
+		}
+	})
 }
 
 func TestResolveVersion(t *testing.T) {

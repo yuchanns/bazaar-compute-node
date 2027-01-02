@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"strings"
 	"time"
 )
@@ -117,6 +118,9 @@ func ParseRegistries(raw any) ([]RegistryConfig, error) {
 		if rc.Name == "" {
 			return nil, fmt.Errorf("plugin_registries[%d]: name is required", i)
 		}
+		if strings.ContainsAny(rc.Name, ":/ \t\r\n") {
+			return nil, fmt.Errorf("plugin_registries[%d]: invalid registry name %q", i, rc.Name)
+		}
 		if seen[rc.Name] {
 			return nil, fmt.Errorf("plugin_registries: duplicate registry name %q", rc.Name)
 		}
@@ -131,6 +135,11 @@ func ParseRegistries(raw any) ([]RegistryConfig, error) {
 		}
 		if rc.Type == "gitlab" && rc.URL == "" {
 			return nil, fmt.Errorf("plugin_registries[%q]: url is required for gitlab", rc.Name)
+		}
+		if rc.URL != "" {
+			if _, err := normalizeRegistryURL(rc.URL, ""); err != nil {
+				return nil, fmt.Errorf("plugin_registries[%q]: %w", rc.Name, err)
+			}
 		}
 		out = append(out, rc)
 	}
@@ -205,29 +214,7 @@ func ResolveTarget(raw, registryName string, registries []RegistryConfig) (Targe
 	return Target{}, fmt.Errorf("%q is neither a GitHub owner/repo, a configured GitLab repository, nor a plugin.zip", raw)
 }
 
-// ResolveStoredSource resolves a receipt's Source string (e.g. "github.com/owner/repo",
-// "github.corp.local/owner/repo", or "git.myscrm.cn/group/plugin") back into a Target
-// using longest-prefix matching across registries.
-func ResolveStoredSource(source string, registries []RegistryConfig) (Target, bool) {
-	return ResolveStoredReceipt(source, "", registries)
-}
-
-// ResolveStoredReceipt resolves an installed receipt's Source and optional Registry
-// name back into a Target for updates. When registry is recorded, it binds directly
-// to that configured registry and verifies the configured host/prefix still reproduces
-// source verbatim; otherwise it falls back to longest-prefix matching.
-func ResolveStoredReceipt(source, registry string, registries []RegistryConfig) (Target, bool) {
-	t, err := CheckStoredReceipt(source, registry, registries)
-	if err != nil {
-		return Target{}, false
-	}
-	return t, true
-}
-
-// CheckStoredReceipt resolves an installed receipt's Source and optional Registry
-// back into a Target for updates, returning a descriptive error when a bound registry
-// is missing or has changed host/subpath so updates never silently switch sources.
-func CheckStoredReceipt(source, registry string, registries []RegistryConfig) (Target, error) {
+func checkStoredReceipt(source, registry string, registries []RegistryConfig) (Target, error) {
 	if registry != "" {
 		rc, found := findRegistry(registries, registry)
 		if !found {
@@ -269,10 +256,10 @@ func CheckStoredReceipt(source, registry string, registries []RegistryConfig) (T
 
 // CheckReceipt resolves an installed Receipt back into a Target for updates,
 // enforcing both canonical source matching and (when recorded) exact registry
-// host[/subpath] prefix matching so retargeting a registry name to a subpath
-// instance (e.g. root -> /dev) is rejected even if source strings collide.
+// identity matching so retargeting a registry name to another path, scheme, or
+// service type is rejected even if display source strings collide.
 func CheckReceipt(r Receipt, registries []RegistryConfig) (Target, error) {
-	t, err := CheckStoredReceipt(r.Source, r.Registry, registries)
+	t, err := checkStoredReceipt(r.Source, r.Registry, registries)
 	if err != nil {
 		return Target{}, err
 	}
@@ -288,9 +275,46 @@ func CheckReceipt(r Receipt, registries []RegistryConfig) (Target, error) {
 	return t, nil
 }
 
-// Prefix returns the canonical registry host[/subpath] prefix for t
-// (e.g. "github.com", "ghe.example.test", "git.example.test", or "git.example.test/dev").
+// Prefix returns a stable, credential-free canonical identifier for t's
+// registry type, scheme, host, and normalized deployment/API path
+// (e.g. "github:https://api.github.com", "github:https://ghe.example.test/api/v3",
+// or "gitlab:https://git.example.test/dev/api/v4").
 func (t Target) Prefix() (string, error) {
+	if t.Registry != nil && t.Registry.Type == "gitlab" {
+		base, err := normalizeRegistryURL(t.Registry.URL, "")
+		if err != nil {
+			return "", err
+		}
+		base = strings.TrimSuffix(base, "/api/v4")
+		return "gitlab:" + base + "/api/v4", nil
+	}
+	if t.Registry != nil && t.Registry.Type == "github" {
+		base, err := normalizeRegistryURL(t.Registry.URL, "https://api.github.com")
+		if err != nil {
+			return "", err
+		}
+		return "github:" + base, nil
+	}
+	return "github:https://api.github.com", nil
+}
+
+func normalizeRegistryURL(raw, defaultURL string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		s = defaultURL
+	}
+	u, err := url.Parse(s)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", fmt.Errorf("invalid registry url %q", raw)
+	}
+	p := strings.TrimRight(path.Clean("/"+u.EscapedPath()), "/")
+	if p == "/" {
+		p = ""
+	}
+	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host) + p, nil
+}
+
+func targetSourcePrefix(t Target) (string, error) {
 	if t.Registry != nil && t.Registry.Type == "gitlab" {
 		return t.Registry.GitLabClient().sourcePrefix()
 	}
@@ -301,7 +325,7 @@ func (t Target) Prefix() (string, error) {
 }
 
 func canonicalTargetSource(t Target) (string, error) {
-	prefix, err := t.Prefix()
+	prefix, err := targetSourcePrefix(t)
 	if err != nil {
 		return "", err
 	}
@@ -428,19 +452,28 @@ func stripGitLabPrefix(raw string, rc RegistryConfig) string {
 	return strings.Trim(strings.TrimSuffix(strings.TrimSpace(raw), ".git"), "/")
 }
 
-// FetchTarget resolves and downloads a Target into store, returning (pkg, canonicalSource, registryName, err).
-func FetchTarget(ctx context.Context, target Target, version string, pre bool, store Store, gh GitHub) (*Package, string, string, error) {
+// FetchTarget resolves and downloads a Target into store, returning the staged
+// package and its canonical Origin.
+func FetchTarget(ctx context.Context, target Target, version string, pre bool, store Store, gh GitHub) (*Package, Origin, error) {
+	prefix, err := target.Prefix()
+	if err != nil {
+		return nil, Origin{}, err
+	}
 	if target.Registry != nil && target.Registry.Type == "gitlab" {
 		gl := target.Registry.GitLabClient()
 		rel, err := gl.Resolve(ctx, target.Repo, version, pre)
 		if err != nil {
-			return nil, "", "", err
+			return nil, Origin{}, err
 		}
 		pkg, err := gl.Download(ctx, rel, store)
 		if err != nil {
-			return nil, "", "", err
+			return nil, Origin{}, err
 		}
-		return pkg, rel.Source, target.Registry.Name, nil
+		return pkg, Origin{
+			Source:         rel.Source,
+			Registry:       target.Registry.Name,
+			RegistryPrefix: prefix,
+		}, nil
 	}
 	source := "github.com/" + target.Repo
 	regName := ""
@@ -451,11 +484,15 @@ func FetchTarget(ctx context.Context, target Target, version string, pre bool, s
 	}
 	rel, err := gh.Resolve(ctx, target.Repo, version, pre)
 	if err != nil {
-		return nil, "", "", err
+		return nil, Origin{}, err
 	}
 	pkg, err := gh.Download(ctx, rel, store)
 	if err != nil {
-		return nil, "", "", err
+		return nil, Origin{}, err
 	}
-	return pkg, source, regName, nil
+	return pkg, Origin{
+		Source:         source,
+		Registry:       regName,
+		RegistryPrefix: prefix,
+	}, nil
 }

@@ -183,9 +183,9 @@ func TestGitLabSubpathSubgroupTokenStripAndChecksum(t *testing.T) {
 			t.Fatalf("ResolveTarget(%q) = %+v %v", raw, tgt, err)
 		}
 	}
-	stored, ok := ResolveStoredSource(rel.Source, regs)
-	if !ok || stored.Registry == nil || stored.Repo != "team/sub/plugin-corp" {
-		t.Fatalf("ResolveStoredSource(%q) = %+v %v", rel.Source, stored, ok)
+	stored, err := CheckReceipt(Receipt{Source: rel.Source}, regs)
+	if err != nil || stored.Registry == nil || stored.Repo != "team/sub/plugin-corp" {
+		t.Fatalf("CheckReceipt(%q) = %+v %v", rel.Source, stored, err)
 	}
 }
 
@@ -300,9 +300,9 @@ func TestGitLabReleasePaginationAndCustomGitHubRegistrySource(t *testing.T) {
 	if err != nil || tgt.Registry == nil || tgt.Registry.Name != "ghe" || tgt.Repo != "org/my-plugin" {
 		t.Fatalf("ResolveTarget(ghe url) = %+v %v", tgt, err)
 	}
-	stored, ok := ResolveStoredSource("github.corp.local/org/my-plugin", regs)
-	if !ok || stored.Registry == nil || stored.Registry.Name != "ghe" || stored.Repo != "org/my-plugin" {
-		t.Fatalf("ResolveStoredSource(ghe) = %+v %v", stored, ok)
+	stored, err := CheckReceipt(Receipt{Source: "github.corp.local/org/my-plugin"}, regs)
+	if err != nil || stored.Registry == nil || stored.Registry.Name != "ghe" || stored.Repo != "org/my-plugin" {
+		t.Fatalf("CheckReceipt(ghe) = %+v %v", stored, err)
 	}
 
 	// Configured GitHub registry credentials (token_env) must be sent on Search, Resolve, and Download.
@@ -364,9 +364,9 @@ func TestGitLabReleasePaginationAndCustomGitHubRegistrySource(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := Store{Dir: t.TempDir()}
-	pkg, src, regName, err := FetchTarget(context.Background(), tgt2, "", false, store, GitHub{Client: gheSrv.Client()})
-	if err != nil || pkg.Manifest.Name != "corp-bridge" || regName != "corp-gh" {
-		t.Fatalf("FetchTarget(corp-gh) = %+v %q %q %v", pkg, src, regName, err)
+	pkg, origin, err := FetchTarget(context.Background(), tgt2, "", false, store, GitHub{Client: gheSrv.Client()})
+	if err != nil || pkg.Manifest.Name != "corp-bridge" || origin.Registry != "corp-gh" || origin.RegistryPrefix != "github:"+gheSrv.URL {
+		t.Fatalf("FetchTarget(corp-gh) = %+v %+v %v", pkg, origin, err)
 	}
 	defer store.Discard(pkg)
 	if gotRelAuth != "Bearer ghe-secret-tok-99" || gotAssetAuth != "Bearer ghe-secret-tok-99" {
@@ -397,23 +397,23 @@ func TestGitLabReleasePaginationAndCustomGitHubRegistrySource(t *testing.T) {
 		t.Fatalf("ResolveTarget(private-gh) = %+v %v", pubTgt, err)
 	}
 	gotRelAuth, gotAssetAuth = "", ""
-	pkg2, src2, reg2, err := FetchTarget(context.Background(), pubTgt, "", false, store, GitHub{API: gheSrv.URL, Client: gheSrv.Client()})
+	pkg2, origin2, err := FetchTarget(context.Background(), pubTgt, "", false, store, GitHub{API: gheSrv.URL, Client: gheSrv.Client()})
 	if err != nil {
 		t.Fatalf("FetchTarget(private-gh) = %v", err)
 	}
 	defer store.Discard(pkg2)
-	if src2 != "github.com/org/ghe-demo" || reg2 != "private-gh" {
-		t.Fatalf("FetchTarget(private-gh) = (%q, %q), want (github.com/org/ghe-demo, private-gh)", src2, reg2)
+	if origin2.Source != "github.com/org/ghe-demo" || origin2.Registry != "private-gh" || origin2.RegistryPrefix != "github:https://api.github.com" {
+		t.Fatalf("FetchTarget(private-gh) = %+v, want github.com/org/ghe-demo private-gh", origin2)
 	}
 	if gotRelAuth != "Bearer pub-gh-reg-tok-77" || gotAssetAuth != "Bearer pub-gh-reg-tok-77" {
 		t.Fatalf("private-gh Authorization = %q / %q, want Bearer pub-gh-reg-tok-77", gotRelAuth, gotAssetAuth)
 	}
-	recovered, ok := ResolveStoredReceipt(src2, reg2, pubRegs)
-	if !ok || recovered.Registry == nil || recovered.Registry.Name != "private-gh" || recovered.Registry.EffectiveToken() != "pub-gh-reg-tok-77" || recovered.Repo != "org/ghe-demo" {
-		t.Fatalf("ResolveStoredReceipt(%q, %q) = %+v %v", src2, reg2, recovered, ok)
+	recovered, err := CheckReceipt(Receipt{Source: origin2.Source, Registry: origin2.Registry, RegistryPrefix: origin2.RegistryPrefix}, pubRegs)
+	if err != nil || recovered.Registry == nil || recovered.Registry.Name != "private-gh" || recovered.Registry.EffectiveToken() != "pub-gh-reg-tok-77" || recovered.Repo != "org/ghe-demo" {
+		t.Fatalf("CheckReceipt(%+v) = %+v %v", origin2, recovered, err)
 	}
-	if _, ok := ResolveStoredReceipt(src2, reg2, nil); ok {
-		t.Fatalf("ResolveStoredReceipt(%q, %q, nil) unexpectedly fell back to public GitHub", src2, reg2)
+	if _, err := CheckReceipt(Receipt{Source: origin2.Source, Registry: origin2.Registry, RegistryPrefix: origin2.RegistryPrefix}, nil); err == nil {
+		t.Fatalf("CheckReceipt(%+v, nil) unexpectedly fell back to public GitHub", origin2)
 	}
 
 	// Paginated GitLab.Search must follow X-Next-Page and return items beyond page 1.
@@ -436,38 +436,62 @@ func TestGitLabReleasePaginationAndCustomGitHubRegistrySource(t *testing.T) {
 		if err != nil || byURL.Registry == nil || byURL.Registry.Name != "dev" || byURL.Repo != "org/team/plugin" {
 			t.Fatalf("ResolveTarget(rootFirst=%v) = %+v %v, want dev/org/team/plugin", rootFirst, byURL, err)
 		}
-		bySource, ok := ResolveStoredSource("git.example.test/dev/org/team/plugin", pair)
-		if !ok || bySource.Registry == nil || bySource.Registry.Name != "dev" || bySource.Repo != "org/team/plugin" {
-			t.Fatalf("ResolveStoredSource(rootFirst=%v) = %+v %v, want dev/org/team/plugin", rootFirst, bySource, ok)
+		bySource, err := CheckReceipt(Receipt{Source: "git.example.test/dev/org/team/plugin"}, pair)
+		if err != nil || bySource.Registry == nil || bySource.Registry.Name != "dev" || bySource.Repo != "org/team/plugin" {
+			t.Fatalf("CheckReceipt(rootFirst=%v) = %+v %v, want dev/org/team/plugin", rootFirst, bySource, err)
 		}
 		// Ambiguous collision: group named "dev" under root instance has identical Source string,
 		// recovered unambiguously via Receipt.Registry="root" vs "dev".
-		fromRoot, ok := ResolveStoredReceipt("git.example.test/dev/org/team/plugin", "root", pair)
-		if !ok || fromRoot.Registry == nil || fromRoot.Registry.Name != "root" || fromRoot.Repo != "dev/org/team/plugin" {
-			t.Fatalf("ResolveStoredReceipt(root, rootFirst=%v) = %+v %v", rootFirst, fromRoot, ok)
+		fromRoot, err := CheckReceipt(Receipt{Source: "git.example.test/dev/org/team/plugin", Registry: "root", RegistryPrefix: "gitlab:https://git.example.test/api/v4"}, pair)
+		if err != nil || fromRoot.Registry == nil || fromRoot.Registry.Name != "root" || fromRoot.Repo != "dev/org/team/plugin" {
+			t.Fatalf("CheckReceipt(root, rootFirst=%v) = %+v %v", rootFirst, fromRoot, err)
 		}
-		fromDev, ok := ResolveStoredReceipt("git.example.test/dev/org/team/plugin", "dev", pair)
-		if !ok || fromDev.Registry == nil || fromDev.Registry.Name != "dev" || fromDev.Repo != "org/team/plugin" {
-			t.Fatalf("ResolveStoredReceipt(dev, rootFirst=%v) = %+v %v", rootFirst, fromDev, ok)
+		fromDev, err := CheckReceipt(Receipt{Source: "git.example.test/dev/org/team/plugin", Registry: "dev", RegistryPrefix: "gitlab:https://git.example.test/dev/api/v4"}, pair)
+		if err != nil || fromDev.Registry == nil || fromDev.Registry.Name != "dev" || fromDev.Repo != "org/team/plugin" {
+			t.Fatalf("CheckReceipt(dev, rootFirst=%v) = %+v %v", rootFirst, fromDev, err)
 		}
 	}
 
-	// Changing a named GitHub registry from public github.com to an enterprise host must
-	// fail CheckStoredReceipt / ResolveStoredReceipt instead of silently switching sources.
+	// Changing a named GitHub registry host, API path, or service type must fail CheckReceipt.
 	movedGH := []RegistryConfig{
 		{Name: "corp", Type: "github", URL: "https://ghe.example.test/api/v3"},
 	}
-	if _, ok := ResolveStoredReceipt("github.com/team/echo", "corp", movedGH); ok {
-		t.Fatal("ResolveStoredReceipt unexpectedly matched changed GitHub registry host")
+	if _, err := CheckReceipt(Receipt{Source: "github.com/team/echo", Registry: "corp", RegistryPrefix: "github:https://api.github.com"}, movedGH); err == nil || !strings.Contains(err.Error(), "now resolves to") {
+		t.Fatalf("CheckReceipt(movedGH) = %v, want descriptive source-changed error", err)
 	}
-	if _, err := CheckStoredReceipt("github.com/team/echo", "corp", movedGH); err == nil || !strings.Contains(err.Error(), "now resolves to") {
-		t.Fatalf("CheckStoredReceipt(movedGH) = %v, want descriptive source-changed error", err)
+	// Same-host GitHub API path change (/api/v3 -> /dev/api/v3) and type switch (github -> gitlab)
+	// must fail CheckReceipt even though display Source strings collide.
+	if _, err := CheckReceipt(
+		Receipt{Source: "ghe.example.test/team/echo", Registry: "corp", RegistryPrefix: "github:https://ghe.example.test/api/v3"},
+		[]RegistryConfig{{Name: "corp", Type: "github", URL: "https://ghe.example.test/dev/api/v3"}},
+	); err == nil || !strings.Contains(err.Error(), "now points to") {
+		t.Fatalf("CheckReceipt(same-host github path change) = %v, want prefix mismatch error", err)
 	}
-	// Changing a named GitLab registry URL must also fail CheckStoredReceipt.
+	if _, err := CheckReceipt(
+		Receipt{Source: "ghe.example.test/team/echo", Registry: "corp", RegistryPrefix: "github:https://ghe.example.test/api/v3"},
+		[]RegistryConfig{{Name: "corp", Type: "gitlab", URL: "https://ghe.example.test"}},
+	); err == nil || !strings.Contains(err.Error(), "now points to") {
+		t.Fatalf("CheckReceipt(same-host github->gitlab) = %v, want prefix mismatch error", err)
+	}
+	// Target.Prefix strips userinfo, query, fragment, and normalizes equivalent GitLab /api/v4 suffix.
+	if got, err := (Target{Registry: &RegistryConfig{Name: "corp", Type: "github", URL: "https://user:secret@GHE.EXAMPLE.TEST/api/v3/?k=v#frag"}}).Prefix(); err != nil || got != "github:https://ghe.example.test/api/v3" {
+		t.Fatalf("Prefix(github with creds) = %q %v", got, err)
+	}
+	if got, err := (Target{Registry: &RegistryConfig{Name: "corp", Type: "gitlab", URL: "https://user:secret@GIT.EXAMPLE.TEST/dev/api/v4/?k=v#frag"}}).Prefix(); err != nil || got != "gitlab:https://git.example.test/dev/api/v4" {
+		t.Fatalf("Prefix(gitlab with creds) = %q %v", got, err)
+	}
+	// ParseRegistries rejects invalid URLs and registry names at config parse time.
+	if _, err := ParseRegistries([]any{map[string]any{"name": "bad", "type": "github", "url": "ftp://example.test"}}); err == nil {
+		t.Fatal("ParseRegistries unexpectedly accepted ftp:// url")
+	}
+	if _, err := ParseRegistries([]any{map[string]any{"name": "bad:name", "type": "github"}}); err == nil {
+		t.Fatal("ParseRegistries unexpectedly accepted registry name containing ':'")
+	}
+	// Changing a named GitLab registry URL must also fail CheckReceipt.
 	movedGL := []RegistryConfig{
 		{Name: "corp", Type: "gitlab", URL: "https://git-new.example.test/sub"},
 	}
-	if _, err := CheckStoredReceipt("git-old.example.test/team/echo", "corp", movedGL); err == nil || !strings.Contains(err.Error(), "now resolves to") {
-		t.Fatalf("CheckStoredReceipt(movedGL) = %v, want descriptive source-changed error", err)
+	if _, err := CheckReceipt(Receipt{Source: "git-old.example.test/team/echo", Registry: "corp"}, movedGL); err == nil || !strings.Contains(err.Error(), "now resolves to") {
+		t.Fatalf("CheckReceipt(movedGL) = %v, want descriptive source-changed error", err)
 	}
 }

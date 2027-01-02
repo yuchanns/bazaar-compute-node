@@ -102,7 +102,6 @@ func (g GitHub) Search(ctx context.Context, query string) ([]Repository, error) 
 			Description: r.GetDescription(),
 			Stars:       r.GetStargazersCount(),
 			UpdatedAt:   updated,
-			Registry:    "github",
 			Source:      "github.com/" + r.GetFullName(),
 		})
 	}

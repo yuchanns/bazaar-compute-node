@@ -135,16 +135,7 @@ func (n *node) stageFromSpec(ctx context.Context, spec map[string]any) (*plugins
 	if err != nil {
 		return nil, plugins.Origin{}, &bcn.RemoteError{Type: "ValueError", Message: err.Error()}
 	}
-	pkg, source, reg, err := plugins.FetchTarget(ctx, target, strings.TrimSpace(ver), pre, store, plugins.GitHub{})
-	if err != nil {
-		return nil, plugins.Origin{}, err
-	}
-	prefix, err := target.Prefix()
-	if err != nil {
-		store.Discard(pkg)
-		return nil, plugins.Origin{}, err
-	}
-	return pkg, plugins.Origin{Source: source, Registry: reg, RegistryPrefix: prefix}, nil
+	return plugins.FetchTarget(ctx, target, strings.TrimSpace(ver), pre, store, plugins.GitHub{})
 }
 
 func parseSpecArg(r bcn.Request, method string) (map[string]any, error) {

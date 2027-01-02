@@ -114,41 +114,51 @@ func pluginCommand(n *node) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			searchConfigured := func(rc plugins.RegistryConfig) ([]plugins.Repository, error) {
+				if rc.Type == "gitlab" {
+					return rc.GitLabClient().Search(c.Context(), q)
+				}
+				customGH := rc.GitHubClient(plugins.GitHub{})
+				ghRepos, err := customGH.Search(c.Context(), q)
+				if err != nil {
+					return nil, err
+				}
+				for i := range ghRepos {
+					ghRepos[i].Registry = rc.Name
+					ghRepos[i].Source = rc.GitHubSource(ghRepos[i].FullName)
+				}
+				return ghRepos, nil
+			}
 			var repos []plugins.Repository
-			if searchRegistry == "" || strings.EqualFold(searchRegistry, "github") {
+			if searchRegistry != "" {
+				if idx := slices.IndexFunc(registries, func(rc plugins.RegistryConfig) bool { return rc.Name == searchRegistry }); idx >= 0 {
+					regRepos, err := searchConfigured(registries[idx])
+					if err != nil {
+						return err
+					}
+					repos = append(repos, regRepos...)
+				} else if strings.EqualFold(searchRegistry, "github") {
+					ghRepos, err := github.Search(c.Context(), q)
+					if err != nil {
+						return err
+					}
+					repos = append(repos, ghRepos...)
+				} else {
+					return fmt.Errorf("unknown plugin registry %q", searchRegistry)
+				}
+			} else {
 				ghRepos, err := github.Search(c.Context(), q)
 				if err != nil {
 					return err
 				}
 				repos = append(repos, ghRepos...)
-			}
-			matchedReg := strings.EqualFold(searchRegistry, "github")
-			for _, rc := range registries {
-				if searchRegistry != "" && rc.Name != searchRegistry {
-					continue
-				}
-				matchedReg = true
-				if rc.Type == "gitlab" {
-					glRepos, err := rc.GitLabClient().Search(c.Context(), q)
+				for _, rc := range registries {
+					regRepos, err := searchConfigured(rc)
 					if err != nil {
 						return err
 					}
-					repos = append(repos, glRepos...)
-				} else if rc.Type == "github" {
-					customGH := rc.GitHubClient(plugins.GitHub{})
-					ghRepos, err := customGH.Search(c.Context(), q)
-					if err != nil {
-						return err
-					}
-					for i := range ghRepos {
-						ghRepos[i].Registry = rc.Name
-						ghRepos[i].Source = rc.GitHubSource(ghRepos[i].FullName)
-					}
-					repos = append(repos, ghRepos...)
+					repos = append(repos, regRepos...)
 				}
-			}
-			if searchRegistry != "" && !matchedReg {
-				return fmt.Errorf("unknown plugin registry %q", searchRegistry)
 			}
 			if len(repos) == 0 {
 				out(c).println("No plugins found")
@@ -157,7 +167,7 @@ func pluginCommand(n *node) *cobra.Command {
 			var rows [][]string
 			for _, r := range repos {
 				label := r.FullName
-				if r.Registry != "" && r.Registry != "github" {
+				if r.Registry != "" {
 					label = r.Registry + ":" + r.FullName
 				}
 				rows = append(rows, []string{label, fmt.Sprint(r.Stars), r.Description})
@@ -274,16 +284,7 @@ func pluginCommand(n *node) *cobra.Command {
 		if err != nil {
 			return nil, plugins.Origin{}, err
 		}
-		pkg, source, reg, err := plugins.FetchTarget(c.Context(), resolved, version, pre, n.plugins(), github)
-		if err != nil {
-			return nil, plugins.Origin{}, err
-		}
-		prefix, err := resolved.Prefix()
-		if err != nil {
-			n.plugins().Discard(pkg)
-			return nil, plugins.Origin{}, err
-		}
-		return pkg, plugins.Origin{Source: source, Registry: reg, RegistryPrefix: prefix}, nil
+		return plugins.FetchTarget(c.Context(), resolved, version, pre, n.plugins(), github)
 	}
 
 	installCmd := &cobra.Command{
@@ -328,7 +329,6 @@ func pluginCommand(n *node) *cobra.Command {
 				}
 				if p.IsArchive() {
 					if len(args) > 0 {
-						delete(wanted, p.Name)
 						return fmt.Errorf("%s was installed from an archive and cannot be updated", p.Name)
 					}
 					continue
