@@ -224,18 +224,30 @@ func (g GitLab) lookupProject(ctx context.Context, client *http.Client, api stri
 	if err == nil && proj.ID > 0 {
 		return proj, nil
 	}
-	// Some reverse proxies reject %2F in path segments (400/404); fall back to search and exact match.
+	// Some reverse proxies reject %2F in path segments (400/404); fall back to paginated search and exact match.
 	if status == http.StatusBadRequest || status == http.StatusNotFound {
-		q := url.Values{}
-		q.Set("search", path.Base(cleanPath))
-		q.Set("per_page", "50")
-		var list []gitlabProject
-		if _, _, serr := g.doJSON(ctx, client, origin, api+"/projects?"+q.Encode(), &list); serr == nil {
+		const maxLookupPages = 100
+		page := "1"
+		for range maxLookupPages {
+			q := url.Values{}
+			q.Set("search", path.Base(cleanPath))
+			q.Set("per_page", "50")
+			q.Set("page", page)
+			var list []gitlabProject
+			_, hdr, serr := g.doJSON(ctx, client, origin, api+"/projects?"+q.Encode(), &list)
+			if serr != nil {
+				break
+			}
 			for _, item := range list {
 				if strings.EqualFold(item.PathWithNamespace, cleanPath) {
 					return item, nil
 				}
 			}
+			nextPage := strings.TrimSpace(hdr.Get("X-Next-Page"))
+			if nextPage == "" || nextPage == page {
+				break
+			}
+			page = nextPage
 		}
 	}
 	return gitlabProject{}, err

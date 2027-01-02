@@ -238,8 +238,20 @@ func TestGitLabReleasePaginationAndCustomGitHubRegistrySource(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v4/projects/team/paged":
+			// Simulate a reverse proxy rejecting %2F so lookupProject must paginate /api/v4/projects?search=...
+			http.Error(w, "encoded slash rejected", http.StatusBadRequest)
+		case "/api/v4/projects":
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.MarshalWrite(w, map[string]any{"id": 99, "path_with_namespace": "team/paged"})
+			if r.URL.Query().Get("page") == "2" {
+				_ = json.MarshalWrite(w, []map[string]any{
+					{"id": 99, "path_with_namespace": "team/paged"},
+				})
+				return
+			}
+			w.Header().Set("X-Next-Page", "2")
+			_ = json.MarshalWrite(w, []map[string]any{
+				{"id": 10, "path_with_namespace": "other/paged"},
+			})
 		case "/api/v4/projects/99/releases":
 			w.Header().Set("Content-Type", "application/json")
 			if r.URL.Query().Get("page") == "2" {
