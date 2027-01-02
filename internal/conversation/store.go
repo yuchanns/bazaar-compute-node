@@ -166,7 +166,6 @@ func scanDirRow(rows *sql.Rows) (dirRow, error) {
 	r.createdAtMs = created.Int64
 	r.pendingCount = pending.Int64
 	r.lastActivityAtMs = lastAct.Int64
-	r.syncAtMs = lastAct.Int64
 	return r, nil
 }
 
@@ -190,18 +189,18 @@ func scanSyncDirRow(rows *sql.Rows) (dirRow, int64, error) {
 	return r, maxSyncAct.Int64, nil
 }
 
-func (s *Store) directoryCTE(threadID string, includeSync bool) (string, []any) {
-	lastActivity := s.d.Greatest(
-		"COALESCE(thread.last_activity_at_ms, 0)",
-		"COALESCE(latest.received_at_ms, latest.created_at_ms, 0)",
-		"COALESCE(channel.last_inbound_at_ms, 0)",
-		"COALESCE(channel.last_outbound_at_ms, 0)",
-		"COALESCE(thread.updated_at_ms, 0)",
-		"COALESCE(channel.updated_at_ms, 0)",
-		"COALESCE(thread.created_at_ms, 0)",
-		"COALESCE(channel.created_at_ms, 0)",
-	)
+func (s *Store) directoryCTE(threadID, review string, includeSync bool) (string, []any) {
 	if threadID != "" {
+		lastActivity := s.d.Greatest(
+			"COALESCE(thread.last_activity_at_ms, 0)",
+			"COALESCE(latest.received_at_ms, latest.created_at_ms, 0)",
+			"COALESCE(channel.last_inbound_at_ms, 0)",
+			"COALESCE(channel.last_outbound_at_ms, 0)",
+			"COALESCE(thread.updated_at_ms, 0)",
+			"COALESCE(channel.updated_at_ms, 0)",
+			"COALESCE(thread.created_at_ms, 0)",
+			"COALESCE(channel.created_at_ms, 0)",
+		)
 		// Scoped single-thread path (Store.Detail): keep the WHERE clause on
 		// (agent_id, thread_id) without a top-level direction='inbound' filter so
 		// SQLite/MySQL/Postgres pick idx_messages_agent_thread_target_seq instead of
@@ -243,11 +242,21 @@ func (s *Store) directoryCTE(threadID string, includeSync bool) (string, []any) 
 	)`
 		return cte, []any{s.agent, threadID, s.agent, s.agent, threadID}
 	}
+	baseLastActivity := s.d.Greatest(
+		"COALESCE(base.thread_last_activity_at_ms, 0)",
+		"COALESCE(latest.received_at_ms, latest.created_at_ms, 0)",
+		"COALESCE(base.channel_last_inbound_at_ms, 0)",
+		"COALESCE(base.channel_last_outbound_at_ms, 0)",
+		"COALESCE(base.thread_updated_at_ms, 0)",
+		"COALESCE(base.channel_updated_at_ms, 0)",
+		"COALESCE(base.thread_created_at_ms, 0)",
+		"COALESCE(base.channel_created_at_ms, 0)",
+	)
 	syncSelect := ""
 	syncJoin := ""
 	if includeSync {
 		syncActivity := s.d.Greatest(
-			lastActivity,
+			baseLastActivity,
 			"COALESCE(latest.completed_at_ms, 0)",
 			"COALESCE(latest.provider_attempted_at_ms, 0)",
 			"COALESCE(cc.updated_at_ms, 0)",
@@ -255,31 +264,23 @@ func (s *Store) directoryCTE(threadID string, includeSync bool) (string, []any) 
 		syncSelect = `,
 			` + syncActivity + ` AS sync_at_ms`
 		syncJoin = `
-		LEFT JOIN ` + s.t.ConsumerCursors + ` AS cc ON cc.thread_id = thread.id`
+		LEFT JOIN ` + s.t.ConsumerCursors + ` AS cc ON cc.thread_id = base.thread_id`
 	}
-	endsWhere := historyFilter
-	unreadWhere := `message.agent_id = ?
-			AND message.direction = 'inbound'
-			AND message.notifies_runtime = 1
-			AND message.seq > COALESCE(cc.delivered_through_seq, 0)`
-	dirWhere := `thread.agent_id = ?`
-	args := []any{s.agent, s.agent, s.agent, s.agent}
-	cte := `WITH ends AS (
-		SELECT message.thread_id AS thread_id, MAX(message.seq) AS seq
-		FROM ` + s.t.Messages + ` AS message
-		WHERE ` + endsWhere + `
-		GROUP BY message.thread_id
-	),
-	unread AS (
-		SELECT message.thread_id AS thread_id, COUNT(*) AS pending_count
-		FROM ` + s.t.Messages + ` AS message
-		LEFT JOIN ` + s.t.ConsumerCursors + ` AS cc ON cc.thread_id = message.thread_id
-		WHERE ` + unreadWhere + `
-		GROUP BY message.thread_id
-	),
-	directory AS (
+	reviewFilter := ""
+	args := []any{s.agent, s.agent}
+	if review != "" {
+		reviewFilter = ` AND channel.review = ?`
+		args = append(args, review)
+	}
+	// Resolve each thread's latest visible message via the (thread_id, seq) unique
+	// index instead of aggregating every message for the agent. pending_count is
+	// computed only for the rows returned after WHERE/LIMIT in the outer query.
+	cte := `WITH base AS (
 		SELECT
 			thread.id AS thread_id,
+			thread.last_activity_at_ms AS thread_last_activity_at_ms,
+			thread.updated_at_ms AS thread_updated_at_ms,
+			thread.created_at_ms AS thread_created_at_ms,
 			channel.target_kind AS kind,
 			channel.channel AS channel,
 			channel.provider_thread_id AS provider_thread_id,
@@ -287,18 +288,55 @@ func (s *Store) directoryCTE(threadID string, includeSync bool) (string, []any) 
 			channel.review AS review,
 			channel.target_display_name AS display_name,
 			channel.target_handle AS handle,
-			COALESCE(channel.created_at_ms, 0) AS created_at_ms,
-			COALESCE(unread.pending_count, 0) AS pending_count,
-			` + lastActivity + ` AS last_activity_at_ms` + syncSelect + `
+			channel.created_at_ms AS channel_created_at_ms,
+			channel.updated_at_ms AS channel_updated_at_ms,
+			channel.last_inbound_at_ms AS channel_last_inbound_at_ms,
+			channel.last_outbound_at_ms AS channel_last_outbound_at_ms,
+			(SELECT msg.seq
+				FROM ` + s.t.Messages + ` AS msg
+				WHERE msg.thread_id = thread.id
+					AND msg.agent_id = thread.agent_id
+					AND (msg.direction = 'inbound'
+						OR (msg.direction = 'outbound' AND msg.delivery_state IN ('queued', 'sent')))
+				ORDER BY msg.seq DESC
+				LIMIT 1) AS latest_seq
 		FROM ` + s.t.Threads + ` AS thread
 		JOIN ` + s.t.ChannelSessions + ` AS channel
 			ON channel.agent_id = ? AND channel.id = thread.channel_session_id
-		LEFT JOIN ends ON ends.thread_id = thread.id
-		LEFT JOIN unread ON unread.thread_id = thread.id` + syncJoin + `
-		LEFT JOIN ` + s.t.Messages + ` AS latest ON latest.thread_id = ends.thread_id AND latest.seq = ends.seq
-		WHERE ` + dirWhere + `
+		WHERE thread.agent_id = ?` + reviewFilter + `
+	),
+	directory AS (
+		SELECT
+			base.thread_id AS thread_id,
+			base.kind AS kind,
+			base.channel AS channel,
+			base.provider_thread_id AS provider_thread_id,
+			base.channel_identity AS channel_identity,
+			base.review AS review,
+			base.display_name AS display_name,
+			base.handle AS handle,
+			COALESCE(base.channel_created_at_ms, 0) AS created_at_ms,
+			` + baseLastActivity + ` AS last_activity_at_ms` + syncSelect + `
+		FROM base
+		LEFT JOIN ` + s.t.Messages + ` AS latest
+			ON latest.thread_id = base.thread_id AND latest.seq = base.latest_seq` + syncJoin + `
 	)`
 	return cte, args
+}
+
+func (s *Store) pendingCountExpr(threadCol string) string {
+	// Exclude 'outbound' instead of filtering direction='inbound' so SQLite uses
+	// the (thread_id, seq) unique index rather than idx_messages_agent_direction_seq.
+	return `COALESCE((SELECT COUNT(*)
+		FROM ` + s.t.Messages + ` AS msg
+		WHERE msg.thread_id = ` + threadCol + `
+			AND msg.agent_id = ?
+			AND msg.direction <> 'outbound'
+			AND msg.notifies_runtime = 1
+			AND msg.seq > COALESCE(
+				(SELECT cc.delivered_through_seq
+					FROM ` + s.t.ConsumerCursors + ` AS cc
+					WHERE cc.thread_id = ` + threadCol + `), 0)), 0)`
 }
 
 func placeholders(n int) string {
@@ -527,15 +565,21 @@ func (s *Store) Page(review string, offset, limit int64) (Page, error) {
 		return Page{}, err
 	}
 
-	cte, cteArgs := s.directoryCTE("", false)
-	args := append(cteArgs, review, limit, offset)
+	cte, cteArgs := s.directoryCTE("", review, false)
+	args := append(cteArgs, s.agent, limit, offset)
 	rows, err := s.query(cte+`
-		SELECT thread_id, kind, channel, provider_thread_id, channel_identity, review,
-			display_name, handle, created_at_ms, pending_count, last_activity_at_ms
-		FROM directory
-		WHERE review = ?
-		ORDER BY last_activity_at_ms DESC, thread_id ASC
-		LIMIT ? OFFSET ?`, args...)
+		SELECT page.thread_id, page.kind, page.channel, page.provider_thread_id, page.channel_identity,
+			page.review, page.display_name, page.handle, page.created_at_ms,
+			`+s.pendingCountExpr("page.thread_id")+` AS pending_count,
+			page.last_activity_at_ms
+		FROM (
+			SELECT thread_id, kind, channel, provider_thread_id, channel_identity, review,
+				display_name, handle, created_at_ms, last_activity_at_ms
+			FROM directory
+			ORDER BY last_activity_at_ms DESC, thread_id ASC
+			LIMIT ? OFFSET ?
+		) AS page
+		ORDER BY page.last_activity_at_ms DESC, page.thread_id ASC`, args...)
 	if err != nil {
 		return Page{}, err
 	}
@@ -575,39 +619,46 @@ func (s *Store) Page(review string, offset, limit int64) (Page, error) {
 // advancing past cursor.UntilMs. When cursor.AfterThreadID is empty, selection is
 // inclusive (sync_at_ms >= cursor.AfterMs).
 func (s *Store) Sync(cursor SyncCursor, limit int64) (SyncPage, error) {
-	if cursor.AfterMs < 0 || cursor.UntilMs < 0 || limit <= 0 {
+	if cursor.AfterMs < 0 || cursor.UntilMs < 0 || limit <= 0 || limit == math.MaxInt64 {
 		return SyncPage{}, errors.New("conversation: after_ms and until_ms must be non-negative and limit must be positive")
 	}
 	if cursor.UntilMs > 0 && (cursor.AfterThreadID == "" || cursor.UntilMs < cursor.AfterMs) {
 		return SyncPage{}, errors.New("conversation: until_ms requires a non-empty after_thread_id and must be >= after_ms")
-	}
-	const maxSyncLimit int64 = 500
-	if limit > maxSyncLimit {
-		limit = maxSyncLimit
 	}
 	totals, err := s.reviewTotals()
 	if err != nil {
 		return SyncPage{}, err
 	}
 
-	cte, cteArgs := s.directoryCTE("", true)
+	cte, cteArgs := s.directoryCTE("", "", true)
 	var whereClause string
-	var args []any
+	args := append(cteArgs, s.agent)
 	if cursor.AfterThreadID != "" {
 		whereClause = `WHERE sync_at_ms > ? OR (sync_at_ms = ? AND thread_id > ?)`
-		args = append(cteArgs, cursor.AfterMs, cursor.AfterMs, cursor.AfterThreadID, limit+1)
+		args = append(args, cursor.AfterMs, cursor.AfterMs, cursor.AfterThreadID, limit+1)
 	} else {
 		whereClause = `WHERE sync_at_ms >= ?`
-		args = append(cteArgs, cursor.AfterMs, limit+1)
+		args = append(args, cursor.AfterMs, limit+1)
+	}
+	maxSelect := `MAX(sync_at_ms) OVER () AS max_sync_at_ms`
+	if cursor.UntilMs > 0 {
+		maxSelect = `0 AS max_sync_at_ms`
 	}
 	rows, err := s.query(cte+`
-		SELECT thread_id, kind, channel, provider_thread_id, channel_identity, review,
-			display_name, handle, created_at_ms, pending_count, last_activity_at_ms, sync_at_ms,
-			MAX(sync_at_ms) OVER () AS max_sync_at_ms
-		FROM directory
-		`+whereClause+`
-		ORDER BY sync_at_ms ASC, thread_id ASC
-		LIMIT ?`, args...)
+		SELECT page.thread_id, page.kind, page.channel, page.provider_thread_id, page.channel_identity,
+			page.review, page.display_name, page.handle, page.created_at_ms,
+			`+s.pendingCountExpr("page.thread_id")+` AS pending_count,
+			page.last_activity_at_ms, page.sync_at_ms, page.max_sync_at_ms
+		FROM (
+			SELECT thread_id, kind, channel, provider_thread_id, channel_identity, review,
+				display_name, handle, created_at_ms, last_activity_at_ms, sync_at_ms,
+				`+maxSelect+`
+			FROM directory
+			`+whereClause+`
+			ORDER BY sync_at_ms ASC, thread_id ASC
+			LIMIT ?
+		) AS page
+		ORDER BY page.sync_at_ms ASC, page.thread_id ASC`, args...)
 	if err != nil {
 		return SyncPage{}, err
 	}
@@ -679,13 +730,9 @@ func (s *Store) Sync(cursor SyncCursor, limit int64) (SyncPage, error) {
 				AfterThreadID: "",
 			}
 		}
-	} else if !hasMore && (cursor.AfterThreadID != "" || cursor.UntilMs > 0) {
-		replayMs := cursor.AfterMs
-		if cursor.UntilMs > 0 && cursor.UntilMs < replayMs {
-			replayMs = cursor.UntilMs
-		}
+	} else if !hasMore && cursor.AfterThreadID != "" {
 		nextCursor = &SyncCursor{
-			AfterMs:       replayMs,
+			AfterMs:       cursor.AfterMs,
 			AfterThreadID: "",
 		}
 	}
@@ -702,7 +749,7 @@ func (s *Store) Detail(threadID string) (Detail, error) {
 	if threadID == "" {
 		return Detail{}, fmt.Errorf("conversation not found: %s", threadID)
 	}
-	cte, cteArgs := s.directoryCTE(threadID, false)
+	cte, cteArgs := s.directoryCTE(threadID, "", false)
 	args := append(cteArgs, threadID)
 	rows, err := s.query(cte+`
 		SELECT thread_id, kind, channel, provider_thread_id, channel_identity, review,

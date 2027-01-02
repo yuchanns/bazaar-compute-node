@@ -13,7 +13,10 @@ import (
 	"github.com/yuchanns/bazaar-compute-node/cmd/bcn/internal/plugins"
 )
 
-const maxRemoteArchiveBytes = 32 << 20 // 32 MiB decoded zip limit
+// maxRemoteArchiveBytes bounds decoded archive_base64 uploads to 32 MiB (~42.7 MiB base64)
+// so JSON-RPC requests fit cleanly inside the 64 MiB IPC line limit (internal/ipc) while
+// capping base64 decode allocations. Disk/HTTP installs stream directly via Store.Stage.
+const maxRemoteArchiveBytes = 32 << 20
 
 type remotePendingInfo struct {
 	Version              string              `json:"version"`
@@ -28,6 +31,7 @@ type remotePluginItem struct {
 	Version                 string                    `json:"version"`
 	Kind                    bcn.Kind                  `json:"kind"`
 	Source                  string                    `json:"source"`
+	Registry                string                    `json:"registry,omitempty"`
 	SHA256                  string                    `json:"sha256"`
 	Description             string                    `json:"description,omitempty"`
 	ApprovedPermissions     plugins.Permissions       `json:"approved_permissions"`
@@ -42,6 +46,7 @@ type remoteInspectResult struct {
 	Version              string                    `json:"version"`
 	Kind                 bcn.Kind                  `json:"kind"`
 	Source               string                    `json:"source"`
+	Registry             string                    `json:"registry,omitempty"`
 	SHA256               string                    `json:"sha256"`
 	Description          string                    `json:"description,omitempty"`
 	Permissions          plugins.Permissions       `json:"permissions"`
@@ -59,6 +64,7 @@ type remoteInstallResult struct {
 	Version              string   `json:"version"`
 	Kind                 bcn.Kind `json:"kind"`
 	Source               string   `json:"source"`
+	Registry             string   `json:"registry,omitempty"`
 	SHA256               string   `json:"sha256"`
 	Pending              bool     `json:"pending"`
 	PendingVersion       string   `json:"pending_version,omitempty"`
@@ -218,6 +224,7 @@ func (n *node) makePluginsRemote(nodeRef **bcn.Node) bcn.Remote {
 					Version:                 p.Version,
 					Kind:                    p.Kind,
 					Source:                  p.Source,
+					Registry:                p.Registry,
 					SHA256:                  p.SHA256,
 					Description:             m.Description,
 					ApprovedPermissions:     p.Approved,
@@ -252,7 +259,7 @@ func (n *node) makePluginsRemote(nodeRef **bcn.Node) bcn.Remote {
 			if err != nil {
 				return nil, err
 			}
-			pkg, source, _, err := n.stageFromSpec(ctx, spec)
+			pkg, source, registry, err := n.stageFromSpec(ctx, spec)
 			if err != nil {
 				return nil, err
 			}
@@ -285,6 +292,7 @@ func (n *node) makePluginsRemote(nodeRef **bcn.Node) bcn.Remote {
 				Version:              m.Version,
 				Kind:                 m.Kind,
 				Source:               source,
+				Registry:             registry,
 				SHA256:               pkg.SHA256,
 				Description:          m.Description,
 				Permissions:          m.Permissions,
@@ -348,6 +356,7 @@ func (n *node) makePluginsRemote(nodeRef **bcn.Node) bcn.Remote {
 					Version:              receipt.Version,
 					Kind:                 receipt.Kind,
 					Source:               receipt.Source,
+					Registry:             receipt.Registry,
 					SHA256:               receipt.Pending.SHA256,
 					Pending:              true,
 					PendingVersion:       receipt.Pending.Version,
@@ -376,6 +385,7 @@ func (n *node) makePluginsRemote(nodeRef **bcn.Node) bcn.Remote {
 				Version:         receipt.Version,
 				Kind:            receipt.Kind,
 				Source:          receipt.Source,
+				Registry:        receipt.Registry,
 				SHA256:          receipt.SHA256,
 				Pending:         false,
 				PermissionsHash: receipt.Approved.Hash(),
@@ -407,6 +417,7 @@ func (n *node) makePluginsRemote(nodeRef **bcn.Node) bcn.Remote {
 				Version:         receipt.Version,
 				Kind:            receipt.Kind,
 				Source:          receipt.Source,
+				Registry:        receipt.Registry,
 				SHA256:          receipt.SHA256,
 				Pending:         false,
 				PermissionsHash: receipt.Approved.Hash(),

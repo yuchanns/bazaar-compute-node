@@ -866,11 +866,11 @@ func TestConversationSyncIncrementalAndScopedDetail(t *testing.T) {
 		return nil
 	})
 
-	// 5. On SQLite, Store.Detail's scoped directoryCTE MUST use idx_messages_agent_thread_target_seq
-	// (never scanning all inbound messages via idx_messages_agent_direction_seq).
+	// 5. On SQLite, Store.Detail's scoped directoryCTE and Store.Sync MUST use thread-scoped
+	// indexes (never scanning all inbound messages via idx_messages_agent_direction_seq).
 	if os.Getenv("BCN_TEST_POSTGRES") == "" && os.Getenv("BCN_TEST_MYSQL") == "" {
 		f.read(agentID, func(s *Store) error {
-			cte, cteArgs := s.directoryCTE(t1, false)
+			cte, cteArgs := s.directoryCTE(t1, "", false)
 			args := append(cteArgs, t1)
 			rows, err := s.query("EXPLAIN QUERY PLAN "+cte+`
 				SELECT thread_id, kind, channel, provider_thread_id, channel_identity, review,
@@ -896,6 +896,41 @@ func TestConversationSyncIncrementalAndScopedDetail(t *testing.T) {
 			}
 			if !strings.Contains(joined, "idx_messages_agent_thread_target_seq") {
 				t.Fatalf("Detail query did not use idx_messages_agent_thread_target_seq:\n%s", joined)
+			}
+
+			syncCTE, syncCTEArgs := s.directoryCTE("", "", true)
+			syncArgs := append(syncCTEArgs, s.agent, int64(6000), int64(21))
+			srows, err := s.query("EXPLAIN QUERY PLAN "+syncCTE+`
+				SELECT page.thread_id, page.kind, page.channel, page.provider_thread_id, page.channel_identity,
+					page.review, page.display_name, page.handle, page.created_at_ms,
+					`+s.pendingCountExpr("page.thread_id")+` AS pending_count,
+					page.last_activity_at_ms, page.sync_at_ms, page.max_sync_at_ms
+				FROM (
+					SELECT thread_id, kind, channel, provider_thread_id, channel_identity, review,
+						display_name, handle, created_at_ms, last_activity_at_ms, sync_at_ms,
+						MAX(sync_at_ms) OVER () AS max_sync_at_ms
+					FROM directory
+					WHERE sync_at_ms >= ?
+					ORDER BY sync_at_ms ASC, thread_id ASC
+					LIMIT ?
+				) AS page
+				ORDER BY page.sync_at_ms ASC, page.thread_id ASC`, syncArgs...)
+			if err != nil {
+				return err
+			}
+			defer srows.Close()
+			var splan []string
+			for srows.Next() {
+				var id, parent, notused int
+				var detail string
+				if err := srows.Scan(&id, &parent, &notused, &detail); err != nil {
+					return err
+				}
+				splan = append(splan, detail)
+			}
+			sjoined := strings.Join(splan, "\n")
+			if strings.Contains(sjoined, "idx_messages_agent_direction_seq") {
+				t.Fatalf("Sync query scanned agent-wide direction index:\n%s", sjoined)
 			}
 			return nil
 		})

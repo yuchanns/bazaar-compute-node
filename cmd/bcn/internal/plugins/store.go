@@ -271,12 +271,16 @@ func (s Store) InstallRemote(pkg *Package, source, registry, approvedHash string
 			HasOptions: hasOptions,
 		}
 	}
-	return s.install(pkg, source, registry, approved)
+	return s.installKnown(pkg, source, registry, approved, current, err)
 }
 
 func (s Store) install(pkg *Package, source, registry string, approve bool) (Receipt, error) {
+	current, err := s.Get(pkg.Manifest.Name)
+	return s.installKnown(pkg, source, registry, approve, current, err)
+}
+
+func (s Store) installKnown(pkg *Package, source, registry string, approve bool, current Installed, err error) (Receipt, error) {
 	m := pkg.Manifest
-	current, err := s.Get(m.Name)
 	if errors.Is(err, ErrNotInstalled) {
 		if !approve {
 			return Receipt{}, errors.New("its permissions are not approved")

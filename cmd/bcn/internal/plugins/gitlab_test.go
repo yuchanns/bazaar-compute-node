@@ -451,4 +451,23 @@ func TestGitLabReleasePaginationAndCustomGitHubRegistrySource(t *testing.T) {
 			t.Fatalf("ResolveStoredReceipt(dev, rootFirst=%v) = %+v %v", rootFirst, fromDev, ok)
 		}
 	}
+
+	// Changing a named GitHub registry from public github.com to an enterprise host must
+	// fail CheckStoredReceipt / ResolveStoredReceipt instead of silently switching sources.
+	movedGH := []RegistryConfig{
+		{Name: "corp", Type: "github", URL: "https://ghe.example.test/api/v3"},
+	}
+	if _, ok := ResolveStoredReceipt("github.com/team/echo", "corp", movedGH); ok {
+		t.Fatal("ResolveStoredReceipt unexpectedly matched changed GitHub registry host")
+	}
+	if _, err := CheckStoredReceipt("github.com/team/echo", "corp", movedGH); err == nil || !strings.Contains(err.Error(), "now resolves to") {
+		t.Fatalf("CheckStoredReceipt(movedGH) = %v, want descriptive source-changed error", err)
+	}
+	// Changing a named GitLab registry URL must also fail CheckStoredReceipt.
+	movedGL := []RegistryConfig{
+		{Name: "corp", Type: "gitlab", URL: "https://git-new.example.test/sub"},
+	}
+	if _, err := CheckStoredReceipt("git-old.example.test/team/echo", "corp", movedGL); err == nil || !strings.Contains(err.Error(), "now resolves to") {
+		t.Fatalf("CheckStoredReceipt(movedGL) = %v, want descriptive source-changed error", err)
+	}
 }

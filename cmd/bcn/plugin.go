@@ -314,18 +314,32 @@ func pluginCommand(n *node) *cobra.Command {
 			}
 			updated := false
 			for _, p := range installed {
-				target, ok := plugins.ResolveStoredReceipt(p.Source, p.Registry, registries)
-				if (len(wanted) > 0 && !wanted[p.Name]) || !ok {
+				if len(wanted) > 0 && !wanted[p.Name] {
 					continue
+				}
+				if p.Source == "local" && p.Registry == "" {
+					if len(wanted) > 0 {
+						delete(wanted, p.Name)
+						return fmt.Errorf("%s was installed from a local archive and cannot be updated", p.Name)
+					}
+					continue
+				}
+				target, err := plugins.CheckStoredReceipt(p.Source, p.Registry, registries)
+				if err != nil {
+					return fmt.Errorf("%s: %w", p.Name, err)
 				}
 				delete(wanted, p.Name)
 				wantPre := pre || semver.Prerelease("v"+p.Version) != ""
 				var pkg *plugins.Package
+				var fetchedSource, fetchedRegistry string
 				if target.Registry != nil && target.Registry.Type == "gitlab" {
 					gl := target.Registry.GitLabClient()
 					rel, err := gl.Resolve(c.Context(), target.Repo, "", wantPre)
 					if err != nil {
 						return err
+					}
+					if rel.Source != p.Source {
+						return fmt.Errorf("%s was installed from %s, not %s", p.Name, p.Source, rel.Source)
 					}
 					if semver.Compare("v"+rel.Version(), "v"+p.Version) <= 0 {
 						continue
@@ -334,10 +348,18 @@ func pluginCommand(n *node) *cobra.Command {
 					if err != nil {
 						return err
 					}
+					fetchedSource = rel.Source
+					fetchedRegistry = target.Registry.Name
 				} else {
 					gh := github
+					fetchedSource = "github.com/" + target.Repo
 					if target.Registry != nil && target.Registry.Type == "github" {
 						gh = target.Registry.GitHubClient(gh)
+						fetchedSource = target.Registry.GitHubSource(target.Repo)
+						fetchedRegistry = target.Registry.Name
+					}
+					if fetchedSource != p.Source {
+						return fmt.Errorf("%s was installed from %s, not %s", p.Name, p.Source, fetchedSource)
 					}
 					release, err := gh.Resolve(c.Context(), target.Repo, "", wantPre)
 					if err != nil {
@@ -351,7 +373,7 @@ func pluginCommand(n *node) *cobra.Command {
 						return err
 					}
 				}
-				if err := install(c, pkg, p.Source, p.Registry, nil); err != nil {
+				if err := install(c, pkg, fetchedSource, fetchedRegistry, nil); err != nil {
 					return err
 				}
 				updated = true

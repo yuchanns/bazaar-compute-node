@@ -16,6 +16,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -666,6 +667,118 @@ func TestPluginsRemoteInstallFromPrivateGitLabRegistry(t *testing.T) {
 	if inst["name"] != "echo" || inst["version"] != "1.0.0" || !strings.HasSuffix(inst["source"].(string), "/team/echo") {
 		t.Fatalf("unexpected gitlab install: %#v", inst)
 	}
+	if inst["registry"] != "corp" {
+		t.Fatalf("expected registry=corp on install result: %#v", inst)
+	}
+}
+
+func TestRemoteRegistryBindingAndCLIUpdateRejectsSourceChange(t *testing.T) {
+	dir := t.TempDir()
+	versions := make(map[int][]byte, 3)
+	for i := 1; i <= 3; i++ {
+		raw, err := os.ReadFile(pluginZip(t, dir, fmt.Sprintf("%d.0.0", i), ""))
+		if err != nil {
+			t.Fatal(err)
+		}
+		versions[i] = raw
+	}
+	var phase atomic.Int32
+	phase.Store(1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		host := "http://" + r.Host
+		switch r.URL.Path {
+		case "/api/v4/projects/dev/team/echo":
+			fmt.Fprint(w, `{"id":1,"path_with_namespace":"dev/team/echo"}`)
+		case "/dev/api/v4/projects/team/echo":
+			fmt.Fprint(w, `{"id":2,"path_with_namespace":"team/echo"}`)
+		case "/api/v4/projects/1/releases":
+			v := phase.Load()
+			fmt.Fprintf(w, `[{"tag_name":"v%d.0.0","assets":{"links":[{"name":"plugin.zip","url":"%s/%d.zip"}]}}]`, v, host, v)
+		case "/dev/api/v4/projects/2/releases":
+			fmt.Fprintf(w, `[{"tag_name":"v3.0.0","assets":{"links":[{"name":"plugin.zip","url":"%s/3.zip"}]}}]`, host)
+		case "/repos/team/echo/releases":
+			fmt.Fprint(w, `[{"tag_name":"v2.0.0","assets":[{"id":80,"name":"plugin.zip"}]}]`)
+		case "/repos/team/echo/releases/assets/80":
+			w.Header().Set("Content-Type", "application/zip")
+			_, _ = w.Write(versions[2])
+		case "/1.zip", "/2.zip", "/3.zip":
+			w.Header().Set("Content-Type", "application/zip")
+			_, _ = w.Write(versions[int(r.URL.Path[1]-'0')])
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	t.Run("RemoteListPreservesRegistryOnSameHostSubpath", func(t *testing.T) {
+		cfg := fmt.Sprintf("version = \"6\"\n\n[[plugin_registries]]\nname = \"root\"\ntype = \"gitlab\"\nurl = %q\n\n[[plugin_registries]]\nname = \"dev\"\ntype = \"gitlab\"\nurl = %q\n", srv.URL, srv.URL+"/dev")
+		n := startTestNode(t, cfg)
+
+		instRaw, err := n.remote(t.Context(), "plugins", "install", map[string]any{
+			"registry": "root",
+			"repo":     "dev/team/echo",
+		})
+		if err != nil {
+			t.Fatalf("install from root: %v", err)
+		}
+		inst := instRaw.(map[string]any)
+		if inst["version"] != "1.0.0" || inst["registry"] != "root" {
+			t.Fatalf("unexpected install result: %#v", inst)
+		}
+
+		phase.Store(2)
+		listRaw, err := n.remote(t.Context(), "plugins", "list")
+		if err != nil {
+			t.Fatalf("plugins.list: %v", err)
+		}
+		item := listRaw.([]any)[0].(map[string]any)
+		if item["registry"] != "root" {
+			t.Fatalf("plugins.list missing registry=root: %#v", item)
+		}
+		spec := map[string]any{"repo": item["source"], "registry": item["registry"]}
+		inspRaw, err := n.remote(t.Context(), "plugins", "inspect", spec)
+		if err != nil {
+			t.Fatalf("plugins.inspect: %v", err)
+		}
+		insp := inspRaw.(map[string]any)
+		if insp["version"] != "2.0.0" || insp["registry"] != "root" {
+			t.Fatalf("plugins.inspect picked wrong registry/version: %#v", insp)
+		}
+		upRaw, err := n.remote(t.Context(), "plugins", "install", spec)
+		if err != nil {
+			t.Fatalf("plugins.install upgrade: %v", err)
+		}
+		up := upRaw.(map[string]any)
+		if up["version"] != "2.0.0" || up["registry"] != "root" {
+			t.Fatalf("unexpected upgrade result: %#v", up)
+		}
+	})
+
+	t.Run("CLIUpdateRejectsChangedRegistryHost", func(t *testing.T) {
+		cfg := fmt.Sprintf("version = \"6\"\n\n[[plugin_registries]]\nname = \"corp\"\ntype = \"github\"\nurl = %q\n", srv.URL)
+		n := startTestNode(t, cfg)
+		store := n.plugins()
+		pkg, err := store.Stage(strings.NewReader(string(versions[1])))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.InstallFromRegistry(pkg, "github.com/team/echo", "corp", true); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := bcnCommand(t, n, "plugin", "update", "echo"); err == nil {
+			t.Fatal("expected bcn plugin update to reject changed registry host")
+		} else if !strings.Contains(err.Error(), "now resolves to") {
+			t.Fatalf("expected descriptive source-changed error, got: %v", err)
+		}
+		cur, err := store.Get("echo")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cur.Version != "1.0.0" || cur.Source != "github.com/team/echo" || cur.Registry != "corp" {
+			t.Fatalf("receipt was unexpectedly altered: %+v", cur.Receipt)
+		}
+	})
 }
 
 func TestResolveVersion(t *testing.T) {

@@ -214,37 +214,71 @@ func ResolveStoredSource(source string, registries []RegistryConfig) (Target, bo
 
 // ResolveStoredReceipt resolves an installed receipt's Source and optional Registry
 // name back into a Target for updates. When registry is recorded, it binds directly
-// to that configured registry (preventing ambiguity when a same-host GitLab subpath
-// collides with a top-level group name or when a public GitHub registry carries custom
-// credentials); otherwise it falls back to longest-prefix matching.
+// to that configured registry and verifies the configured host/prefix still reproduces
+// source verbatim; otherwise it falls back to longest-prefix matching.
 func ResolveStoredReceipt(source, registry string, registries []RegistryConfig) (Target, bool) {
+	t, err := CheckStoredReceipt(source, registry, registries)
+	if err != nil {
+		return Target{}, false
+	}
+	return t, true
+}
+
+// CheckStoredReceipt resolves an installed receipt's Source and optional Registry
+// back into a Target for updates, returning a descriptive error when a bound registry
+// is missing or has changed host/subpath so updates never silently switch sources.
+func CheckStoredReceipt(source, registry string, registries []RegistryConfig) (Target, error) {
 	if registry != "" {
 		rc, found := findRegistry(registries, registry)
 		if !found {
-			return Target{}, false
+			return Target{}, fmt.Errorf("installed from %s (registry %q), which is not configured", source, registry)
 		}
 		t, err := ResolveTarget(source, rc.Name, registries)
 		if err != nil {
-			return Target{}, false
+			return Target{}, fmt.Errorf("installed from %s (registry %q), which no longer matches configured registry %q: %w", source, registry, rc.Name, err)
 		}
-		return t, true
+		canonical, err := canonicalTargetSource(t)
+		if err != nil {
+			return Target{}, err
+		}
+		if canonical != source {
+			return Target{}, fmt.Errorf("installed from %s (registry %q), but registry %q now resolves to %s", source, registry, rc.Name, canonical)
+		}
+		return t, nil
 	}
 	if target, ok := matchLongestRegistry(source, registries); ok {
-		return target, true
+		canonical, err := canonicalTargetSource(target)
+		if err == nil && canonical == source {
+			return target, nil
+		}
 	}
 	if !strings.Contains(source, "://") {
 		if regName, rest, ok := strings.Cut(source, ":"); ok && regName != "" && rest != "" && !strings.Contains(regName, "/") {
 			if rc, found := findRegistry(registries, regName); found {
 				if t, err := ResolveTarget(rest, rc.Name, registries); err == nil {
-					return t, true
+					return t, nil
 				}
 			}
 		}
 	}
 	if repo, ok := strings.CutPrefix(source, "github.com/"); ok && repo != "" {
-		return Target{Repo: repo}, true
+		return Target{Repo: repo}, nil
 	}
-	return Target{}, false
+	return Target{}, fmt.Errorf("cannot resolve update source %q", source)
+}
+
+func canonicalTargetSource(t Target) (string, error) {
+	if t.Registry != nil && t.Registry.Type == "gitlab" {
+		prefix, err := t.Registry.GitLabClient().sourcePrefix()
+		if err != nil {
+			return "", err
+		}
+		return prefix + "/" + t.Repo, nil
+	}
+	if t.Registry != nil && t.Registry.Type == "github" {
+		return t.Registry.GitHubSource(t.Repo), nil
+	}
+	return "github.com/" + t.Repo, nil
 }
 
 func matchLongestRegistry(raw string, registries []RegistryConfig) (Target, bool) {
