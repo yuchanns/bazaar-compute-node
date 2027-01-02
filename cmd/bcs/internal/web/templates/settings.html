@@ -9,24 +9,32 @@
 
   <div class="content">
     <div class="settings">
-      <nav class="snav">
-        <div class="gp">{{ t .Lang "settings.general" }}</div>
-        <a class="it{{ if eq .Section "appearance" }} on{{ end }}" href="/settings/appearance" hx-get="/settings/appearance" hx-target="#main-view" hx-push-url="true">
-          <span class="i">{{ icon "sun" }}</span>
-          <span class="tx"><b>{{ t .Lang "settings.appearance" }}</b></span>
-        </a>
-        {{ if .CanManageAccess }}
-        <div class="gp">{{ t .Lang "settings.access" }}</div>
-        <a class="it{{ if eq .Section "accounts" }} on{{ end }}" href="/settings/accounts" hx-get="/settings/accounts" hx-target="#main-view" hx-push-url="true">
-          <span class="i">{{ icon "users" }}</span>
-          <span class="tx"><b>{{ t .Lang "settings.accounts" }}</b></span>
-        </a>
-        <a class="it{{ if eq .Section "roles" }} on{{ end }}" href="/settings/roles" hx-get="/settings/roles" hx-target="#main-view" hx-push-url="true">
-          <span class="i">{{ icon "shield" }}</span>
-          <span class="tx"><b>{{ t .Lang "settings.roles" }}</b></span>
-        </a>
-        {{ end }}
-      </nav>
+      <div class="directory">
+        <nav class="snav">
+          <div class="gp">{{ t .Lang "settings.general" }}</div>
+          <a class="it{{ if eq .Section "appearance" }} on{{ end }}" href="/settings/appearance" hx-get="/settings/appearance" hx-target="#main-view" hx-push-url="true">
+            <span class="i">{{ icon "sun" }}</span>
+            <span class="tx"><b>{{ t .Lang "settings.appearance" }}</b></span>
+          </a>
+          {{ if .CanManageAccess }}
+          <div class="gp">{{ t .Lang "settings.access" }}</div>
+          <a class="it{{ if eq .Section "accounts" }} on{{ end }}" href="/settings/accounts" hx-get="/settings/accounts" hx-target="#main-view" hx-push-url="true">
+            <span class="i">{{ icon "users" }}</span>
+            <span class="tx"><b>{{ t .Lang "settings.accounts" }}</b></span>
+          </a>
+          <a class="it{{ if eq .Section "roles" }} on{{ end }}" href="/settings/roles" hx-get="/settings/roles" hx-target="#main-view" hx-push-url="true">
+            <span class="i">{{ icon "shield" }}</span>
+            <span class="tx"><b>{{ t .Lang "settings.roles" }}</b></span>
+          </a>
+          {{ end }}
+        </nav>
+        <form class="leave" method="post" action="/logout">
+          <button type="submit" class="btn danger">
+            <span class="i">{{ icon "log-out" }}</span>
+            <span>{{ t .Lang "nav.signout" }}</span>
+          </button>
+        </form>
+      </div>
 
       <div class="stack-md">
         {{ if eq .Section "appearance" }}

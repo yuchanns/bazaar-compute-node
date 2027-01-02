@@ -26,6 +26,11 @@ const (
 	edgeExtKey      = "bcs.starlink.hub"
 )
 
+type syncCursor struct {
+	gen uint64
+	rev uint64
+}
+
 // Hub manages the embedded SpaceNet actor runtime (with contrib/http and isolated per-computer
 // node_bridge Lua actors), live Starlink v2 WebSocket sessions, and the SSE invalidation bus.
 type Hub struct {
@@ -44,6 +49,7 @@ type Hub struct {
 	sessions map[string]*wsSession // computerID -> active session
 	bridges  map[string]string     // computerID -> SpaceNet actor address ":xxxxxxxx"
 	stateMu  map[string]*sync.Mutex
+	syncRev  map[string]syncCursor
 }
 
 // NewHub builds a Hub backed by an embedded SpaceNet v0.1.0-alpha.4 node with contrib/http.
@@ -58,6 +64,7 @@ func NewHub(st *store.Store, logger *slog.Logger) (*Hub, error) {
 		sessions: make(map[string]*wsSession),
 		bridges:  make(map[string]string),
 		stateMu:  make(map[string]*sync.Mutex),
+		syncRev:  make(map[string]syncCursor),
 	}
 
 	edgeContrib := contrib.New("bcs_edge",
@@ -360,6 +367,7 @@ func (h *Hub) RemoveComputer(computerID string) {
 	h.mu.Lock()
 	delete(h.bridges, computerID)
 	delete(h.stateMu, computerID)
+	delete(h.syncRev, computerID)
 	closed := h.closed
 	h.mu.Unlock()
 	if !closed && h.node != nil {
@@ -413,14 +421,7 @@ func (h *Hub) sendCancelFromBridge(computerID string, serverGen, reqID uint64) {
 	})
 }
 
-func (h *Hub) persistAgentSync(computerID string, serverGen uint64, cfgRaw, actRaw string) {
-	h.mu.RLock()
-	sess := h.sessions[computerID]
-	h.mu.RUnlock()
-	if sess == nil || sess.serverGen != serverGen {
-		return
-	}
-
+func (h *Hub) persistAgentSync(computerID string, serverGen, syncRev uint64, cfgRaw, actRaw string) {
 	var cfgItems []map[string]any
 	if err := UnwrapRPCResult([]byte(cfgRaw), &cfgItems); err != nil {
 		h.logger.Warn("starlink: decode agent-configuration.list failed", "computer_id", computerID, "err", err)
@@ -465,12 +466,35 @@ func (h *Hub) persistAgentSync(computerID string, serverGen uint64, cfgRaw, actR
 		})
 	}
 
+	// Serialize and revision-fence persistence per computer so late snapshots never overwrite newer ones.
+	compLock := h.computerStateLock(computerID)
+	compLock.Lock()
+	h.mu.RLock()
+	sess := h.sessions[computerID]
+	last := h.syncRev[computerID]
+	h.mu.RUnlock()
+	if sess == nil || sess.serverGen != serverGen {
+		compLock.Unlock()
+		return
+	}
+	if serverGen < last.gen || (serverGen == last.gen && syncRev <= last.rev) {
+		compLock.Unlock()
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := h.store.SyncComputerAgents(ctx, computerID, agents); err != nil {
+	err := h.store.SyncComputerAgents(ctx, computerID, agents)
+	cancel()
+	if err != nil {
+		compLock.Unlock()
 		h.logger.Warn("starlink: persist agents failed", "computer_id", computerID, "err", err)
 		return
 	}
+	h.mu.Lock()
+	h.syncRev[computerID] = syncCursor{gen: serverGen, rev: syncRev}
+	h.mu.Unlock()
+	compLock.Unlock()
+
 	h.bus.Publish(Event{
 		Topic:      "agents.updated",
 		ComputerID: computerID,
@@ -583,12 +607,13 @@ func (e *edgeService) Dispatch(_ *runtime.Actor, msg *runtime.Message) error {
 			e.hub.sendCancelFromBridge(cid, gen, reqID)
 		}
 	case "sync_agents":
-		if len(args) >= 5 {
+		if len(args) >= 6 {
 			cid, _ := args[1].(string)
 			gen := toUint64(args[2])
-			cfgRaw, _ := args[3].(string)
-			actRaw, _ := args[4].(string)
-			go e.hub.persistAgentSync(cid, gen, cfgRaw, actRaw)
+			rev := toUint64(args[3])
+			cfgRaw, _ := args[4].(string)
+			actRaw, _ := args[5].(string)
+			go e.hub.persistAgentSync(cid, gen, rev, cfgRaw, actRaw)
 		}
 	default:
 		e.reply(msg.Source, msg.Session, false, "unknown bcs_edge cmd: "+cmd)

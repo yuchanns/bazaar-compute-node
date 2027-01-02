@@ -83,12 +83,20 @@ func newRunCmd(homeFlag *string) *cobra.Command {
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 
+			// Acquire the listening socket BEFORE server.Open resets persistent connection state
+			// so a duplicate `bcs run` fails fast without marking an active server's nodes offline.
+			ln, err := net.Listen("tcp", cfg.Server.Listen)
+			if err != nil {
+				return fmt.Errorf("listen %s: %w", cfg.Server.Listen, err)
+			}
+
 			srv, adminPass, err := server.Open(ctx, server.Options{
 				DataDir: dataDir,
 				Config:  &cfg,
 				Logger:  logger,
 			})
 			if err != nil {
+				_ = ln.Close()
 				return err
 			}
 			defer srv.Close(context.Background())
@@ -97,10 +105,6 @@ func newRunCmd(homeFlag *string) *cobra.Command {
 				printInitialAdmin(cmd.ErrOrStderr(), adminPass)
 			}
 
-			ln, err := net.Listen("tcp", cfg.Server.Listen)
-			if err != nil {
-				return fmt.Errorf("listen %s: %w", cfg.Server.Listen, err)
-			}
 			logger.Info("bcs listening", "addr", ln.Addr().String(), "data_dir", dataDir, "version", resolveVersion())
 			return srv.Serve(ctx, ln)
 		},

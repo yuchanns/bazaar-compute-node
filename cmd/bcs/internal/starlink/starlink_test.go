@@ -450,3 +450,32 @@ func TestFileStreamFailureObservableWhenQueueFull(t *testing.T) {
 	}
 	t.Fatal("FileStream.Next never observed failure on full queue")
 }
+
+func TestPersistAgentSyncRejectsStaleRevision(t *testing.T) {
+	ctx := context.Background()
+	st, hub, ts, admin := setupStarlinkFixture(t)
+	comp, tok, err := st.EnrolComputer(ctx, "rev-node", admin.ID)
+	if err != nil {
+		t.Fatalf("EnrolComputer: %v", err)
+	}
+	conn, _ := dialPeer(t, ts, tok, 1)
+	defer conn.CloseNow()
+
+	sess := hub.getSession(comp.ID)
+	if sess == nil {
+		t.Fatal("expected active session")
+	}
+
+	newer := `{"kind":"result","value":[{"id":"a1","name":"One"},{"id":"a2","name":"Two"}]}`
+	older := `{"kind":"result","value":[{"id":"a1","name":"Stale"}]}`
+	hub.persistAgentSync(comp.ID, sess.serverGen, 20, newer, "")
+	hub.persistAgentSync(comp.ID, sess.serverGen, 10, older, "")
+
+	agents, err := st.ListAccessibleAgents(ctx, admin, comp.ID)
+	if err != nil {
+		t.Fatalf("ListAccessibleAgents: %v", err)
+	}
+	if len(agents) != 2 {
+		t.Fatalf("stale sync revision overwrote newer snapshot: got %+v", agents)
+	}
+}

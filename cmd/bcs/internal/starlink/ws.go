@@ -519,12 +519,10 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sessCtx, sessCancel := context.WithCancel(context.Background())
-	serverGen := h.nextServerGen.Add(1)
 	sess := &wsSession{
 		hub:        h,
 		computerID: comp.ID,
 		bridgeAddr: bridgeAddr,
-		serverGen:  serverGen,
 		wireGen:    hello.Gen,
 		conn:       conn,
 		ctx:        sessCtx,
@@ -554,7 +552,9 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Serialize install + DB online state per computer so stale teardown can never overwrite online.
+	// Serialize generation allocation, session install, and DB online state per computer so
+	// concurrent handshakes always present strictly increasing serverGen to node_bridge and
+	// stale teardowns can never overwrite a newer online reconnect.
 	compLock := h.computerStateLock(comp.ID)
 	compLock.Lock()
 	h.mu.Lock()
@@ -565,13 +565,21 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
 		_ = conn.Close(websocket.StatusGoingAway, "server shutting down")
 		return
 	}
+	serverGen := h.nextServerGen.Add(1)
+	sess.serverGen = serverGen
 	prev := h.sessions[comp.ID]
 	h.sessions[comp.ID] = sess
 	h.mu.Unlock()
 
 	// Synchronously transition the computer's node_bridge actor to online BEFORE
 	// flushing HELLO_ACK onto the socket so callers reacting to HELLO_ACK never race.
-	if _, err := h.node.Call(sessCtx, bridgeAddr, "connect", int64(serverGen), helloMeta.Version); err != nil {
+	connectRes, err := h.node.Call(sessCtx, bridgeAddr, "connect", int64(serverGen), helloMeta.Version)
+	connectOK := err == nil && len(connectRes) > 0
+	if connectOK {
+		ok, _ := connectRes[0].(bool)
+		connectOK = ok
+	}
+	if !connectOK {
 		h.mu.Lock()
 		if h.sessions[comp.ID] == sess {
 			if prev != nil {

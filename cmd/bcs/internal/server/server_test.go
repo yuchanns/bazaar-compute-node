@@ -505,4 +505,16 @@ func TestEndToEndServerUIAuthRBACShareSSEAndWorkspaceDownload(t *testing.T) {
 	if srv.Hub.IsOnline(ownedComp.ID) {
 		t.Fatal("deleted owner's computer still marked online")
 	}
+
+	// 14. Settings directory exposes a reachable sign-out form for narrow screens where .side .me is hidden.
+	resp, err = adminClient.Get(ts.URL + "/settings/appearance")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /settings/appearance: %v %d", err, resp.StatusCode)
+	}
+	settingsRaw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	settingsBody := string(settingsRaw)
+	if !strings.Contains(settingsBody, `class="leave"`) || !strings.Contains(settingsBody, `action="/logout"`) {
+		t.Fatal("expected /settings/appearance to expose sign-out form for narrow screens")
+	}
 }

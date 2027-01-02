@@ -9,6 +9,9 @@ local active_gen = 0
 local online = false
 local plugin_version = ""
 local local_seq = 0 -- even IDs (2, 4, 6...) reserved for bridge-internal RPCs
+local sync_rev = 0
+local sync_running = false
+local sync_pending = false
 local pending = {}  -- [req_id] = { gen, co, done, ok, payload, err_type, err_msg }
 
 local function wake_entry(entry)
@@ -102,22 +105,50 @@ local function do_rpc(req_id, service, method, args_json, kwargs_json, timeout_m
 	return entry.ok, entry.payload, entry.err_type, entry.err_msg
 end
 
-local function sync_agents(gen)
+local function run_one_sync(gen, rev)
 	if not online or active_gen ~= gen then
 		return
 	end
 	local ok_cfg, cfg_payload = do_rpc(0, "agent-configuration", "list", "[]", "", 15000)
-	if not ok_cfg or active_gen ~= gen then
+	if not ok_cfg or not online or active_gen ~= gen then
 		return
 	end
 	local ok_act, act_payload = do_rpc(0, "agent-activity", "agents", "[]", "", 15000)
-	if active_gen ~= gen then
+	if not online or active_gen ~= gen then
 		return
 	end
 	if not ok_act then
 		act_payload = ""
 	end
-	pcall(skynet.send, ".bcs_edge", "lua", "sync_agents", computer_id, gen, cfg_payload or "", act_payload or "")
+	pcall(skynet.send, ".bcs_edge", "lua", "sync_agents", computer_id, gen, rev, cfg_payload or "", act_payload or "")
+end
+
+-- Coalesce overlapping refreshes per computer so at most one sync runs in flight
+-- and each emitted snapshot carries a strictly increasing revision number.
+local function schedule_sync()
+	if not online or active_gen == 0 then
+		return
+	end
+	if sync_running then
+		sync_pending = true
+		return
+	end
+	sync_running = true
+	skynet.fork(function()
+		while true do
+			sync_pending = false
+			local gen = active_gen
+			if not online or gen == 0 then
+				break
+			end
+			sync_rev = sync_rev + 1
+			pcall(run_one_sync, gen, sync_rev)
+			if not sync_pending or not online then
+				break
+			end
+		end
+		sync_running = false
+	end)
 end
 
 local CMD = {}
@@ -134,9 +165,7 @@ function CMD.connect(gen, version)
 	if prev > 0 then
 		fail_generation(prev, "ConnectionLost", "computer reconnected on newer generation")
 	end
-	skynet.fork(function()
-		sync_agents(gen)
-	end)
+	schedule_sync()
 	return true
 end
 
@@ -189,10 +218,7 @@ end
 
 function CMD.trigger_sync()
 	if online and active_gen > 0 then
-		local gen = active_gen
-		skynet.fork(function()
-			sync_agents(gen)
-		end)
+		schedule_sync()
 		return true
 	end
 	return false
