@@ -1,0 +1,41 @@
+<div class="card tbl">
+  {{ if .Computers }}
+  <div class="tr h bcs-tr-comp">
+    <div>{{ t .Lang "computers.col.name" }}</div>
+    <div>{{ t .Lang "computers.col.status" }}</div>
+    <div class="hide-narrow">{{ t .Lang "computers.col.agents" }}</div>
+    <div class="hide-narrow">{{ t .Lang "computers.col.version" }}</div>
+    <div class="hide-narrow">{{ t .Lang "computers.col.seen" }}</div>
+    <div></div>
+  </div>
+  {{ range .Computers }}
+  <div class="tr row bcs-tr-comp{{ if ne .Status "online" }} away{{ end }}">
+    <a class="pc" href="/computers/{{ .ID }}" hx-get="/computers/{{ .ID }}" hx-target="#main-view" hx-push-url="true">
+      <div class="os">{{ icon "monitor" }}</div>
+      <div>
+        <b>{{ .Name }}</b>
+        <small class="mono">{{ .ID }}</small>
+      </div>
+    </a>
+    <div>
+      {{ if eq .Status "online" }}
+      <span class="online">{{ t $.Lang "status.online" }}</span>
+      {{ else }}
+      <span class="online off">{{ t $.Lang "status.offline" }}</span>
+      {{ end }}
+    </div>
+    <div class="cell num hide-narrow">{{ .AgentCount }}</div>
+    <div class="cell mono hide-narrow">{{ if .PluginVersion }}{{ .PluginVersion }}{{ else }}—{{ end }}</div>
+    <div class="cell mono hide-narrow">{{ formatTime $.Lang .LastSeenMs }}</div>
+    <div class="row-inline" style="justify-content:flex-end">
+      <a class="btn sm" href="/computers/{{ .ID }}" hx-get="/computers/{{ .ID }}" hx-target="#main-view" hx-push-url="true">{{ t $.Lang "common.open" }}</a>
+    </div>
+  </div>
+  {{ end }}
+  {{ else }}
+  <div class="empty-list">
+    <span class="i">{{ icon "monitor" }}</span>
+    <span>{{ t .Lang "computers.empty" }}</span>
+  </div>
+  {{ end }}
+</div>

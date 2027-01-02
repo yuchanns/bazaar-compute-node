@@ -1,0 +1,49 @@
+<div class="main-scroll">
+  <header class="top">
+    <h1>{{ t .Lang "agents.title" }}</h1>
+    <span class="count">{{ len .Agents }}</span>
+  </header>
+
+  <div class="content">
+    <form class="filters" method="get" action="/agents" hx-get="/agents/table" hx-target="#agents-table" hx-trigger="submit, change, input delay:250ms">
+      <div class="input search">
+        <span class="i">{{ icon "search" }}</span>
+        <input type="search" name="q" value="{{ .Query }}" placeholder="{{ t .Lang "agents.search" }}">
+      </div>
+      <div class="seg">
+        <label class="{{ if eq .StateFilter "" }}on{{ end }}">
+          <input type="radio" name="state" value=""{{ if eq .StateFilter "" }} checked{{ end }}>
+          <span>{{ t .Lang "agents.all_states" }}</span>
+        </label>
+        <label class="{{ if eq .StateFilter "working" }}on{{ end }}">
+          <input type="radio" name="state" value="working"{{ if eq .StateFilter "working" }} checked{{ end }}>
+          <span><span class="lantern work"></span>{{ t .Lang "state.working" }}</span>
+        </label>
+        <label class="{{ if eq .StateFilter "idle" }}on{{ end }}">
+          <input type="radio" name="state" value="idle"{{ if eq .StateFilter "idle" }} checked{{ end }}>
+          <span><span class="lantern on"></span>{{ t .Lang "state.idle" }}</span>
+        </label>
+        <label class="{{ if eq .StateFilter "failed" }}on{{ end }}">
+          <input type="radio" name="state" value="failed"{{ if eq .StateFilter "failed" }} checked{{ end }}>
+          <span><span class="lantern fail"></span>{{ t .Lang "state.failed" }}</span>
+        </label>
+      </div>
+      <div class="sel">
+        <span class="i">{{ icon "monitor" }}</span>
+        <select name="computer">
+          <option value="">{{ t .Lang "agents.all_computers" }}</option>
+          {{ range .Computers }}
+          <option value="{{ .ID }}"{{ if eq $.ComputerFilter .ID }} selected{{ end }}>{{ .Name }}</option>
+          {{ end }}
+        </select>
+      </div>
+    </form>
+
+    <div id="agents-table"
+         hx-get="/agents/table?q={{ urlQuery .Query }}&state={{ urlQuery .StateFilter }}&computer={{ urlQuery .ComputerFilter }}"
+         hx-trigger="bcs:agents-updated from:body throttle:400ms, bcs:computer-status from:body throttle:500ms"
+         hx-swap="innerHTML">
+      {{ template "agents_table.html" . }}
+    </div>
+  </div>
+</div>

@@ -1,0 +1,140 @@
+/* The login page: the market street beside the form on a wide screen, below
+   it on a narrow one. Every colour is the theme's; the street's come from its
+   scene tokens, mixed for shade and light, never graded. */
+
+html, body { height: 100%; }
+body { background: var(--bg); }
+.login { display: grid; grid-template-columns: 1fr 600px; min-height: 100vh; min-height: 100dvh; }
+
+.art { position: relative; overflow: hidden; background: var(--scene-sky); }
+.art svg.street-art { position: absolute; inset: 0; width: 100%; height: 100%; }
+.copy { position: absolute; z-index: 1; }
+/* the copy keeps clear of the street: lower windows raise it, narrower columns set the slogan smaller, still on its two lines */
+.art .copy { left: 72px; top: clamp(120px, 33vh, 300px); right: 72px; }
+.copy .eyebrow { font: 700 12px var(--font-ui); letter-spacing: .32em; color: var(--saffron); }
+.copy h1, .copy h2 { margin: 18px 0 0; font-family: var(--font-display); font-weight: 900; font-size: 52px; line-height: 1.22; color: var(--text); letter-spacing: .02em; }
+.art .copy h1 { font-size: clamp(34px, calc((100vw - 600px) * .062), 52px); }
+.copy h1 span, .copy h2 span { color: var(--saffron); }
+.copy p { margin: 20px 0 0; font: italic 400 19px/1.5 var(--font-display); color: var(--text-2); font-variation-settings: "opsz" 24, "SOFT" 80; max-width: 520px; }
+
+.panel { background: var(--surface); border-left: 1px solid var(--line); display: flex; flex-direction: column; padding: 40px 72px 28px; }
+.brand { display: flex; align-items: center; gap: 10px; }
+.brand .mark { width: 30px; height: 30px; }
+.brand .word { font-family: var(--font-display); font-weight: 650; font-size: 21px; letter-spacing: -.01em; font-variation-settings: "opsz" 72, "SOFT" 60; }
+.panel h2 { margin: 54px 0 6px; font-family: var(--font-display); font-size: 32px; font-weight: 650; letter-spacing: -.01em; }
+.panel .sub { color: var(--muted); font-size: 14px; }
+
+/* the form: labels above, quiet fields, one flat amber button */
+.signin { display: grid; gap: 18px; margin-top: 30px; }
+.fld { display: grid; gap: 8px; }
+.fld label { font-size: 13px; font-weight: 500; color: var(--text-2); }
+.fld input { height: 46px; padding: 0 14px; border-radius: 10px; border: 1px solid var(--line-soft); background: var(--sunken); color: var(--text); font: 15px var(--font-ui); outline: 0; }
+.fld input:focus { border-color: var(--saffron-line); box-shadow: 0 0 0 3px var(--saffron-soft); }
+.fld input[type="password"] { letter-spacing: .14em; }
+.err { display: flex; align-items: center; gap: 7px; margin: 0; color: var(--crimson); font-size: 13px; }
+.err .i svg { width: 14px; height: 14px; }
+.go { margin-top: 6px; height: 46px; border: 0; border-radius: 10px; font: 600 15px var(--font-ui); background: var(--saffron); color: var(--saffron-ink); box-shadow: inset 0 1px 0 rgba(255, 255, 255, .22), inset 0 -1px 0 rgba(0, 0, 0, .14); }
+
+.band { display: none; }
+.err.lone { margin-top: 30px; }
+
+/* with logins through other sites: one card, two faces, each turning to the
+   other from its top-right corner, a triangle laid over the card */
+[x-cloak] { display: none !important; }
+.method { position: relative; overflow: hidden; margin-top: 30px; min-height: 318px; padding: 34px 32px 30px; border-radius: 14px; background: var(--surface-2); border: 1px solid var(--line); }
+.method:not(.password) .for-password, .method.password .for-third { display: none !important; }
+.method .signin { margin-top: 0; }
+.corner { position: absolute; top: 0; right: 0; width: 62px; height: 62px; padding: 0; border: 0; background: none; color: var(--muted); clip-path: polygon(0 0, 100% 0, 100% 100%); cursor: pointer; }
+.corner .under { position: absolute; inset: 0; width: 100%; height: 100%; }
+.corner .layer { fill: color-mix(in srgb, var(--sunken) 80%, var(--line-strong)); }
+.corner .shade { fill: color-mix(in srgb, var(--saffron-ink) 30%, transparent); }
+.corner > span { position: absolute; top: 9px; right: 9px; display: flex; }
+.corner > span svg { width: 20px; height: 20px; stroke-width: 1.75; }
+.corner:focus-visible { outline: none; }
+.corner:focus-visible .layer { stroke: var(--saffron); stroke-width: 2; }
+.tip { position: absolute; top: 15px; right: 72px; font-size: 12px; color: var(--muted); padding: 3px 10px; border-radius: 6px; border: 1px solid var(--line-strong); background: var(--surface); }
+.tip::after { content: ""; position: absolute; top: 50%; right: -4px; width: 6px; height: 6px; background: var(--surface); border-top: 1px solid var(--line-strong); border-right: 1px solid var(--line-strong); transform: translateY(-50%) rotate(45deg); }
+.third { display: flex; flex-direction: column; align-items: center; text-align: center; }
+.third .face { display: flex; flex-direction: column; align-items: center; }
+.third b { margin-top: 18px; font-size: 16px; font-weight: 650; }
+.third p { margin: 4px 0 0; color: var(--muted); font-size: 12.5px; }
+.third .err { margin-top: 18px; }
+.logo { display: block; padding: 0; border: 0; background: none; cursor: pointer; border-radius: 18px; }
+.logo .tile { display: block; width: 68px; height: 68px; }
+.logo .tile svg { display: block; width: 100%; height: 100%; }
+.logo:not(.big) { border-radius: 11px; }
+.logo .tile.sm { width: 40px; height: 40px; }
+.logo:focus-visible { outline: 2px solid var(--saffron); outline-offset: 3px; }
+.or { align-self: stretch; display: flex; align-items: center; gap: 12px; margin: 26px 0 18px; color: var(--faint); font-size: 12px; }
+.or::before, .or::after { content: ""; flex: 1; height: 1px; background: var(--line); }
+.logos { display: flex; justify-content: center; gap: 22px; }
+/* one way in: the card as tall as what it shows, the line closing it */
+.method.single:not(.password) { min-height: 0; }
+.method.single .or { margin-bottom: 0; }
+
+/* narrow screens: the form first, the street under a downward arc */
+@media (max-width: 959px) {
+  .login { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
+  .art { display: none; }
+  .panel { border-left: 0; padding: 26px 22px 10px; }
+  .panel h2 { margin: 18px 0 4px; font-size: 26px; }
+  .panel .sub { font-size: 13.5px; }
+  .signin { gap: 14px; margin-top: 20px; }
+  .method { margin-top: 20px; min-height: 0; padding: 26px 20px 22px; }
+  .tip { display: none; }
+  .corner { width: 58px; height: 58px; }
+  .logo .tile { width: 64px; height: 64px; }
+  .err.lone { margin-top: 20px; }
+  .fld input { font-size: 16px; }
+  .band { display: block; position: relative; min-height: 270px; overflow: hidden; background: var(--scene-sky); }
+  .band svg.street-top { position: absolute; left: 0; top: 0; width: 100%; height: auto; }
+  .band svg.street-bottom { position: absolute; left: 0; bottom: 0; width: 100%; height: auto; }
+  .band .copy { left: 22px; right: 22px; bottom: 178px; }
+  .band .eyebrow { font-size: 11px; letter-spacing: .3em; }
+  .band h2 { margin-top: 10px; font-size: 20px; line-height: 1.3; }
+}
+
+/* the street */
+.s-sky { fill: var(--scene-sky); }
+.s-edge { fill: var(--surface); }
+.s-star { fill: var(--scene-star); }
+.s-moon { fill: var(--scene-moon); }
+.s-bite { fill: var(--scene-bite); }
+.s-far { fill: var(--scene-far); }
+.s-far2 { fill: var(--scene-far-roof); }
+.s-window { fill: var(--scene-window); }
+.s-cord { stroke: var(--scene-cord); stroke-width: 1.4; fill: none; }
+.s-cap { fill: var(--scene-cap); }
+.s-rib { stroke: rgba(0, 0, 0, .2); stroke-width: 1; fill: none; }
+.s-wood { fill: var(--scene-wood); }
+.s-wood-light { fill: var(--scene-wood-light); }
+.s-wood-shade { fill: var(--scene-wood-shade); }
+.s-inside { fill: var(--scene-inside); }
+.s-inside-shade { fill: var(--scene-inside-shade); }
+.s-alt { fill: var(--scene-alt); }
+.s-alt-shade { fill: color-mix(in srgb, var(--scene-alt) 78%, #000); }
+.s-bulb { fill: var(--scene-bulb); }
+.s-ground { fill: var(--scene-ground); }
+.s-ground-light { fill: var(--scene-ground-light); }
+.s-ground-shade { fill: var(--scene-ground-shade); }
+.s-pot { fill: var(--scene-pot); }
+.s-pot-shade { fill: color-mix(in srgb, var(--scene-pot) 70%, #000); }
+.s-steam { stroke: var(--scene-steam); stroke-width: 4; stroke-linecap: round; }
+.f-paper, .f-cap, .f-cord, .f-rib { opacity: var(--scene-far-fade); }
+.s-saffron { fill: var(--saffron); } .s-jade { fill: var(--jade); } .s-crimson { fill: var(--crimson); }
+.s-indigo { fill: var(--indigo); } .s-plum { fill: var(--plum); }
+.s-saffron-shade { fill: color-mix(in srgb, var(--saffron) 70%, #000); }
+.s-jade-shade { fill: color-mix(in srgb, var(--jade) 70%, #000); }
+.s-crimson-shade { fill: color-mix(in srgb, var(--crimson) 70%, #000); }
+.s-indigo-shade { fill: color-mix(in srgb, var(--indigo) 70%, #000); }
+.s-plum-shade { fill: color-mix(in srgb, var(--plum) 70%, #000); }
+.s-saffron-glow { fill: color-mix(in srgb, var(--saffron) 45%, var(--scene-glow)); }
+.s-jade-glow { fill: color-mix(in srgb, var(--jade) 45%, var(--scene-glow)); }
+.s-crimson-glow { fill: color-mix(in srgb, var(--crimson) 45%, var(--scene-glow)); }
+.s-indigo-glow { fill: color-mix(in srgb, var(--indigo) 45%, var(--scene-glow)); }
+.s-plum-glow { fill: color-mix(in srgb, var(--plum) 45%, var(--scene-glow)); }
+.s-saffron-dim { fill: color-mix(in srgb, var(--saffron) 60%, var(--scene-inside)); }
+.s-jade-dim { fill: color-mix(in srgb, var(--jade) 60%, var(--scene-inside)); }
+.s-crimson-dim { fill: color-mix(in srgb, var(--crimson) 60%, var(--scene-inside)); }
+.s-indigo-dim { fill: color-mix(in srgb, var(--indigo) 60%, var(--scene-inside)); }
+.s-plum-dim { fill: color-mix(in srgb, var(--plum) 60%, var(--scene-inside)); }

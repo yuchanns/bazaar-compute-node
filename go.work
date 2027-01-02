@@ -4,5 +4,6 @@ use (
 	.
 	./cmd/bcn
 	./cmd/bcn-migrate
+	./cmd/bcs
 	./contrib/protobuf
 )

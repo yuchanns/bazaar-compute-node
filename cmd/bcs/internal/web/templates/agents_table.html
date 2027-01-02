@@ -1,0 +1,55 @@
+<div class="card tbl">
+  {{ if .Agents }}
+  <div class="tr h bcs-tr-agent">
+    <div>{{ t .Lang "agents.col.agent" }}</div>
+    <div>{{ t .Lang "agents.col.state" }}</div>
+    <div class="hide-narrow">{{ t .Lang "agents.col.channels" }}</div>
+    <div class="hide-narrow">{{ t .Lang "agents.col.harnesses" }}</div>
+    <div class="hide-narrow">{{ t .Lang "agents.col.computer" }}</div>
+    <div class="hide-narrow">{{ t .Lang "agents.col.workspace" }}</div>
+    <div></div>
+  </div>
+  {{ range .Agents }}
+  <div class="tr row bcs-tr-agent{{ if ne .ComputerState "online" }} away{{ end }}">
+    <a class="ag" href="/agents/{{ .ComputerID }}/{{ .AgentID }}" hx-get="/agents/{{ .ComputerID }}/{{ .AgentID }}" hx-target="#main-view" hx-push-url="true">
+      <div class="av sm h2">
+        {{ avatarInitial .Name }}
+        <span class="pip {{ lanternClass .State }}"></span>
+      </div>
+      <div>
+        <b>{{ .Name }}</b>
+        <span class="mono">{{ .AgentID }}</span>
+      </div>
+    </a>
+    <div>
+      <span class="status {{ lanternClass .State }}">
+        <span class="lantern {{ lanternClass .State }}"></span>
+        <span>{{ stateLabel $.Lang .State }}</span>
+      </span>
+    </div>
+    <div class="chips hide-narrow">
+      {{ range .Channels }}
+      <span class="chip"><span class="g {{ . }}">{{ logo . }}</span>{{ . }}</span>
+      {{ else }}<span class="faint">—</span>{{ end }}
+    </div>
+    <div class="chips hide-narrow">
+      {{ range .Harnesses }}
+      <span class="chip"><span class="g {{ . }}">{{ logo . }}</span>{{ . }}</span>
+      {{ else }}<span class="faint">—</span>{{ end }}
+    </div>
+    <div class="pcname hide-narrow">
+      <span class="online{{ if ne .ComputerState "online" }} off{{ end }}">{{ .ComputerName }}</span>
+    </div>
+    <div class="mono muted hide-narrow" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ if .Workspace }}{{ .Workspace }}{{ else }}—{{ end }}</div>
+    <div style="text-align:right">
+      <a class="btn sm" href="/agents/{{ .ComputerID }}/{{ .AgentID }}" hx-get="/agents/{{ .ComputerID }}/{{ .AgentID }}" hx-target="#main-view" hx-push-url="true">{{ t $.Lang "common.open" }}</a>
+    </div>
+  </div>
+  {{ end }}
+  {{ else }}
+  <div class="empty-list">
+    <span class="i">{{ icon "bot" }}</span>
+    <span>{{ t .Lang "agents.empty" }}</span>
+  </div>
+  {{ end }}
+</div>

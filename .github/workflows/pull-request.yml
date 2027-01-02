@@ -21,7 +21,7 @@ jobs:
       - uses: ./.github/actions/setup
       - uses: ./.github/actions/test
         with:
-          modules: . contrib/protobuf cmd/bcn cmd/bcn-migrate
+          modules: . contrib/protobuf cmd/bcn cmd/bcn-migrate cmd/bcs
 
   postgres:
     runs-on: ubuntu-latest
@@ -43,7 +43,7 @@ jobs:
       - uses: ./.github/actions/setup
       - uses: ./.github/actions/test
         with:
-          modules: .
+          modules: . cmd/bcs
 
   mysql:
     runs-on: ubuntu-latest
@@ -65,4 +65,4 @@ jobs:
       - uses: ./.github/actions/setup
       - uses: ./.github/actions/test
         with:
-          modules: .
+          modules: . cmd/bcs

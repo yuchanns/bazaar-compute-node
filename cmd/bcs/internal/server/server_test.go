@@ -1,0 +1,381 @@
+package server
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"io"
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"net/url"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/yuchanns/bazaar-compute-node/cmd/bcs/internal/starlink"
+)
+
+func newClient(t *testing.T, baseURL string) *http.Client {
+	t.Helper()
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatalf("cookiejar: %v", err)
+	}
+	return &http.Client{
+		Jar: jar,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+func postForm(t *testing.T, client *http.Client, baseURL, reqPath string, vals url.Values) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, baseURL+reqPath, strings.NewReader(vals.Encode()))
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", baseURL)
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("POST %s: %v", reqPath, err)
+	}
+	return resp
+}
+
+func TestEndToEndServerUIAuthRBACShareSSEAndWorkspaceDownload(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+
+	srv, adminPass, err := Open(ctx, Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("server.Open: %v", err)
+	}
+	if adminPass == "" {
+		t.Fatal("expected initial generated admin password")
+	}
+	t.Cleanup(func() { _ = srv.Close(context.Background()) })
+
+	ts := httptest.NewServer(srv.Web)
+	t.Cleanup(ts.Close)
+
+	// 1. Verify /healthz and /theme.css tokens (day & night).
+	resp, err := http.Get(ts.URL + "/healthz")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /healthz: resp=%v err=%v", resp, err)
+	}
+	resp.Body.Close()
+
+	resp, err = http.Get(ts.URL + "/theme.css")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /theme.css: resp=%v err=%v", resp, err)
+	}
+	cssRaw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(cssRaw), `:root[data-theme="day"]`) ||
+		!strings.Contains(string(cssRaw), `:root[data-theme="night"]`) ||
+		!strings.Contains(string(cssRaw), `--saffron: #e39a1c;`) {
+		t.Fatalf("theme.css missing expected 0.3 tokens:\n%s", string(cssRaw[:min(400, len(cssRaw))]))
+	}
+
+	// 2. Unauthenticated GET /computers redirects to /login; bare POST /login fails CSRF.
+	adminClient := newClient(t, ts.URL)
+	resp, err = adminClient.Get(ts.URL + "/computers")
+	if err != nil || resp.StatusCode != http.StatusSeeOther || !strings.HasPrefix(resp.Header.Get("Location"), "/login") {
+		t.Fatalf("expected redirect to /login, got %d loc=%q", resp.StatusCode, resp.Header.Get("Location"))
+	}
+	resp.Body.Close()
+
+	bareReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/login", strings.NewReader("username=admin&password="+adminPass))
+	bareReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	bareResp, err := adminClient.Do(bareReq)
+	if err != nil || bareResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("bare POST without CSRF headers should return 403, got %d err=%v", bareResp.StatusCode, err)
+	}
+	bareResp.Body.Close()
+
+	// 3. Sign in as admin.
+	resp = postForm(t, adminClient, ts.URL, "/login", url.Values{
+		"username": {"admin"},
+		"password": {adminPass},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/computers" {
+		t.Fatalf("login failed: status=%d loc=%q", resp.StatusCode, resp.Header.Get("Location"))
+	}
+
+	// 4. Verify single-document /computers page (ZERO iframes, allowEval=false).
+	resp, err = adminClient.Get(ts.URL + "/computers")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /computers: %v", err)
+	}
+	compPage, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	pageStr := string(compPage)
+	if strings.Contains(strings.ToLower(pageStr), "<iframe") {
+		t.Fatal("core BCS 0.5 page must contain ZERO iframes")
+	}
+	if !strings.Contains(pageStr, `"allowEval":false`) || !strings.Contains(pageStr, `"allowScriptTags":false`) {
+		t.Fatal("missing HTMX allowEval/allowScriptTags hardening meta tag")
+	}
+
+	// 5. Enrol a computer through the UI and extract the one-time token.
+	resp = postForm(t, adminClient, ts.URL, "/computers", url.Values{"name": {"studio-mac"}})
+	enrolBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /computers failed: %d %s", resp.StatusCode, string(enrolBody))
+	}
+	tokenRe := regexp.MustCompile(`([0-9a-f-]{36}:[A-Za-z0-9_-]{32,})`)
+	match := tokenRe.FindStringSubmatch(string(enrolBody))
+	if len(match) < 2 {
+		t.Fatalf("could not find one-time token in enrol response:\n%s", string(enrolBody))
+	}
+	token := match[1]
+	compID := strings.SplitN(token, ":", 2)[0]
+
+	// 6. Open SSE /events stream as admin BEFORE peer connects.
+	sseCtx, sseCancel := context.WithCancel(ctx)
+	defer sseCancel()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/events", nil)
+	sseResp, err := adminClient.Do(sseReq)
+	if err != nil || sseResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /events: status=%v err=%v", sseResp, err)
+	}
+	defer sseResp.Body.Close()
+
+	sseEvents := make(chan string, 16)
+	go func() {
+		sc := bufio.NewScanner(sseResp.Body)
+		for sc.Scan() {
+			line := sc.Text()
+			if strings.HasPrefix(line, "event: ") {
+				sseEvents <- strings.TrimPrefix(line, "event: ")
+			}
+		}
+	}()
+
+	// 7. Connect a Starlink v2 peer implementing agent sync + workspace list/read.
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/starlink/v2/ws"
+	wsConn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader:   http.Header{"Authorization": {"Bearer " + token}},
+		Subprotocols: []string{starlink.Subprotocol},
+	})
+	if err != nil {
+		t.Fatalf("dial starlink v2: %v", err)
+	}
+	defer wsConn.CloseNow()
+	wsConn.SetReadLimit(starlink.MaxMessageBytes)
+
+	_ = wsConn.Write(ctx, websocket.MessageBinary, starlink.EncodeFrame(&starlink.Frame{
+		Version:  starlink.ProtocolVersion,
+		Kind:     starlink.KindHello,
+		Gen:      1,
+		MetaJSON: `{"protocol":"starlink.v2","plugin":"starlink","version":"0.5.0-alpha.1"}`,
+	}))
+	_, rawAck, err := wsConn.Read(ctx)
+	if err != nil {
+		t.Fatalf("read HELLO_ACK: %v", err)
+	}
+	if ack, _ := starlink.DecodeFrame(rawAck); ack == nil || ack.Kind != starlink.KindHelloAck {
+		t.Fatalf("expected HELLO_ACK, got %+v", ack)
+	}
+
+	rawPNG := append([]byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A}, bytes.Repeat([]byte{0x42, 0x00, 0xFF}, 4096)...)
+	peerClosed := make(chan error, 1)
+	go func() {
+		for {
+			_, raw, err := wsConn.Read(context.Background())
+			if err != nil {
+				peerClosed <- err
+				return
+			}
+			f, err := starlink.DecodeFrame(raw)
+			if err != nil || f.Kind != starlink.KindRPCRequest {
+				continue
+			}
+			var out *starlink.Frame
+			switch f.Service + "." + f.Method {
+			case "agent-configuration.list":
+				out = &starlink.Frame{
+					Kind: starlink.KindRPCResponse, ID: f.ID, Gen: 1, EOF: true,
+					Payload: []byte(`{"kind":"result","value":[{"id":"kana","name":"Arima Kana","workspace":"/srv/ws/kana","channel":[{"kind":"lark"}],"harness":[{"kind":"codex"}]}]}`),
+				}
+			case "agent-activity.agents":
+				out = &starlink.Frame{
+					Kind: starlink.KindRPCResponse, ID: f.ID, Gen: 1, EOF: true,
+					Payload: []byte(`{"kind":"result","value":{"kana":{"state":"working"}}}`),
+				}
+			case "starlink-file.list":
+				out = &starlink.Frame{
+					Kind: starlink.KindRPCResponse, ID: f.ID, Gen: 1, EOF: true,
+					Payload: []byte(`{"kind":"result","value":[{"name":"avatar.png","dir":false,"size":12296,"mod_time":1700000000}]}`),
+				}
+			case "starlink-file.read":
+				out = &starlink.Frame{
+					Kind: starlink.KindStreamChunk, ID: f.ID, Gen: 1, ChunkIndex: 0, EOF: true,
+					ContentType: "image/png", TotalBytes: uint64(len(rawPNG)), Payload: rawPNG,
+				}
+			}
+			if out != nil {
+				_ = wsConn.Write(context.Background(), websocket.MessageBinary, starlink.EncodeFrame(out))
+			}
+		}
+	}()
+
+	// Wait for SSE events (computer.status + agents.updated).
+	gotStatus, gotAgents := false, false
+	deadline := time.After(4 * time.Second)
+	for !(gotStatus && gotAgents) {
+		select {
+		case ev := <-sseEvents:
+			if ev == "computer.status" {
+				gotStatus = true
+			}
+			if ev == "agents.updated" {
+				gotAgents = true
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for SSE events: status=%v agents=%v", gotStatus, gotAgents)
+		}
+	}
+
+	// 8. Verify /agents page lists Arima Kana from local SQLite index.
+	resp, err = adminClient.Get(ts.URL + "/agents")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /agents: %v", err)
+	}
+	agBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(agBody), "Arima Kana") || !strings.Contains(string(agBody), "lantern work") {
+		t.Fatalf("agents page missing synced agent/lantern:\n%s", string(agBody))
+	}
+
+	// 9. Verify workspace directory browser + raw binary STREAM_CHUNK download + traversal rejection!
+	resp, err = adminClient.Get(ts.URL + "/computers/" + compID + "/files?path=/srv/ws/kana")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET files: %v", err)
+	}
+	filesHTML, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(filesHTML), "avatar.png") {
+		t.Fatalf("files listing missing avatar.png:\n%s", string(filesHTML))
+	}
+
+	resp, err = adminClient.Get(ts.URL + "/computers/" + compID + "/files/download?path=/srv/ws/kana/avatar.png")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET download: status=%v err=%v", resp, err)
+	}
+	dlBytes, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.Header.Get("Content-Type") != "image/png" || !bytes.Equal(dlBytes, rawPNG) {
+		t.Fatalf("download mismatch: ct=%q len=%d", resp.Header.Get("Content-Type"), len(dlBytes))
+	}
+
+	resp, err = adminClient.Get(ts.URL + "/computers/" + compID + "/files/download?path=/srv/ws/kana/../../etc/passwd")
+	if err != nil || resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("path traversal should be rejected with 400, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// 10. Create a non-admin account, verify RBAC isolation, then share computer as viewer.
+	resp = postForm(t, adminClient, ts.URL, "/settings/accounts", url.Values{
+		"name":         {"viewer1"},
+		"display_name": {"Viewer One"},
+		"password":     {"viewer-pass-123"},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("create viewer account failed: %d", resp.StatusCode)
+	}
+	viewerAcc, err := srv.Store.GetAccountByName(ctx, "viewer1")
+	if err != nil {
+		t.Fatalf("GetAccountByName viewer1: %v", err)
+	}
+
+	viewerClient := newClient(t, ts.URL)
+	resp = postForm(t, viewerClient, ts.URL, "/login", url.Values{
+		"username": {"viewer1"},
+		"password": {"viewer-pass-123"},
+	})
+	resp.Body.Close()
+
+	// Before sharing: viewer gets 403 on computer detail, computer enrol, and /settings/accounts.
+	resp, _ = viewerClient.Get(ts.URL + "/computers/" + compID)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("unshared viewer should get 403, got %d", resp.StatusCode)
+	}
+	resp = postForm(t, viewerClient, ts.URL, "/computers", url.Values{"name": {"rogue-node"}})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("unprivileged viewer enrol should get 403, got %d", resp.StatusCode)
+	}
+	resp, _ = viewerClient.Get(ts.URL + "/settings/accounts")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("non-admin should get 403 on /settings/accounts, got %d", resp.StatusCode)
+	}
+
+	// Admin shares computer as viewer.
+	resp = postForm(t, adminClient, ts.URL, "/computers/"+compID+"/share", url.Values{
+		"account_id": {viewerAcc.ID},
+		"role":       {"viewer"},
+	})
+	resp.Body.Close()
+
+	// After sharing as viewer: viewer can view detail (200), but CANNOT rename/rotate/delete (403).
+	resp, _ = viewerClient.Get(ts.URL + "/computers/" + compID)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("shared viewer should get 200, got %d", resp.StatusCode)
+	}
+	resp = postForm(t, viewerClient, ts.URL, "/computers/"+compID+"/rename", url.Values{"name": {"hacked"}})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("viewer rename should get 403, got %d", resp.StatusCode)
+	}
+
+	// Upgrade share to operator: can rename (303), but still CANNOT rotate-token or delete (403).
+	resp = postForm(t, adminClient, ts.URL, "/computers/"+compID+"/share", url.Values{
+		"account_id": {viewerAcc.ID},
+		"role":       {"operator"},
+	})
+	resp.Body.Close()
+	resp = postForm(t, viewerClient, ts.URL, "/computers/"+compID+"/rename", url.Values{"name": {"studio-mac-v2"}})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("operator rename should get 303, got %d", resp.StatusCode)
+	}
+	resp = postForm(t, viewerClient, ts.URL, "/computers/"+compID+"/rotate-token", url.Values{})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("operator rotate-token should get 403, got %d", resp.StatusCode)
+	}
+	resp = postForm(t, viewerClient, ts.URL, "/computers/"+compID+"/delete", url.Values{})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("operator delete should get 403, got %d", resp.StatusCode)
+	}
+
+	// 11. Admin rotates token -> kicks active WS with 4001.
+	resp = postForm(t, adminClient, ts.URL, "/computers/"+compID+"/rotate-token", url.Values{})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("rotate token failed: %d", resp.StatusCode)
+	}
+	select {
+	case err := <-peerClosed:
+		if websocket.CloseStatus(err) != 4001 {
+			t.Fatalf("expected WS 4001 close on rotate, got %d (%v)", websocket.CloseStatus(err), err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("peer was not closed after token rotation")
+	}
+}

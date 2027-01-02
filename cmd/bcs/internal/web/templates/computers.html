@@ -1,0 +1,52 @@
+<div class="main-scroll" x-data="{ enrolOpen: false }">
+  <header class="top">
+    <h1>{{ t .Lang "computers.title" }}</h1>
+    <span class="count">{{ len .Computers }}</span>
+    <div class="actions">
+      {{ if .CanEnrol }}
+      <button type="button" class="btn primary" @click="enrolOpen = !enrolOpen">
+        <span class="i">{{ icon "plus" }}</span>
+        <span>{{ t .Lang "computers.enrol" }}</span>
+      </button>
+      {{ end }}
+    </div>
+  </header>
+
+  {{ if .Flash }}
+  <div class="flash {{ .FlashKind }}">{{ .Flash }}</div>
+  {{ end }}
+
+  <div class="content">
+    {{ if .NewToken }}
+    <section class="token-box" x-data="{ copied: false }">
+      <h3>{{ t .Lang "computers.token_title" }} — {{ .NewComputerName }}</h3>
+      <div class="warn"><span class="i">{{ icon "triangle-alert" }}</span><span>{{ t .Lang "computers.token_warn" }}</span></div>
+      <div class="code mono">{{ .NewToken }}</div>
+      <div class="muted" style="font-size:13px">{{ t .Lang "computers.install_cmd" }}</div>
+      <div class="code mono">{{ .InstallCommand }}</div>
+    </section>
+    {{ end }}
+
+    <section class="card" style="margin-bottom:18px" x-show="enrolOpen" x-collapse x-cloak>
+      <div class="card-hd">
+        <h3>{{ t .Lang "computers.enrol" }}</h3>
+        <span class="sub">{{ t .Lang "computers.enrol_hint" }}</span>
+      </div>
+      <div class="card-body">
+        <form method="post" action="/computers" class="row-inline">
+          <div class="input" style="flex:1;min-width:220px">
+            <input type="text" name="name" placeholder="{{ t .Lang "computers.name_ph" }}" required maxlength="100" style="width:100%;border:0;background:none;color:inherit;font:inherit">
+          </div>
+          <button type="submit" class="btn primary">{{ t .Lang "computers.enrol" }}</button>
+        </form>
+      </div>
+    </section>
+
+    <div id="computers-table"
+         hx-get="/computers/table"
+         hx-trigger="bcs:computer-status from:body throttle:350ms, bcs:agents-updated from:body throttle:500ms"
+         hx-swap="innerHTML">
+      {{ template "computers_table.html" . }}
+    </div>
+  </div>
+</div>

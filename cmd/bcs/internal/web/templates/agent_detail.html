@@ -1,0 +1,67 @@
+<div class="main-scroll">
+  <header class="top">
+    <a class="btn ghost sm" href="/agents" hx-get="/agents" hx-target="#main-view" hx-push-url="true">
+      <span class="i">{{ icon "arrow-left" }}</span>
+      <span>{{ t .Lang "agents.title" }}</span>
+    </a>
+    <h1>{{ .Agent.Name }}</h1>
+    <div class="actions">
+      {{ if .Agent.Workspace }}
+      <a class="btn primary sm" href="/computers/{{ .Agent.ComputerID }}/files?path={{ urlQuery .Agent.Workspace }}" hx-get="/computers/{{ .Agent.ComputerID }}/files?path={{ urlQuery .Agent.Workspace }}" hx-target="#main-view" hx-push-url="true">
+        <span class="i">{{ icon "folder" }}</span>
+        <span>{{ t .Lang "agents.detail.browse" }}</span>
+      </a>
+      {{ end }}
+    </div>
+  </header>
+
+  <div class="content detail stack-md">
+    <div class="profile">
+      <div class="av lg h2">{{ avatarInitial .Agent.Name }}</div>
+      <div>
+        <h2>
+          <span>{{ .Agent.Name }}</span>
+          <span class="status {{ lanternClass .Agent.State }}">
+            <span class="lantern {{ lanternClass .Agent.State }}"></span>
+            <span>{{ stateLabel .Lang .Agent.State }}</span>
+          </span>
+        </h2>
+        <div class="facts">
+          <a class="fact" href="/computers/{{ .Agent.ComputerID }}" hx-get="/computers/{{ .Agent.ComputerID }}" hx-target="#main-view" hx-push-url="true">
+            <span class="i">{{ icon "monitor" }}</span>
+            <b>{{ .Agent.ComputerName }}</b>
+          </a>
+          <span class="fact mono">{{ .Agent.AgentID }}</span>
+          {{ if .Agent.Workspace }}
+          <span class="fact mono">{{ .Agent.Workspace }}</span>
+          {{ end }}
+        </div>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <section class="card">
+        <div class="card-hd"><h3>{{ t .Lang "agents.col.channels" }} &amp; {{ t .Lang "agents.col.harnesses" }}</h3></div>
+        <div class="card-body stack-sm">
+          <div class="chips">
+            {{ range .Agent.Channels }}
+            <span class="chip"><span class="g {{ . }}">{{ logo . }}</span>{{ . }}</span>
+            {{ else }}<span class="muted">—</span>{{ end }}
+          </div>
+          <div class="chips">
+            {{ range .Agent.Harnesses }}
+            <span class="chip"><span class="g {{ . }}">{{ logo . }}</span>{{ . }}</span>
+            {{ else }}<span class="muted">—</span>{{ end }}
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-hd"><h3>{{ t .Lang "agents.detail.meta" }}</h3></div>
+        <div class="card-body">
+          <div class="code mono">{{ .PrettyMeta }}</div>
+        </div>
+      </section>
+    </div>
+  </div>
+</div>

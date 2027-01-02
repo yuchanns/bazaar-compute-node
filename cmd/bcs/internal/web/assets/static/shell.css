@@ -1,0 +1,100 @@
+/* The shell around every module: the sidebar, its panels and badges, and the frame. */
+
+html, body { height: 100%; }
+body { background: var(--bg); overflow: hidden; }
+a { color: inherit; text-decoration: none; }
+/* shell */
+.app { display: grid; grid-template-columns: var(--side) 1fr; height: 100vh; height: 100dvh; }
+.side {
+  background: var(--side-bg); border-right: 1px solid var(--line-soft);
+  display: flex; flex-direction: column; padding: 18px 14px 14px; gap: 6px; position: relative; overflow: hidden;
+}
+.brand { display: flex; align-items: center; gap: 10px; padding: 2px 8px 14px; position: relative; z-index: 1; }
+.brand .mark { width: 30px; height: 30px; }
+.brand .word { font-family: var(--font-display); font-weight: 650; font-size: 21px; line-height: 32px; letter-spacing: -.01em; font-variation-settings: "opsz" 72, "SOFT" 60; }
+.brand .word em { font-style: italic; color: var(--saffron); font-weight: 600; }
+.jump {
+  display: flex; align-items: center; gap: 8px; margin: 0 2px 12px; padding: 8px 10px; border-radius: var(--r-sm);
+  background: var(--surface); border: 1px solid var(--line); color: var(--muted); font-size: 13px; position: relative; z-index: 1;
+}
+.jump kbd { margin-left: auto; font: 500 11px var(--font-mono); color: var(--faint); border: 1px solid var(--line); border-radius: 5px; padding: 1px 5px; }
+.nav-group { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--faint); padding: 12px 10px 4px; font-weight: 600; }
+.nav { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: var(--r-sm); color: var(--text-2); font-weight: 500; position: relative; }
+.nav .count { margin-left: auto; font-size: 12px; line-height: 19px; color: var(--faint); }
+.nav .badge { margin-left: auto; min-width: 20px; height: 20px; padding: 0 6px; border-radius: 999px; background: var(--saffron); color: var(--saffron-ink); font-size: 11.5px; line-height: 14px; font-weight: 700; display: grid; place-items: center; }
+.nav .soon { margin-left: auto; font-size: 11px; line-height: 16px; color: var(--muted); border: 1px dashed var(--line-strong); padding: 0 6px; border-radius: 999px; }
+.nav.on { background: var(--surface-2); color: var(--text); box-shadow: inset 0 0 0 1px var(--line); }
+.nav.on::before { content: ""; position: absolute; left: -14px; top: 9px; bottom: 9px; width: 3px; border-radius: 0 3px 3px 0; background: var(--saffron); }
+.side .grow { flex: 1; }
+.me { display: flex; align-items: center; gap: 10px; padding: 10px; border-radius: var(--r-md); background: var(--surface); border: 1px solid var(--line-soft); }
+.me .who { line-height: 1.25; }
+.me .who b { display: block; font-weight: 600; font-size: 13.5px; }
+.me .who span { font-size: 12px; color: var(--muted); }
+.me .theme { margin-left: auto; display: flex; gap: 2px; padding: 2px; border-radius: 8px; background: var(--sunken); border: 1px solid var(--line-soft); }
+.me .theme button { width: 26px; height: 24px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 6px; background: none; color: var(--muted); cursor: pointer; }
+.me .theme button .i svg { width: 14px; height: 14px; }
+/* lit: the mode the account chose, or the system's while it follows the system */
+.me .theme[data-mode="dark"] button[value="dark"], .me .theme[data-mode="light"] button[value="light"] { background: var(--raised); color: var(--saffron); box-shadow: var(--shadow); }
+@media (prefers-color-scheme: dark) { .me .theme[data-mode=""] button[value="dark"] { background: var(--raised); color: var(--saffron); box-shadow: var(--shadow); } }
+@media (prefers-color-scheme: light) { .me .theme[data-mode=""] button[value="light"] { background: var(--raised); color: var(--saffron); box-shadow: var(--shadow); } }
+
+.main { display: flex; flex-direction: column; min-width: 0; height: 100vh; height: 100dvh; }
+/* a load asked for and on its way: a line along the top of the page shown,
+   on a narrow screen along the top of the bar the finger is on; eased on to
+   nine tenths, run out and faded once what was asked for is there */
+.loading { position: fixed; z-index: 5; top: 0; left: var(--side); right: 0; height: 3px; pointer-events: none; opacity: 0; transition: opacity .3s; }
+.loading i { display: block; width: 0; height: 100%; border-radius: 0 2px 2px 0; background: var(--saffron); }
+.loading.on { opacity: 1; transition: none; }
+.loading.on i { width: 90%; transition: width 10s cubic-bezier(.08, .8, .2, 1); }
+.loading.done i { width: 100%; transition: width .2s ease-out; }
+.frame { flex: 1; min-height: 0; width: 100%; border: 0; display: block; }
+
+/* what does not fit the bottom bar sits in the sidebar as usual; settings at the foot */
+.overflow { display: contents; }
+.side .grow { order: 1; }
+.side .nav.foot { order: 2; }
+.side .me { order: 3; }
+.side .more, .more-toggle { display: none; }
+
+/* narrow screens: the sidebar becomes a bar along the bottom, the account and
+   logging out move to the settings directory */
+@media (max-width: 959px) {
+  .app { display: flex; flex-direction: column-reverse; }
+  .main { height: auto; flex: 1; min-height: 0; }
+  .side { flex-direction: row; gap: 4px; padding: 6px 8px calc(6px + env(safe-area-inset-bottom)); border-right: 0; border-top: 1px solid var(--line-soft); overflow: visible; }
+  .loading { position: absolute; top: -3px; left: 0; }
+  .side .brand, .side .grow, .side .me { display: none; }
+  .side .nav { flex: 1; flex-direction: column; gap: 3px; padding: 7px 0 6px; border-radius: 10px; font-size: 11px; font-weight: 600; color: var(--muted); }
+  .side .nav .i svg { width: 20px; height: 20px; }
+  .side .nav-group { display: none; }
+  .side .nav.on { background: var(--saffron-soft); color: var(--saffron); box-shadow: none; }
+  .side .nav.on::before { content: none; }
+  .side .more { display: flex; cursor: pointer; }
+  .more-toggle { display: block; position: absolute; width: 1px; height: 1px; margin: 0; opacity: 0; pointer-events: none; }
+  .more-toggle:focus-visible + .more { outline: 2px solid var(--saffron); outline-offset: -2px; }
+  .overflow { display: none; position: absolute; right: 8px; bottom: calc(100% + 8px); min-width: 180px; flex-direction: column; gap: 2px; padding: 6px;
+              background: var(--raised); border: 1px solid var(--line); border-radius: var(--r-md); box-shadow: var(--shadow); z-index: 2; }
+  .more-toggle:checked ~ .overflow { display: flex; }
+  .overflow .nav { flex-direction: row; gap: 10px; padding: 10px 12px; font-size: 13.5px; color: var(--text-2); }
+  .overflow .nav .i svg { width: 18px; height: 18px; }
+}
+
+/* a badge beside a link, kept by the update bus */
+.nav .tally { margin-left: auto; min-width: 20px; height: 20px; padding: 0 6px; display: grid; place-items: center; font-size: 12px; line-height: 15px; color: var(--faint); }
+.nav .tally[hidden] { display: none; }
+.nav .tally.unread { border-radius: 999px; background: var(--saffron); color: var(--saffron-ink); font-size: 11.5px; line-height: 14px; font-weight: 700; }
+.nav .tally.soon { font-size: 11px; line-height: 14px; color: var(--muted); border: 1px dashed var(--line-strong); border-radius: 999px; }
+/* a module's panel in the sidebar, as tall as its page; the strip shows on a narrow screen alone */
+.side .panel { display: block; width: 100%; border: 0; flex: none; }
+/* a group laid out as the rest of the sidebar; one of panels alone has no heading while they are empty */
+.nav-set { display: contents; }
+.nav-set[data-panels]:not(:has(> .panel:not([data-empty]))) > .nav-group { display: none; }
+.strip { display: none; }
+@media (max-width: 959px) {
+  .side .panel { display: none; }
+  .strip { display: block; flex: none; border-top: 1px solid var(--line-soft); background: var(--side-bg); }
+  .strip .panel { display: block; width: 100%; border: 0; }
+  .side .nav .tally { position: absolute; top: 2px; left: calc(50% + 5px); margin: 0; }
+  .side .nav .tally:not(.unread) { display: none; }
+  .side .nav .tally.unread { min-width: 16px; height: 16px; padding: 0 4px; font-size: 10px; line-height: 12px; }
+}

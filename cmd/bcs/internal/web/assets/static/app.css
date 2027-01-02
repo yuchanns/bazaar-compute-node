@@ -1,0 +1,138 @@
+/* Single-document BCS 0.5 layout refinements layered over Bazaar 0.3 base/shell/module CSS. */
+
+.main-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.flash {
+  margin: 16px 28px 0;
+  padding: 12px 16px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  font-size: 13.5px;
+}
+.flash.ok { border-color: var(--jade); background: var(--jade-soft); color: var(--jade); }
+.flash.err { border-color: var(--crimson); background: var(--crimson-soft); color: var(--crimson); }
+.flash.warn { border-color: var(--saffron-line); background: var(--saffron-soft); color: var(--saffron); }
+
+.bcs-tr-comp {
+  grid-template-columns: 2fr 0.9fr 0.7fr 1fr 1fr 120px;
+}
+.bcs-tr-agent {
+  grid-template-columns: 1.7fr 0.9fr 1.1fr 1.1fr 1.2fr 1.2fr 80px;
+}
+.bcs-tr-file {
+  grid-template-columns: 2.2fr 0.8fr 1fr 110px;
+}
+.bcs-tr-audit {
+  grid-template-columns: 80px 1.2fr 1fr 1.5fr 1fr;
+}
+
+.grid-2 {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  gap: 18px;
+  align-items: start;
+}
+
+.stack-md { display: flex; flex-direction: column; gap: 16px; }
+.stack-sm { display: flex; flex-direction: column; gap: 10px; }
+.row-inline { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.card-body { padding: 14px 16px 16px; }
+.token-box {
+  padding: 16px 18px;
+  border-radius: var(--r-lg);
+  border: 1px solid var(--saffron-line);
+  background: var(--surface);
+  margin-bottom: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.token-box h3 { margin: 0; font-family: var(--font-display); font-size: 18px; }
+.token-box .code { white-space: pre-wrap; word-break: break-all; }
+
+.perm-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 8px;
+}
+.perm-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line-soft);
+  background: var(--sunken);
+  font-size: 12.5px;
+}
+
+.badge-gap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--saffron-soft);
+  color: var(--saffron);
+}
+
+.login-street-bg {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: 64px;
+  background:
+    radial-gradient(circle at 20% 20%, var(--saffron-soft), transparent 45%),
+    radial-gradient(circle at 80% 80%, var(--jade-soft), transparent 50%),
+    var(--scene-sky);
+}
+.login-lantern-row {
+  display: flex;
+  gap: 14px;
+  margin-top: 28px;
+}
+.login-lantern-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+
+.side .logout-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.side .logout-btn:hover { background: var(--surface-2); color: var(--crimson); }
+
+@media (max-width: 959px) {
+  .grid-2 { grid-template-columns: 1fr; }
+  .bcs-tr-comp, .bcs-tr-agent, .bcs-tr-file, .bcs-tr-audit { grid-template-columns: 1fr auto; }
+  .bcs-tr-comp .hide-narrow, .bcs-tr-agent .hide-narrow, .bcs-tr-file .hide-narrow, .bcs-tr-audit .hide-narrow { display: none; }
+  .flash { margin: 12px 16px 0; }
+}

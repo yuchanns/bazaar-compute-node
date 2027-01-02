@@ -1,0 +1,197 @@
+<div class="main-scroll">
+  <header class="top">
+    <a class="btn ghost sm" href="/computers" hx-get="/computers" hx-target="#main-view" hx-push-url="true">
+      <span class="i">{{ icon "arrow-left" }}</span>
+      <span>{{ t .Lang "computers.title" }}</span>
+    </a>
+    <h1>{{ .Computer.Name }}</h1>
+    {{ if eq .Computer.Status "online" }}
+    <span class="online">{{ t .Lang "status.online" }}</span>
+    {{ else }}
+    <span class="online off">{{ t .Lang "status.offline" }}</span>
+    {{ end }}
+    <div class="actions">
+      {{ if .DefaultBrowsePath }}
+      <a class="btn sm" href="/computers/{{ .Computer.ID }}/files?path={{ urlQuery .DefaultBrowsePath }}" hx-get="/computers/{{ .Computer.ID }}/files?path={{ urlQuery .DefaultBrowsePath }}" hx-target="#main-view" hx-push-url="true">
+        <span class="i">{{ icon "folder" }}</span>
+        <span>{{ t .Lang "computers.files" }}</span>
+      </a>
+      {{ end }}
+      {{ if .CanWrite }}
+      <form method="post" action="/computers/{{ .Computer.ID }}/sync">
+        <button class="btn sm" type="submit">
+          <span class="i">{{ icon "refresh-cw" }}</span>
+          <span>{{ t .Lang "computers.sync" }}</span>
+        </button>
+      </form>
+      {{ end }}
+    </div>
+  </header>
+
+  {{ if .Flash }}
+  <div class="flash {{ .FlashKind }}">{{ .Flash }}</div>
+  {{ end }}
+
+  <div class="content stack-md">
+    {{ if .NewToken }}
+    <section class="token-box">
+      <h3>{{ t .Lang "computers.token_title" }}</h3>
+      <div class="warn"><span class="i">{{ icon "triangle-alert" }}</span><span>{{ t .Lang "computers.token_warn" }}</span></div>
+      <div class="code mono">{{ .NewToken }}</div>
+      <div class="muted" style="font-size:13px">{{ t .Lang "computers.install_cmd" }}</div>
+      <div class="code mono">{{ .InstallCommand }}</div>
+    </section>
+    {{ end }}
+
+    <section class="facts card">
+      <div>
+        <small>ID</small>
+        <b class="mono">{{ .Computer.ID }}</b>
+      </div>
+      <div>
+        <small>{{ t .Lang "computers.col.version" }}</small>
+        <b class="mono">{{ if .Computer.PluginVersion }}{{ .Computer.PluginVersion }}{{ else }}—{{ end }}</b>
+      </div>
+      <div>
+        <small>{{ t .Lang "computers.col.seen" }}</small>
+        <b class="mono">{{ formatTime .Lang .Computer.LastSeenMs }}</b>
+      </div>
+    </section>
+
+    <div class="grid-2">
+      <div class="stack-md">
+        <section class="card">
+          <div class="card-hd">
+            <h3>{{ t .Lang "agents.title" }}</h3>
+            <span class="sub">{{ len .Agents }}</span>
+          </div>
+          {{ if .Agents }}
+          {{ range .Agents }}
+          <div class="tr row" style="grid-template-columns:1fr auto auto">
+            <a href="/agents/{{ .ComputerID }}/{{ .AgentID }}" hx-get="/agents/{{ .ComputerID }}/{{ .AgentID }}" hx-target="#main-view" hx-push-url="true" class="ag">
+              <span class="lantern {{ lanternClass .State }}"></span>
+              <div>
+                <b>{{ .Name }}</b>
+                <span class="mono">{{ .Workspace }}</span>
+              </div>
+            </a>
+            <span class="status {{ lanternClass .State }}">{{ stateLabel $.Lang .State }}</span>
+            {{ if .Workspace }}
+            <a class="btn sm" href="/computers/{{ .ComputerID }}/files?path={{ urlQuery .Workspace }}" hx-get="/computers/{{ .ComputerID }}/files?path={{ urlQuery .Workspace }}" hx-target="#main-view" hx-push-url="true">{{ icon "folder" }}</a>
+            {{ end }}
+          </div>
+          {{ end }}
+          {{ else }}
+          <div class="empty-list">{{ t .Lang "agents.empty" }}</div>
+          {{ end }}
+        </section>
+
+        <section class="card">
+          <div class="card-hd">
+            <h3>{{ t .Lang "computers.audit" }}</h3>
+            {{ if .Gaps }}
+            <span class="badge-gap">{{ t .Lang "computers.gaps" }}: {{ len .Gaps }}</span>
+            {{ end }}
+          </div>
+          {{ if .Gaps }}
+          <div class="card-body" style="padding-top:0">
+            {{ range .Gaps }}
+            <div class="muted mono" style="font-size:12px">
+              gap run={{ .RunID }} seq={{ .SeqStart }}..{{ .SeqEnd }} dropped={{ .DroppedCount }}
+            </div>
+            {{ end }}
+          </div>
+          {{ end }}
+          {{ if .AuditEvents }}
+          <div class="tr h bcs-tr-audit">
+            <div>Seq</div>
+            <div>Event</div>
+            <div class="hide-narrow">Agent</div>
+            <div class="hide-narrow">Thread</div>
+            <div>Time</div>
+          </div>
+          {{ range .AuditEvents }}
+          <div class="tr bcs-tr-audit">
+            <div class="mono num">{{ .Seq }}</div>
+            <div class="mono">{{ .EventName }}</div>
+            <div class="mono muted hide-narrow">{{ if .AgentID }}{{ .AgentID }}{{ else }}—{{ end }}</div>
+            <div class="mono muted hide-narrow">{{ if .ThreadID }}{{ .ThreadID }}{{ else }}—{{ end }}</div>
+            <div class="mono muted">{{ formatTime $.Lang .OccurredAtMs }}</div>
+          </div>
+          {{ end }}
+          {{ else }}
+          <div class="empty-list">—</div>
+          {{ end }}
+        </section>
+      </div>
+
+      <div class="stack-md">
+        {{ if .CanWrite }}
+        <section class="card">
+          <div class="card-hd"><h3>{{ t .Lang "computers.rename" }}</h3></div>
+          <div class="card-body">
+            <form method="post" action="/computers/{{ .Computer.ID }}/rename" class="row-inline">
+              <div class="input" style="flex:1">
+                <input type="text" name="name" value="{{ .Computer.Name }}" required maxlength="100" style="width:100%;border:0;background:none;color:inherit;font:inherit">
+              </div>
+              <button type="submit" class="btn">{{ t .Lang "computers.rename" }}</button>
+            </form>
+          </div>
+        </section>
+
+        {{ if .CanManage }}
+        <section class="card">
+          <div class="card-hd"><h3>{{ t .Lang "computers.shares" }}</h3></div>
+          <div class="card-body stack-sm">
+            {{ range .Shares }}
+            <div class="row-inline" style="justify-content:space-between">
+              <span><b>@{{ .AccountName }}</b> <span class="chip">{{ .Role }}</span></span>
+              <form method="post" action="/computers/{{ $.Computer.ID }}/unshare">
+                <input type="hidden" name="account_id" value="{{ .AccountID }}">
+                <button type="submit" class="btn sm ghost">{{ t $.Lang "computers.unshare" }}</button>
+              </form>
+            </div>
+            {{ end }}
+            {{ if .ShareCandidates }}
+            <form method="post" action="/computers/{{ .Computer.ID }}/share" class="row-inline">
+              <div class="input select" style="flex:1">
+                <select name="account_id" required>
+                  {{ range .ShareCandidates }}
+                  <option value="{{ .ID }}">@{{ .Name }}</option>
+                  {{ end }}
+                </select>
+                <span class="i">{{ icon "chevron-down" }}</span>
+              </div>
+              <div class="input select" style="width:130px">
+                <select name="role">
+                  <option value="viewer">{{ t .Lang "computers.role.viewer" }}</option>
+                  <option value="operator">{{ t .Lang "computers.role.operator" }}</option>
+                </select>
+                <span class="i">{{ icon "chevron-down" }}</span>
+              </div>
+              <button type="submit" class="btn sm primary">{{ t .Lang "computers.share_add" }}</button>
+            </form>
+            {{ end }}
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-hd"><h3>{{ t .Lang "computers.rotate" }}</h3></div>
+          <div class="card-body stack-sm">
+            <div class="muted" style="font-size:13px">{{ t .Lang "computers.rotate_warn" }}</div>
+            <div class="row-inline">
+              <form method="post" action="/computers/{{ .Computer.ID }}/rotate-token">
+                <button type="submit" class="btn"><span class="i">{{ icon "key-round" }}</span><span>{{ t .Lang "computers.rotate" }}</span></button>
+              </form>
+              <form method="post" action="/computers/{{ .Computer.ID }}/delete">
+                <button type="submit" class="btn danger"><span class="i">{{ icon "trash-2" }}</span><span>{{ t .Lang "computers.delete" }}</span></button>
+              </form>
+            </div>
+          </div>
+        </section>
+        {{ end }}
+        {{ end }}
+      </div>
+    </div>
+  </div>
+</div>

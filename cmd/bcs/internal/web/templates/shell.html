@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="{{ .Lang }}" data-theme="{{ .ThemeName }}" data-day="{{ .DayTheme }}" data-night="{{ .NightTheme }}" data-mode="{{ .ThemeMode }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false}'>
+  <title>{{ .Title }} — {{ t .Lang "app.brand" }}</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
+  <link rel="manifest" href="/static/manifest.webmanifest">
+  <link rel="stylesheet" href="/theme.css">
+  <link rel="stylesheet" href="/static/base.css">
+  <link rel="stylesheet" href="/static/shell.css">
+  <link rel="stylesheet" href="/static/computers.css">
+  <link rel="stylesheet" href="/static/agents.css">
+  <link rel="stylesheet" href="/static/app.css">
+  <script>
+    (function(){
+      var r = document.documentElement;
+      function syncTheme(){
+        var m = r.dataset.mode;
+        if (!m) {
+          var dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          r.dataset.theme = dark ? (r.dataset.night || 'night') : (r.dataset.day || 'day');
+        } else {
+          r.dataset.theme = m === 'light' ? (r.dataset.day || 'day') : (r.dataset.night || 'night');
+        }
+      }
+      function syncLayout(){
+        r.dataset.layout = window.innerWidth < 960 ? 'narrow' : 'wide';
+      }
+      syncTheme();
+      syncLayout();
+      window.addEventListener('resize', syncLayout);
+      if (window.matchMedia) {
+        window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', syncTheme);
+      }
+    })();
+  </script>
+  <script defer src="/static/htmx.min.js"></script>
+  <script defer src="/static/hx-alpine-compat-4.0.0.js"></script>
+  <script defer src="/static/alpine-collapse-3.17.4.min.js"></script>
+  <script defer src="/static/alpine-focus-3.17.4.min.js"></script>
+  <script defer src="/static/alpine-3.17.4.min.js"></script>
+  <script defer src="/static/controls.js"></script>
+</head>
+<body>
+  <template data-controls data-required="Required" data-choose="Choose an option" data-number="Enter a number" data-whole="Enter a whole number">
+    <span class="tick">{{ icon "check" }}</span>
+    <span class="mark">{{ icon "circle-alert" }}</span>
+  </template>
+  <div class="app">
+    <aside class="side">
+      <a class="brand" href="/computers" hx-get="/computers" hx-target="#main-view" hx-push-url="true">
+        <span class="mark">{{ icon "mark" }}</span>
+        <span class="word">{{ t .Lang "app.brand" }}</span>
+      </a>
+      <div class="nav-group">{{ t .Lang "nav.workspace" }}</div>
+      <a class="nav{{ if eq .Nav "computers" }} on{{ end }}" data-nav="computers" href="/computers" hx-get="/computers" hx-target="#main-view" hx-push-url="true">
+        <span class="i">{{ icon "monitor" }}</span>
+        <span>{{ t .Lang "nav.computers" }}</span>
+        <span class="tally" id="nav-online-count">{{ .OnlineCount }}</span>
+      </a>
+      <a class="nav{{ if eq .Nav "agents" }} on{{ end }}" data-nav="agents" href="/agents" hx-get="/agents" hx-target="#main-view" hx-push-url="true">
+        <span class="i">{{ icon "bot" }}</span>
+        <span>{{ t .Lang "nav.agents" }}</span>
+      </a>
+      <div class="grow"></div>
+      <a class="nav foot{{ if eq .Nav "settings" }} on{{ end }}" data-nav="settings" href="/settings/appearance" hx-get="/settings/appearance" hx-target="#main-view" hx-push-url="true">
+        <span class="i">{{ icon "settings" }}</span>
+        <span>{{ t .Lang "nav.settings" }}</span>
+      </a>
+      <div class="me">
+        <div class="av sm h1">{{ avatarInitial .Account.ShownName }}</div>
+        <div class="who">
+          <b>{{ .Account.ShownName }}</b>
+          <span>@{{ .Account.Name }}</span>
+        </div>
+        <form class="theme" data-mode="{{ .ThemeMode }}" method="post" action="/preferences/theme">
+          <input type="hidden" name="redirect" value="{{ .Path }}">
+          <button type="submit" name="mode" value="light" title="Light"><span class="i">{{ icon "sun" }}</span></button>
+          <button type="submit" name="mode" value="dark" title="Dark"><span class="i">{{ icon "moon" }}</span></button>
+        </form>
+        <form method="post" action="/logout" title="{{ t .Lang "nav.signout" }}">
+          <button class="logout-btn" type="submit" aria-label="{{ t .Lang "nav.signout" }}"><span class="i">{{ icon "log-out" }}</span></button>
+        </form>
+      </div>
+    </aside>
+    <main class="main" id="main-view">
+      {{ .BodyHTML }}
+    </main>
+  </div>
+  <script>
+    (function(){
+      function updateActiveNav(path) {
+        var nav = 'computers';
+        if (path.indexOf('/agents') === 0) nav = 'agents';
+        else if (path.indexOf('/settings') === 0) nav = 'settings';
+        document.querySelectorAll('.side a.nav[data-nav]').forEach(function(el){
+          el.classList.toggle('on', el.dataset.nav === nav);
+        });
+      }
+      document.addEventListener('htmx:after:swap', function(){
+        updateActiveNav(window.location.pathname);
+      });
+      window.addEventListener('popstate', function(){
+        updateActiveNav(window.location.pathname);
+      });
+
+      if (window.EventSource) {
+        var es = new EventSource('/events');
+        ['computer.status', 'agents.updated', 'audit.batch'].forEach(function(name){
+          es.addEventListener(name, function(ev){
+            var detail = {};
+            try { detail = JSON.parse(ev.data || '{}'); } catch (_) {}
+            var evtName = 'bcs:' + name.replace('.', '-');
+            document.body.dispatchEvent(new CustomEvent(evtName, { detail: detail, bubbles: true }));
+          });
+        });
+      }
+    })();
+  </script>
+</body>
+</html>

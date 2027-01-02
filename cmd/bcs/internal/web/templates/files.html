@@ -1,0 +1,55 @@
+<div class="main-scroll">
+  <header class="top">
+    <a class="btn ghost sm" href="/computers/{{ .Computer.ID }}" hx-get="/computers/{{ .Computer.ID }}" hx-target="#main-view" hx-push-url="true">
+      <span class="i">{{ icon "arrow-left" }}</span>
+      <span>{{ .Computer.Name }}</span>
+    </a>
+    <h1>{{ t .Lang "files.title" }}</h1>
+    <span class="count mono">{{ .CurrentPath }}</span>
+    <div class="actions">
+      {{ if .ParentPath }}
+      <a class="btn sm" href="/computers/{{ .Computer.ID }}/files?path={{ urlQuery .ParentPath }}" hx-get="/computers/{{ .Computer.ID }}/files?path={{ urlQuery .ParentPath }}" hx-target="#main-view" hx-push-url="true">
+        <span class="i">{{ icon "chevron-left" }}</span>
+        <span>{{ t .Lang "files.up" }}</span>
+      </a>
+      {{ end }}
+    </div>
+  </header>
+
+  <div class="content">
+    {{ if .Error }}
+    <div class="flash err" style="margin:0 0 16px">{{ .Error }}</div>
+    {{ end }}
+    <div class="card tbl">
+      {{ if .Entries }}
+      <div class="tr h bcs-tr-file">
+        <div>Name</div>
+        <div class="hide-narrow">Size</div>
+        <div class="hide-narrow">Modified</div>
+        <div></div>
+      </div>
+      {{ range .Entries }}
+      <div class="tr row bcs-tr-file">
+        <div class="row-inline">
+          <span class="i">{{ if .Dir }}{{ icon "folder" }}{{ else }}{{ icon "file-text" }}{{ end }}</span>
+          {{ if .Dir }}
+          <a href="/computers/{{ $.Computer.ID }}/files?path={{ urlQuery .FullPath }}" hx-get="/computers/{{ $.Computer.ID }}/files?path={{ urlQuery .FullPath }}" hx-target="#main-view" hx-push-url="true"><b>{{ .Name }}/</b></a>
+          {{ else }}
+          <span class="mono">{{ .Name }}</span>
+          {{ end }}
+        </div>
+        <div class="mono muted hide-narrow">{{ if .Dir }}—{{ else }}{{ formatBytes .Size }}{{ end }}</div>
+        <div class="mono muted hide-narrow">{{ formatTime $.Lang .ModTimeMs }}</div>
+        <div style="text-align:right">
+          {{ if not .Dir }}
+          <a class="btn sm" href="/computers/{{ $.Computer.ID }}/files/download?path={{ urlQuery .FullPath }}">{{ t $.Lang "files.download" }}</a>
+          {{ end }}
+        </div>
+      </div>
+      {{ end }}
+      {{ else }}
+      <div class="empty-list">{{ t .Lang "files.empty" }}</div>
+      {{ end }}
+    </div>
+  </div>
+</div>

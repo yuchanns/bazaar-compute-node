@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="{{ .Lang }}" data-theme="{{ .ThemeName }}" data-day="{{ .DayTheme }}" data-night="{{ .NightTheme }}" data-mode="{{ .ThemeMode }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false}'>
+  <title>{{ t .Lang "login.title" }} — {{ t .Lang "app.brand" }}</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/theme.css">
+  <link rel="stylesheet" href="/static/base.css">
+  <link rel="stylesheet" href="/static/access.css">
+  <link rel="stylesheet" href="/static/app.css">
+  <script>
+    (function(){
+      var r = document.documentElement;
+      var m = r.dataset.mode;
+      if (!m) {
+        var dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+        r.dataset.theme = dark ? (r.dataset.night || 'night') : (r.dataset.day || 'day');
+      }
+    })();
+  </script>
+</head>
+<body>
+  <div class="login">
+    <section class="art login-street-bg" aria-hidden="true">
+      <div class="copy" style="position:static">
+        <div class="eyebrow">{{ t .Lang "login.eyebrow" }}</div>
+        <h1>{{ t .Lang "login.headline_a" }}<br><span>{{ t .Lang "login.headline_b" }}</span></h1>
+        <p>{{ t .Lang "login.tagline" }}</p>
+        <div class="login-lantern-row">
+          <span class="login-lantern-pill"><span class="lantern work"></span>Starlink v2</span>
+          <span class="login-lantern-pill"><span class="lantern on"></span>SpaceNet Actors</span>
+          <span class="login-lantern-pill"><span class="lantern off"></span>Zero Polling SSE</span>
+        </div>
+      </div>
+    </section>
+    <main class="panel">
+      <div class="brand">
+        <span class="mark">{{ icon "mark" }}</span>
+        <span class="word">{{ t .Lang "app.brand" }}</span>
+      </div>
+      <h2>{{ t .Lang "login.title" }}</h2>
+      <div class="sub">{{ t .Lang "login.welcome" }}</div>
+      {{ if .Error }}
+      <p class="err lone" role="alert"><span class="i">{{ icon "triangle-alert" }}</span>{{ .Error }}</p>
+      {{ end }}
+      <form class="signin" method="post" action="/login">
+        <input type="hidden" name="next" value="{{ .Next }}">
+        <div class="fld">
+          <label for="username">{{ t .Lang "login.username" }}</label>
+          <input id="username" name="username" type="text" autocomplete="username" value="{{ .Username }}" required autofocus>
+        </div>
+        <div class="fld">
+          <label for="password">{{ t .Lang "login.password" }}</label>
+          <input id="password" name="password" type="password" autocomplete="current-password" required>
+        </div>
+        <button class="go" type="submit">{{ t .Lang "login.submit" }}</button>
+      </form>
+    </main>
+  </div>
+</body>
+</html>

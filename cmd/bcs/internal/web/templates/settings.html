@@ -1,0 +1,179 @@
+<div class="main-scroll">
+  <header class="top">
+    <h1>{{ t .Lang "settings.title" }}</h1>
+  </header>
+
+  {{ if .Flash }}
+  <div class="flash {{ .FlashKind }}">{{ .Flash }}</div>
+  {{ end }}
+
+  <div class="content">
+    <div class="settings">
+      <nav class="snav">
+        <div class="gp">{{ t .Lang "settings.general" }}</div>
+        <a class="it{{ if eq .Section "appearance" }} on{{ end }}" href="/settings/appearance" hx-get="/settings/appearance" hx-target="#main-view" hx-push-url="true">
+          <span class="i">{{ icon "sun" }}</span>
+          <span class="tx"><b>{{ t .Lang "settings.appearance" }}</b></span>
+        </a>
+        {{ if .CanManageAccess }}
+        <div class="gp">{{ t .Lang "settings.access" }}</div>
+        <a class="it{{ if eq .Section "accounts" }} on{{ end }}" href="/settings/accounts" hx-get="/settings/accounts" hx-target="#main-view" hx-push-url="true">
+          <span class="i">{{ icon "users" }}</span>
+          <span class="tx"><b>{{ t .Lang "settings.accounts" }}</b></span>
+        </a>
+        <a class="it{{ if eq .Section "roles" }} on{{ end }}" href="/settings/roles" hx-get="/settings/roles" hx-target="#main-view" hx-push-url="true">
+          <span class="i">{{ icon "shield" }}</span>
+          <span class="tx"><b>{{ t .Lang "settings.roles" }}</b></span>
+        </a>
+        {{ end }}
+      </nav>
+
+      <div class="stack-md">
+        {{ if eq .Section "appearance" }}
+        <form class="card dress" method="post" action="/settings/appearance">
+          <div class="field">
+            <label for="lang">{{ t .Lang "settings.language" }}</label>
+            <div class="input select">
+              <select id="lang" name="language">
+                <option value="en"{{ if eq .Account.Language "en" }} selected{{ end }}>English</option>
+                <option value="zh-CN"{{ if eq .Account.Language "zh-CN" }} selected{{ end }}>简体中文</option>
+              </select>
+              <span class="i">{{ icon "chevron-down" }}</span>
+            </div>
+          </div>
+          <fieldset class="field">
+            <legend>{{ t .Lang "settings.mode" }}</legend>
+            <div class="seg wide">
+              <label>
+                <input type="radio" name="theme" value=""{{ if eq .Account.Theme "" }} checked{{ end }}>
+                <span>{{ t .Lang "settings.mode.system" }}</span>
+              </label>
+              <label>
+                <input type="radio" name="theme" value="light"{{ if eq .Account.Theme "light" }} checked{{ end }}>
+                <span>{{ t .Lang "settings.mode.light" }}</span>
+              </label>
+              <label>
+                <input type="radio" name="theme" value="dark"{{ if eq .Account.Theme "dark" }} checked{{ end }}>
+                <span>{{ t .Lang "settings.mode.dark" }}</span>
+              </label>
+            </div>
+          </fieldset>
+          <input type="hidden" name="day_theme" value="{{ .DayTheme }}">
+          <input type="hidden" name="night_theme" value="{{ .NightTheme }}">
+          <div>
+            <button type="submit" class="btn primary">{{ t .Lang "settings.save" }}</button>
+          </div>
+        </form>
+
+        <form class="card dress" method="post" action="/settings/accounts/{{ .Account.ID }}/password">
+          <div class="field">
+            <label for="own-pw">{{ t .Lang "settings.change_pass" }} (@{{ .Account.Name }})</label>
+            <div class="input">
+              <input id="own-pw" type="password" name="password" required minlength="8" placeholder="{{ t .Lang "settings.new_password" }}" style="width:100%;border:0;background:none;color:inherit;font:inherit">
+            </div>
+          </div>
+          <div>
+            <button type="submit" class="btn">{{ t .Lang "settings.change_pass" }}</button>
+          </div>
+        </form>
+        {{ end }}
+
+        {{ if eq .Section "accounts" }}
+        <section class="card">
+          <div class="card-hd"><h3>{{ t .Lang "settings.new_account" }}</h3></div>
+          <div class="card-body">
+            <form method="post" action="/settings/accounts" class="row-inline">
+              <div class="input" style="min-width:160px"><input type="text" name="name" placeholder="{{ t .Lang "login.username" }}" required style="width:100%;border:0;background:none;color:inherit;font:inherit"></div>
+              <div class="input" style="min-width:160px"><input type="text" name="display_name" placeholder="{{ t .Lang "settings.display_name" }}" style="width:100%;border:0;background:none;color:inherit;font:inherit"></div>
+              <div class="input" style="min-width:160px"><input type="password" name="password" placeholder="{{ t .Lang "login.password" }}" required minlength="8" style="width:100%;border:0;background:none;color:inherit;font:inherit"></div>
+              <button type="submit" class="btn primary">{{ t .Lang "settings.new_account" }}</button>
+            </form>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-hd"><h3>{{ t .Lang "settings.accounts" }}</h3><span class="sub">{{ len .Accounts }}</span></div>
+          {{ range .Accounts }}
+          <div class="tr" style="grid-template-columns:1.2fr 1.6fr auto">
+            <div>
+              <b>{{ .ShownName }}</b>
+              <div class="mono muted" style="font-size:12px">@{{ .Name }}{{ if .IsAdmin }} · admin{{ end }}</div>
+            </div>
+            <div>
+              {{ if not .IsAdmin }}
+              <form method="post" action="/settings/accounts/{{ .ID }}/roles" class="row-inline">
+                {{ $assigned := index $.AccountRoles .ID }}
+                {{ range $.Roles }}
+                <label class="perm-item">
+                  <input type="checkbox" name="role_ids" value="{{ .ID }}"{{ if containsStr $assigned .ID }} checked{{ end }}>
+                  <span>{{ .Name }}</span>
+                </label>
+                {{ end }}
+                <button type="submit" class="btn sm">{{ t $.Lang "settings.save" }}</button>
+              </form>
+              {{ else }}
+              <span class="chip">All permissions</span>
+              {{ end }}
+            </div>
+            <div class="row-inline">
+              {{ if not .IsAdmin }}
+              <form method="post" action="/settings/accounts/{{ .ID }}/delete">
+                <button type="submit" class="btn sm danger">{{ t $.Lang "common.delete" }}</button>
+              </form>
+              {{ end }}
+            </div>
+          </div>
+          {{ end }}
+        </section>
+        {{ end }}
+
+        {{ if eq .Section "roles" }}
+        <section class="card">
+          <div class="card-hd"><h3>{{ t .Lang "settings.new_role" }}</h3></div>
+          <div class="card-body">
+            <form method="post" action="/settings/roles" class="stack-sm">
+              <div class="row-inline">
+                <div class="input" style="flex:1"><input type="text" name="name" placeholder="{{ t .Lang "settings.role_name" }}" required style="width:100%;border:0;background:none;color:inherit;font:inherit"></div>
+                <div class="input" style="flex:2"><input type="text" name="description" placeholder="{{ t .Lang "settings.role_desc" }}" style="width:100%;border:0;background:none;color:inherit;font:inherit"></div>
+              </div>
+              <div class="perm-grid">
+                {{ range .AllPermissions }}
+                <label class="perm-item">
+                  <input type="checkbox" name="permissions" value="{{ . }}">
+                  <span class="mono">{{ . }}</span>
+                </label>
+                {{ end }}
+              </div>
+              <div><button type="submit" class="btn primary">{{ t .Lang "settings.new_role" }}</button></div>
+            </form>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-hd"><h3>{{ t .Lang "settings.roles" }}</h3><span class="sub">{{ len .Roles }}</span></div>
+          {{ range .Roles }}
+          <div class="tr" style="grid-template-columns:1fr 2fr auto">
+            <div>
+              <b>{{ .Name }}</b>
+              <div class="muted" style="font-size:12px">{{ .Description }}</div>
+            </div>
+            <div class="chips">
+              {{ range .Permissions }}
+              <span class="chip mono">{{ . }}</span>
+              {{ end }}
+            </div>
+            <div>
+              <form method="post" action="/settings/roles/{{ .ID }}/delete">
+                <button type="submit" class="btn sm danger">{{ t $.Lang "common.delete" }}</button>
+              </form>
+            </div>
+          </div>
+          {{ else }}
+          <div class="empty-list">—</div>
+          {{ end }}
+        </section>
+        {{ end }}
+      </div>
+    </div>
+  </div>
+</div>
