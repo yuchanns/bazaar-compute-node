@@ -759,34 +759,63 @@ func (s *wsSession) gcPartials() {
 
 func (s *wsSession) handleEventBatch(f *Frame) {
 	const maxBatchItems = 1024
-	items := f.Items
-	if len(items) > maxBatchItems {
-		items = items[:maxBatchItems]
-	}
-	records := make([]store.AuditRecordInput, 0, len(items))
-	needAgentSync := false
-	for idx, raw := range items {
-		rec := parseAuditItem(raw, clampInt64(f.SeqStart)+int64(idx))
-		records = append(records, rec)
-		if shouldSyncAgentsForEvent(rec.EventName) {
-			needAgentSync = true
-		}
-	}
+	baseSeqStart := clampInt64(f.SeqStart)
+	finalSeqEnd := clampInt64(f.SeqEnd)
+	droppedCount := clampInt64(f.DroppedCount)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	inserted, err := s.hub.store.IngestAuditBatch(
-		ctx,
-		s.computerID,
-		f.RunID,
-		clampInt64(f.SeqStart),
-		clampInt64(f.SeqEnd),
-		clampInt64(f.DroppedCount),
-		records,
-	)
-	cancel()
-	if err != nil {
-		s.hub.logger.Warn("starlink: ingest audit batch failed", "computer_id", s.computerID, "err", err)
-		return
+	totalInserted := 0
+	needAgentSync := false
+
+	// Process all items admitted under maxWSReadBytes in bounded DB transactions so
+	// no trailing records are silently discarded while still acknowledging f.SeqEnd.
+	if len(f.Items) == 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		inserted, err := s.hub.store.IngestAuditBatch(ctx, s.computerID, f.RunID, baseSeqStart, finalSeqEnd, droppedCount, nil)
+		cancel()
+		if err != nil {
+			s.hub.logger.Warn("starlink: ingest audit batch failed", "computer_id", s.computerID, "err", err)
+			return
+		}
+		totalInserted = inserted
+	} else {
+		for offset := 0; offset < len(f.Items); offset += maxBatchItems {
+			end := min(offset+maxBatchItems, len(f.Items))
+			chunkItems := f.Items[offset:end]
+			records := make([]store.AuditRecordInput, 0, len(chunkItems))
+			for idx, raw := range chunkItems {
+				rec := parseAuditItem(raw, baseSeqStart+int64(offset+idx))
+				records = append(records, rec)
+				if shouldSyncAgentsForEvent(rec.EventName) {
+					needAgentSync = true
+				}
+			}
+			chunkStart := records[0].Seq
+			chunkDropped := int64(0)
+			if offset == 0 {
+				chunkStart = baseSeqStart
+				chunkDropped = droppedCount
+			}
+			chunkEnd := records[len(records)-1].Seq
+			if end == len(f.Items) {
+				chunkEnd = finalSeqEnd
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			inserted, err := s.hub.store.IngestAuditBatch(
+				ctx,
+				s.computerID,
+				f.RunID,
+				chunkStart,
+				chunkEnd,
+				chunkDropped,
+				records,
+			)
+			cancel()
+			if err != nil {
+				s.hub.logger.Warn("starlink: ingest audit batch failed", "computer_id", s.computerID, "err", err)
+				return
+			}
+			totalInserted += inserted
+		}
 	}
 
 	_ = s.enqueueFrame(&Frame{
@@ -797,12 +826,12 @@ func (s *wsSession) handleEventBatch(f *Frame) {
 		SeqEnd:  f.SeqEnd,
 	})
 
-	if inserted > 0 || f.DroppedCount > 0 {
+	if totalInserted > 0 || f.DroppedCount > 0 {
 		s.hub.bus.Publish(Event{
 			Topic:      "audit.batch",
 			ComputerID: s.computerID,
 			Data: map[string]any{
-				"inserted":      inserted,
+				"inserted":      totalInserted,
 				"dropped_count": f.DroppedCount,
 				"seq_end":       f.SeqEnd,
 			},

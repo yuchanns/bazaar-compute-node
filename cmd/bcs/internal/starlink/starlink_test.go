@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -478,4 +479,77 @@ func TestPersistAgentSyncRejectsStaleRevision(t *testing.T) {
 	if len(agents) != 2 {
 		t.Fatalf("stale sync revision overwrote newer snapshot: got %+v", agents)
 	}
+}
+
+func TestOversizedEventBatchPersistsAllChunksBeforeAck(t *testing.T) {
+	ctx := context.Background()
+	st, hub, ts, admin := setupStarlinkFixture(t)
+	comp, tok, err := st.EnrolComputer(ctx, "big-batch-node", admin.ID)
+	if err != nil {
+		t.Fatalf("EnrolComputer: %v", err)
+	}
+	conn, _ := dialPeer(t, ts, tok, 3)
+	defer conn.CloseNow()
+
+	const total = 1100
+	items := make([][]byte, total)
+	for i := range total {
+		items[i] = fmt.Appendf(nil, `{"sequence":%d,"event_name":"node.tick","occurred_at_ms":%d}`, i+1, 1735820000000+i)
+	}
+	batchFrame := EncodeFrame(&Frame{
+		Version:  ProtocolVersion,
+		Kind:     KindEventBatch,
+		Gen:      3,
+		RunID:    "run-big",
+		SeqStart: 1,
+		SeqEnd:   total,
+		Items:    items,
+	})
+	if err := conn.Write(ctx, websocket.MessageBinary, batchFrame); err != nil {
+		t.Fatalf("write EVENT_BATCH: %v", err)
+	}
+
+	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for {
+		_, payload, err := conn.Read(readCtx)
+		if err != nil {
+			t.Fatalf("read EVENT_ACK: %v", err)
+		}
+		f, err := DecodeFrame(payload)
+		if err != nil {
+			t.Fatalf("DecodeFrame: %v", err)
+		}
+		if f.Kind == KindEventAck && f.RunID == "run-big" {
+			if f.SeqEnd != total {
+				t.Fatalf("EVENT_ACK SeqEnd = %d, want %d", f.SeqEnd, total)
+			}
+			break
+		}
+	}
+
+	evs, err := st.ListRecentAuditEvents(ctx, comp.ID, 100)
+	if err != nil {
+		t.Fatalf("ListRecentAuditEvents: %v", err)
+	}
+	if len(evs) != 100 || evs[0].Seq != total || evs[99].Seq != total-99 {
+		t.Fatalf("unexpected tail audit events: len=%d first=%+v last=%+v", len(evs), evs[0], evs[len(evs)-1])
+	}
+	// Drain all persisted rows via SweepAuditBatch to prove none of the 1,100 items were truncated.
+	var drained int64
+	cutoff := time.Now().UnixMilli() + 60_000
+	for {
+		n, err := st.SweepAuditBatch(ctx, cutoff, 500)
+		if err != nil {
+			t.Fatalf("SweepAuditBatch: %v", err)
+		}
+		drained += n
+		if n < 500 {
+			break
+		}
+	}
+	if drained != total {
+		t.Fatalf("persisted %d audit events across chunks, want %d", drained, total)
+	}
+	_ = hub
 }
